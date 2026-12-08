@@ -613,8 +613,6 @@ pub enum MainThreadCmd {
     },
     MaxOutVehicleLscMods,
     WashVehicleNative,
-    SetVehicleHeadlightsNative(bool),
-    SetVehicleHighbeamsNative(bool),
     SetRapidFire {
         enabled: bool,
         mult: f32,
@@ -9000,12 +8998,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::WashVehicleNative => {
             apply_super_wash_vehicle(base, rvas);
-        }
-        MainThreadCmd::SetVehicleHeadlightsNative(on) => {
-            apply_vehicle_light_channel(base, rvas, 0, on);
-        }
-        MainThreadCmd::SetVehicleHighbeamsNative(on) => {
-            apply_vehicle_light_channel(base, rvas, 1, on);
         }
         MainThreadCmd::SetRapidFire { enabled, mult } => {
             apply_set_rapid_fire(base, rvas, enabled, mult);

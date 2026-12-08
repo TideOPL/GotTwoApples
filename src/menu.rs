@@ -729,7 +729,6 @@ pub enum Action {
     // Funny DirectX 12 / Metro Quirks
     QuirkVice1986Mode,
     QuirkPanicButton,
-    QuirkToggleGatorVision,
     SaveOverlayScreenshot,
     RebindFreeCam(u8),
     ApplyFreeCamPreset(u8),
@@ -998,15 +997,12 @@ pub enum Action {
     ClearLiveStatSearch,
     CycleLiveStatStep,
     EditLiveStat(usize),
-    AdjustVehDrivingStyleId,
-    AdjustVehLiveryId,
     AdjustVehBf1Slot,
     ToggleVehBf1Selected,
     AdjustVehBf2Slot,
     ToggleVehBf2Selected,
     AdjustVehWheelTypeId,
     AdjustVehPaintId(u8),
-    AdjustVehTintId,
     CycleVehSmokePreset,
     CycleNpcWeaponRadius,
     AssignSelectedWeaponNearestNpc,
@@ -1164,8 +1160,6 @@ pub enum Action {
     CycleVehicleLscCatItem(usize),
     ApplyWindowTintPreset(u8),
     WashVehicleNative,
-    ToggleVehHeadlightsNative,
-    ToggleVehHighbeamsNative,
     ToggleEngineRapidFire,
     AdjustEngineRapidFireMult,
     InstantRefillWeaponAmmo,
@@ -2004,8 +1998,6 @@ pub struct MenyooState {
     // Wave 9 Phase 2 (`v2.9.0`) state: World TimeScale, Dynamic LSC Mods, Native Lights & Engine Rapid Fire
     pub world_time_scale: f32,
     pub lsc_cat_item_indices: Vec<usize>,
-    pub veh_headlights_on: bool,
-    pub veh_highbeams_on: bool,
     pub wep_engine_rapid_fire: bool,
     pub wep_engine_rapid_fire_mult: f32,
     // Wave 10 (`v3.0.0`) state: Stunt Maps (Maps/*.json) & TRUE Rainbomizer toggles
@@ -2447,8 +2439,6 @@ impl MenyooState {
             dolly_seg_secs: 3.0,
             world_time_scale: 1.0,
             lsc_cat_item_indices: Vec::new(),
-            veh_headlights_on: false,
-            veh_highbeams_on: false,
             wep_engine_rapid_fire: false,
             wep_engine_rapid_fire_mult: 4.0,
             spooner_maps,
@@ -5240,7 +5230,7 @@ impl MenyooState {
             SubmenuId::VehicleCustoms => "Customs".into(),
             SubmenuId::VehicleLscMods => "Dynamic LSC Vehicle Mods".into(),
             SubmenuId::VehicleTuningIds => "Tuning & Mod IDs".into(),
-            SubmenuId::VehicleExtras => "Extras (1-13) & Neon".into(),
+            SubmenuId::VehicleExtras => "Extras (1-13)".into(),
             SubmenuId::VehicleDoors => "Vehicle Doors".into(),
             SubmenuId::SavedVehicles => "Saved Vehicles".into(),
             SubmenuId::TeleportOptions => "Teleport & Waypoints".into(),
@@ -5463,34 +5453,6 @@ impl MenyooState {
                     "Instantly grants tracker jammers, lockpicks, bolt cutters, key cloner, plate changer & gear",
                     true,
                 ));
-                items.push(MenuItem::sep("---Backpacks & Functional Carry Bags---"));
-                for (bag_idx, (bag_lbl, bag_desc)) in [
-                    ("Equip Functional Backpack", "Adds & equips the carry Backpack into your active inventory & duffel slot"),
-                    ("Equip Functional Duffel Bag", "Adds & equips the Duffel Bag into your active inventory & duffel slot"),
-                    ("Equip Functional Stash Bag", "Adds & equips the Stash Bag into your active inventory & duffel slot"),
-                    ("Equip Explosives Carry Bag", "Adds & equips the Explosives Bag into your active inventory & duffel slot"),
-                    ("Equip Tote Carry Bag", "Adds & equips the Tote Bag into your active inventory & duffel slot"),
-                    ("Equip Briefcase", "Adds & equips the Briefcase into your active inventory & duffel slot"),
-                    ("Equip Cooler Box", "Adds & equips the Cooler into your active inventory & duffel slot"),
-                    ("Equip Supply Crate", "Adds & equips the Crate into your active inventory & duffel slot"),
-                    ("Equip Wallet", "Adds & equips the Wallet into your active inventory"),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    items.push(MenuItem::option(
-                        bag_lbl,
-                        Action::EquipFunctionalBag(bag_idx as u8),
-                        bag_desc,
-                        true,
-                    ));
-                }
-                items.push(MenuItem::option(
-                    "Remove / Unequip Carry Bag",
-                    Action::RemoveFunctionalBag,
-                    "Removes your equipped carry bag GUID from inventory & clears the MetaPed duffel slot",
-                    true,
-                ));
                 items.push(MenuItem::sep("---All Inventory Items---"));
                 items.push(MenuItem::option(
                     &format!("Give All in Category ({cat_lbl}, x{qty})"),
@@ -5572,7 +5534,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Infinite Cores & Special Loop", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Continuously locks Sandbox Engine survival cores, metabolism, stamina & special bar at 100%", true));
                 items.push(MenuItem::option("Clean Ped Blood & Dirt", Action::CleanPedDamage, "Clears blood splatters, mud & wound decals via native ped_clean_damage", true));
                 items.push(MenuItem::option("Clear Bounty & Regional Heat", Action::ClearBountyAndHeat, "Clears global bounty state, PCF_HasBounty flag & active wanted stars", true));
-                items.push(MenuItem::option("Wipe All Crime-ID & Vehicle Heat", Action::WipeAllCrimeHeat, "Full Metro crime wiper: clears stars, vehicle plate heat & hot-zone timers", true));
                 items.push(MenuItem::toggle("Infinite Eagle Eye / Focus", self.player_eagle_eye, Action::ToggleEagleEye, "Locks Sandbox Engine Special Ability / Eagle Eye focus bar & cores at 100%", true));
                 items.push(MenuItem::toggle("CCTV / Surveillance Shield", self.player_cctv_shield, Action::ToggleCctvStealthShield, "Shields player from security cameras, witnesses & crime recognition", true));
                 items.push(MenuItem::toggle("No Open-Carry Civilian Panic", self.player_no_open_carry_panic, Action::ToggleNoOpenCarryPanic, "Clears HasBrandishedWeapon so holding firearms never panics NPCs", true));
@@ -5862,7 +5823,6 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Variation Randomizer & Texture Variants (W9F+)---"));
                 items.push(MenuItem::option("Cycle Equipped Outfit Textures (Fix Dark Look)", Action::CycleEquippedOutfitTextures, "Steps every equipped MetaPed clothing item to its next real engine texture/color variation", true));
                 items.push(MenuItem::option("Randomize Equipped Outfit Textures (Bright/Alt)", Action::RandomizeEquippedOutfitTextures, "Randomizes non-default texture/color variations across all currently worn clothing pieces", true));
-                items.push(MenuItem::option("Randomize Outfit (Full Reroll)", Action::RandomizeWardrobe, "Streams & applies a random valid Story Mode MetaPed outfit on your character", true).with_preview_spec(ped_spec.clone()));
                 items.push(MenuItem::slider("Wardrobe Preset Index", format!("Preset #{}", self.wardrobe_seed), Action::AdjustWardrobeSeed, "Steps deterministically across Story Mode MetaPed outfit presets", true).with_preview_spec(ped_spec.clone()));
                 items.push(MenuItem::option("Re-Apply Outfit Variation", Action::ApplyWardrobeSeed, "Applies the selected deterministic Story Mode MetaPed outfit preset live", true).with_preview_spec(ped_spec));
                 items.push(MenuItem::sep("---Quick Actions & Saved Outfits---"));
@@ -6305,20 +6265,6 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Body Fat (Skinny..Heavy)",
-                    format!("{:+.2}", self.body_fat),
-                    Action::AdjustBodyFat,
-                    "Updates BOTH character body mesh AND active protagonist Body Weight stat",
-                    true,
-                ));
-                items.push(MenuItem::slider(
-                    "Body Muscle (Lean..Jacked)",
-                    format!("{:+.2}", self.body_muscle),
-                    Action::AdjustBodyMuscle,
-                    "Updates BOTH character muscle sculpt AND active protagonist Muscle stat",
-                    true,
-                ));
-                items.push(MenuItem::slider(
                     "Metabolic Rate / Body Weight",
                     cal_lbl.into(),
                     Action::CycleCalorieBalance,
@@ -6690,12 +6636,6 @@ impl MenyooState {
                     "Re-scans CStatMap & refreshes int/float/bool values",
                     true,
                 ));
-                items.push(MenuItem::option(
-                    "Dump Stats to TSV",
-                    Action::DumpLiveStatsTsv,
-                    "Writes all discovered stats to TidesTrainer/live_stats_dump.tsv",
-                    true,
-                ));
                 let matched = self.filtered_live_stats();
                 let total_matched = matched.len();
                 let capped = total_matched.min(400);
@@ -6740,26 +6680,6 @@ impl MenyooState {
                     "Browse & play dances, emotes, gestures, smoke/drink, fitness, sit/lean & surrender on Player or NPCs",
                     true,
                 ));
-                let move_lbl = MOVEMENT_STYLE_LABELS[(self.movement_clipset_style as usize) % MOVEMENT_STYLE_LABELS.len()];
-                items.push(MenuItem::slider(
-                    "Movement Animation Style",
-                    move_lbl.into(),
-                    Action::CycleMovementClipSet,
-                    "Swap walk/run movement clipset live: Default, Male Lead, Female Lead, Generic Male, or Generic Female",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Attack / Bite Nearest Target (NPC/Animal)",
-                    Action::TriggerTransformedMeleeAttack,
-                    "Triggers real engine NPC melee or Animal bite/charge attack on nearest ped within 15m",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Speak / Bark / Roar Now",
-                    Action::PedVocalizeNow,
-                    "Plays the selected NPC speech line or Animal vocalization/pain roar",
-                    true,
-                ));
                 items.push(MenuItem::sep("---World Scenarios & Emotes---"));
                 items.push(MenuItem::option("Use Nearest World Scenario", Action::PlayerEmoteAction(0), "Native TASK_USE_NEAREST_SCENARIO_TO_POS with enter anim (sit, lean, ATM, prop)", true));
                 items.push(MenuItem::option("Hands Up / Surrender", Action::PlayerEmoteAction(1), "Native TASK_HANDS_UP (clean NULL facing + surrender pose)", true));
@@ -6797,32 +6717,6 @@ impl MenyooState {
                     "Random Fur / Scale Variation",
                     Action::RandomizePedVariation,
                     "Calls native SET_PED_RANDOM_VARIATION to cycle animal fur, scales, or feathers",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Bite / Charge Nearest Target",
-                    Action::TriggerTransformedMeleeAttack,
-                    "Triggers authentic animal bite/maul/charge task on nearest ped within 15m & auto-returns control",
-                    true,
-                ));
-                items.push(MenuItem::toggle(
-                    "Auto-Bind Attack Key (F / LMB / RT / B)",
-                    self.cfg.npc_animal_attack_hotkey,
-                    Action::ToggleNpcAnimalAttackHotkey,
-                    "Press F, LMB, RT, or B while playing as an animal to lunge & bite the nearest target",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Bark / Growl / Roar Now",
-                    Action::PedVocalizeNow,
-                    "Triggers authentic animal vocalization / pain sound on your current animal ped",
-                    true,
-                ));
-                items.push(MenuItem::slider(
-                    "Vocalization Type (0..13)",
-                    format!("Type {} / 13", self.vocalize_pain_type),
-                    Action::AdjustVocalizePainType,
-                    "Cycle animal vocalization slot (Bark, Roar, Growl, Hiss, Attack, Call, Squawk, Purr, Idle, Pain)",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -7098,18 +6992,6 @@ impl MenyooState {
                     "Cycles ALL real engine var_hash texture/color variants of the item you just equipped (fixes dark clothes)",
                     true,
                 ));
-                items.push(MenuItem::option(
-                    "Cycle All Equipped Outfit Textures",
-                    Action::CycleEquippedOutfitTextures,
-                    "Brightens & cycles real texture/color variations across every MetaPed piece you are wearing",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Randomize All Outfit Textures",
-                    Action::RandomizeEquippedOutfitTextures,
-                    "Picks fresh non-dark color/texture variations across all currently equipped clothing",
-                    true,
-                ));
                 items.push(MenuItem::slider(
                     "Equip Target Ped",
                     tgt_lbl.into(),
@@ -7272,7 +7154,6 @@ impl MenyooState {
                     (6, "Explosion Proof", "Immune to blast waves (eDamageProofFlags::Explosions = 6)"),
                     (11, "Projectile Proof", "Immune to rockets & grenades (eDamageProofFlags::Projectiles = 11)"),
                 ];
-                items.push(MenuItem::toggle("All-Proof God Mode", self.player_invincible, Action::TogglePlayerInvincible, "Master invincibility toggle (DPF_NotDamagedByAnything = 4)", true));
                 items.push(MenuItem::sep("---Individual Damage Proofs---"));
                 for &(flag, name, desc) in PROOFS {
                     let on = (self.player_proofs_mask & (1u32 << flag)) != 0;
@@ -7283,12 +7164,7 @@ impl MenyooState {
             SubmenuId::PedSpawner => {
                 let (_, wep_name) = self.selected_ped_weapon();
                 let role_lbl = PED_SPAWN_ROLES[(self.ped_spawn_role as usize) % PED_SPAWN_ROLES.len()];
-                items.push(MenuItem::submenu("Play As Any Ped (Skin Changer)", SubmenuId::PlayerModelChanger, "Become any ped skin/model from the game catalog instead of spawning an NPC", true));
                 items.push(MenuItem::submenu("NPC Weapons & Combat", SubmenuId::NpcWeaponAssign, "Assign any weapon directly to Nearest or Nearby World NPCs & disarm safely (skips animals/dead peds)", true));
-                items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Zeroes all 6 ped density globals AND clears nearby roaming NPCs continuously", true));
-                items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "Pedestrian crowd density across all 6 globals (0.00x Ghost Town - 3.00x Packed)", true));
-                items.push(MenuItem::option("Strip Clothes (Nearby World NPCs)", Action::StripNearbyNpcsClothes, "Strips removable wearable clothing off nearby world NPCs within 80m", true));
-                items.push(MenuItem::toggle("Continuous Strip World NPCs", self.strip_world_npcs, Action::ToggleStripWorldNpcs, "Continuously strips wearable clothing off nearby world NPCs cleanly", true));
                 items.push(MenuItem::sep("---Armed Squad & Combat AI---"));
                 items.push(MenuItem::tag("Active Defenders", format!("{}", hook::bodyguard_count()), "Armed bodyguards in your squad protecting you & fighting threats", true));
                 items.push(MenuItem::tag("Active Attackers", format!("{}", hook::attacker_count()), "Armed hostile hitmen actively hunting you & your defenders", true));
@@ -7341,9 +7217,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Ride Nearest Ped (Mount)", ride_on, Action::ToggleRideNearestPed, "Classic Tide's Trainer AnimalRiding: mount nearest ped & steer with WASD + Space", true));
                 items.push(MenuItem::option("Warp Into Nearest Train / Rail Car", Action::WarpToNearestTrain, "Scans g_VehiclePool up to 800m for a train/rail car and warps you aboard", true));
                 items.push(MenuItem::option("Spawn 3v3 3v3 Squad Shootout", Action::SpawnGangWar3v3, "Spawns 3 Armed Defenders vs 3 Armed Attackers in an instant street shootout", true));
-                items.push(MenuItem::option("Clone Player (Defender Twin)", Action::ClonePlayerPed(1), "Spawns an armed invincible twin of your current player ped", true));
-                items.push(MenuItem::option("Clone Player (Evil Attacker)", Action::ClonePlayerPed(2), "Spawns an armed hostile twin of your current player ped", true));
-                items.push(MenuItem::toggle("Ped Riot Mode (All Brawl)", self.ped_riot_mode, Action::TogglePedRiot, "Turns nearby Sandbox NPCs hostile to each other with TASK_COMBAT_PED", true));
                 items.push(MenuItem::sep("---Squad Orders & Cleanup---"));
                 items.push(MenuItem::option("Order: Attack Nearest Threat", Action::CommandDefenders(0), "Orders all Defenders to engage the closest attacker or nearby hostile ped", true));
                 items.push(MenuItem::option("Order: Regroup & Follow Me", Action::CommandDefenders(1), "Orders all Defenders into tight formation via TASK_FOLLOW_TO_OFFSET", true));
@@ -7415,17 +7288,9 @@ impl MenyooState {
 
             SubmenuId::NpcWeaponAssign => {
                 const NPC_RADII: [f32; 4] = [15.0, 30.0, 45.0, 80.0];
-                let (wep_hash, wep_name) = self.selected_ped_weapon();
                 let rad = NPC_RADII[self.npc_weapon_radius_idx % NPC_RADII.len()];
                 let w4 = hook::wave4_status();
                 items.push(MenuItem::sep("---World NPC Weapon Assignment---"));
-                items.push(MenuItem::slider(
-                    "Selected NPC Weapon",
-                    wep_name.clone(),
-                    Action::CyclePedWeapon,
-                    &format!("Active weapon hash 0x{wep_hash:08X} — cycles all scanned firearms & melee"),
-                    true,
-                ));
                 items.push(MenuItem::slider(
                     "Target Search Radius",
                     format!("{rad:.0} m"),
@@ -7464,12 +7329,6 @@ impl MenyooState {
                     "Verified human/MetaPed + inventory + !is_ped_dead guarded operations this session",
                     true,
                 ));
-                items.push(MenuItem::option(
-                    "Rescan Weapons Catalog",
-                    Action::ScanLiveWeapons,
-                    "Refreshes all weapons available in Selected NPC Weapon slider above",
-                    true,
-                ));
             }
 
             SubmenuId::PlayerControls => {
@@ -7484,7 +7343,6 @@ impl MenyooState {
                     _ => "Driver Seat",
                 };
                 items.push(MenuItem::sep("---First-Person Mode---"));
-                items.push(MenuItem::toggle("First-Person Mode", self.first_person_mode, Action::ToggleFirstPerson, "First-Person POV on foot & in vehicles (uses native mouse/stick look)", true));
                 items.push(MenuItem::slider("First-Person FOV", format!("{:.0} deg", self.fp_fov_deg), Action::AdjustFpFov, "Vertical FOV while First-Person Mode is active (50 - 115 deg, default 82 deg)", true));
                 items.push(MenuItem::slider("Vehicle FP View", veh_pov_lbl.into(), Action::CycleFpVehMode, "Camera position when driving in First-Person: Driver Seat / Hood Cam / Bumper Cam", true));
                 items.push(MenuItem::slider("FP Eye Height", format!("{:+.2} m", self.fp_eye_z), Action::AdjustFpEyeZ, "Vertical eye height offset (+0.25m to +1.35m, default +0.66m)", true));
@@ -7492,13 +7350,10 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Auto-Hide Body In FP", self.fp_hide_ped, Action::ToggleFpHidePed, "Hides local player ped while in First-Person so hair/head never clips into lens", true));
                 items.push(MenuItem::option("Reset First-Person Settings", Action::ResetFirstPersonSettings, "Restore default FP FOV (82 deg), Eye Height (+0.66m) & Driver Seat POV", true));
                 items.push(MenuItem::sep("FreeCam"));
-                items.push(MenuItem::toggle("FreeCam", self.detached_cam_mode, Action::ToggleDetachedCam, "Fly the camera on its own while you stay put. Pad: left stick moves, right stick looks, RT up, LT down, L3 fast, R3 slow. Keys: WASD, mouse, E up, Q down, Shift fast, Ctrl slow.", true));
                 items.push(MenuItem::toggle("Mouse Look", self.cfg.freecam_mouse_look, Action::ToggleFreeCamMouseLook, "Look around with the mouse in FreeCam and No-Clip (the right stick always works)", true));
                 items.push(MenuItem::slider("Look Sensitivity", format!("{:.1}x", self.cfg.freecam_mouse_sens), Action::AdjustFreeCamMouseSens, "How fast the mouse and right stick turn the view", true));
                 items.push(MenuItem::toggle("Freeze World", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby people, traffic and the clock, for photos", true));
-                items.push(MenuItem::slider("Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "How fast FreeCam and No-Clip fly", true));
                 items.push(MenuItem::option("Teleport Here", Action::TeleportPlayerToPhotoCam, "Moves you (or your vehicle) to where the FreeCam is", true));
-                items.push(MenuItem::submenu("FreeCam Keys", SubmenuId::SettingsFreeCamBinds, "Change the FreeCam keyboard keys", true));
                 let w9 = hook::wave9_status();
                 let live_roll = if w9.cam_roll_deg.abs() > 0.05 {
                     w9.cam_roll_deg
@@ -7522,27 +7377,15 @@ impl MenyooState {
                 items.push(MenuItem::slider("Dolly Segment Duration", format!("{:.1} s", self.dolly_seg_secs), Action::AdjustDollySegSecs, "Seconds per keyframe-to-keyframe camera glide segment (1.0s - 15.0s)", true));
                 items.push(MenuItem::toggle("Loop Dolly Path", self.dolly_looped, Action::ToggleDollyLoop, "Continuously loops smoothly from the final keyframe back to keyframe #1", true));
                 items.push(MenuItem::option("Stop & Clear All Keyframes", Action::DollyClearKeyframes, "Stops Dolly playback and clears all recorded camera keyframes", true));
-                items.push(MenuItem::sep("---Native World Time Scale (Slow-Mo / Fast-Mo)---"));
-                items.push(MenuItem::slider(
-                    "World Time Scale",
-                    format!("{:.2}x (Live {:.2}x)", self.world_time_scale, w9.time_scale),
-                    Action::AdjustWorldTimeScale,
-                    "True native SET_TIME_SCALE (0.10x Bullet Time -> 1.00x Normal -> 2.00x Fast-Mo, zero engine fight)",
-                    true,
-                ));
-                items.push(MenuItem::option("0.25x Bullet Time", Action::ApplyWorldTimeScalePreset(25), "Cinematic quarter-speed slow motion via native SET_TIME_SCALE", true));
-                items.push(MenuItem::option("0.50x Cinematic Slow-Mo", Action::ApplyWorldTimeScalePreset(50), "Half-speed cinematic slow motion", true));
-                items.push(MenuItem::option("1.00x Normal Speed (Reset)", Action::ApplyWorldTimeScalePreset(100), "Restores normal 1.00x real-time game speed cleanly", true));
-                items.push(MenuItem::option("2.00x Fast-Mo Turbo", Action::ApplyWorldTimeScalePreset(200), "Double-speed Fast-Mo via native time_scale_max_mode combiner", true));
             }
 
             SubmenuId::VehicleOptions => {
                 items.push(MenuItem::submenu("Sandbox Engine Fuel, Lights & Mods", SubmenuId::VehicleTechSystems, "Real-Time Fuel, Headlights/High-Beams/Siren, 4-Layer Wash, Nitrous/Turbo/Xenon & Car Jump", true));
                 items.push(MenuItem::submenu("Vehicle Spawner", SubmenuId::VehicleSpawner, "Auto-streaming All-Vehicles Sandbox Engine spawner + Spawn Inside & search", true));
-                items.push(MenuItem::submenu("Tuning & Mod IDs", SubmenuId::VehicleTuningIds, "Numeric ID steppers: Livery, Bitfield 1 & 2 Mod/Extra Slots (0-31), Paint IDs, Tint, Smoke, Neon, Grip & Driving Style (0-32)", true));
+                items.push(MenuItem::submenu("Tuning & Mod IDs", SubmenuId::VehicleTuningIds, "Numeric ID steppers: Bitfield 1 & 2 Mod/Extra Slots (0-31), Paint IDs, Wheels, Smoke & Tire Compound", true));
                 items.push(MenuItem::submenu("Customs", SubmenuId::VehicleCustoms, "Primary & Secondary RGB, Driving Style, Tint, Alpha, Plate, Power & Saved Rides", true));
                 items.push(MenuItem::submenu("Dynamic LSC Vehicle Mods", SubmenuId::VehicleLscMods, "Auto-scans all MetaVehicle visual & performance categories (Spoilers, Bumpers, Hoods, Exhausts, Rims, Tint, Plate Frames, Engine/Brakes/Suspension) + 1-Click Max Out", true));
-                items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes", true));
+                items.push(MenuItem::submenu("Extras (1-13)", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13 and the Subwoofer (bit 25)", true));
                 items.push(MenuItem::submenu("Vehicle Doors", SubmenuId::VehicleDoors, "Open All, Shut All, Pop Doors, Latch & per-door controls", true));
                 items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom tuned rides from TidesTrainer/Vehicles/*.json", true));
                 items.push(MenuItem::sep("---Keyless / Immobilizer Bypass---"));
@@ -7615,7 +7458,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Invisible Vehicle", self.veh_invisible, Action::ToggleVehInvisible, "SetEntityAlpha(0) / ResetEntityAlpha on your current vehicle", true));
                 items.push(MenuItem::toggle("Freeze Vehicle Position", self.veh_frozen, Action::ToggleVehFrozen, "Freezes or unfreezes vehicle physics immediately", true));
                 items.push(MenuItem::toggle("Auto-Flip Upright Loop", self.veh_auto_flip, Action::ToggleVehAutoFlip, "Automatically flips your car upright if it rolls upside-down", true));
-                items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "CPedScriptConfigFlags + anti-windshield-eject while driving", true));
                 items.push(MenuItem::toggle("Auto-Repair Loop", self.veh_auto_repair, Action::ToggleVehAutoRepair, "Continuously repairs current vehicle on main game thread", true));
                 items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "30 Hz HSV rainbow shader paint cycle on vehicle", true));
                 items.push(MenuItem::toggle("Rainbow Underglow Neon", self.veh_rainbow_neon, Action::ToggleVehRainbowNeon, "30 Hz HSV rainbow underglow neon cycle across all 4 tubes", true));
@@ -7822,23 +7664,13 @@ impl MenyooState {
                 let preview2 = Rgba::new(self.veh_sec_rgb[0], self.veh_sec_rgb[1], self.veh_sec_rgb[2], 255);
                 let preview_neon = Rgba::new(self.veh_neon_rgb[0], self.veh_neon_rgb[1], self.veh_neon_rgb[2], 255);
                 items.push(MenuItem::option("Max Upgrade & Repair (All)", Action::MaxUpgradeVehicle, "Applies Driving Style, Subwoofer, Neon, 0% wash, full repair & 2.0x engine boost", true));
-                items.push(MenuItem::option("Fix & Wash Vehicle", Action::VehicleRepair, "Instantly repairs body, engine & washes dirt to 0%", true));
-                items.push(MenuItem::submenu("Tuning & Mod IDs (Numeric)", SubmenuId::VehicleTuningIds, "Full numeric ID tuning: Livery, Bitfield 1/2 Extras (0-31), Paint IDs, Smoke, Neon, Grip & Driving Style", true));
-                items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes", true));
-                items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom vehicle builds to TidesTrainer/Vehicles/", true));
                 items.push(MenuItem::option(&format!("Saved Build Plate Label: [{}]", self.veh_plate_text), Action::OpenTextPrompt(TextPromptKind::CustomPlate), "8-char label stored in Saved Vehicles JSON (cosmetic build tag; not plate mesh text)", true));
-                items.push(MenuItem::toggle("Vehicle Invincibility", self.veh_invincible, Action::ToggleVehInvincible, "Native damage-proof God Mode for current/last vehicle", true));
-                items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "Smooth 30 Hz HSV rainbow primary paint cycle", true));
                 items.push(MenuItem::sep("---Mods, Handling & Wash---"));
                 items.push(MenuItem::slider("Driving Style / Handling ID", format!("Style #{}", self.veh_mod_kit), Action::AdjustVehModKit, "Applies VehicleDrivingStyles handling preset (0 - 32) on road vehicles", true));
                 items.push(MenuItem::slider("Livery / Trim Index", format!("Liv #{}", self.veh_livery), Action::AdjustVehLivery, "Native vehicle livery variation byte (0 - 31) live", true));
                 items.push(MenuItem::slider("Paint Gloss / Sheen", format!("{}%", (self.veh_gloss * 100.0).round() as u32), Action::AdjustVehGloss, "Native shader gloss & wet clearcoat finish (0% Dry - 100% Showroom)", true));
                 items.push(MenuItem::slider("Window / Clearcoat Tint", format!("{}%", (self.veh_tint_param * 100.0).round() as u32), Action::AdjustVehTintParam, "Native veh_set_shader_tint_param window & clearcoat tint (0% - 100%)", true));
                 items.push(MenuItem::slider("Vehicle Opacity (Alpha)", format!("{}", self.veh_alpha), Action::AdjustVehAlpha, "SetEntityAlpha on vehicle (0 Cloaked - 255 Solid)", true));
-                items.push(MenuItem::toggle("Bulletproof Tires", self.veh_bulletproof_tires, Action::ToggleVehBulletproofTires, "Native SET_VEHICLE_TYRES_CAN_BURST(false) on CVehicleWheelComp", true));
-                items.push(MenuItem::toggle("Drift / Low-Grip Tires", self.veh_drift_mode, Action::ToggleVehDriftMode, "Native SET_VEHICLE_REDUCE_GRIP(true) for effortless powerslides", true));
-                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "Native CVehicleWheelComp grip scale (0.25x - 2.50x)", true));
-                items.push(MenuItem::slider("Engine Power Multiplier", format!("{:.2}x", self.veh_power_mult), Action::AdjustVehPowerMult, "Acceleration & top-speed thrust boost (0.5x - 10.0x)", true));
                 items.push(MenuItem::slider("Dirt / Mud Level", format!("{}%", (self.veh_dirt_level * 100.0).round() as u32), Action::AdjustVehDirtLevel, "Vehicle dirt & mud shader intensity (0% Clean - 100% Swamp)", true));
                 items.push(MenuItem::sep("---Underglow Neon Kit---"));
                 items.push(MenuItem::toggle("Neon Lights (All 4 Sides)", self.veh_neon_enabled, Action::ToggleVehNeon, "Toggles Left, Right, Front & Back neon underglow channels", true));
@@ -7846,7 +7678,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("  Neon Tube: Right", self.veh_neon_channels[1], Action::ToggleVehNeonChannel(1), "Native veh_set_neon_channels Right tube toggle", true));
                 items.push(MenuItem::toggle("  Neon Tube: Front", self.veh_neon_channels[2], Action::ToggleVehNeonChannel(2), "Native veh_set_neon_channels Front tube toggle", true));
                 items.push(MenuItem::toggle("  Neon Tube: Back", self.veh_neon_channels[3], Action::ToggleVehNeonChannel(3), "Native veh_set_neon_channels Rear tube toggle", true));
-                items.push(MenuItem::toggle("Rainbow Underglow Neon", self.veh_rainbow_neon, Action::ToggleVehRainbowNeon, "30 Hz HSV rainbow neon cycle across all 4 underglow tubes", true));
                 items.push(MenuItem::slider("Neon Red", format!("{}", self.veh_neon_rgb[0]), Action::AdjustVehNeonR, "Vehicle underglow neon Red channel (0 - 255)", true).with_preview(preview_neon));
                 items.push(MenuItem::slider("Neon Green", format!("{}", self.veh_neon_rgb[1]), Action::AdjustVehNeonG, "Vehicle underglow neon Green channel (0 - 255)", true).with_preview(preview_neon));
                 items.push(MenuItem::slider("Neon Blue", format!("{}", self.veh_neon_rgb[2]), Action::AdjustVehNeonB, "Vehicle underglow neon Blue channel (0 - 255)", true).with_preview(preview_neon));
@@ -7915,20 +7746,6 @@ impl MenyooState {
                     "Cleans all dirt/mud via verified veh_wash_native + dirt comp reset",
                     true,
                 ));
-                items.push(MenuItem::toggle(
-                    "Headlights (Native)",
-                    self.veh_headlights_on,
-                    Action::ToggleVehHeadlightsNative,
-                    "Direct native veh_set_headlights_native toggle on active vehicle",
-                    true,
-                ));
-                items.push(MenuItem::toggle(
-                    "High Beams (Native)",
-                    self.veh_highbeams_on,
-                    Action::ToggleVehHighbeamsNative,
-                    "Direct native veh_set_highbeams_native toggle on active vehicle",
-                    true,
-                ));
                 items.push(MenuItem::sep("---Window Tint Presets (Shader Opacity)---"));
                 items.push(MenuItem::option("Window Tint: None (0%)", Action::ApplyWindowTintPreset(0), "Clears window shader opacity back to crystal clear (0.00)", true));
                 items.push(MenuItem::option("Window Tint: Light Smoke (30%)", Action::ApplyWindowTintPreset(1), "Applies 30% Light Smoke shader tint via veh_set_shader_tint_param", true));
@@ -7983,14 +7800,6 @@ impl MenyooState {
             }
 
             SubmenuId::VehicleTuningIds => {
-                const TINT_NAMES: [&str; 6] = [
-                    "0: Stock / Clear",
-                    "1: Light Smoke",
-                    "2: Dark Smoke",
-                    "3: Limo",
-                    "4: Green Tint",
-                    "5: Pure Black",
-                ];
                 const WHEEL_TYPES: [&str; 13] = [
                     "0: Sport",
                     "1: Muscle",
@@ -8018,23 +7827,8 @@ impl MenyooState {
                 ];
                 let bf1_on = (self.veh_bf1_mask & (1u32 << (self.veh_bf1_slot & 31))) != 0;
                 let bf2_on = (self.veh_bf2_mask & (1u32 << (self.veh_bf2_slot & 31))) != 0;
-                let grav_lbl = VEH_GRAVITY_PRESETS[self.veh_gravity_idx % VEH_GRAVITY_PRESETS.len()].1;
                 let w4 = hook::wave4_status();
                 items.push(MenuItem::sep("---Numeric Mod / Extra & Handling IDs---"));
-                items.push(MenuItem::slider(
-                    "Livery ID (0-255)",
-                    format!("#{}", self.veh_livery),
-                    Action::AdjustVehLiveryId,
-                    "Direct native veh_set_livery_byte (0 - 255) + veh_apply_variation commit",
-                    true,
-                ));
-                items.push(MenuItem::slider(
-                    "Driving Style / Handling ID (0-32)",
-                    format!("Style #{}", self.veh_mod_kit),
-                    Action::AdjustVehDrivingStyleId,
-                    "VehicleDrivingStyles handling preset (0 - 32), guarded to road vehicles",
-                    true,
-                ));
                 items.push(MenuItem::slider(
                     "Bitfield 1 Mod/Extra Slot (0-31)",
                     format!("Slot #{} [{}]", self.veh_bf1_slot, if bf1_on { "ON" } else { "OFF" }),
@@ -8070,7 +7864,7 @@ impl MenyooState {
                     "Adjusts tire traction & handling grip compound preset (Sport/Track/Offroad/Drift) on road vehicles",
                     true,
                 ));
-                items.push(MenuItem::sep("---Paint IDs, Tint, Smoke & Neon---"));
+                items.push(MenuItem::sep("---Paint IDs & Smoke---"));
                 items.push(MenuItem::slider(
                     "Primary Paint ID (0-159)",
                     format!("Paint #{}", self.veh_paint_ids[0]),
@@ -8100,41 +7894,18 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Window Tint ID (0-5)",
-                    TINT_NAMES[(self.veh_tint_id as usize) % TINT_NAMES.len()].into(),
-                    Action::AdjustVehTintId,
-                    "Native window & clearcoat tint level (0 Clear -> 5 Pure Black)",
-                    true,
-                ));
-                items.push(MenuItem::slider(
                     "Tyre Smoke RGB Preset",
                     SMOKE_PRESETS[self.veh_smoke_preset_idx % SMOKE_PRESETS.len()].into(),
                     Action::CycleVehSmokePreset,
                     "Native veh_set_smoke_floats RGB + Bitfield 2 Smoke slot (road vehicles only)",
                     true,
                 ));
-                items.push(MenuItem::toggle("Neon Tube: Left", self.veh_neon_channels[0], Action::ToggleVehNeonChannel(0), "Native veh_set_neon_channels Left tube toggle", true));
-                items.push(MenuItem::toggle("Neon Tube: Right", self.veh_neon_channels[1], Action::ToggleVehNeonChannel(1), "Native veh_set_neon_channels Right tube toggle", true));
-                items.push(MenuItem::toggle("Neon Tube: Front", self.veh_neon_channels[2], Action::ToggleVehNeonChannel(2), "Native veh_set_neon_channels Front tube toggle", true));
-                items.push(MenuItem::toggle("Neon Tube: Back", self.veh_neon_channels[3], Action::ToggleVehNeonChannel(3), "Native veh_set_neon_channels Rear tube toggle", true));
-                items.push(MenuItem::sep("---Performance, Grip & Downforce---"));
-                items.push(MenuItem::toggle("Bulletproof Tires", self.veh_bulletproof_tires, Action::ToggleVehBulletproofTires, "Native veh_set_tyres_can_burst(false) (guarded to wheeled road vehicles)", true));
-                items.push(MenuItem::toggle("Drift / Low-Grip Tires", self.veh_drift_mode, Action::ToggleVehDriftMode, "Native veh_set_reduce_grip(true) (guarded to wheeled road vehicles)", true));
-                items.push(MenuItem::slider("Engine Power Multiplier", format!("{:.2}x", self.veh_power_mult), Action::AdjustVehPowerMult, "Acceleration & top-speed thrust boost (0.5x - 10.0x)", true));
-                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "Native wheel + engine grip scale (0.25x - 2.50x)", true));
-                items.push(MenuItem::slider("Vehicle Downforce / Gravity", grav_lbl.into(), Action::AdjustVehGravity, "Native vehicle gravity/downforce preset (0.0 Zero-G .. 29.4 Super-Glue)", true));
-                items.push(MenuItem::slider("Paint Gloss / Wetness", format!("{}%", (self.veh_gloss * 100.0).round() as u32), Action::AdjustVehGloss, "Native veh_set_shader_wetness clearcoat gloss (0% - 100%)", true));
-                items.push(MenuItem::slider("Dirt / Mud Level", format!("{}%", (self.veh_dirt_level * 100.0).round() as u32), Action::AdjustVehDirtLevel, "Native vehicle dirt level (0% Clean - 100% Swamp)", true));
+                items.push(MenuItem::sep("---Status---"));
                 items.push(MenuItem::tag("Tuning Ops Applied", format!("{} Bitfield | Style #{}", w4.veh_bitfield_ops, w4.veh_driving_style_id), "Guarded road-vehicle ([veh+0xfa]<=6) & null-comp safe operations", true));
             }
 
             SubmenuId::VehicleExtras => {
                 let sub_on = (self.veh_mod_bits_mask & (1u64 << 25)) != 0;
-                items.push(MenuItem::sep("---Per-Channel Underglow Neon---"));
-                items.push(MenuItem::toggle("Neon Left Channel", self.veh_neon_channels[0], Action::ToggleVehNeonChannel(0), "Native veh_set_neon_channels Left tube toggle", true));
-                items.push(MenuItem::toggle("Neon Right Channel", self.veh_neon_channels[1], Action::ToggleVehNeonChannel(1), "Native veh_set_neon_channels Right tube toggle", true));
-                items.push(MenuItem::toggle("Neon Front Channel", self.veh_neon_channels[2], Action::ToggleVehNeonChannel(2), "Native veh_set_neon_channels Front tube toggle", true));
-                items.push(MenuItem::toggle("Neon Back Channel", self.veh_neon_channels[3], Action::ToggleVehNeonChannel(3), "Native veh_set_neon_channels Rear tube toggle", true));
                 items.push(MenuItem::sep("---Audio & Roof / Trim Extras---"));
                 items.push(MenuItem::toggle("Subwoofer System (Mod 25)", sub_on, Action::ToggleVehModBit(25), "Native eVehicleModType::Subwoofer (bit 25) toggle", true));
                 for extra_id in 1..=13u32 {
@@ -8294,23 +8065,10 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::toggle(
-                    "Auto-Teleport To Waypoint",
-                    self.auto_tp_waypoint,
-                    Action::ToggleAutoTpWaypoint,
-                    "Place a pin anywhere on the Pause Map and warp there automatically on solid ground",
-                    true,
-                ));
-                items.push(MenuItem::toggle(
                     "F6 / Shift+F6 Hotkeys",
                     self.waypoint_hotkey_f6,
                     Action::ToggleWaypointHotkey,
                     "F6 = Instant Waypoint Teleport | Shift+F6 = Open Waypoint Manager directly (even when menu is closed)",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Auto-Pilot: Drive To Waypoint",
-                    Action::AutoPilotDriveToWaypoint,
-                    "AI drives your current vehicle straight to the active map/GPS waypoint",
                     true,
                 ));
                 items.push(MenuItem::sep("---Drop / Plot Waypoint---"));
@@ -8564,8 +8322,6 @@ impl MenyooState {
                 }));
                 items.push(MenuItem::option("Refill All Ammo", Action::RefillAllAmmo, "Tops up active clip & carried reserve ammo via secondary ammo inventory", true));
                 items.push(MenuItem::option("Remove All Weapons", Action::RemoveAllWeapons, "SwissTable weapon removal clearing carried weapons from CPedInventory", true));
-                items.push(MenuItem::submenu("NPC Weapons & Combat", SubmenuId::NpcWeaponAssign, "Assign any weapon directly to Nearest or Nearby World NPCs & disarm safely", true));
-                items.push(MenuItem::option("Assign Selected Weapon -> Nearest NPC", Action::AssignSelectedWeaponNearestNpc, "Quick-equips your selected Squad/NPC Weapon directly onto the nearest human NPC", true));
                 items.push(MenuItem::sep("---Weapon Maintenance & Wear---"));
                 items.push(MenuItem::submenu(
                     &format!("Weapon Attachments & Optics ({})", self.live_attachments.len()),
@@ -9186,7 +8942,6 @@ impl MenyooState {
             }
 
             SubmenuId::WeaponAttachments => {
-                items.push(MenuItem::toggle("Weapon Flashlight / Laser", self.wep_flashlight, Action::ToggleWeaponFlashlight, "Native CWeaponComponentFlashlight toggle on active firearm", true));
                 let scan_lbl = if self.live_attachments.is_empty() {
                     "Scan Weapon Attachments (RAM)".into()
                 } else {
@@ -9241,8 +8996,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Native Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Native Sandbox Engine engine gfx_set_nightvision_fx hardware night-vision toggle", true));
                 items.push(MenuItem::toggle("Native Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Native Sandbox Engine engine gfx_set_thermal_fx hardware FLIR heat-vision toggle", true));
                 items.push(MenuItem::option("Launch Firework Show. (6 Bursts)", Action::LaunchFireworkShow, "Fires a celebratory 6-burst EXP_TAG_FIREWORK (21) show into the Vice sky", true));
-                items.push(MenuItem::toggle("Reveal Entire Map (No Fog of War)", self.cfg.reveal_full_map, Action::ToggleRevealFullMap, "Disables Minimap & Pause Map Fog of War across the entire world map", true));
-                items.push(MenuItem::option("Reset Map Fog of War", Action::ResetMapFogOfWar, "Resets discovered map tiles and restores Fog of War.", true));
                 items.push(MenuItem::option(
                     &format!("Rescan Weathers ({} Found)", self.live_weathers.len()),
                     Action::ScanLiveWeathers,
@@ -9451,10 +9204,6 @@ impl MenyooState {
                 items.push(MenuItem::option("Task Ped: Drive Car (Wander)", Action::SpoonerTaskSelectedPed(6), "Warps selected Ped into car & cruises Metro via TASK_VEHICLE_DRIVE_WANDER", true));
                 items.push(MenuItem::option("Task Ped: Chase Me In Vehicle", Action::SpoonerTaskSelectedPed(7), "Warps selected Ped into car & pursues you via TASK_VEHICLE_CHASE", true));
                 items.push(MenuItem::option("Task Ped: Clear All Tasks", Action::SpoonerTaskSelectedPed(4), "Calls CLEAR_PED_TASKS on selected Spooner Ped", true));
-                items.push(MenuItem::option("Clone Selected Entity", Action::SpoonerCloneSelected, "Duplicates selected entity", true));
-                items.push(MenuItem::toggle("Freeze Selected Entity", hud.frozen, Action::SpoonerToggleFreeze, "Freeze/unfreeze selected entity physics", true));
-                items.push(MenuItem::toggle("Invincible Selected Entity", hud.invincible, Action::SpoonerToggleGod, "Toggle damage-proof God Mode on selected entity", true));
-                items.push(MenuItem::option("Delete Selected Entity", Action::SpoonerDeleteSelected, "Deletes selected entity via DestroyEntity", true));
                 items.push(MenuItem::sep(&format!("---Tracked Entities ({})---", entries.len())));
                 if entries.is_empty() {
                     items.push(MenuItem::tag("Database Empty", "0 Entities".into(), "Spawn a prop, grab an aimed entity, or spawn a squad ped to populate", true));
@@ -9770,7 +9519,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("No Pedestrians", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Empties the streets of people", true));
                 items.push(MenuItem::toggle("No Traffic", self.disable_all_traffic, Action::ToggleDisableAllTraffic, "Empties the roads", true));
                 items.push(MenuItem::sep("---Freeze---"));
-                items.push(MenuItem::toggle("Freeze World (Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby people, traffic and the clock", true));
                 items.push(MenuItem::option("Freeze Nearby Vehicles", Action::FreezeNearbyVehicles(true), "Within 60m; not your car", true));
                 items.push(MenuItem::option("Unfreeze Nearby Vehicles", Action::FreezeNearbyVehicles(false), "Within 60m", true));
                 items.push(MenuItem::option("Freeze Nearby Peds", Action::FreezeNearbyPeds(true), "Within 60m; not bodyguards", true));
@@ -9786,9 +9534,6 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Zombie Apocalypse", SubmenuId::ZombieApocalypse, "Turns nearby people into zombies", true));
                 items.push(MenuItem::submenu("Chaos Randomizer", SubmenuId::ChaosRandomizer, "Random cars, paint, weapons and police", true));
                 items.push(MenuItem::sep("---Explosions & Launching---"));
-                items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Strikes where you aim", true));
-                items.push(MenuItem::option("Launch Looked-At Car", Action::LaunchLookedAtVehicle, "Sends the car you aim at into the air", true));
-                items.push(MenuItem::option("Explode Looked-At Car", Action::ExplodeLookedAtVehicle, "Blows up the car you aim at", true));
                 items.push(MenuItem::option("Explode Nearby Vehicles", Action::ExplodeNearbyVehicles, "Within 65m; not your car", true));
                 items.push(MenuItem::option("Launch Nearby Vehicles", Action::LaunchNearbyVehicles, "Within range; not your car", true));
                 items.push(MenuItem::option("Launch Nearby Peds", Action::LaunchNearbyPeds, "Sends people around you upward", true));
@@ -9803,8 +9548,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Jump-Around (Your Car)", self.jump_around, Action::ToggleJumpAround, "Lowrider bounce on your car", true));
                 items.push(MenuItem::toggle("Ped Riot", self.ped_riot_mode, Action::TogglePedRiot, "Nearby people fight each other", true));
                 items.push(MenuItem::option("Nearby Peds Surrender", Action::MakeNearbyPedsSurrender, "Hands up within 45m", true));
-                items.push(MenuItem::option("Strip Nearby Peds", Action::StripNearbyNpcsClothes, "Removes clothes from people within 80m", true));
-                items.push(MenuItem::toggle("Keep Stripping Nearby Peds", self.strip_world_npcs, Action::ToggleStripWorldNpcs, "Keeps doing it as people spawn", true));
             }
 
             SubmenuId::Testing => {
@@ -9817,36 +9560,19 @@ impl MenyooState {
                 items.push(MenuItem::submenu(&if p_cnt == 0 { "Plugins".to_owned() } else { format!("Plugins ({p_cnt})") }, SubmenuId::Plugins, "Load DLL plugins from the plugins folder", true));
                 items.push(MenuItem::submenu("Screen Filters", SubmenuId::VisionHax, "Night vision, thermal and colour filters", true));
                 items.push(MenuItem::submenu("HUD Options", SubmenuId::HudOptions, "FPS counter, speedometer, clock, compass", true));
-                items.push(MenuItem::submenu("Engine Tools", SubmenuId::EngineTools, "Frame cap, memory scanner, RVA inspector, capture", true));
+                items.push(MenuItem::submenu("Engine Tools", SubmenuId::EngineTools, "Frame cap, memory scanner, RVA inspector", true));
                 items.push(MenuItem::submenu("Water & Sea Level", SubmenuId::WaterSeaLevel, "Raise or drain the sea", true));
-                items.push(MenuItem::submenu("Presets", SubmenuId::StudioPresets, "Golden hour, 1986 mode, panic button", true));
-                items.push(MenuItem::option("Fix World Prompts", Action::FixWorldPrompts, "Tries to restore missing interaction prompts", true));
+                items.push(MenuItem::submenu("Presets", SubmenuId::StudioPresets, "1986 mode and panic button", true));
                 items.push(MenuItem::sep("---Level of Detail---"));
                 items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "0.10x to 3.00x", true));
-                items.push(MenuItem::sep("---Startup Preset---"));
-                items.push(MenuItem::option("Save Preset for Next Start", Action::SaveStartupPreset, "LOD, density, weather/time lock, FOV and cheats", true));
-                items.push(MenuItem::option("Load Preset Now", Action::LoadStartupPreset, "Apply the saved preset", true));
-                items.push(MenuItem::toggle("Apply Preset on Start", self.cfg.startup_preset_auto_apply, Action::ToggleStartupPresetAutoApply, "Apply it automatically when the game loads", true));
             }
 
             SubmenuId::StudioPresets => {
                 items.push(MenuItem::option("1986 Mode", Action::QuirkVice1986Mode, "Neon 80s filter and sunset menu theme", true));
                 items.push(MenuItem::option("Panic Button", Action::QuirkPanicButton, "Clears wanted level, heals and repairs", true));
-                items.push(MenuItem::toggle("Thermal Vision", self.cfg.vision_preset == 2, Action::QuirkToggleGatorVision, "Thermal screen filter", true));
             }
 
             SubmenuId::VisionHax => {
-                if has_trainer {
-                    let fov_lbl = if self.cam_fov_deg <= 1.0 {
-                        "Default".into()
-                    } else {
-                        format!("{:.0} deg", self.cam_fov_deg)
-                    };
-                    items.push(MenuItem::toggle("Native Sandbox Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Engine-native gfx_set_nightvision_fx hardware night vision", true));
-                    items.push(MenuItem::toggle("Native Sandbox Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Engine-native gfx_set_thermal_fx hardware FLIR heat vision", true));
-                    items.push(MenuItem::slider("Camera FOV", fov_lbl, Action::AdjustCameraFov, "Cam_fov_deg vertical FOV override (20-115 deg, 0 = Default)", true));
-                    items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "Native OverrideLodscaleThisFrame (0.10x Low/FPS - 1.00x Default - 3.00x Ultra)", true));
-                }
                 items.push(MenuItem::sep("---D3D12 HLSL Color Grading---"));
                 items.push(MenuItem::slider("Filter Intensity", format!("{}%", (self.cfg.vision_strength * 100.0).round() as u32), Action::AdjustVisionStrength, "HLSL Post-FX filter blend strength (10% - 100%)", true));
                 items.push(MenuItem::slider("Exposure (EV)", format!("{:+.2}", self.cfg.vision_exposure), Action::AdjustVisionExposure, "HLSL exposure stops (-1.00 to +1.50 EV)", true));
@@ -9870,20 +9596,15 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Performance Profiler", self.cfg.profiler, Action::ToggleProfiler, "Times every frame and the trainer's work in it; writes TidesTrainer\\profile.log every 5 seconds", true));
                 items.push(MenuItem::toggle("Show Profiler On Screen", self.cfg.profiler_on_screen, Action::ToggleProfilerOnScreen, "The profiler's latest numbers, top right (drawing them costs a little itself)", self.cfg.profiler));
                 items.push(MenuItem::toggle("Display Telemetry Bar", self.cfg.display_telemetry, Action::ToggleDisplayTelemetry, "Compact FPS/VRAM/RAM HUD bar", true));
-                items.push(MenuItem::toggle("Display Clock", self.cfg.display_clock, Action::ToggleDisplayClock, "Digital clock HUD in top-right", true));
                 items.push(MenuItem::toggle("Analogue Clock Face", self.cfg.display_analogue_clock, Action::ToggleAnalogueClock, "Classic Tide's Trainer circular analogue watch face", true));
                 if has_trainer {
-                    items.push(MenuItem::toggle("Digital Speedometer", self.cfg.display_speedo, Action::ToggleDisplaySpeedo, "Bottom-right MPH/KPH speedometer gauge", true));
                     items.push(MenuItem::slider("Speedo Unit", if self.cfg.speedo_kph { "KPH" } else { "MPH" }.into(), Action::ToggleSpeedoKph, "Switch speedometer between MPH and KPH", true));
                     items.push(MenuItem::toggle("Compass Heading", self.cfg.display_compass, Action::ToggleCompass, "Top-center N/E/S/W compass strip", true));
-                    items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Classic Tide's Trainer top-right X / Y / Z / Heading readout", true));
                 }
                 items.push(MenuItem::toggle("Cinematic Bars (2.39:1)", self.cfg.cinematic_bars, Action::ToggleCinematicBars, "Widescreen film letterbox bars", true));
-                items.push(MenuItem::slider("Custom Crosshair", CROSSHAIR_STYLES[self.cfg.crosshair_style].into(), Action::CycleCrosshair, "Centre-screen aiming reticle", true));
                 items.push(MenuItem::toggle("Feed Notifications", self.cfg.show_notifications, Action::ToggleShowNotifications, "Show classic bottom-left feed popups", true));
                 items.push(MenuItem::toggle("Startup Welcome Toast", self.cfg.startup_toast, Action::ToggleStartupToast, "Show 7s loaded toast on launch (OFF = zero frame-0 GPU submit for Frame Gen / Smooth Motion)", true));
                 items.push(MenuItem::toggle("Instructional Buttons", self.cfg.show_instructional, Action::ToggleShowInstructional, "Show bottom-right Select / Back / Exit legend", true));
-                items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box under menu footer (OFF = pure 1:1 Tide's Trainer)", true));
             }
 
             SubmenuId::EngineTools => {
@@ -10157,9 +9878,6 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Menu Colours", SubmenuId::SettingsColours, "Customize every RGBA element + swatch preview & Rainbow Mode", true));
                 items.push(MenuItem::submenu("Menu Fonts", SubmenuId::SettingsFonts, "Switch Pricedown, Comprime, Chalet, HouseScript & Caps fonts", true));
                 items.push(MenuItem::submenu("Menu Position", SubmenuId::SettingsMenuPos, "Reposition menu freely anywhere on screen", true));
-                if has_trainer {
-                    items.push(MenuItem::submenu("FreeCam Keys", SubmenuId::SettingsFreeCamBinds, "Change the FreeCam keyboard keys", true));
-                }
                 items.push(MenuItem::slider("Open Keybind", self.cfg.open_key_label().into(), Action::CycleOpenKey, "Keyboard toggle hotkey (Gamepad: RB/R1 + D-Pad Left)", true));
                 items.push(MenuItem::slider("Controller Prompts", self.cfg.controller_glyphs_label().into(), Action::CycleControllerGlyphs, "Auto-detect or force Xbox vs PlayStation (PS5 DualSense) button glyphs", true));
                 items.push(MenuItem::slider(
@@ -10204,8 +9922,6 @@ impl MenyooState {
             }
 
             SubmenuId::SettingsThemes => {
-                let ui_style_lbl = if self.cfg.modern_ui { "Modern Revamp" } else { "Classic" };
-                items.push(MenuItem::slider("UI Style", ui_style_lbl.into(), Action::ToggleModernUi, "Switch between Modern Revamp (rounded glass cards & pill highlights) and Classic MenyooSP", true));
                 items.push(MenuItem::option("Save Current Theme As... (.ini)", Action::OpenTextPrompt(TextPromptKind::SaveCustomTheme), "Export your custom colours & fonts to TidesTrainer/Themes/", true));
                 if !self.custom_themes.is_empty() {
                     items.push(MenuItem::sep("---Saved Custom Themes---"));
@@ -12547,17 +12263,6 @@ impl MenyooState {
                     true,
                 );
             }
-            Action::QuirkToggleGatorVision => {
-                if self.cfg.vision_preset == 2 {
-                    self.cfg.vision_preset = 0;
-                    self.push_toast("Gator Vision", "OFF", "Swamp thermal optics disengaged.", Duration::from_secs(3), false);
-                } else {
-                    self.cfg.vision_preset = 2;
-                    self.cfg.vision_strength = 0.90;
-                    self.push_toast("Gator Vision", "FLIR ON", "Scanning Wetlands for 12-foot swamp puppies...", Duration::from_secs(4), true);
-                }
-                self.sync_bridge();
-            }
             Action::SaveOverlayScreenshot => {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -14386,16 +14091,6 @@ impl MenyooState {
                     }
                 }
             }
-            Action::AdjustVehDrivingStyleId => {
-                let d = if step_dir == 0 { 1 } else { step_dir };
-                self.veh_mod_kit = ((self.veh_mod_kit as i32 + d).rem_euclid(33)) as u32;
-                let _ = hook::enqueue(MainThreadCmd::VehicleSetDrivingStyleId(self.veh_mod_kit));
-            }
-            Action::AdjustVehLiveryId => {
-                let d = if step_dir == 0 { 1 } else { step_dir };
-                self.veh_livery = ((self.veh_livery as i32 + d).rem_euclid(256)) as u8;
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleLivery(self.veh_livery));
-            }
             Action::AdjustVehBf1Slot => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
                 self.veh_bf1_slot = ((self.veh_bf1_slot as i32 + d).rem_euclid(32)) as u32;
@@ -14446,13 +14141,6 @@ impl MenyooState {
                     slot: s as u8,
                     id: self.veh_paint_ids[s],
                 });
-            }
-            Action::AdjustVehTintId => {
-                const TINT_LEVELS: [f32; 6] = [0.0, 0.08, 0.16, 0.24, 0.34, 0.45];
-                let d = if step_dir == 0 { 1 } else { step_dir };
-                self.veh_tint_id = ((self.veh_tint_id as i32 + d).rem_euclid(6)) as u8;
-                self.veh_tint_param = TINT_LEVELS[(self.veh_tint_id as usize).min(5)];
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleTintParam(self.veh_tint_param));
             }
             Action::CycleVehSmokePreset => {
                 const SMOKE_RGBS: [[u8; 3]; 8] = [
@@ -16032,18 +15720,6 @@ impl MenyooState {
                     Duration::from_secs(3),
                     true,
                 );
-            }
-            Action::ToggleVehHeadlightsNative => {
-                self.veh_headlights_on = !self.veh_headlights_on;
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleHeadlightsNative(
-                    self.veh_headlights_on,
-                ));
-            }
-            Action::ToggleVehHighbeamsNative => {
-                self.veh_highbeams_on = !self.veh_highbeams_on;
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleHighbeamsNative(
-                    self.veh_highbeams_on,
-                ));
             }
             Action::ToggleEngineRapidFire => {
                 self.wep_engine_rapid_fire = !self.wep_engine_rapid_fire;
