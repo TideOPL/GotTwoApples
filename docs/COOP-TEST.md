@@ -56,6 +56,11 @@ Tick each line, or note what you saw instead.
 - [ ] Solo: **Disable Traffic** empties the roads within seconds and brings traffic back when switched off. Same for **Disable NPCs**.
 - [ ] Send the line starting `traffic: first look at your traffic` and the `population N` lines: they tell us how the game marks ordinary traffic.
 - [ ] If traffic copies disappear on their own, set `traffic_copy_pop = 6` under `[coop]` in the trainer's settings file and try again.
+- [ ] Drive fast through the city as the follower: cars show up about 200-260 m out and people about 100-150 m out, with no blinking at the edge.
+- [ ] The owner shoots a pedestrian and runs one over: the follower sees them fall dead, and the bodies stay.
+- [ ] The owner blows a car up: one explosion on the follower's screen too. If the owner's log never says `your traffic car #K blew up`, send the log.
+- [ ] The follower shoots a pedestrian, runs one over, kills a driver and blows a car up: the owner sees the same (`you killed person #N: told player #M` on the follower, `player #F killed your person #K: done here too` on the owner).
+- Tuning (settings file, `[coop]`): `traffic_radius` (320), `traffic_show_cars` (260), `traffic_show_peds` (150), `traffic_cars` (32), `traffic_peds` (24), `traffic_hz` (10), `traffic_update_hz` (20), `traffic_grace_ms` (1500), `traffic_hits` (1).
 
 ## 7. Trainer
 - [ ] FreeCam: hold G or LB+RB to fly. With FreeCam on and not flying, the D-pad, A and B still work in the game.
