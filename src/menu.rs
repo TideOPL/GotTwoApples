@@ -10184,21 +10184,27 @@ impl MenyooState {
             SubmenuId::CoopOnline => {
                 let st = crate::coop::status();
                 let on_server = st.mode == crate::coop::COOP_MODE_CLIENT && !st.server_name.is_empty();
+                // Players on the server, cars your game simulates for everyone, and the round trip.
+                let mut live = format!("{}/{} players | {} car(s) yours", st.server_players, st.server_max_players, st.cars_controlled);
+                if let Some(p) = st.ping_ms {
+                    live.push_str(&format!(" | ping {p} ms"));
+                }
                 let status = match st.mode {
-                    crate::coop::COOP_MODE_HOST => format!("Hosting, {} joined", st.peer_count),
-                    crate::coop::COOP_MODE_CLIENT if st.host_silent_secs >= 5 => format!("No reply for {}s", st.host_silent_secs),
-                    crate::coop::COOP_MODE_CLIENT if on_server => format!(
-                        "{} ({}/{} players)",
-                        st.server_name, st.server_players, st.server_max_players
-                    ),
-                    crate::coop::COOP_MODE_CLIENT => format!("Joined, {} other player(s)", st.peer_count),
-                    _ => "Not connected".to_owned(),
+                    crate::coop::COOP_MODE_OFF => "Not connected".to_owned(),
+                    _ if !st.joined => format!("Joining {}...", st.remote_addr),
+                    _ if st.host_silent_secs >= 3 => format!("No reply for {}s", st.host_silent_secs),
+                    crate::coop::COOP_MODE_HOST => format!("Hosting: {live}"),
+                    _ => format!("{}: {live}", st.server_name),
                 };
                 items.push(MenuItem::sep("---Online---"));
                 items.push(MenuItem::tag(
                     "Status",
                     status,
-                    &format!("Packets sent {} / received {}", st.tx_packets, st.rx_packets),
+                    &if st.mode == crate::coop::COOP_MODE_OFF {
+                        "Not on a server".to_owned()
+                    } else {
+                        crate::coop::status_line(&st)
+                    },
                     true,
                 ));
                 if st.mode != crate::coop::COOP_MODE_OFF {
@@ -10241,17 +10247,17 @@ impl MenyooState {
                 ));
                 items.push(MenuItem::sep("---Without a Server---"));
                 if st.mode == crate::coop::COOP_MODE_HOST && !st.bind_display.is_empty() {
-                    items.push(MenuItem::tag(
-                        "Your Address",
-                        st.bind_display.clone(),
-                        "Friends join this address (IPv6 only)",
-                        true,
-                    ));
+                    let hint = if st.host_hint.is_empty() {
+                        "Friends join this address with Join a Friend's Game".to_owned()
+                    } else {
+                        st.host_hint.clone()
+                    };
+                    items.push(MenuItem::tag("Your Address", st.bind_display.clone(), &hint, true));
                 }
                 items.push(MenuItem::option(
                     &format!("Host in Your Game (port {})", self.cfg.coop_port),
                     Action::CoopHostLobby,
-                    "Your game relays the others. Friends need IPv6 to reach you",
+                    "Runs a server inside your game and joins it. Friends join your address on this port (same Tide's Trainer build)",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -10289,10 +10295,10 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::toggle(
-                    "Loopback Test Peer ([::1] IPv6)",
+                    "Loopback Test Peer",
                     st.loopback_active,
                     Action::CoopToggleLoopbackPeer,
-                    "Spawns a REAL local [::1] IPv6 UDP test peer orbiting nearby at 20 Hz to test networking & 3D nametags solo",
+                    "A test player joins the server you are on and circles you at 20 Hz, driving a car like yours if you sit in one (hosts in your game first if you are on no server)",
                     true,
                 ));
             }
@@ -17428,7 +17434,7 @@ impl MenyooState {
                         self.push_toast(
                             "P2P Co-Op",
                             "Lobby Hosting",
-                            &format!("Hosting on {bind_addr} — share with friends over IPv6"),
+                            &format!("Friends join {bind_addr}"),
                             Duration::from_secs(6),
                             true,
                         );
@@ -17520,7 +17526,7 @@ impl MenyooState {
                     self.push_toast(
                         "P2P Co-Op",
                         "Loopback Stopped",
-                        "Stopped local [::1] IPv6 loopback test peer.",
+                        "The test player left the server.",
                         Duration::from_secs(3),
                         false,
                     );
@@ -17529,12 +17535,13 @@ impl MenyooState {
                         let _ = crate::coop::start_loopback_test_peer(
                             [0.0, 0.0, 10.0],
                             self.rvas.protag_model_hash_0,
+                            0,
                         );
                     }
                     self.push_toast(
                         "P2P Co-Op",
                         "Loopback Peer Active",
-                        "Real [::1] IPv6 UDP test peer orbiting nearby at 20 Hz",
+                        "A test player is joining and will circle you at 20 Hz",
                         Duration::from_secs(4),
                         true,
                     );

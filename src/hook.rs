@@ -955,8 +955,8 @@ enum VehPostSpawn {
     Chaos(ChaosVehSpec),
     GhostPreview(u64),
     PhotoBooth(u64),
-    /// Another co-op player's car: (their peer id, model).
-    CoopPeer(u32, u64),
+    /// A copy of a co-op car: (its vehicle id on the server, model).
+    CoopCar(u16, u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2528,12 +2528,16 @@ struct CoopPeerSide {
     looks_ver: u32,
     looks_try: Option<Instant>,
     looks_items_at: Option<Instant>,
-    /// Their car's look: version, for which car, tries, last try, done.
-    veh_looks_ver: u32,
-    veh_looks_for: u64,
-    veh_looks_tries: u8,
-    veh_looks_at: Option<Instant>,
-    veh_looks_done: bool,
+}
+
+/// What has been done to a car shown for co-op (its look), per car.
+#[derive(Clone, Copy)]
+struct CoopCarSide {
+    entity: u64,
+    looks_ver: u32,
+    looks_tries: u8,
+    looks_at: Option<Instant>,
+    looks_done: bool,
 }
 
 impl CoopPeerSide {
@@ -2567,11 +2571,6 @@ impl CoopPeerSide {
             looks_ver: 0,
             looks_try: None,
             looks_items_at: None,
-            veh_looks_ver: 0,
-            veh_looks_for: 0,
-            veh_looks_tries: 0,
-            veh_looks_at: None,
-            veh_looks_done: false,
         }
     }
 }
@@ -2597,45 +2596,111 @@ fn set_entity_position_light(ent: u64, pos: [f32; 3]) -> bool {
     true
 }
 
-/// Turns `basis` (right, forward, up) about the world's up axis by `yaw` radians, keeping its
-/// pitch and roll.
-fn rotate_basis_z(basis: ([f32; 3], [f32; 3], [f32; 3]), yaw: f32) -> ([f32; 3], [f32; 3]) {
-    let (s, c) = yaw.sin_cos();
-    let rot = |v: [f32; 3]| [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]];
-    (rot(basis.0), rot(basis.1))
-}
-
 /// Smallest signed difference `to - from` between two headings, in degrees.
 fn heading_delta_deg(from: f32, to: f32) -> f32 {
     (to - from + 540.0).rem_euclid(360.0) - 180.0
 }
 
-/// Keeps another player's car with them the way a real car moves: its speed is set to theirs
-/// plus a gentle pull towards where it should be, and it is turned a little each frame towards
-/// their heading (keeping its own tilt on slopes). Only when it is far off is it put in place.
-fn drive_coop_peer_vehicle(base: u64, rvas: &RvaTable, veh: u64, target: [f32; 3], heading_deg: f32, vel: [f32; 3]) {
-    let Some((r, f, u, cur)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+/// Moves a car someone else simulates to where it is this frame (the 3-tier correction of
+/// upstream menyoo-dx12): under 2.5 m off, its velocity (theirs plus a pull) carries it there, so
+/// the wheels and suspension behave; 2.5 to 6 m, it slides there over a few frames; further, or
+/// after a jump, it is put there. Its rotation follows theirs, pitch and roll included.
+fn drive_coop_car(base: u64, rvas: &RvaTable, car: &crate::coop::CoopCarRender) {
+    use crate::coop::interp;
+    let Some((r, f, u, cur)) = trainer::read_entity_basis_and_pos(car.entity, rvas) else {
         return;
     };
-    let err = [target[0] - cur[0], target[1] - cur[1], target[2] - cur[2]];
-    let dist = (err[0].powi(2) + err[1].powi(2) + err[2].powi(2)).sqrt();
-    if dist > 10.0 {
-        let (sn, cs) = heading_deg.to_radians().sin_cos();
-        let _ = teleport_entity_native(base, rvas, veh, target, Some(([cs, sn, 0.0], [-sn, cs, 0.0])), false);
-        set_entity_velocity_native(base, rvas, veh, vel);
+    let (tr, tf, _) = interp::basis_from_quat(car.rot);
+    let err = [car.pos[0] - cur[0], car.pos[1] - cur[1], car.pos[2] - cur[2]];
+    let dist = interp::dist(car.pos, cur);
+    if car.snapped || dist > 6.0 {
+        let _ = teleport_entity_native(base, rvas, car.entity, car.pos, Some((tr, tf)), false);
+        set_entity_velocity_native(base, rvas, car.entity, car.vel);
         return;
     }
-    let cur_heading = (-f[0]).atan2(f[1]).to_degrees();
-    let dyaw = heading_delta_deg(cur_heading, heading_deg);
-    if dyaw.abs() > 1.5 {
-        let turn = (dyaw * 0.3).clamp(-12.0, 12.0).to_radians();
-        let (nr, nf) = rotate_basis_z((r, f, u), turn);
-        let _ = teleport_entity_native(base, rvas, veh, cur, Some((nr, nf)), false);
+    let have = interp::quat_from_basis(r, f, u);
+    let off_deg = interp::quat_angle_deg(have, car.rot);
+    if dist > 2.5 {
+        let k = 0.25;
+        let to = [cur[0] + err[0] * k, cur[1] + err[1] * k, cur[2] + err[2] * k];
+        let (nr, nf, _) = interp::basis_from_quat(interp::slerp(have, car.rot, 0.35));
+        let _ = teleport_entity_native(base, rvas, car.entity, to, Some((nr, nf)), false);
+        set_entity_velocity_native(base, rvas, car.entity, car.vel);
+        return;
+    }
+    if off_deg > 2.0 {
+        let t = if off_deg > 20.0 { 0.5 } else { 0.3 };
+        let (nr, nf, _) = interp::basis_from_quat(interp::slerp(have, car.rot, t));
+        let _ = teleport_entity_native(base, rvas, car.entity, cur, Some((nr, nf)), false);
     }
     // Pull towards the right spot, at most 12 m/s extra; leave vertical mostly to the suspension.
     let pull = |e: f32| (e * 2.5).clamp(-12.0, 12.0);
-    let v = [vel[0] + pull(err[0]), vel[1] + pull(err[1]), vel[2] + pull(err[2]) * 0.5];
-    set_entity_velocity_native(base, rvas, veh, v);
+    let v = [car.vel[0] + pull(err[0]), car.vel[1] + pull(err[1]), car.vel[2] + pull(err[2]) * 0.5];
+    set_entity_velocity_native(base, rvas, car.entity, v);
+}
+
+/// Per car you report: where it was and when, and its smoothed velocity (from how it moves).
+static COOP_CAR_MOTION: Mutex<Vec<(u64, [f32; 3], Instant, [f32; 3])>> = Mutex::new(Vec::new());
+
+/// The states of the cars you report (read only when a send is due, 20 times a second): position,
+/// full rotation from the car's own axes, and velocity (yours for the car you sit in, otherwise
+/// from how the car moved). A car gone from the game is reported to co-op instead.
+fn read_coop_car_states(
+    base: u64,
+    rvas: &RvaTable,
+    ents: &[u64],
+    cur_veh: Option<u64>,
+    local_vel: [f32; 3],
+    now: Instant,
+) -> Vec<(u64, crate::coop::VehicleState)> {
+    let mut motion = COOP_CAR_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    motion.retain(|m| ents.contains(&m.0));
+    let mut out = Vec::with_capacity(ents.len());
+    for &veh in ents {
+        let mine = Some(veh) == cur_veh;
+        if !mine && !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+            crate::coop::car_entity_gone(veh);
+            continue;
+        }
+        let Some((r, f, u, p)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+            continue;
+        };
+        let model = read_entity_model_hash64(veh);
+        if model == 0 {
+            continue;
+        }
+        let measured = match motion.iter_mut().find(|m| m.0 == veh) {
+            Some(m) => {
+                let dt = now.duration_since(m.2).as_secs_f32();
+                if dt > 0.005 {
+                    let k = (dt / 0.1).clamp(0.05, 1.0);
+                    for i in 0..3 {
+                        let v = ((p[i] - m.1[i]) / dt).clamp(-120.0, 120.0);
+                        m.3[i] += (v - m.3[i]) * k;
+                    }
+                    m.1 = p;
+                    m.2 = now;
+                }
+                m.3
+            }
+            None => {
+                motion.push((veh, p, now, [0.0; 3]));
+                [0.0; 3]
+            }
+        };
+        out.push((
+            veh,
+            crate::coop::VehicleState {
+                model,
+                pos: p,
+                rot: crate::coop::interp::quat_from_basis(r, f, u),
+                vel: if mine { local_vel } else { measured },
+                flags: if mine { crate::coop::vflag::ENGINE_ON } else { 0 },
+                ..crate::coop::VehicleState::default()
+            },
+        ));
+    }
+    out
 }
 
 // ---- Co-op: actions and looks ---------------------------------------------------------------
@@ -3132,42 +3197,30 @@ fn apply_coop_peer_looks(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, p_pt
         for &it in &l.items {
             enqueue_metaped_item_for_ped(p_ptr, (it >> 32) as u32, it as u32);
         }
-        crate::larp_hold::log(&format!(
-            "[Tide's Trainer] Co-op: dressing a player (outfit {:#x}, {} items)",
+        crate::coop::coop_log(&format!(
+            "dressing a player (outfit {:#x}, {} items)",
             l.outfit,
             l.items.len()
         ));
     }
 }
 
-/// Fits the car shown for a co-op player with their car's look (tries a few times: parts may
-/// need loading first).
-fn apply_coop_peer_vehicle_looks(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, veh: u64, peer: &crate::coop::RemotePeerRenderState, now: Instant) {
-    let Some(l) = &peer.veh_looks else {
-        return;
-    };
-    if st.veh_looks_for != veh || st.veh_looks_ver != l.version {
-        st.veh_looks_for = veh;
-        st.veh_looks_ver = l.version;
-        st.veh_looks_tries = 0;
-        st.veh_looks_done = false;
+/// Fits a car shown for co-op with its look (tries a few times: parts may need loading first).
+fn apply_coop_car_looks(base: u64, rvas: &RvaTable, st: &mut CoopCarSide, l: &crate::coop::VehLooks, now: Instant) {
+    if st.looks_ver != l.version {
+        st.looks_ver = l.version;
+        st.looks_tries = 0;
+        st.looks_done = false;
     }
-    if st.veh_looks_done
-        || st.veh_looks_tries >= 5
-        || st.veh_looks_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
-    {
+    if st.looks_done || st.looks_tries >= 5 || st.looks_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
         return;
     }
-    st.veh_looks_at = Some(now);
-    st.veh_looks_tries += 1;
-    if apply_vehicle_looks(base, rvas, veh, l) {
-        st.veh_looks_done = true;
-    } else if st.veh_looks_tries == 1 {
-        crate::larp_hold::log(&format!(
-            "[Tide's Trainer] Co-op: fitting a player's car ({} parts, livery {})",
-            l.mods.len(),
-            l.livery
-        ));
+    st.looks_at = Some(now);
+    st.looks_tries += 1;
+    if apply_vehicle_looks(base, rvas, st.entity, l) {
+        st.looks_done = true;
+    } else if st.looks_tries == 1 {
+        crate::coop::coop_log(&format!("fitting a car's look ({} parts, livery {})", l.mods.len(), l.livery));
     }
 }
 
@@ -3208,9 +3261,15 @@ fn hide_coop_leader(base: u64, rvas: &RvaTable, leader: u64) {
 
 /// Whether the enter-car button (F, or Y on a pad) was pressed last tick.
 static COOP_ENTER_WAS_DOWN: AtomicBool = AtomicBool::new(false);
+/// The car and seat F / Y put you in (another player drives it), while you are in it.
+static COOP_LOCAL_SEAT: Mutex<Option<(u64, u8)>> = Mutex::new(None);
+/// Highest seat number anyone is put in (the trainer cannot read how many seats a car has, and
+/// almost every car has the driver's and three more).
+const COOP_MAX_SEAT: u8 = 3;
 
-/// F / Y next to another player's car puts you in its passenger seat (the game itself would try
-/// to pull them out of the driver's seat, which their car does not allow).
+/// F / Y next to a car another player drives puts you in its first free passenger seat (the game
+/// itself would try to pull them out of the driver's seat, which their car does not allow). The
+/// seat is told to the server, which keeps two players out of one seat.
 fn coop_try_enter_peer_car(base: u64, rvas: &RvaTable, local_pos: [f32; 3], in_vehicle: bool) {
     let down = key_down(0x46) || pad_btn(0x0020);
     let pressed = down && !COOP_ENTER_WAS_DOWN.swap(down, Ordering::Relaxed);
@@ -3220,23 +3279,30 @@ fn coop_try_enter_peer_car(base: u64, rvas: &RvaTable, local_pos: [f32; 3], in_v
     if !pressed || in_vehicle || hotkeys_held_by_menu(BRIDGE.menu_open.load(Ordering::Relaxed)) {
         return;
     }
-    let mut best: Option<(f32, u64)> = None;
-    for veh in crate::coop::peer_vehicle_ptrs() {
+    let mut best: Option<(f32, u64, u8)> = None;
+    for (veh, seat) in crate::coop::enterable_cars() {
         if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
             continue;
         }
         let Some((_, _, _, vp)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
             continue;
         };
-        let d = ((vp[0] - local_pos[0]).powi(2) + (vp[1] - local_pos[1]).powi(2) + (vp[2] - local_pos[2]).powi(2)).sqrt();
-        if d < 5.0 && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, veh));
+        let d = crate::coop::interp::dist(vp, local_pos);
+        if d < 5.0 && best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, veh, seat));
         }
     }
-    if let Some((_, veh)) = best {
-        let ok = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 1);
-        crate::larp_hold::log(&format!(
-            "[Tide's Trainer] Co-op: getting into a player's car as passenger ({})",
+    if let Some((_, veh, seat)) = best {
+        if seat > COOP_MAX_SEAT {
+            crate::coop::coop_log("no free seat in that player's car");
+            return;
+        }
+        let ok = warp_local_ped_into_vehicle_reliable(base, rvas, veh, i32::from(seat));
+        if ok {
+            *COOP_LOCAL_SEAT.lock().unwrap_or_else(|e| e.into_inner()) = Some((veh, seat));
+        }
+        crate::coop::coop_log(&format!(
+            "getting into a player's car, seat {seat} ({})",
             if ok { "done" } else { "the game refused" }
         ));
     }
@@ -3244,11 +3310,17 @@ fn coop_try_enter_peer_car(base: u64, rvas: &RvaTable, local_pos: [f32; 3], in_v
 
 static COOP_LOCAL_VEL_EMA: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
 static COOP_PEER_SIDE: Mutex<Vec<CoopPeerSide>> = Mutex::new(Vec::new());
-/// A car being spawned for a co-op player: (peer id, model, when asked). One at a time.
-static COOP_VEH_INFLIGHT: Mutex<Option<(u32, u64, Instant)>> = Mutex::new(None);
+static COOP_CAR_SIDE: Mutex<Vec<CoopCarSide>> = Mutex::new(Vec::new());
+/// A copy of a car being spawned: (vehicle id, model, when asked). One at a time.
+static COOP_VEH_INFLIGHT: Mutex<Option<(u16, u64, Instant)>> = Mutex::new(None);
+/// Cars asked for lately (vehicle id, when): one that will not spawn does not hold up the others.
+static COOP_VEH_ASKED: Mutex<Vec<(u16, Instant)>> = Mutex::new(Vec::new());
 
-/// Starts spawning a co-op player's car (one at a time, and never while your own spawn runs).
-fn request_coop_peer_vehicle(base: u64, rvas: &RvaTable, peer_id: u32, hash64: u64) {
+/// Starts spawning a copy of a co-op car (one at a time, and never while your own spawn runs).
+fn request_coop_car(base: u64, rvas: &RvaTable, wants: &[crate::coop::CoopCarSpawn]) {
+    if wants.is_empty() {
+        return;
+    }
     if rvas.fn_spawn_cheat_vehicle == 0 || rvas.cheat_vehicle_handle == 0 {
         coop_log_fail("the game's vehicle spawn functions are missing from rvas.json");
         return;
@@ -3260,32 +3332,33 @@ fn request_coop_peer_vehicle(base: u64, rvas: &RvaTable, peer_id: u32, hash64: u
     if HAS_PENDING_SPAWN.load(Ordering::Acquire) || HAS_PENDING_VEH_DROP.load(Ordering::Acquire) {
         return;
     }
-    *inflight = Some((peer_id, hash64, Instant::now()));
+    let mut asked = COOP_VEH_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|(_, t)| t.elapsed() < Duration::from_secs(8));
+    let Some(want) = wants.iter().find(|w| !asked.iter().any(|(id, _)| *id == w.vehicle_id)) else {
+        return;
+    };
+    asked.push((want.vehicle_id, Instant::now()));
+    *inflight = Some((want.vehicle_id, want.model, Instant::now()));
     drop(inflight);
-    crate::larp_hold::log(&format!("[Tide's Trainer] Co-op: spawning a player's car, model {hash64:#x}"));
+    crate::coop::coop_log(&format!("spawning a copy of car #{} (model {:#x})", want.vehicle_id, want.model));
     crate::profiler::count(crate::profiler::Count::CarSpawned);
-    start_vehicle_spawn_ex(base, rvas, hash64, true, false, Some(VehPostSpawn::CoopPeer(peer_id, hash64)));
+    start_vehicle_spawn_ex(base, rvas, want.model, true, false, Some(VehPostSpawn::CoopCar(want.vehicle_id, want.model)));
 }
 
-/// A co-op player's car has spawned: hand it over to them, or remove it if they have left it.
-fn apply_coop_peer_vehicle(base: u64, rvas: &RvaTable, veh: u64, peer_id: u32, hash64: u64) {
+/// A copy of a co-op car has spawned: put it where the car is, or remove it if it is no longer
+/// wanted (gone, or a copy is already there).
+fn apply_coop_car_spawned(base: u64, rvas: &RvaTable, veh: u64, vehicle_id: u16, hash64: u64) {
     // Release the game's "last spawned car" slot so your own next spawn never deletes it.
     let _ = trainer::detach_last_spawned_vehicle(base, rvas);
     *COOP_VEH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let Some((model, pos, heading)) = crate::coop::peer_vehicle_wanted(peer_id).filter(|w| w.0 == hash64) else {
+    let Some((pos, rot)) = crate::coop::car_spawned(vehicle_id, hash64, veh) else {
         destroy_vehicle_if_live(base, rvas, veh);
         return;
     };
-    let _ = model;
-    let (sn, cs) = heading.to_radians().sin_cos();
-    let _ = teleport_entity_native(base, rvas, veh, pos, Some(([cs, sn, 0.0], [-sn, cs, 0.0])), false);
+    let (r, f, _) = crate::coop::interp::basis_from_quat(rot);
+    let _ = teleport_entity_native(base, rvas, veh, pos, Some((r, f)), false);
     let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
     let _ = call_damage_proof(base, rvas, veh, true);
-    crate::coop::set_peer_vehicle_ptr(peer_id, veh);
-    crate::larp_hold::log(&format!(
-        "[Tide's Trainer] Co-op: a player's car is here (model {hash64:#x}) at {:.0}, {:.0}, {:.0}",
-        pos[0], pos[1], pos[2]
-    ));
 }
 
 /// Logs why another player could not be shown, at most every 10 seconds.
@@ -3293,7 +3366,7 @@ fn coop_log_fail(why: &str) {
     let mut at = COOP_LOG_FAIL_AT.lock().unwrap_or_else(|e| e.into_inner());
     if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
         *at = Some(Instant::now());
-        crate::larp_hold::log(&format!("[Tide's Trainer] Co-op: could not show a player: {why}"));
+        crate::coop::coop_log(&format!("could not show a player: {why}"));
     }
 }
 // Wave 10 Community Part 2 (Schema v23) runtime state
@@ -7813,7 +7886,7 @@ fn try_complete_veh_drop(
         if veh > 0x10000 {
             if !matches!(
                 post,
-                Some(VehPostSpawn::GhostPreview(_) | VehPostSpawn::PhotoBooth(_) | VehPostSpawn::CoopPeer(..))
+                Some(VehPostSpawn::GhostPreview(_) | VehPostSpawn::PhotoBooth(_) | VehPostSpawn::CoopCar(..))
             ) {
                 let normal_spawn = !matches!(
                     post,
@@ -7844,8 +7917,8 @@ fn try_complete_veh_drop(
                     apply_booth_vehicle(base, rvas, veh, hash64);
                     return true;
                 }
-                Some(VehPostSpawn::CoopPeer(peer_id, hash64)) => {
-                    apply_coop_peer_vehicle(base, rvas, veh, peer_id, hash64);
+                Some(VehPostSpawn::CoopCar(vehicle_id, hash64)) => {
+                    apply_coop_car_spawned(base, rvas, veh, vehicle_id, hash64);
                     return true;
                 }
                 None => {
@@ -7901,7 +7974,7 @@ fn finish_vehicle_spawn_now(
         Some(VehPostSpawn::Chaos(_))
             | Some(VehPostSpawn::GhostPreview(_))
             | Some(VehPostSpawn::PhotoBooth(_))
-            | Some(VehPostSpawn::CoopPeer(..))
+            | Some(VehPostSpawn::CoopCar(..))
     ) {
         DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
     }
@@ -29527,10 +29600,20 @@ fn read_live_camera_vfov_deg(base: u64, rvas: &RvaTable) -> f32 {
     55.0
 }
 
+/// Forgets what the trainer did for the last session's cars and seat.
+fn clear_coop_car_state() {
+    COOP_CAR_SIDE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    COOP_CAR_MOTION.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    COOP_VEH_ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *COOP_LOCAL_SEAT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *COOP_VEH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
     if let Ok(mut p) = COOP_PREV_LOCAL_POS.lock() {
         *p = None;
     }
+    clear_coop_car_state();
     let leaders: Vec<u64> = std::mem::take(&mut *COOP_PEER_SIDE.lock().unwrap_or_else(|e| e.into_inner()))
         .into_iter()
         .flat_map(|st| [st.leader, st.aim_target])
@@ -29556,18 +29639,22 @@ fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
     }
 }
 
+/// Starts the test player near you: driving a car like yours when you are in one, else on foot.
 fn apply_coop_start_loopback_peer(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
-        let _ = crate::coop::start_loopback_test_peer([0.0, 0.0, 10.0], rvas.protag_model_hash_0);
+        let _ = crate::coop::start_loopback_test_peer([0.0, 0.0, 10.0], rvas.protag_model_hash_0, 0);
         return;
     };
+    let car_model = read_current_vehicle(base, rvas).map_or(0, read_entity_model_hash64);
     let pos = trainer::read_entity_basis_and_pos(ped, rvas)
         .map_or([0.0, 0.0, 10.0], |(_, _, _, p)| p);
     let model = {
         let m = read_entity_model_hash64(ped);
         if m != 0 { m } else { rvas.protag_model_hash_0 }
     };
-    let _ = crate::coop::start_loopback_test_peer(pos, model);
+    if let Err(e) = crate::coop::start_loopback_test_peer(pos, model, car_model) {
+        crate::coop::coop_log(&format!("could not start the test player: {e}"));
+    }
 }
 
 fn spawn_coop_peer_ped(
@@ -29670,8 +29757,8 @@ fn spawn_coop_peer_ped(
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
         reset_alpha(new_ped);
     }
-    crate::larp_hold::log(&format!(
-        "[Tide's Trainer] Co-op: showing a player as model {mid:#x} at {:.0}, {:.0}, {:.0} (added to world: {}, outfit {dressed:#x})",
+    crate::coop::coop_log(&format!(
+        "showing a player as model {mid:#x} at {:.0}, {:.0}, {:.0} (added to world: {}, outfit {dressed:#x})",
         pos[0], pos[1], pos[2], rvas.fn_add_ped_to_world != 0
     ));
     call_damage_proof(base, rvas, new_ped, true);
@@ -29738,18 +29825,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed)
         }
     };
-    let cur_veh = read_current_vehicle(base, rvas);
-    let (in_vehicle, veh_model, veh_pos, veh_heading_deg) = if let Some(v) = cur_veh
-        && let Some((_, vfwd, _, vpos)) = trainer::read_entity_basis_and_pos(v, rvas)
-    {
-        (
-            true,
-            read_entity_model_hash64(v),
-            vpos,
-            (-vfwd[0]).atan2(vfwd[1]).to_degrees(),
-        )
-    } else {
-        (false, 0, pos, heading_deg)
+    let cur_veh = read_current_vehicle(base, rvas).filter(|&v| v > 0x10000);
+    let veh_model = cur_veh.map_or(0, read_entity_model_hash64);
+    // The seat F / Y put you in, while you are still in that car (None: you got in yourself).
+    let local_seat = {
+        let mut s = COOP_LOCAL_SEAT.lock().unwrap_or_else(|e| e.into_inner());
+        if s.is_some_and(|(v, _)| Some(v) != cur_veh) {
+            *s = None;
+        }
+        s.map(|(_, seat)| seat)
     };
     let weapon_hash = get_active_weapon_mgr_and_cur(base, rvas)
         .and_then(|(_, cur)| {
@@ -29781,38 +29865,38 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         -1
     };
 
-    let passenger_of = cur_veh.and_then(crate::coop::peer_id_for_vehicle).unwrap_or(0);
     let (my_actions, my_looks, my_car_looks) = coop_local_actions_and_looks(
         base,
         rvas,
         ped,
         up[2],
-        !in_vehicle,
-        cur_veh.filter(|_| passenger_of == 0),
+        cur_veh.is_none(),
+        cur_veh.filter(|_| local_seat.is_none()),
         weapon_hash,
         vel,
         cam_mat.map(|(_, cf, _, cp)| (cf, cp)),
     );
+    // The cars you simulate for everyone, read only when their states are due (20 times a second).
+    let car_states = crate::coop::cars_to_report()
+        .map_or_else(Vec::new, |ents| read_coop_car_states(base, rvas, &ents, cur_veh, vel, now));
     let local_frame = crate::coop::LocalCoopFrame {
         ped_model,
         pos,
         vel,
         heading_deg,
-        in_vehicle,
-        veh_model,
-        veh_pos,
-        veh_heading_deg,
+        vehicle: cur_veh.unwrap_or(0),
+        vehicle_model: veh_model,
+        seat: local_seat,
         weapon_hash,
         weather_id,
         hour,
         minute,
-        passenger_of,
         actions: my_actions,
         ped_looks: my_looks,
         veh_looks: my_car_looks,
+        car_states,
     };
-    let riding_with = local_frame.passenger_of;
-    coop_try_enter_peer_car(base, rvas, pos, in_vehicle);
+    coop_try_enter_peer_car(base, rvas, pos, cur_veh.is_some());
     let actions = {
         let _p = crate::profiler::scope(crate::profiler::Sect::CoopNet);
         crate::coop::tick_network_and_peers(&local_frame)
@@ -29824,17 +29908,20 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             *at = Some(Instant::now());
             let st = crate::coop::status();
-            crate::larp_hold::log(&format!(
-                "[Tide's Trainer] Co-op: mode {} server '{}' players shown {} | my clock {hour:02}:{minute:02} weather {weather_id} | sync {} | sent {} received {}",
-                st.mode, st.server_name, actions.peers.len(), st.sync_world, st.tx_packets, st.rx_packets
-            ));
+            if st.mode != crate::coop::COOP_MODE_OFF {
+                crate::coop::coop_log(&format!(
+                    "{} | your clock {hour:02}:{minute:02} weather {weather_id}, sync {}",
+                    crate::coop::status_line(&st),
+                    st.sync_world
+                ));
+            }
         }
     }
     let prof_world = crate::profiler::scope(crate::profiler::Sect::CoopWorld);
     if let Some((h, m)) = actions.sync_clock {
         crate::profiler::count(crate::profiler::Count::ClockSet);
-        crate::larp_hold::log(&format!(
-            "[Tide's Trainer] Co-op: setting clock to {h:02}:{m:02} (was {hour:02}:{minute:02}, set_time fn {})",
+        crate::coop::coop_log(&format!(
+            "setting clock to {h:02}:{m:02} (was {hour:02}:{minute:02}, set_time fn {})",
             if rvas.fn_clock_set_time != 0 { "found" } else { "missing, writing memory" }
         ));
         if rvas.fn_clock_set_time != 0 {
@@ -29847,7 +29934,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     if let Some(wid) = actions.sync_weather {
         crate::profiler::count(crate::profiler::Count::WeatherSet);
-        crate::larp_hold::log(&format!("[Tide's Trainer] Co-op: setting weather to {wid} (was {weather_id})"));
+        crate::coop::coop_log(&format!("setting weather to {wid} (was {weather_id})"));
         if rvas.fn_force_weather != 0 {
             let f: extern "system" fn(i32, i32, f32, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_force_weather) as usize) };
@@ -29857,11 +29944,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     drop(prof_world);
+    let local_veh = cur_veh.unwrap_or(0);
     if !actions.despawn_entities.is_empty() && rvas.fn_destroy_entity != 0 {
-        let local_veh = cur_veh.unwrap_or(0);
         let destroy: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        for ptr in actions.despawn_entities {
+        for &ptr in &actions.despawn_entities {
             if ptr > 0x10000
                 && ptr != ped
                 && ptr != local_veh
@@ -29874,6 +29961,40 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
 
     let _prof_players = crate::profiler::scope(crate::profiler::Sect::CoopPlayers);
+    // ---- Cars others simulate: one copy each, moved to where the car is this frame.
+    {
+        let mut car_side = COOP_CAR_SIDE.lock().unwrap_or_else(|e| e.into_inner());
+        car_side.retain(|c| actions.cars.iter().any(|r| r.entity == c.entity));
+        for car in &actions.cars {
+            if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, car.entity) {
+                crate::coop::car_entity_gone(car.entity);
+                continue;
+            }
+            drive_coop_car(base, rvas, car);
+            if let Some(l) = &car.looks {
+                let i = match car_side.iter().position(|c| c.entity == car.entity) {
+                    Some(i) => i,
+                    None => {
+                        car_side.push(CoopCarSide { entity: car.entity, looks_ver: 0, looks_tries: 0, looks_at: None, looks_done: false });
+                        car_side.len() - 1
+                    }
+                };
+                apply_coop_car_looks(base, rvas, &mut car_side[i], l, now);
+            }
+        }
+    }
+    if let Some(sp) = actions.spawn_cars.first() {
+        // The car you sit in may be that very car (yours, from before): use it, never a copy.
+        let adopt = cur_veh.filter(|&v| {
+            veh_model == sp.model && crate::coop::interp::dist(pos, sp.pos) < 8.0 && !crate::coop::is_session_car(v)
+        });
+        match adopt {
+            Some(v) if crate::coop::car_adopt(sp.vehicle_id, v) => {}
+            _ => request_coop_car(base, rvas, &actions.spawn_cars),
+        }
+    }
+
+    // ---- Other players.
     let mut side = COOP_PEER_SIDE.lock().unwrap_or_else(|e| e.into_inner());
     let gone: Vec<u64> = side
         .iter()
@@ -29884,21 +30005,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         destroy_coop_leaders(base, rvas, gone);
         side.retain(|st| actions.peers.iter().any(|p| p.peer_id == st.peer_id));
     }
-    let local_veh = cur_veh.unwrap_or(0);
-    let my_id = crate::coop::local_peer_id();
-    let peer_cars: Vec<(u32, u64)> = actions.peers.iter().map(|p| (p.peer_id, p.spawned_veh_ptr)).collect();
+    // Your own seat, which nobody else is put in.
+    let my_seat = cur_veh.map(|v| (v, local_seat.unwrap_or(0)));
     let due = |t: Option<Instant>, secs: f32| t.is_none_or(|t| now.duration_since(t).as_secs_f32() >= secs);
     for peer in actions.peers {
-        let target_pos = if peer.in_vehicle {
-            peer.interp_veh_pos
-        } else {
-            peer.interp_pos
-        };
-        let target_heading = if peer.in_vehicle {
-            peer.interp_veh_heading_deg
-        } else {
-            peer.interp_heading_deg
-        };
+        let target_pos = peer.interp_pos;
+        let target_heading = peer.interp_heading_deg;
         let mut p_ptr = peer.spawned_ped_ptr;
         let is_live = p_ptr > 0x10000
             && p_ptr != ped
@@ -29936,53 +30048,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             st.aim_target = aim_target;
         }
 
-        // Their own car: the same model, them at the wheel, moved to where they are.
-        let mut veh = peer.spawned_veh_ptr;
-        if veh != 0
-            && (!trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
-                || (veh == local_veh && !peer.in_vehicle))
-        {
-            // Gone, or you took the car they left: it is no longer theirs.
-            crate::coop::set_peer_vehicle_ptr(peer.peer_id, 0);
-            veh = 0;
-            st.seated_in = 0;
-        }
-        let mut seat_in: Option<(u64, i32)> = None;
-        if peer.in_vehicle && peer.veh_model != 0 {
-            if veh != 0 && read_entity_model_hash64(veh) != peer.veh_model {
-                // They swapped cars: their old one goes.
-                if st.seated_in == veh {
-                    detach_ped_from_vehicle(base, rvas, p_ptr);
-                }
-                destroy_vehicle_if_live(base, rvas, veh);
-                crate::coop::set_peer_vehicle_ptr(peer.peer_id, 0);
-                veh = 0;
-                st.seated_in = 0;
-            }
-            if veh == 0 {
-                request_coop_peer_vehicle(base, rvas, peer.peer_id, peer.veh_model);
-            } else {
-                drive_coop_peer_vehicle(base, rvas, veh, peer.interp_veh_pos, peer.interp_veh_heading_deg, peer.vel);
-                seat_in = Some((veh, 0));
-            }
-        } else if peer.passenger_of != 0 {
-            // Riding along: in your car, or in the car shown for whoever is driving.
-            let car = if peer.passenger_of == my_id {
-                local_veh
-            } else {
-                peer_cars.iter().find(|(id, _)| *id == peer.passenger_of).map_or(0, |c| c.1)
-            };
-            if car > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, car) {
-                // The front passenger seat, or the one behind it if you sit in front.
-                let seat = if car == local_veh && riding_with != 0 { 2 } else { 1 };
-                seat_in = Some((car, seat));
-            }
-        }
+        // In a car: in its seat (the server says which), never moved by hand meanwhile.
+        let seat_in = peer.seat_in.filter(|&(car, seat)| {
+            seat <= COOP_MAX_SEAT && Some((car, seat)) != my_seat && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, car)
+        });
         let seated = match seat_in {
             Some((car, seat)) => {
                 if st.seated_in != car && due(st.seat_try, 2.0) {
                     st.seat_try = Some(now);
-                    if warp_any_ped_into_vehicle(base, rvas, p_ptr, car, seat) {
+                    if warp_any_ped_into_vehicle(base, rvas, p_ptr, car, i32::from(seat)) {
                         st.seated_in = car;
                     } else {
                         coop_log_fail("could not seat a player in a car");
@@ -30001,9 +30075,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         };
 
         // Their actions (shots, jumps, emotes...): may hold back the movement code below.
-        let hold = apply_coop_peer_actions(base, rvas, st, p_ptr, &peer, !seated, ped, now);
+        let hold = apply_coop_peer_actions(base, rvas, st, p_ptr, &peer, !seated && !peer.in_vehicle, ped, now);
 
-        if !seated {
+        if !seated && peer.in_vehicle {
+            // In a car not shown here (yet): kept with it, lightly (no task reset, no velocity).
+            let _ = set_entity_position_light(p_ptr, target_pos);
+        } else if !seated {
             let (sn, cs) = target_heading.to_radians().sin_cos();
             let basis = ([cs, sn, 0.0], [-sn, cs, 0.0]);
             // The hidden copy stands exactly where they are.
@@ -30048,8 +30125,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if dist > 0.5 {
                     let _ = set_entity_position_light(p_ptr, [here[0] + err[0] * 0.2, here[1] + err[1] * 0.2, here[2] + err[2] * 0.2]);
                 }
-            } else if leader == 0 || st.follow_broken || dist > 6.0 {
-                // No walk orders (or far off): put them right where they are.
+            } else if peer.snapped || leader == 0 || st.follow_broken || dist > 6.0 {
+                // No walk orders, far off, or they jumped (a teleport): put them right where they are.
                 let _ = teleport_entity_native(base, rvas, p_ptr, target_pos, Some(basis), false);
                 set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
                 st.far_since = None;
@@ -30093,7 +30170,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     let since = *st.far_since.get_or_insert(now);
                     if now.duration_since(since) >= Duration::from_secs(5) {
                         st.follow_broken = true;
-                        crate::larp_hold::log("[Tide's Trainer] Co-op: walking animations did not work for a player, moving them directly instead");
+                        crate::coop::coop_log("walking animations did not work for a player, moving them directly instead");
                         destroy_coop_leaders(base, rvas, [leader]);
                         st.leader = 0;
                     }
@@ -30111,8 +30188,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 st.weapon = 0;
             } else {
                 let ok = arm_ped_with_weapon(base, rvas, p_ptr, peer.weapon_hash);
-                crate::larp_hold::log(&format!(
-                    "[Tide's Trainer] Co-op: a player now holds weapon {:#x} ({})",
+                crate::coop::coop_log(&format!(
+                    "a player now holds weapon {:#x} ({})",
                     peer.weapon_hash,
                     if ok { "given" } else { "could not give it" }
                 ));
@@ -30120,11 +30197,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
         }
 
-        // How they and their car look.
+        // How they look.
         apply_coop_peer_looks(base, rvas, st, p_ptr, &peer, now);
-        if veh != 0 && st.seated_in == veh {
-            apply_coop_peer_vehicle_looks(base, rvas, st, veh, &peer, now);
-        }
+    }
+    drop(side);
+    if !crate::coop::is_active() {
+        // The session ended this tick (kicked, server gone, another version).
+        clear_coop_car_state();
     }
 }
 

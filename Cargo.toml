@@ -23,6 +23,8 @@ path = "src/main.rs"
 
 [dependencies]
 tides-coop-proto = { path = "crates/tides-coop-proto" }
+# "Host in Your Game" runs the dedicated server on a thread of the game.
+tides-server = { path = "server" }
 anyhow = "1.0"
 tracing = "0.1"
 zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
