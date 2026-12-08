@@ -60,6 +60,12 @@ Tick each line, or note what you saw instead.
 - [ ] The owner shoots a pedestrian and runs one over: the follower sees them fall dead, and the bodies stay.
 - [ ] The owner blows a car up: one explosion on the follower's screen too. If the owner's log never says `your traffic car #K blew up`, send the log.
 - [ ] The follower shoots a pedestrian, runs one over, kills a driver and blows a car up: the owner sees the same (`you killed person #N: told player #M` on the follower, `player #F killed your person #K: done here too` on the owner).
+- [ ] Police: the owner gets 2-3 stars. The follower sees the owner's cops with the right livery and light bar, sirens on, no flickering.
+- [ ] Police: the follower gets stars while following. Their own cops arrive and stay (log: `following: N police units ... kept (never swept)`). If the log says no unit came in 20 s, send it.
+- [ ] Police: a normal police patrol near you both looks the same on both screens. A player driving a police car with the lights on shows the same lights on the other screen.
+- [ ] Police: the follower shoots one of the owner's cops: they die in the owner's game too.
+- [ ] Police: turn **Ignored By Everyone** on (no stars, police ignore you), then off and get stars: cops come again. Same after **Fix / Re-Enable World Prompts**.
+- [ ] Send the `Co-op: police:` lines (T2, T3, T4, T6) from both logs.
 - Tuning (settings file, `[coop]`): `traffic_radius` (320), `traffic_show_cars` (260), `traffic_show_peds` (150), `traffic_cars` (32), `traffic_peds` (24), `traffic_hz` (10), `traffic_update_hz` (20), `traffic_grace_ms` (1500), `traffic_hits` (1).
 
 ## 7. Trainer
