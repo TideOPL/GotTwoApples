@@ -126,3 +126,39 @@ Settings (themes, colours, fonts, menu position) is untried but small, and share
 `src/` is 86,768 lines today. Even the largest choice leaves the trainer at about 88% of its size. Most of the code serves features you use.
 
 Before deleting anything, it would be worth one short in-game session to try the features in section 3. Each gets a yes or no, and the "move or delete" calls become facts instead of guesses.
+
+## Done (2026-12-08, branch `trainer-cleanup`)
+
+`src/` went from **86,768** to **83,836** lines (2,932 fewer). The release build and the workspace tests pass. MENU.md and DEAD-CODE.md above still describe the code before these changes.
+
+**Section 1, deleted** (commit `ef37324`):
+
+- The 31 rows that could not work and the Metro Classics placeholder list, with the settings, state and bridge fields behind them. That includes the Ambient Sky Tint menu and the Alt+B hotkey: Quick Hotkeys are now Alt+H / V / T. The startup preset lost its SSAO line; old preset files still load.
+- The 8 actions with no row, the 16 game commands nothing sent, 38 of the 44 functions nothing called, and the bridge fields nothing read.
+- The 137 unused rvas keys, from `RvaTable` and `config/rvas.example.json`. The installed rvas.json, which still has them, loads as before (checked against the G:\ copy; new test `rva_table_load_accepts_keys_it_no_longer_parses`).
+- Labels fixed: "Explosion Type (16 Types)", and Vision Hax says 9 filter presets.
+- Not done: 6 of the 44 unused functions sit in areas kept as they are (co-op `set_peer_entity_ptrs`, server `USAGE`, scripts `run_script_by_name`, plugins `is_enabled`, plugin SDK `log_warn` / `LOG_LEVEL_WARN`). `assets/` was not in the repository (git keeps no empty folders), so there was nothing to delete.
+
+**Section 2, second copies** (commit `99dcc72`): 101 copies removed; 9 more went with Fun Gun Mods.
+
+- Where the audit's "original" was in a menu moving to Testing, the copy in the menu that stays was kept instead: Customs keeps paint gloss, dirt, livery, driving style, window tint and the neon tubes. Physique keeps Body Fat / Muscle. Time keeps World Time Scale and its presets. World keeps Ped Density and No Pedestrians. Fun & Chaos keeps Ped Riot. Weapons keeps the catalog rescan. Settings keeps the startup preset rows and Description Bar.
+- Kept as shortcuts (10):
+  - Inventory under Player.
+  - Restore Original Character and the scan row in Play As Animals.
+  - The scan row in Peds.
+  - Refresh in the stats browser.
+  - The Wardrobe item rows and "Outfits & More".
+  - Teleport To Waypoint in the Shift+F6 Waypoint Manager.
+  - Spooner Free-Cam Fly.
+  - The RVA Inspector reload (an area kept as is).
+- Headlights: Fuel, Lights & Mods keeps Headlights / High Beams Override. The LSC "Native" pair called the same game function, so it went with its actions and commands. Neither pair was in a confirmed menu.
+
+**Section 3, moved to Testing** (commit `1d4e65a`). Testing now starts with five areas:
+
+- **Player**: Body, Nutrition & Profiles; Survival & Cores; Animations, Stances & Carry; Peds, Pets & Bodyguards (with NPC Weapons & Combat); Clothing Part Saver & Transfer; Tattoo Studio.
+- **Vehicles**: Fuel, Lights & Mods; Tuning & Mod IDs; Dynamic LSC Vehicle Mods; Extras.
+- **Weapons**: Gravity Gun; Vehicle Launch Gun; Weapon Attachments; and the three Fun Gun Mods rows found nowhere else (raycast hits, Start World Fire At Crosshair, Extinguish Self & Nearby Fire). Fun Gun Mods itself is deleted.
+- **Camera**: camera roll and the keyframe dolly cam. FreeCam, First-Person and Camera FOV stay in First-Person & Camera.
+- **World**: Mission Launcher; Water & Sea Level.
+
+The older Testing tools follow under "Tools & Display", unchanged. World / Misc, Vehicle Doors, Saved Vehicles and Saved Outfits stay where they were. All 321 confirmed-working rows are still in the menu, outside Testing; only "Explosion Type" was relabelled.
