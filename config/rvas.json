@@ -981,7 +981,9 @@
     "set_ped_desired_move_blend_ratio": "0x044EDB50",
     "set_ped_keep_task": "0x02144690",
     "set_blocking_of_non_temporary_events_h": "0x013CE0A0",
-    "task_wander_standard_h": "0x05E52770"
+    "task_wander_standard_h": "0x05E52770",
+    "ped_delete_record": "0x04E59150",
+    "veh_delete_record": "0x04DB6340"
   },
   "builtin_cheat_vehicles": [],
   "veh_mod_categories": {
