@@ -957,6 +957,8 @@ pub struct RvaTable {
     pub ped_density_mult_4: u64,
     pub ped_density_mult_5: u64,
     pub ped_density_mult_6: u64,
+    /// Not vehicle densities (docs/research/traffic/NOTES.md 2.1: the script render-scale limit and
+    /// the calmed-wave scaler): loaded for the key count only, never written.
     pub veh_density_mult_1: u64,
     pub veh_density_mult_2: u64,
     pub body_morph_table: u64,
@@ -1808,6 +1810,49 @@ pub struct RvaTable {
     pub fn_veh_set_body_health_h: u64,
     /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, f32 0..1).
     pub fn_veh_set_petrol_tank_health_h: u64,
+    // ---- Shared traffic and the real population switches (docs/research/traffic/NOTES.md).
+    // Each is optional: a missing key (0) leaves out only what uses it.
+    /// `(f32)`: this frame's random-vehicle density (the game keeps the lowest value set in a frame).
+    pub fn_veh_density_set_random_this_frame: u64,
+    /// `(f32)`: this frame's parked-vehicle density.
+    pub fn_veh_density_set_parked_this_frame: u64,
+    /// `(f32)`: persistent cap on random-vehicle density (until set again).
+    pub fn_veh_density_cap_random_set: u64,
+    /// `(f32)`: persistent cap on parked-vehicle density.
+    pub fn_veh_density_cap_parked_set: u64,
+    /// `(f32)`: this frame's pedestrian density.
+    pub fn_ped_density_set_this_frame: u64,
+    /// `(f32 0..=1)`: persistent maximum ambient pedestrian density.
+    pub fn_max_ambient_ped_density_set: u64,
+    /// `(u32 vehicle id) -> component or 0`: parked = `(u32[comp + veh_parked_comp_flags_off] & 0xA) != 0`.
+    pub fn_veh_parked_comp: u64,
+    /// `(u32 ped id) -> bool`: the ped is a player.
+    pub fn_is_ped_a_player_by_id: u64,
+    /// `(&ScriptHandle ped, &GoStraightParams)`: walk straight to a point (layout in hook.rs).
+    pub fn_task_go_straight_to_coord_h: u64,
+    /// `(CPed*, f32 0..=3)`: how fast the ped wants to move (1 walk, 2 run, 3 sprint).
+    pub fn_set_ped_desired_move_blend_ratio: u64,
+    /// `(CPed*, bool)`: the ped keeps its task.
+    pub fn_set_ped_keep_task: u64,
+    /// `(&ScriptHandle ped, bool)`: the ped ignores what happens around it.
+    pub fn_set_blocking_of_non_temporary_events_h: u64,
+    /// `(&ScriptHandle ped, f32 heading, i32 flags)`: wander about like ambient people.
+    pub fn_task_wander_standard_h: u64,
+    /// Globals: this frame's random and parked vehicle densities (reset to 1.0 by the game every frame).
+    pub veh_density_random_frame: u64,
+    pub veh_density_parked_frame: u64,
+    /// Globals: the persistent caps (read to restore them after a hold).
+    pub veh_density_cap_random: u64,
+    pub veh_density_cap_parked: u64,
+    pub max_ambient_ped_density: u64,
+    /// Global: the size of the game's deferred-delete ring (u32), logged once.
+    pub entity_delete_queue_cap: u64,
+    /// Entity population bits: u32 at this offset, bits 18..=21.
+    pub entity_pop_flags_off: u64,
+    /// Vehicle creation params: the population type (low 4 bits; `veh_create_pop_type_off` 0x634 is not it).
+    pub veh_create_pop_type_param_off: u64,
+    /// Flags in the parked component (`fn_veh_parked_comp`).
+    pub veh_parked_comp_flags_off: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -2904,6 +2949,30 @@ impl RvaTable {
         t.fn_veh_set_engine_health_h = parse_json_hex(&text, "veh_set_engine_health_h").unwrap_or(0);
         t.fn_veh_set_body_health_h = parse_json_hex(&text, "veh_set_body_health_h").unwrap_or(0);
         t.fn_veh_set_petrol_tank_health_h = parse_json_hex(&text, "veh_set_petrol_tank_health_h").unwrap_or(0);
+        // Shared traffic and population switches (docs/research/traffic/NOTES.md).
+        t.fn_veh_density_set_random_this_frame = parse_json_hex(&text, "veh_density_set_random_this_frame").unwrap_or(0);
+        t.fn_veh_density_set_parked_this_frame = parse_json_hex(&text, "veh_density_set_parked_this_frame").unwrap_or(0);
+        t.fn_veh_density_cap_random_set = parse_json_hex(&text, "veh_density_cap_random_set").unwrap_or(0);
+        t.fn_veh_density_cap_parked_set = parse_json_hex(&text, "veh_density_cap_parked_set").unwrap_or(0);
+        t.fn_ped_density_set_this_frame = parse_json_hex(&text, "ped_density_set_this_frame").unwrap_or(0);
+        t.fn_max_ambient_ped_density_set = parse_json_hex(&text, "max_ambient_ped_density_set").unwrap_or(0);
+        t.fn_veh_parked_comp = parse_json_hex(&text, "veh_parked_comp").unwrap_or(0);
+        t.fn_is_ped_a_player_by_id = parse_json_hex(&text, "is_ped_a_player_by_id").unwrap_or(0);
+        t.fn_task_go_straight_to_coord_h = parse_json_hex(&text, "task_go_straight_to_coord_h").unwrap_or(0);
+        t.fn_set_ped_desired_move_blend_ratio = parse_json_hex(&text, "set_ped_desired_move_blend_ratio").unwrap_or(0);
+        t.fn_set_ped_keep_task = parse_json_hex(&text, "set_ped_keep_task").unwrap_or(0);
+        t.fn_set_blocking_of_non_temporary_events_h =
+            parse_json_hex(&text, "set_blocking_of_non_temporary_events_h").unwrap_or(0);
+        t.fn_task_wander_standard_h = parse_json_hex(&text, "task_wander_standard_h").unwrap_or(0);
+        t.veh_density_random_frame = parse_json_hex(&text, "veh_density_random_frame").unwrap_or(0);
+        t.veh_density_parked_frame = parse_json_hex(&text, "veh_density_parked_frame").unwrap_or(0);
+        t.veh_density_cap_random = parse_json_hex(&text, "veh_density_cap_random").unwrap_or(0);
+        t.veh_density_cap_parked = parse_json_hex(&text, "veh_density_cap_parked").unwrap_or(0);
+        t.max_ambient_ped_density = parse_json_hex(&text, "max_ambient_ped_density").unwrap_or(0);
+        t.entity_delete_queue_cap = parse_json_hex(&text, "entity_delete_queue_cap").unwrap_or(0);
+        t.entity_pop_flags_off = parse_json_hex(&text, "entity_pop_flags_off").unwrap_or(0);
+        t.veh_create_pop_type_param_off = parse_json_hex(&text, "veh_create_pop_type_param_off").unwrap_or(0);
+        t.veh_parked_comp_flags_off = parse_json_hex(&text, "veh_parked_comp_flags_off").unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -3785,6 +3854,28 @@ impl RvaTable {
             self.fn_veh_set_engine_health_h,
             self.fn_veh_set_body_health_h,
             self.fn_veh_set_petrol_tank_health_h,
+            self.fn_veh_density_set_random_this_frame,
+            self.fn_veh_density_set_parked_this_frame,
+            self.fn_veh_density_cap_random_set,
+            self.fn_veh_density_cap_parked_set,
+            self.fn_ped_density_set_this_frame,
+            self.fn_max_ambient_ped_density_set,
+            self.fn_veh_parked_comp,
+            self.fn_is_ped_a_player_by_id,
+            self.fn_task_go_straight_to_coord_h,
+            self.fn_set_ped_desired_move_blend_ratio,
+            self.fn_set_ped_keep_task,
+            self.fn_set_blocking_of_non_temporary_events_h,
+            self.fn_task_wander_standard_h,
+            self.veh_density_random_frame,
+            self.veh_density_parked_frame,
+            self.veh_density_cap_random,
+            self.veh_density_cap_parked,
+            self.max_ambient_ped_density,
+            self.entity_delete_queue_cap,
+            self.entity_pop_flags_off,
+            self.veh_create_pop_type_param_off,
+            self.veh_parked_comp_flags_off,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -4659,7 +4750,12 @@ pub fn direct_set_ped_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(
     }
 }
 
-/// Safely updates all live vehicle / traffic density multiplier globals (`0.0..=3.0`).
+/// Sets this frame's random and parked vehicle densities (`0.0..=3.0`): the per-frame values the
+/// game resets to 1.0 every frame (docs/research/traffic/NOTES.md 2.2), so this is called every
+/// tick while a density is held. Written directly (callable from any thread, like the ped
+/// densities). `veh_density_mult_1/2` are no longer written: they are the script render-scale
+/// limit and the calmed-wave scaler, not traffic (NOTES 2.1). Holding traffic at 0 for good (the
+/// persistent caps) is done on the game's thread by `hook.rs`.
 pub fn direct_set_veh_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(), &'static str> {
     if base == 0 {
         return Err("Offline preview mode");
@@ -4667,9 +4763,9 @@ pub fn direct_set_veh_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(
     if !rvas.loaded {
         return Err("rvas.json not loaded");
     }
-    let v = mult.clamp(0.0, 3.0);
+    let v = if mult.is_finite() { mult.clamp(0.0, 3.0) } else { 1.0 };
     let mut wrote = 0usize;
-    for rva in [rvas.veh_density_mult_1, rvas.veh_density_mult_2] {
+    for rva in [rvas.veh_density_random_frame, rvas.veh_density_parked_frame] {
         if rva != 0 && safe_write::<f32>((base + rva) as usize, v) {
             wrote += 1;
         }

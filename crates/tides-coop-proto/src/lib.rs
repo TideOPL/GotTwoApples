@@ -25,6 +25,9 @@
 //! | [`PKT_KICK`] 6 | server → client | reason u8 ([`DisconnectReason`]): a refused `HELLO`, a kick, a ban, a timeout, the server stopping |
 //! | [`PKT_SNAPSHOT`] 7 | server → client | tick u32, server time u32, part u8, parts u8, players u8, max players u8, world flags u8 (1 = apply), hour u8, minute u8, weather i32, then a u8 count of player entries, the entries, a u8 count of vehicle entries, the entries |
 //! | [`PKT_VEHICLE_ASSIGN`] 8 | server → client | local id u16, vehicle id u16 |
+//! | [`PKT_TRAFFIC_REPORT`] 9 | client → server | session u32, seq u16, then the traffic lists (below) |
+//! | [`PKT_TRAFFIC`] 10 | server → client | server time u32, owner (player id) u16, seq u16 (the owner's report seq), then the traffic lists |
+//! | [`PKT_TRAFFIC_ROLE`] 11 | server → client | role u8 (0 solo, 1 owner, 2 follower), owner u16, u8 count + other members' player ids u16, u8 count + (key u16, vehicle id u16) of the owner's traffic cars a player took |
 //!
 //! Records:
 //!
@@ -50,6 +53,15 @@
 //!   [`VehStatus`] (every `VEHICLE_STATE`). At most [`MAX_EXT`] bytes per state, cut at a record.
 //!   Records are read field by field and bytes after the known fields are ignored, so a record can
 //!   grow at its end (like the kit tail of [`VehLooks`]) without breaking any v2 build.
+//!
+//! - Traffic lists ([`traffic`]): flags u8 (1 = a pedestrian list follows), u8 count of
+//!   [`TrafficCar`]s (length u8, id u16, model u64, position 3×f32, rotation 4×i16 (/32767),
+//!   velocity 3×i16 (cm/s), steering i8, flags u8, driver model u64 (0 = none): 46 bytes), then if flagged a u8 count of
+//!   [`TrafficPed`]s (length u8, id u16, model u64, position 3×f32, heading i16 (degrees × 100),
+//!   horizontal velocity 2×i16 (cm/s), flags u8: 29 bytes). Each list is the whole set.
+//! - Extension tags [`ext::TAG_TRAFFIC`] (on `STATE`: the client knows traffic packets, and
+//!   whether it shares) and [`ext::TAG_TRAFFIC_LINK`] (on a registering `VEHICLE_STATE`: the car
+//!   was traffic) are read by the server and not relayed.
 //!
 //! A snapshot too big for one packet is split into `parts` packets with the same tick, each a
 //! complete packet with some of the entries ([`Snapshot::encode_split`]); every part can be used on
@@ -90,6 +102,19 @@
 //!   player and the newest [`VehStatus`] of a car go in every snapshot (they are states); looks go
 //!   out once each time they arrive.
 //! - A player silent for 10 s is dropped and sent `KICK` (timed out).
+//! - Traffic ([`traffic`]), only for clients whose `STATE` carries [`ext::TAG_TRAFFIC`] (older
+//!   builds never get the new packets). Sharing players are grouped: a sharing player within 80 m
+//!   of a group member (or of another sharing player) joins that group; a follower further than
+//!   120 m from every other member leaves it (a group split in two keeps its owner in one part and
+//!   the other part gets its own). When groups meet, the owner who has been in its area longest
+//!   (moved least far lately) owns the merged group. When an owner leaves (moves away, stops
+//!   sharing, disconnects), the member nearest the group's centre owns what is left. Roles go out
+//!   on change and twice a second. Owners' reports are passed to their followers at most 10 times
+//!   a second (pedestrians 5), at most 16 cars and 12 pedestrians, nearest to the follower first,
+//!   with server ids from the vehicle id space; a report entry flagged [`traffic::tflag::ADOPTED`]
+//!   keeps the id it carries when that id was the group's previous owner's. A registering
+//!   `VEHICLE_STATE` with a [`ext::TAG_TRAFFIC_LINK`] turns that traffic car into a vehicle with
+//!   the same id; its owner is told in its role ([`TrafficRole::taken`]).
 //!
 //! # Client rules
 //!
@@ -118,10 +143,18 @@
 //!   arrives with another model is a different car: remove the old one, spawn the new one.
 //! - Drop a player or car missing from snapshots for 1 s (out of range or gone). Give up on the
 //!   server after 10 s without a packet. Send `BYE` when leaving.
+//! - Traffic: a follower hides its own traffic and shows the newest list of its current owner
+//!   (lists of another owner are ignored, so the old copies stay until the new owner's first list
+//!   arrives); an owner reports every 100 ms. A follower that becomes owner or solo keeps its
+//!   copies as its own traffic and reports them flagged [`traffic::tflag::ADOPTED`] with the ids it
+//!   was shown, so nobody's copies change.
 
 pub mod client;
 pub mod seat;
+pub mod traffic;
 pub mod v1;
+
+pub use traffic::{RoleKind, TrafficCar, TrafficLink, TrafficMsg, TrafficPed, TrafficReport, TrafficRole};
 
 /// Packet magic (`MYCP`), the same in every protocol version.
 pub const COOP_MAGIC: [u8; 4] = *b"MYCP";
@@ -158,6 +191,12 @@ pub const PKT_WELCOME: u8 = 5;
 pub const PKT_KICK: u8 = 6;
 pub const PKT_SNAPSHOT: u8 = 7;
 pub const PKT_VEHICLE_ASSIGN: u8 = 8;
+/// client → server: an owner's traffic ([`TrafficReport`]).
+pub const PKT_TRAFFIC_REPORT: u8 = 9;
+/// server → client: the group owner's traffic, for a follower ([`TrafficMsg`]).
+pub const PKT_TRAFFIC: u8 = 10;
+/// server → client: the player's traffic role ([`TrafficRole`]).
+pub const PKT_TRAFFIC_ROLE: u8 = 11;
 
 /// [`PlayerState::flags`] bits.
 pub mod pflag {
@@ -617,6 +656,9 @@ pub enum Packet {
     /// One snapshot packet. To send a whole snapshot, use [`Snapshot::encode_split`].
     Snapshot(Snapshot),
     VehicleAssign { local_id: u16, vehicle_id: u16 },
+    TrafficReport(TrafficReport),
+    Traffic(TrafficMsg),
+    TrafficRole(TrafficRole),
 }
 
 /// The version byte of a `MYCP` packet of any version.
@@ -635,6 +677,9 @@ impl Packet {
             Self::Kick(_) => PKT_KICK,
             Self::Snapshot(_) => PKT_SNAPSHOT,
             Self::VehicleAssign { .. } => PKT_VEHICLE_ASSIGN,
+            Self::TrafficReport(_) => PKT_TRAFFIC_REPORT,
+            Self::Traffic(_) => PKT_TRAFFIC,
+            Self::TrafficRole(_) => PKT_TRAFFIC_ROLE,
         }
     }
 
@@ -684,6 +729,15 @@ impl Packet {
             Self::VehicleAssign { local_id, vehicle_id } => {
                 w.u16(*local_id).u16(*vehicle_id);
             }
+            Self::TrafficReport(t) => {
+                w.u32(t.session).u16(t.seq);
+                traffic::write_lists(&mut w, &t.cars, t.peds.as_deref());
+            }
+            Self::Traffic(t) => {
+                w.u32(t.server_time).u16(t.owner).u16(t.seq);
+                traffic::write_lists(&mut w, &t.cars, t.peds.as_deref());
+            }
+            Self::TrafficRole(t) => t.write(&mut w),
             Self::Snapshot(_) => unreachable!(),
         }
         w.0
@@ -728,6 +782,17 @@ impl Packet {
                 PKT_KICK => Self::Kick(DisconnectReason::from_u32(u32::from(r.u8()?)).unwrap_or(DisconnectReason::Unknown)),
                 PKT_SNAPSHOT => Self::Snapshot(Snapshot::read(&mut r)?),
                 PKT_VEHICLE_ASSIGN => Self::VehicleAssign { local_id: r.u16()?, vehicle_id: r.u16()? },
+                PKT_TRAFFIC_REPORT => {
+                    let (session, seq) = (r.u32()?, r.u16()?);
+                    let (cars, peds) = traffic::read_lists(&mut r)?;
+                    Self::TrafficReport(TrafficReport { session, seq, cars, peds })
+                }
+                PKT_TRAFFIC => {
+                    let (server_time, owner, seq) = (r.u32()?, r.u16()?, r.u16()?);
+                    let (cars, peds) = traffic::read_lists(&mut r)?;
+                    Self::Traffic(TrafficMsg { server_time, owner, seq, cars, peds })
+                }
+                PKT_TRAFFIC_ROLE => Self::TrafficRole(TrafficRole::read(&mut r)?),
                 _ => return None,
             })
         })();
@@ -748,6 +813,20 @@ pub mod ext {
     pub const TAG_PED_STATUS: u8 = 4;
     /// What was read from a car's game state: [`crate::VehStatus`] (every `VEHICLE_STATE`).
     pub const TAG_VEH_STATUS: u8 = 5;
+    /// On `STATE`: the client knows the traffic packets ([`crate::traffic::capability`]: whether
+    /// the player shares traffic). Not relayed.
+    pub const TAG_TRAFFIC: u8 = 6;
+    /// On a registering `VEHICLE_STATE`: the car was traffic ([`crate::TrafficLink`]). Not relayed.
+    pub const TAG_TRAFFIC_LINK: u8 = 7;
+
+    /// `ext` without the records of `tag`.
+    pub fn without(ext: &[u8], tag: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ext.len());
+        for (t, b) in records(ext).filter(|(t, _)| *t != tag) {
+            push(&mut out, t, b);
+        }
+        out
+    }
 
     /// Appends one record (payloads over 255 bytes are not allowed and are dropped).
     pub fn push(ext: &mut Vec<u8>, tag: u8, payload: &[u8]) {

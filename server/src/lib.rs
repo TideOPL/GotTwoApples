@@ -14,6 +14,7 @@
 //! address friends outside the home network join at.
 
 pub mod config;
+pub mod traffic;
 pub mod upnp;
 
 use std::collections::{HashMap, HashSet};
@@ -29,7 +30,7 @@ pub use upnp::{UpnpState, UpnpStatus};
 use tides_coop_proto::{
     COOP_MAX_PACKET, COOP_PROTO_VER, DecodeError, DisconnectReason, HEADER_SIZE, Hello, MAX_EXT, MAX_VEHICLES_PER_PLAYER,
     Packet, PlayerEntry, PlayerState, ServerInfo, Snapshot, StateMsg, TICK_RATE, VehicleEntry, VehicleMsg, VehicleState,
-    Welcome, World, client::random_u32, ext, seq_newer, v1,
+    RoleKind, TrafficLink, TrafficMsg, TrafficReport, TrafficRole, Welcome, World, client::random_u32, ext, seq_newer, v1,
 };
 
 /// A player silent this long is dropped (and sent a `KICK`, timed out).
@@ -109,6 +110,8 @@ pub struct Player {
     pub local_vehicles: HashMap<u16, u16>,
     budget: Budget,
     vehicle_budget: Budget,
+    /// Their part in shared traffic.
+    pub traffic: traffic::PlayerTraffic,
 }
 
 impl Player {
@@ -156,6 +159,8 @@ pub struct Server {
     pub cfg: Config,
     pub players: Vec<Player>,
     pub vehicles: Vec<Vehicle>,
+    /// Shared traffic: the owners' cars and pedestrians.
+    pub traffic: traffic::Traffic,
     pub bans: HashSet<IpAddr>,
     /// The player who sets time and weather in [`WorldMode::Lead`] (None = the first to join).
     pub lead: Option<u16>,
@@ -231,6 +236,7 @@ impl Server {
             cfg,
             players: Vec::new(),
             vehicles: Vec::new(),
+            traffic: traffic::Traffic::default(),
             bans: HashSet::new(),
             lead: None,
             clock_min,
@@ -348,6 +354,12 @@ impl Server {
                 Some(i) => self.on_vehicle_state(i, v, now),
                 None => Vec::new(),
             },
+            Packet::TrafficReport(t) => {
+                if let Some(i) = self.session(src, t.session, now) {
+                    self.on_traffic_report(i, t, now);
+                }
+                Vec::new()
+            }
             Packet::Bye { session } => {
                 if let Some(i) = self.session(src, session, now) {
                     self.remove_player(i, "quit");
@@ -434,6 +446,7 @@ impl Server {
             local_vehicles: HashMap::new(),
             budget: Budget::default(),
             vehicle_budget: Budget::default(),
+            traffic: traffic::PlayerTraffic::default(),
         });
         self.log.push(format!("{name} joined from {src}. {} playing.", self.players.len()));
         vec![(src, self.welcome(self.players.len() - 1, now))]
@@ -471,7 +484,12 @@ impl Server {
         p.seq = Some(s.seq);
         p.state = Some(state);
         p.world = Some(s.world);
-        ext::merge(&mut p.ext, ext::fit(&s.ext, MAX_EXT));
+        if let Some(cap) = ext::find(&s.ext, ext::TAG_TRAFFIC) {
+            p.traffic.capable = true;
+            p.traffic.sharing = tides_coop_proto::traffic::read_capability(cap);
+        }
+        let relayed = ext::without(ext::fit(&s.ext, MAX_EXT), ext::TAG_TRAFFIC);
+        ext::merge(&mut p.ext, &relayed);
         self.update_driver(i, now);
     }
 
@@ -562,7 +580,7 @@ impl Server {
         }
         v.seq = Some(m.seq);
         v.state = m.state;
-        ext::merge(&mut v.ext, ext::fit(&m.ext, MAX_EXT));
+        ext::merge(&mut v.ext, &ext::without(ext::fit(&m.ext, MAX_EXT), ext::TAG_TRAFFIC_LINK));
         out
     }
 
@@ -590,9 +608,16 @@ impl Server {
         if self.vehicles.iter().filter(|v| v.owner == me).count() >= MAX_VEHICLES_PER_PLAYER {
             return None;
         }
-        let id = {
-            let vehicles = &self.vehicles;
-            next_id(&mut self.next_vehicle_id, |id| vehicles.iter().any(|v| v.id == id))
+        // A traffic car the player got into keeps its id (and leaves the traffic).
+        let link = ext::find(&m.ext, ext::TAG_TRAFFIC_LINK).and_then(TrafficLink::from_bytes);
+        let group_owner = self.players[i].traffic.owner;
+        let taken = link.and_then(|l| self.traffic.take_car(me, group_owner, l, now));
+        let id = match taken {
+            Some(id) if !self.vehicles.iter().any(|v| v.id == id) => {
+                self.log.push(format!("{} took traffic car {id}.", self.players[i].name));
+                id
+            }
+            _ => self.alloc_id(),
         };
         self.vehicles.push(Vehicle {
             id,
@@ -608,6 +633,155 @@ impl Server {
         });
         self.players[i].local_vehicles.insert(m.local_id, id);
         Some(id)
+    }
+
+    /// A fresh id for a car or a traffic entity (one id space, so a traffic car a player takes
+    /// keeps its id).
+    fn alloc_id(&mut self) -> u16 {
+        let (vehicles, traffic) = (&self.vehicles, &self.traffic);
+        next_id(&mut self.next_vehicle_id, |id| vehicles.iter().any(|v| v.id == id) || traffic.has(id))
+    }
+
+    /// An owner's traffic report: kept, and passed on to its followers by [`Server::tick`].
+    fn on_traffic_report(&mut self, i: usize, t: TrafficReport, now: Instant) {
+        let me = self.players[i].id;
+        let pt = &mut self.players[i].traffic;
+        // Only the owner of a group reports (a late report from before a change is dropped).
+        if pt.role != RoleKind::Owner || pt.report_seq.is_some_and(|last| !seq_newer(t.seq, last)) {
+            return;
+        }
+        pt.report_seq = Some(t.seq);
+        pt.cars_fresh = true;
+        pt.peds_fresh |= t.peds.is_some();
+        let (vehicles, next) = (&self.vehicles, &mut self.next_vehicle_id);
+        self.traffic.take_report(me, &t.cars, t.peds.as_deref(), now, |tr| {
+            next_id(next, |id| vehicles.iter().any(|v| v.id == id) || tr.has(id))
+        });
+    }
+
+    /// Regroups the sharing players, sends roles that changed (and all of them twice a second),
+    /// passes owners' traffic on to their followers, and forgets traffic nobody owns.
+    fn step_traffic(&mut self, now: Instant) -> Vec<Datagram> {
+        let mut out = Vec::new();
+        let started = self.started;
+        let ms = |t: Instant| t.saturating_duration_since(started).as_millis() as u64;
+        // Where each sharing player's current area started.
+        for p in &mut self.players {
+            let Some(pos) = p.pos().filter(|_| p.traffic.capable && p.traffic.sharing) else {
+                p.traffic.anchor = None;
+                continue;
+            };
+            match p.traffic.anchor {
+                Some((a, _)) if dist2(a, pos).sqrt() <= tides_coop_proto::traffic::ENTER_M => {}
+                _ => p.traffic.anchor = Some((pos, now)),
+            }
+        }
+        let slots: Vec<traffic::Slot> = self
+            .players
+            .iter()
+            .filter_map(|p| {
+                let (_, since) = p.traffic.anchor?;
+                Some(traffic::Slot { id: p.id, pos: p.pos()?, since: ms(since), owner: p.traffic.owner })
+            })
+            .collect();
+        let owners = traffic::regroup(&slots);
+        let mut log = Vec::new();
+        for p in &mut self.players {
+            let t = &mut p.traffic;
+            let before = (t.role, t.owner);
+            match slots.iter().position(|s| s.id == p.id) {
+                Some(k) => {
+                    t.owner = owners[k];
+                    t.members = slots.iter().zip(&owners).filter(|(s, o)| **o == t.owner && s.id != p.id).map(|(s, _)| s.id).collect();
+                    t.role = if t.owner != p.id {
+                        RoleKind::Follower
+                    } else if t.members.is_empty() {
+                        RoleKind::Solo
+                    } else {
+                        RoleKind::Owner
+                    };
+                }
+                None => {
+                    t.owner = 0;
+                    t.members.clear();
+                    t.role = RoleKind::Solo;
+                }
+            }
+            if (t.role, t.owner) != before {
+                if t.role == RoleKind::Owner {
+                    // A new owner's reports start a new run of seqs.
+                    t.report_seq = None;
+                }
+                if before.0 != RoleKind::Solo || t.role != RoleKind::Solo {
+                    let what = match t.role {
+                        RoleKind::Solo => "keeps its own traffic".to_owned(),
+                        RoleKind::Owner => format!("owns the traffic of {} more", t.members.len()),
+                        RoleKind::Follower => format!("shows the traffic of player {}", t.owner),
+                    };
+                    log.push(format!("Traffic: {} {what}.", p.name));
+                }
+            }
+        }
+        self.log.extend(log);
+        // Roles: on change, and twice a second.
+        for p in &mut self.players {
+            if !p.traffic.capable {
+                continue;
+            }
+            let role = TrafficRole {
+                role: p.traffic.role,
+                owner: p.traffic.owner,
+                members: p.traffic.members.clone(),
+                taken: if p.traffic.role == RoleKind::Owner { self.traffic.taken_from(p.id) } else { Vec::new() },
+            };
+            let due = match &p.traffic.sent {
+                Some((last, at)) => *last != role || now.saturating_duration_since(*at) >= traffic::ROLE_EVERY,
+                None => true,
+            };
+            if due {
+                out.push((p.addr, Packet::TrafficRole(role.clone()).encode()));
+                p.traffic.sent = Some((role, now));
+            }
+        }
+        // Owners' traffic to their followers.
+        let server_time = self.server_time(now);
+        for oi in 0..self.players.len() {
+            let o = &self.players[oi];
+            if o.traffic.role != RoleKind::Owner {
+                continue;
+            }
+            let due = |fresh: bool, last: Option<Instant>, every: Duration| {
+                fresh && last.is_none_or(|t| now.saturating_duration_since(t) >= every)
+            };
+            // Every report has the car list; pedestrians ride along with every other one.
+            let cars = due(o.traffic.cars_fresh, o.traffic.last_cars, traffic::CARS_EVERY);
+            let peds = cars && due(o.traffic.peds_fresh, o.traffic.last_peds, traffic::PEDS_EVERY);
+            if !cars {
+                continue;
+            }
+            let (owner, seq) = (o.id, o.traffic.report_seq.unwrap_or(0));
+            for f in &self.players {
+                if f.traffic.role != RoleKind::Follower || f.traffic.owner != owner || !f.traffic.capable {
+                    continue;
+                }
+                let Some(at) = f.pos() else { continue };
+                let (cars, peds) = self.traffic.lists_for(owner, at, peds);
+                let msg = TrafficMsg { server_time, owner, seq, cars, peds };
+                out.push((f.addr, Packet::Traffic(msg).encode()));
+            }
+            let t = &mut self.players[oi].traffic;
+            if cars {
+                t.cars_fresh = false;
+                t.last_cars = Some(now);
+            }
+            if peds {
+                t.peds_fresh = false;
+                t.last_peds = Some(now);
+            }
+        }
+        let owning: HashSet<u16> = self.players.iter().filter(|p| p.traffic.role == RoleKind::Owner).map(|p| p.id).collect();
+        self.traffic.expire(now, |o| owning.contains(&o));
+        out
     }
 
     /// Decides who simulates each car, and removes cars nobody has been near.
@@ -688,6 +862,7 @@ impl Server {
             let addr = self.players[i].addr;
             out.extend(self.snapshot_for(i, now).encode_split().into_iter().map(|b| (addr, b)));
         }
+        out.extend(self.step_traffic(now));
         // Looks go out once per time they arrive; states (what the player is doing, their health,
         // what a car's game says) go in every snapshot.
         for p in &mut self.players {
@@ -754,6 +929,7 @@ impl Server {
                 for l in [
                     "players              who is on, with their number",
                     "cars                 the cars the server knows and who simulates them",
+                    "traffic              who shares traffic with whom (owners and followers)",
                     "kick <who>           disconnect a player (they can rejoin)",
                     "ban <who>            disconnect a player and block their IP until the server restarts",
                     "unban all            clear the ban list",
@@ -787,6 +963,23 @@ impl Server {
                         if p.driving != 0 { format!(", driving car {}", p.driving) } else { String::new() },
                         if Some(p.id) == lead && self.cfg.world == WorldMode::Lead { "  (lead)" } else { "" }
                     ));
+                }
+            }
+            "traffic" => {
+                let sharing: Vec<&Player> = self.players.iter().filter(|p| p.traffic.capable && p.traffic.sharing).collect();
+                if sharing.is_empty() {
+                    say(&mut r, "Nobody shares traffic.".into());
+                }
+                for p in sharing {
+                    let role = match p.traffic.role {
+                        RoleKind::Solo => "own traffic, nobody near".to_owned(),
+                        RoleKind::Owner => {
+                            let n = self.traffic.ents.iter().filter(|e| e.owner == p.id).count();
+                            format!("owns the traffic of {} ({n} shared)", p.traffic.members.iter().map(|m| self.name_of(*m)).collect::<Vec<_>>().join(", "))
+                        }
+                        RoleKind::Follower => format!("shows {}'s traffic", self.name_of(p.traffic.owner)),
+                    };
+                    say(&mut r, format!("{:<12} {role}", p.name));
                 }
             }
             "cars" | "vehicles" => {
@@ -1843,5 +2036,173 @@ mod tests {
             .count();
         assert_eq!(answered, HELLOS_PER_SECOND_PER_IP as usize);
         assert!(!s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: 99, name: "Spam".into() }).encode(), t + Duration::from_secs(1)).is_empty());
+    }
+
+    fn sharing() -> Vec<u8> {
+        let mut e = Vec::new();
+        ext::push(&mut e, ext::TAG_TRAFFIC, &tides_coop_proto::traffic::capability(true));
+        e
+    }
+
+    fn roles_to(out: &[Datagram], to: SocketAddr) -> Vec<TrafficRole> {
+        decode_to(out, to).into_iter().filter_map(|p| if let Packet::TrafficRole(r) = p { Some(r) } else { None }).collect()
+    }
+
+    fn traffic_to(out: &[Datagram], to: SocketAddr) -> Vec<TrafficMsg> {
+        decode_to(out, to).into_iter().filter_map(|p| if let Packet::Traffic(m) = p { Some(m) } else { None }).collect()
+    }
+
+    fn tcar(key: u16, x: f32, flags: u8) -> tides_coop_proto::TrafficCar {
+        tides_coop_proto::TrafficCar { id: key, model: 0xCA7 + u64::from(key), pos: [x, 5.0, 0.0], flags, ..Default::default() }
+    }
+
+    fn report(s: &mut Server, p: &Tc, seq: u16, cars: Vec<tides_coop_proto::TrafficCar>, t: Instant) {
+        let pkt = Packet::TrafficReport(TrafficReport { session: p.session, seq, cars, peds: Some(Vec::new()) });
+        assert!(s.on_datagram(p.addr, &pkt.encode(), t).is_empty());
+    }
+
+    #[test]
+    fn traffic_goes_only_to_clients_that_share_it() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        let mut cat = Tc::join(&mut s, 3, "Cat", t);
+        ann.send(&mut s, on_foot(0.0), NOON, &sharing(), t);
+        bob.at(&mut s, on_foot(10.0), t);
+        let out = s.tick(t);
+        assert_eq!(roles_to(&out, ann.addr)[0].role, RoleKind::Solo, "alone so far");
+        // Cat arrives a second later, 50 m away: Ann was there first and owns.
+        let t1 = t + Duration::from_secs(1);
+        cat.send(&mut s, on_foot(50.0), NOON, &sharing(), t1);
+        ann.send(&mut s, on_foot(0.0), NOON, &sharing(), t1);
+        let out = s.tick(t1);
+        assert_eq!(roles_to(&out, ann.addr), vec![TrafficRole { role: RoleKind::Owner, owner: ann.id, members: vec![cat.id], taken: vec![] }]);
+        assert_eq!(roles_to(&out, cat.addr), vec![TrafficRole { role: RoleKind::Follower, owner: ann.id, members: vec![ann.id], taken: vec![] }]);
+        assert!(roles_to(&out, bob.addr).is_empty(), "an older build is never sent a traffic packet");
+        // Bob's snapshot does not carry Ann's capability record.
+        let ann_entry = snapshot(&out, bob.addr).players.into_iter().find(|p| p.id == ann.id).unwrap();
+        assert!(ext::find(&ann_entry.ext, ext::TAG_TRAFFIC).is_none());
+        // A follower's report is not taken; the owner's goes to the follower (only).
+        report(&mut s, &cat, 1, vec![tcar(1, 60.0, 0)], t1);
+        assert!(s.traffic.ents.is_empty());
+        report(&mut s, &ann, 1, vec![tcar(5, 20.0, 0), tcar(6, 40.0, 0)], t1);
+        let t2 = t1 + TICK;
+        let out = s.tick(t2);
+        let got = traffic_to(&out, cat.addr);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].owner, got[0].seq, got[0].cars.len()), (ann.id, 1, 2));
+        assert_eq!(got[0].cars[0].pos[0], 40.0, "nearest to the follower first");
+        assert!(got[0].cars.iter().all(|c| s.traffic.has(c.id) && s.vehicle(c.id).is_none()));
+        assert!(traffic_to(&out, ann.addr).is_empty() && traffic_to(&out, bob.addr).is_empty());
+        // Nothing new: nothing sent; a late report: dropped.
+        assert!(traffic_to(&s.tick(t2 + TICK * 2), cat.addr).is_empty());
+        report(&mut s, &ann, 0, vec![], t2);
+        assert_eq!(s.traffic.ents.len(), 2);
+        // Cars at most 10 times a second, however often the owner reports.
+        let mut sent = 0;
+        for k in 0..20u32 {
+            let at = t2 + TICK * (3 + k);
+            report(&mut s, &ann, 2 + k as u16, vec![tcar(5, 20.0, 0)], at);
+            sent += traffic_to(&s.tick(at), cat.addr).len();
+        }
+        assert!((9..=11).contains(&sent), "{sent} lists in a second");
+        // Cat stops sharing: back on its own, and Ann too.
+        cat.send(&mut s, on_foot(50.0), NOON, &ext_traffic(false), t2 + Duration::from_secs(2));
+        let out = s.tick(t2 + Duration::from_secs(2));
+        assert_eq!(roles_to(&out, cat.addr)[0].role, RoleKind::Solo);
+        assert_eq!(roles_to(&out, ann.addr)[0].role, RoleKind::Solo);
+        // Ann's traffic outlives her ownership by the grace time only.
+        s.tick(t2 + Duration::from_secs(2) + traffic::TRAFFIC_GRACE + Duration::from_secs(1));
+        assert!(s.traffic.ents.is_empty());
+    }
+
+    fn ext_traffic(on: bool) -> Vec<u8> {
+        let mut e = Vec::new();
+        ext::push(&mut e, ext::TAG_TRAFFIC, &tides_coop_proto::traffic::capability(on));
+        e
+    }
+
+    /// Ann owns, Cat (and Dan, when asked) follow, Ann reported cars 5 and 6: (ann, cat, dan, t).
+    fn traffic_group(s: &mut Server, with_dan: bool) -> (Tc, Tc, Tc, Instant) {
+        let t = Instant::now();
+        let mut ann = Tc::join(s, 1, "Ann", t);
+        let mut cat = Tc::join(s, 3, "Cat", t);
+        let mut dan = Tc::join(s, 4, "Dan", t);
+        ann.send(s, on_foot(0.0), NOON, &sharing(), t);
+        s.tick(t);
+        let t1 = t + Duration::from_secs(1);
+        cat.send(s, on_foot(50.0), NOON, &sharing(), t1);
+        if with_dan {
+            dan.send(s, on_foot(70.0), NOON, &sharing(), t1);
+        }
+        s.tick(t1);
+        report(s, &ann, 1, vec![tcar(5, 20.0, 0), tcar(6, 40.0, 0)], t1);
+        (ann, cat, dan, t1)
+    }
+
+    #[test]
+    fn a_traffic_car_a_player_gets_into_keeps_its_id() {
+        let mut s = Server::new(Config::default(), Instant::now());
+        let (mut ann, mut cat, _, t) = traffic_group(&mut s, false);
+        let out = s.tick(t + TICK);
+        let id5 = traffic_to(&out, cat.addr)[0].cars.iter().find(|c| c.model == 0xCA7 + 5).unwrap().id;
+        // Cat gets into its copy of car 5 and registers it, saying which traffic car it was.
+        let mut link = Vec::new();
+        ext::push(&mut link, ext::TAG_TRAFFIC_LINK, &TrafficLink::Copy(id5).to_bytes());
+        let t2 = t + TICK * 2;
+        let out = cat.car(&mut s, 0, 1, car(20.0, 0xCA7 + 5), &link, t2);
+        assert_eq!(assigns_to(&out, cat.addr), vec![(1, id5)], "the car keeps its id");
+        assert!(!s.traffic.has(id5));
+        let v = s.vehicle(id5).unwrap();
+        assert_eq!((v.controller, v.owner, v.local_id), (cat.id, cat.id, 1));
+        assert!(ext::find(&v.ext, ext::TAG_TRAFFIC_LINK).is_none(), "the link is not relayed");
+        cat.at(&mut s, seated(20.0, id5, 0), t2);
+        assert_eq!(s.vehicle(id5).unwrap().driver, cat.id);
+        // Ann is told which of her cars it was, and her next report of it is skipped.
+        let out = s.tick(t2 + traffic::ROLE_EVERY);
+        assert_eq!(roles_to(&out, ann.addr)[0].taken, vec![(5, id5)]);
+        report(&mut s, &ann, 2, vec![tcar(5, 21.0, 0), tcar(6, 40.0, 0)], t2);
+        assert_eq!(s.traffic.ents.len(), 1);
+        assert!(s.traffic.ents.iter().all(|e| e.key == 6));
+        // Ann gets into her own car 6, by her key.
+        let id6 = s.traffic.ents[0].id;
+        let mut link = Vec::new();
+        ext::push(&mut link, ext::TAG_TRAFFIC_LINK, &TrafficLink::OwnKey(6).to_bytes());
+        let out = ann.car(&mut s, 0, 9, car(40.0, 0xCA7 + 6), &link, t2);
+        assert_eq!(assigns_to(&out, ann.addr), vec![(9, id6)]);
+        // A link to something that is not a traffic car (or not hers to take) gets a new id.
+        let mut link = Vec::new();
+        ext::push(&mut link, ext::TAG_TRAFFIC_LINK, &TrafficLink::Copy(id6).to_bytes());
+        let out = cat.car(&mut s, 0, 2, car(90.0, 0xBEEF), &link, t2);
+        let a = assigns_to(&out, cat.addr);
+        assert!(a.len() == 1 && a[0].1 != id6 && a[0].1 != id5);
+    }
+
+    #[test]
+    fn when_the_owner_leaves_the_next_owner_keeps_the_copies_ids() {
+        let mut s = Server::new(Config::default(), Instant::now());
+        let (ann, mut cat, mut dan, t) = traffic_group(&mut s, true);
+        let out = s.tick(t + TICK);
+        let shown = traffic_to(&out, dan.addr).remove(0);
+        // Ann quits. Cat and Dan stay: whoever is nearer their centre owns (a tie: the lower id).
+        s.on_datagram(ann.addr, &Packet::Bye { session: ann.session }.encode(), t + TICK);
+        let t2 = t + TICK * 2;
+        cat.send(&mut s, on_foot(50.0), NOON, &sharing(), t2);
+        dan.send(&mut s, on_foot(70.0), NOON, &sharing(), t2);
+        let out = s.tick(t2);
+        assert_eq!(roles_to(&out, cat.addr)[0].role, RoleKind::Owner);
+        assert_eq!(roles_to(&out, dan.addr)[0], TrafficRole { role: RoleKind::Follower, owner: cat.id, members: vec![cat.id], taken: vec![] });
+        // Cat reports the copies it showed, by their ids: Dan's copies keep theirs.
+        let adopted: Vec<_> = shown.cars.iter().map(|c| tides_coop_proto::TrafficCar { flags: tides_coop_proto::traffic::tflag::ADOPTED, ..*c }).collect();
+        report(&mut s, &cat, 1, adopted, t2);
+        let got = traffic_to(&s.tick(t2 + TICK * 2), dan.addr).remove(0);
+        assert_eq!(got.owner, cat.id);
+        let mut a: Vec<u16> = shown.cars.iter().map(|c| c.id).collect();
+        let mut b: Vec<u16> = got.cars.iter().map(|c| c.id).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+        assert!(s.traffic.ents.iter().all(|e| e.owner == cat.id));
     }
 }

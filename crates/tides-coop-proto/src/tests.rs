@@ -608,3 +608,158 @@ fn steering_and_health_fit_the_vehicle_state_fields() {
     assert!(!d.has(vstat::ENGINE) && !d.has(vstat::DAMAGE));
     assert_eq!(d.damage(), [1.0, 1.0, 1.0]);
 }
+
+fn tcar(id: u16, x: f32) -> TrafficCar {
+    TrafficCar {
+        id,
+        model: 0x1234_5678_9ABC_DEF0 + u64::from(id),
+        pos: [x, -200.5, 31.25],
+        rot: [0.0, 0.0, 0.0, 1.0],
+        vel: [12.5, -3.0, 0.25],
+        steering: -40,
+        flags: traffic::tflag::HAS_DRIVER | traffic::tflag::LIGHTS,
+        driver_model: 0xD1_0000 + u64::from(id),
+    }
+}
+
+fn tped(id: u16, x: f32) -> TrafficPed {
+    TrafficPed { id, model: 0xAA00 + u64::from(id), pos: [x, 10.0, 5.5], heading: -90.5, vel: [1.25, -0.5], flags: 0 }
+}
+
+#[test]
+fn traffic_packets_roundtrip_and_the_full_budget_fits_one_packet() {
+    let cars: Vec<TrafficCar> = (1..=traffic::MAX_CARS as u16).map(|i| tcar(i, f32::from(i) * 7.0)).collect();
+    let peds: Vec<TrafficPed> = (1..=traffic::MAX_PEDS as u16).map(|i| tped(i, f32::from(i))).collect();
+    roundtrip(Packet::TrafficReport(TrafficReport { session: 9, seq: 65535, cars: cars.clone(), peds: Some(peds.clone()) }));
+    roundtrip(Packet::TrafficReport(TrafficReport { session: 9, seq: 1, cars: cars.clone(), peds: None }));
+    roundtrip(Packet::Traffic(TrafficMsg { server_time: 77_000, owner: 3, seq: 12, cars, peds: Some(peds) }));
+    roundtrip(Packet::Traffic(TrafficMsg { server_time: 1, owner: 3, seq: 13, cars: vec![], peds: Some(vec![]) }));
+    roundtrip(Packet::TrafficRole(TrafficRole {
+        role: RoleKind::Owner,
+        owner: 3,
+        members: vec![4, 9],
+        taken: vec![(17, 300)],
+    }));
+    roundtrip(Packet::TrafficRole(TrafficRole { role: RoleKind::Follower, owner: 3, members: vec![3], taken: vec![] }));
+    roundtrip(Packet::TrafficRole(TrafficRole::default()));
+    // More than the budget is cut, never split or refused.
+    let many: Vec<TrafficCar> = (1..=40).map(|i| tcar(i, f32::from(i))).collect();
+    let raw = Packet::TrafficReport(TrafficReport { session: 1, seq: 1, cars: many, peds: Some((1..40).map(|i| tped(i, 0.0)).collect()) }).encode();
+    assert!(raw.len() <= COOP_MAX_PACKET, "{} bytes", raw.len());
+    let Ok(Packet::TrafficReport(r)) = Packet::decode(&raw) else { panic!() };
+    assert_eq!((r.cars.len(), r.peds.map(|p| p.len())), (traffic::MAX_CARS, Some(traffic::MAX_PEDS)));
+}
+
+#[test]
+fn traffic_records_are_compact_but_close() {
+    let c = TrafficCar {
+        id: 5,
+        model: 1,
+        pos: [1.0, 2.0, 3.0],
+        rot: [0.1, -0.2, 0.3, 0.927],
+        vel: [55.555, -0.004, 3.0],
+        steering: 3,
+        flags: 0,
+        driver_model: 0x1234_5678_9ABC,
+    };
+    let raw = Packet::Traffic(TrafficMsg { cars: vec![c], ..TrafficMsg::default() }).encode();
+    let Ok(Packet::Traffic(t)) = Packet::decode(&raw) else { panic!() };
+    let b = t.cars[0];
+    assert_eq!(b.driver_model, c.driver_model);
+    let n = c.rot.iter().map(|v| v * v).sum::<f32>().sqrt();
+    for i in 0..4 {
+        assert!((b.rot[i] - c.rot[i] / n).abs() < 1e-3, "{:?} vs {:?}", b.rot, c.rot);
+    }
+    assert!((b.vel[0] - 55.56).abs() < 0.006 && b.vel[1].abs() < 0.006);
+    // Velocities past ±327 m/s are clamped, not wrapped.
+    let fast = TrafficCar { vel: [900.0, -900.0, 0.0], ..c };
+    let raw = Packet::Traffic(TrafficMsg { cars: vec![fast], ..TrafficMsg::default() }).encode();
+    let Ok(Packet::Traffic(t)) = Packet::decode(&raw) else { panic!() };
+    assert!(t.cars[0].vel[0] > 327.0 && t.cars[0].vel[1] < -327.0);
+    // Headings wrap into -180..180.
+    assert!((traffic::wrap_heading(270.0) + 90.0).abs() < 1e-4);
+    assert!((traffic::wrap_heading(-190.0) - 170.0).abs() < 1e-4);
+    assert_eq!(traffic::wrap_heading(180.0), -180.0);
+    let p = TrafficPed { heading: 359.0, ..tped(1, 0.0) };
+    let raw = Packet::Traffic(TrafficMsg { peds: Some(vec![p]), ..TrafficMsg::default() }).encode();
+    let Ok(Packet::Traffic(t)) = Packet::decode(&raw) else { panic!() };
+    assert!((t.peds.unwrap()[0].heading + 1.0).abs() < 0.01);
+}
+
+#[test]
+fn traffic_records_may_grow_and_bad_ones_spoil_the_packet() {
+    // A newer build's car record with two more bytes is read by this one.
+    let mut raw = Packet::Traffic(TrafficMsg { owner: 2, seq: 1, cars: vec![tcar(1, 5.0)], ..TrafficMsg::default() }).encode();
+    let at = HEADER_SIZE + 8 + 2; // time, owner, seq, flags, count
+    assert_eq!(raw[at], 46);
+    raw[at] = 48;
+    raw.extend_from_slice(&[0xEE, 0xEE]);
+    let Ok(Packet::Traffic(t)) = Packet::decode(&raw) else { panic!() };
+    assert_eq!(t.cars.len(), 1);
+    assert_eq!(t.cars[0].pos, tcar(1, 5.0).pos);
+    // Shorter than the known fields, cut short, or a rotation of zeros: refused.
+    raw[at] = 30;
+    assert_eq!(Packet::decode(&raw), Err(DecodeError::Malformed));
+    let good = Packet::Traffic(TrafficMsg { cars: vec![tcar(1, 5.0)], ..TrafficMsg::default() }).encode();
+    assert_eq!(Packet::decode(&good[..good.len() - 1]), Err(DecodeError::Malformed));
+    let zero = TrafficCar { rot: [0.0; 4], ..tcar(1, 5.0) };
+    let bad = Packet::Traffic(TrafficMsg { cars: vec![zero], ..TrafficMsg::default() }).encode();
+    assert_eq!(Packet::decode(&bad), Err(DecodeError::Malformed));
+    let far = TrafficPed { pos: [f32::NAN, 0.0, 0.0], ..tped(1, 0.0) };
+    let bad = Packet::Traffic(TrafficMsg { peds: Some(vec![far]), ..TrafficMsg::default() }).encode();
+    assert_eq!(Packet::decode(&bad), Err(DecodeError::Malformed));
+}
+
+#[test]
+fn traffic_capability_and_link_records() {
+    let mut e = Vec::new();
+    ext::push(&mut e, ext::TAG_ACTIONS, &actions().to_bytes());
+    ext::push(&mut e, ext::TAG_TRAFFIC, &traffic::capability(true));
+    ext::push(&mut e, ext::TAG_PED_STATUS, &ped_status().to_bytes());
+    assert!(traffic::read_capability(ext::find(&e, ext::TAG_TRAFFIC).unwrap()));
+    assert!(!traffic::read_capability(&traffic::capability(false)));
+    let stripped = ext::without(&e, ext::TAG_TRAFFIC);
+    assert!(ext::find(&stripped, ext::TAG_TRAFFIC).is_none());
+    assert_eq!(ext::records(&stripped).count(), 2);
+    for l in [TrafficLink::OwnKey(513), TrafficLink::Copy(65535)] {
+        assert_eq!(TrafficLink::from_bytes(&l.to_bytes()), Some(l));
+    }
+    assert_eq!(TrafficLink::from_bytes(&[9, 1, 0]), None);
+    assert_eq!(TrafficLink::from_bytes(&[0, 1]), None);
+}
+
+#[test]
+fn nearest_first_keeps_the_closest_to_any_point() {
+    let mut v: Vec<TrafficCar> = [50.0, 5.0, 300.0, 210.0, 20.0].iter().enumerate().map(|(i, x)| tcar(i as u16, *x)).collect();
+    for c in &mut v {
+        c.pos[1] = 0.0;
+        c.pos[2] = 0.0;
+    }
+    traffic::nearest_first(&mut v, |c| c.pos, &[[0.0; 3], [200.0, 0.0, 0.0]], 3);
+    let ids: Vec<u16> = v.iter().map(|c| c.id).collect();
+    assert_eq!(ids, vec![1, 3, 4]);
+}
+
+#[test]
+fn client_passes_traffic_on_once_joined_and_numbers_its_reports() {
+    let t = Instant::now();
+    let mut c = Client::new("Tester", t);
+    let msg = Packet::Traffic(TrafficMsg { owner: 2, seq: 1, cars: vec![tcar(1, 0.0)], ..TrafficMsg::default() }).encode();
+    let role = Packet::TrafficRole(TrafficRole { role: RoleKind::Follower, owner: 2, members: vec![2], taken: vec![] }).encode();
+    assert_eq!(c.receive(&msg, t), None, "nothing before joining");
+    assert!(c.traffic_report(&[], None).is_none());
+    let w = welcome_for(&mut c, t);
+    c.receive(&Packet::Welcome(w).encode(), t);
+    assert!(matches!(c.receive(&msg, t), Some(ClientEvent::Traffic(m)) if m.owner == 2 && m.cars.len() == 1));
+    assert!(matches!(c.receive(&role, t), Some(ClientEvent::TrafficRole(r)) if r.role == RoleKind::Follower));
+    let seqs: Vec<u16> = (0..2)
+        .map(|_| match Packet::decode(&c.traffic_report(&[tcar(4, 1.0)], Some(&[])).unwrap()) {
+            Ok(Packet::TrafficReport(r)) => {
+                assert_eq!((r.session, r.cars.len(), r.peds.map(|p| p.len())), (77, 1, Some(0)));
+                r.seq
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(seqs[1], seqs[0].wrapping_add(1));
+}

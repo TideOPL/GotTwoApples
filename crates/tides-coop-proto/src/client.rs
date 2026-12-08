@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::{
     COOP_PROTO_VER, DecodeError, DisconnectReason, Hello, Packet, PlayerState, Snapshot, StateMsg, TICK_RATE,
-    VehicleMsg, VehicleState, Welcome, World, v1, version_mismatch_message,
+    TrafficCar, TrafficMsg, TrafficPed, TrafficReport, TrafficRole, VehicleMsg, VehicleState, Welcome, World, v1,
+    version_mismatch_message,
 };
 
 /// How often an unanswered `HELLO` is sent again.
@@ -74,6 +75,10 @@ pub enum ClientEvent {
     /// The car registered with `local_id` is `vehicle_id` on the server.
     Assigned { local_id: u16, vehicle_id: u16 },
     Snapshot(Snapshot),
+    /// The group owner's traffic (only sent to clients that said they know traffic packets).
+    Traffic(TrafficMsg),
+    /// Our traffic role.
+    TrafficRole(TrafficRole),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +104,7 @@ pub struct Client {
     last_rx: Option<Instant>,
     welcome: Option<Welcome>,
     seq: u16,
+    traffic_seq: u16,
     vehicle_seq: HashMap<u32, u16>,
     assigned: HashMap<u16, u16>,
     probed_v1: bool,
@@ -120,6 +126,7 @@ impl Client {
             last_rx: None,
             welcome: None,
             seq: 0,
+            traffic_seq: 0,
             vehicle_seq: HashMap::new(),
             assigned: HashMap::new(),
             probed_v1: false,
@@ -244,6 +251,14 @@ impl Client {
                 self.clock.on_snapshot(s.server_time, now);
                 Some(ClientEvent::Snapshot(s))
             }
+            Packet::Traffic(t) if self.phase == Phase::Joined => {
+                self.last_rx = Some(now);
+                Some(ClientEvent::Traffic(t))
+            }
+            Packet::TrafficRole(r) if self.phase == Phase::Joined => {
+                self.last_rx = Some(now);
+                Some(ClientEvent::TrafficRole(r))
+            }
             _ => None,
         }
     }
@@ -268,6 +283,22 @@ impl Client {
         *seq = seq.wrapping_add(1);
         let seq = *seq;
         Some(Packet::VehicleState(VehicleMsg { session, seq, vehicle_id, local_id, state: *state, ext: ext.to_vec() }).encode())
+    }
+
+    /// A `TRAFFIC_REPORT` of what our game shows near our group, when we own its traffic (None
+    /// until joined). `peds` is `None` for a report without the pedestrian list.
+    pub fn traffic_report(&mut self, cars: &[TrafficCar], peds: Option<&[TrafficPed]>) -> Option<Vec<u8>> {
+        let session = self.welcome.as_ref().filter(|_| self.phase == Phase::Joined)?.session;
+        self.traffic_seq = self.traffic_seq.wrapping_add(1);
+        Some(
+            Packet::TrafficReport(TrafficReport {
+                session,
+                seq: self.traffic_seq,
+                cars: cars.to_vec(),
+                peds: peds.map(<[TrafficPed]>::to_vec),
+            })
+            .encode(),
+        )
     }
 
     /// Forgets a car we registered (it is gone from our game), so its local id can be used again.

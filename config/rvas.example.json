@@ -204,7 +204,13 @@
     "metaped_body_nipples_f_base": "0x0",
     "g_map_marker_mgr": "0x0",
     "max_wanted_points": "0x0",
-    "wanted_max_points_cap": "0x0"
+    "wanted_max_points_cap": "0x0",
+    "veh_density_random_frame": "0x0",
+    "veh_density_parked_frame": "0x0",
+    "veh_density_cap_random": "0x0",
+    "veh_density_cap_parked": "0x0",
+    "max_ambient_ped_density": "0x0",
+    "entity_delete_queue_cap": "0x0"
   },
   "offsets": {
     "entity_draw_handler": "0x0",
@@ -429,7 +435,10 @@
     "dress_ped_orig_target": "0x0",
     "session_reset_callsite_1": "0x0",
     "session_reset_callsite_2": "0x0",
-    "session_reset_orig_target": "0x0"
+    "session_reset_orig_target": "0x0",
+    "entity_pop_flags_off": "0x0",
+    "veh_create_pop_type_param_off": "0x0",
+    "veh_parked_comp_flags_off": "0x0"
   },
   "functions": {
     "get_model_id_from_hash64": "0x0",
@@ -829,7 +838,20 @@
     "veh_get_petrol_tank_health_h": "0x0",
     "veh_set_engine_health_h": "0x0",
     "veh_set_body_health_h": "0x0",
-    "veh_set_petrol_tank_health_h": "0x0"
+    "veh_set_petrol_tank_health_h": "0x0",
+    "veh_density_set_random_this_frame": "0x0",
+    "veh_density_set_parked_this_frame": "0x0",
+    "veh_density_cap_random_set": "0x0",
+    "veh_density_cap_parked_set": "0x0",
+    "ped_density_set_this_frame": "0x0",
+    "max_ambient_ped_density_set": "0x0",
+    "veh_parked_comp": "0x0",
+    "is_ped_a_player_by_id": "0x0",
+    "task_go_straight_to_coord_h": "0x0",
+    "set_ped_desired_move_blend_ratio": "0x0",
+    "set_ped_keep_task": "0x0",
+    "set_blocking_of_non_temporary_events_h": "0x0",
+    "task_wander_standard_h": "0x0"
   },
   "builtin_cheat_vehicles": [],
   "veh_mod_categories": {

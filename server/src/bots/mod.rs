@@ -28,10 +28,13 @@
 //! that car, that no car shows up twice, that an empty car is not passed back and forth
 //! ([`PING_PONG_CHANGES`] changes of controller within [`PING_PONG_TICKS`] with nobody at the wheel)
 //! and that a passenger never claims, nor is shown in, the driver's seat of the car it rides in.
+//!
+//! With `traffic`, every bot also shares traffic: see [`traffic`] for that scenario and its checks.
 
 mod bot;
 pub mod mover;
 pub mod net;
+pub mod traffic;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -83,6 +86,8 @@ pub struct BotsConfig {
     pub naive_passengers: bool,
     /// Print a status line this often (None = no status lines).
     pub status_every: Option<Duration>,
+    /// Every bot shares traffic, and the owner walks away and comes back ([`traffic`]).
+    pub traffic: bool,
 }
 
 impl Default for BotsConfig {
@@ -106,6 +111,7 @@ impl Default for BotsConfig {
             status_every: Some(Duration::from_secs(1)),
             passengers: 0,
             naive_passengers: false,
+            traffic: false,
         }
     }
 }
@@ -198,6 +204,8 @@ pub struct Shared {
     /// the wheel lately.
     car_last: HashMap<u16, (u32, u16)>,
     empty_changes: HashMap<u16, VecDeque<u32>>,
+    /// The traffic scenario's shared bookkeeping.
+    pub traffic: traffic::SharedTraffic,
 }
 
 impl Shared {
@@ -342,6 +350,11 @@ pub struct Report {
     /// Passengers, and the ticks they rode in a driver's car.
     pub passengers: usize,
     pub ride_ticks: u64,
+    /// Traffic scenario: lists followers got, records checked against what the owner sent, and
+    /// each follower's share of copy ids that carried over when the new owner took over.
+    pub traffic_lists: u64,
+    pub traffic_checked: u64,
+    pub traffic_kept: Vec<f32>,
 }
 
 impl Report {
@@ -403,6 +416,16 @@ impl Report {
                 s,
                 "Passengers: {} riding along with a driver each, {} ticks in all",
                 self.passengers, self.ride_ticks
+            );
+        }
+        if self.traffic_lists > 0 {
+            let kept: Vec<String> = self.traffic_kept.iter().map(|k| format!("{:.0}%", k * 100.0)).collect();
+            let _ = writeln!(
+                s,
+                "Traffic: {} lists to followers, {} records checked against what the owner sent, copy ids kept at the hand-over: {}",
+                self.traffic_lists,
+                self.traffic_checked,
+                if kept.is_empty() { "-".to_owned() } else { kept.join(", ") }
             );
         }
         for w in &self.warnings {
@@ -541,6 +564,9 @@ pub fn run(cfg: &BotsConfig, out: &mut dyn FnMut(&str)) -> std::io::Result<Repor
             b.pump(now, &mut sh);
             b.tick(now, &mut sh);
         }
+        if cfg.traffic {
+            step_traffic_scenario(cfg, &mut bots, &mut sh, now, start, deadline);
+        }
         if let (Some(at), Some(every)) = (next_status, cfg.status_every)
             && now >= at
         {
@@ -555,6 +581,40 @@ pub fn run(cfg: &BotsConfig, out: &mut dyn FnMut(&str)) -> std::io::Result<Repor
         b.leave();
     }
     Ok(report(cfg, bots, sh, drivers, elapsed, start))
+}
+
+/// The traffic scenario's moves and role checks: at 40% of the run the owner of the group walks
+/// away (1 km), at 70% it comes back.
+fn step_traffic_scenario(cfg: &BotsConfig, bots: &mut [Bot], sh: &mut Shared, now: Instant, start: Instant, deadline: Instant) {
+    let run = deadline.duration_since(start).as_secs_f32();
+    let t = now.duration_since(start).as_secs_f32();
+    let away = [cfg.centre[0] + 1000.0, cfg.centre[1], cfg.centre[2]];
+    if sh.traffic.leaver.is_none() && t >= run * 0.4 && t < run * 0.55 {
+        let owner = bots.iter().position(|b| b.is_live() && b.traffic.role.role == tides_coop_proto::RoleKind::Owner && !b.traffic.role.members.is_empty());
+        if let Some(i) = owner {
+            sh.traffic.leaver = Some(i);
+            sh.traffic.left_at = Some(now);
+            sh.traffic.old_owner = bots[i].me();
+            bots[i].teleport(away, true);
+        }
+    }
+    if let (Some(i), None) = (sh.traffic.leaver, sh.traffic.back_at)
+        && t >= run * 0.7
+    {
+        sh.traffic.back_at = Some(now);
+        bots[i].teleport(cfg.centre, false);
+    }
+    if let (Some(i), Some(left), None) = (sh.traffic.leaver, sh.traffic.left_at, sh.traffic.new_owner)
+        && let Some(b) = bots.iter().find(|b| b.idx != i && b.traffic.role.role == tides_coop_proto::RoleKind::Owner && b.traffic.role.members.iter().any(|m| *m != bots[i].me()))
+        && now > left
+    {
+        sh.traffic.new_owner = Some(b.me());
+    }
+    let roles: Vec<(u16, tides_coop_proto::TrafficRole, [f32; 3])> =
+        bots.iter().filter(|b| b.is_live() && b.me() != 0).map(|b| (b.me(), b.traffic.role.clone(), b.pos())).collect();
+    for (key, msg) in sh.traffic.check_roles(&roles, now) {
+        sh.problem(&key, msg);
+    }
 }
 
 fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed: Duration, start: Instant) -> Report {
@@ -615,6 +675,9 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
             problems.push(format!("the status (VehStatus) of {}'s car {vid} never reached another bot with its state", bots[by].name));
         }
     }
+    if cfg.traffic {
+        traffic_problems(&bots, &sh, end, &mut problems);
+    }
     for (_, count, msg) in &sh.problems {
         problems.push(if *count > 1 { format!("{msg} (and {} more like it)", count - 1) } else { msg.clone() });
     }
@@ -655,6 +718,46 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
         cars_registered: sh.car_origin.len(),
         passengers,
         ride_ticks: bots.iter().map(|b| b.stats.ride_ticks).sum(),
+        traffic_lists: bots.iter().map(|b| b.traffic.lists).sum(),
+        traffic_checked: bots.iter().map(|b| b.traffic.checked).sum(),
+        traffic_kept: sh.traffic.kept_on_handover.iter().map(|&(_, k)| k).collect(),
+    }
+}
+
+/// The traffic scenario's checks at the end of a run.
+fn traffic_problems(bots: &[Bot], sh: &Shared, end: Instant, problems: &mut Vec<String>) {
+    for b in bots {
+        let secs = b.traffic.follower_secs + b.traffic.follower_since.map_or(0.0, |t| end.duration_since(t).as_secs_f64());
+        if secs >= 2.0 && (b.traffic.lists == 0 || b.traffic.checked == 0) {
+            problems.push(format!("{} followed for {secs:.1} s but got {} traffic lists ({} records checked)", b.name, b.traffic.lists, b.traffic.checked));
+        }
+        if b.traffic.lists as f64 > secs * 10.6 + 3.0 {
+            problems.push(format!("{} got {} traffic lists in {secs:.1} s as a follower: more than 10 a second", b.name, b.traffic.lists));
+        }
+    }
+    let Some(leaver) = sh.traffic.leaver else {
+        problems.push("traffic: no bot owned a group at 40% of the run, so nobody walked away".into());
+        return;
+    };
+    if sh.traffic.new_owner.is_none() {
+        problems.push(format!("traffic: after {} (the owner) walked away, no other bot took over its group", bots[leaver].name));
+    }
+    if sh.traffic.kept_on_handover.is_empty() {
+        problems.push("traffic: no follower got the new owner's traffic after the hand-over".into());
+    }
+    for &(pid, kept) in &sh.traffic.kept_on_handover {
+        if kept < 0.5 {
+            problems.push(format!("traffic: player {pid} kept only {:.0}% of its copies' ids when the new owner took over", kept * 100.0));
+        }
+    }
+    if let Some(back) = sh.traffic.back_at
+        && end.duration_since(back) >= Duration::from_secs(3)
+        && bots[leaver].traffic.role.role != tides_coop_proto::RoleKind::Follower
+    {
+        problems.push(format!(
+            "traffic: {} came back to the group but is {:?}, not a follower of the new owner",
+            bots[leaver].name, bots[leaver].traffic.role.role
+        ));
     }
 }
 

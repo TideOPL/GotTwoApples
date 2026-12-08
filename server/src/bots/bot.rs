@@ -15,6 +15,7 @@ use tides_coop_proto::{
 
 use super::mover::{self, Drive, Walker};
 use super::net::{Impairment, Link, Rng};
+use super::traffic::BotTraffic;
 use super::{BotsConfig, Parked, Samples, SentState, Shared};
 
 /// The local id a driving bot registers its own car under.
@@ -239,6 +240,9 @@ pub struct Bot {
     /// The seat a riding passenger reports this tick (None: on foot), and where it is.
     ride_seat: Option<u8>,
     ride_pos: [f32; 3],
+    /// Shares traffic (the `--traffic` scenario).
+    pub traffic_on: bool,
+    pub traffic: BotTraffic,
 }
 
 impl Bot {
@@ -285,7 +289,20 @@ impl Bot {
             seat_keeper: SeatKeeper::default(),
             ride_seat: None,
             ride_pos: cfg.centre,
+            traffic_on: cfg.traffic,
+            traffic: BotTraffic::default(),
         }
+    }
+
+    /// Walks away to (or back from) somewhere else at once (the traffic scenario's leaver).
+    pub fn teleport(&mut self, pos: [f32; 3], away: bool) {
+        self.walker.place(pos);
+        self.traffic.away = away;
+    }
+
+    /// Where the bot is.
+    pub fn pos(&self) -> [f32; 3] {
+        self.walker.pos
     }
 
     pub fn me(&self) -> u16 {
@@ -380,6 +397,35 @@ impl Bot {
                 }
             }
             ClientEvent::Snapshot(s) => self.on_snapshot(&s, now, sh),
+            ClientEvent::TrafficRole(r) => {
+                if !self.traffic_on {
+                    sh.problem("traffic-unasked", format!("{} was sent a traffic role without saying it shares traffic", self.name));
+                }
+                let pos = self.walker.pos;
+                self.traffic.on_role(r, now, pos);
+            }
+            ClientEvent::Traffic(m) => {
+                if !self.traffic_on {
+                    sh.problem("traffic-unasked", format!("{} was sent traffic without saying it shares traffic", self.name));
+                }
+                match sh.traffic.check(&m) {
+                    Ok(n) => self.traffic.checked += n,
+                    Err(e) => sh.problem("traffic-changed", e),
+                }
+                let ids: Vec<u16> = m.cars.iter().map(|c| c.id).chain(m.peds.iter().flatten().map(|p| p.id)).collect();
+                if let Some(clash) = ids.iter().find(|id| self.cars.contains_key(id)) {
+                    sh.problem("traffic-id-clash", format!("{} was sent traffic id {clash}, which is also a player's car", self.name));
+                }
+                if let Some((before_owner, before)) = self.traffic.on_msg(&m, now)
+                    && before_owner != 0
+                    && before_owner == sh.traffic.old_owner
+                    && sh.traffic.left_at.is_some()
+                    && !before.is_empty()
+                {
+                    let kept = before.iter().filter(|id| ids.contains(id)).count() as f32 / before.len() as f32;
+                    sh.traffic.kept_on_handover.push((self.me(), kept));
+                }
+            }
         }
     }
 
@@ -664,11 +710,26 @@ impl Bot {
             self.next_looks = now + LOOKS_EVERY;
             ext::push(&mut ext_bytes, ext::TAG_PED_LOOKS, &mover::ped_looks_for(self.idx).to_bytes());
         }
+        if self.traffic_on {
+            ext::push(&mut ext_bytes, ext::TAG_TRAFFIC, &tides_coop_proto::traffic::capability(true));
+        }
         if let Some(bytes) = self.client.state(World::default(), &state, &ext_bytes) {
             if let Ok(Packet::State(m)) = Packet::decode(&bytes) {
                 sh.log_sent(self.idx, SentState { seq: m.seq, at: now, claim, actions, health, refusal_seen: false });
             }
             self.link.send(bytes, now);
+        }
+
+        // Our traffic, when we own a group's.
+        if self.traffic_on {
+            let mut points = vec![state.pos];
+            points.extend(self.traffic.role.members.iter().filter_map(|m| self.players.get(m).map(|p| p.latest.pos)));
+            if let Some((bytes, cars, peds)) = self.traffic.report(self.idx, now, &points, &mut self.client) {
+                if let Ok(Packet::TrafficReport(r)) = Packet::decode(&bytes) {
+                    sh.traffic.log_report(self.me(), r.seq, cars, peds);
+                }
+                self.link.send(bytes, now);
+            }
         }
 
         // VEHICLE_STATE for every car the snapshots say we simulate, and our new car until it has an id.

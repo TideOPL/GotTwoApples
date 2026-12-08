@@ -144,3 +144,42 @@ fn the_bots_catch_a_passenger_that_claims_the_wheel() {
     // The server turned every such claim down: the driver kept the car.
     assert!(!report.problems.iter().any(|p| p.contains("lost-control") || p.contains("when the server gave it to")), "{summary}");
 }
+
+/// Four bots sharing traffic over the same bad network (10% lost, up to 30 ms jitter, both ways):
+/// one owns the group's traffic and reports a made-up street (more than the 16 cars and 12
+/// pedestrians it may share); the others follow and check every car and pedestrian that arrives
+/// against what the owner sent. At 40% of the run the owner walks 1 km away: another bot takes the
+/// group over and reports the copies it was shown with their ids, so the others' copies keep their
+/// ids. At 70% it comes back and follows the new owner. Never two owners near each other, never a
+/// follower of a non-owner, never more than the budget or 10 lists a second.
+#[test]
+fn four_bots_share_traffic_and_hand_it_over_when_the_owner_leaves() {
+    let server = start(Config { port: port(2).unwrap_or(0), name: "Traffic test".into(), ..Config::default() }).expect("start a server");
+    let cfg = BotsConfig {
+        server: SocketAddr::from(([127, 0, 0, 1], server.port())),
+        count: 4,
+        loss_percent: 10.0,
+        jitter_ms: 30,
+        seconds: 14.0,
+        drive_percent: 0.0,
+        seed: 20_261_209,
+        local_port: port(9),
+        // Close together, so they are one group all run.
+        spread: 30.0,
+        traffic: true,
+        ..BotsConfig::default()
+    };
+    let mut lines = Vec::new();
+    let report = run(&cfg, &mut |l| lines.push(l.to_owned())).expect("open the bots' sockets");
+    let summary = report.summary();
+    println!("{}\n{summary}", lines.join("\n"));
+    drop(server);
+
+    assert!(report.ok(), "the bots found problems:\n{summary}");
+    // Three followers for most of the run, ~10 lists a second each.
+    assert!(report.traffic_lists > 150, "only {} traffic lists\n{summary}", report.traffic_lists);
+    assert!(report.traffic_checked > 2000, "only {} records checked\n{summary}", report.traffic_checked);
+    assert!(!report.traffic_kept.is_empty() && report.traffic_kept.iter().all(|k| *k >= 0.8), "{summary}");
+    let lost: u64 = report.bots.iter().map(|b| b.lost.0 + b.lost.1).sum();
+    assert!(lost > 50, "only {lost} packets lost\n{summary}");
+}

@@ -50,7 +50,7 @@ tides-bots: fake co-op players that walk, drive and report sync quality
 
   tides-bots [--server ADDR:PORT] [--count N] [--loss PERCENT] [--jitter MS]
              [--seconds S] [--drive PERCENT] [--passengers N] [--seed N] [--name PREFIX]
-             [--local-port N] [--quiet]
+             [--local-port N] [--traffic] [--quiet]
 
   --server      the tides-server to join (default 127.0.0.1:7788)
   --count       how many bots (default 4; the server takes 8 players by default)
@@ -62,6 +62,8 @@ tides-bots: fake co-op players that walk, drive and report sync quality
   --seed        repeat a run's movements and network losses (default random)
   --name        bot names are this and a number (default Bot)
   --local-port  the first bot's UDP port, the others count up (default any free port)
+  --traffic     every bot shares traffic; the owner walks away at 40% of the run and back
+                at 70%, and what followers get is checked against what owners sent
   --quiet       no status line every second, only the summary
 
 Exit code: 0 sync held up, 1 problems found (listed in the summary), 2 bad options.";
@@ -81,6 +83,10 @@ fn parse_args() -> BotsConfig {
         }
         if a == "--quiet" || a == "-q" {
             cfg.status_every = None;
+            continue;
+        }
+        if a == "--traffic" {
+            cfg.traffic = true;
             continue;
         }
         let v = args.next().unwrap_or_else(|| fail(&format!("{a} needs a value")));

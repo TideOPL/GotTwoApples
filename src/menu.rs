@@ -1480,6 +1480,7 @@ pub enum Action {
     CoopToggleEmptyWorld,
     CoopToggleSyncWorld,
     CoopToggleNametags,
+    CoopToggleShareTraffic,
     CoopTeleportToPeer,
     CoopToggleLoopbackPeer,
     // Wave 10 Community Part 2 (Schema v23 verified RE features)
@@ -2744,6 +2745,11 @@ impl MenyooState {
             favorites,
         };
         hook::set_keep_weapons_on_swap(state.cfg.keep_weapons_on_model_change);
+        crate::coop::set_traffic_settings(
+            state.cfg.coop_share_traffic,
+            state.cfg.coop_traffic_copy_pop,
+            state.cfg.coop_traffic_skip_pop,
+        );
         hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
         hook::set_animal_jump(state.cfg.animal_jump);
         hook::set_freecam_mouse_look(state.cfg.freecam_mouse_look, state.cfg.freecam_mouse_sens);
@@ -2854,6 +2860,7 @@ impl MenyooState {
     pub fn hot_reload_all(&mut self) {
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
+        crate::coop::set_traffic_settings(self.cfg.coop_share_traffic, self.cfg.coop_traffic_copy_pop, self.cfg.coop_traffic_skip_pop);
         self.disable_all_npcs = self.cfg.disable_all_npcs;
         self.disable_all_traffic = self.cfg.disable_all_traffic;
         self.ped_density = if self.disable_all_npcs {
@@ -5514,6 +5521,7 @@ impl MenyooState {
                 | Action::ToggleFreeCamMouseLook
                 | Action::CoopToggleSyncWorld
                 | Action::CoopToggleNametags
+                | Action::CoopToggleShareTraffic
         )
     }
 
@@ -10405,6 +10413,19 @@ impl MenyooState {
                     st.show_nametags,
                     Action::CoopToggleNametags,
                     "Draws floating world-to-screen name & distance badges above every connected peer",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Share Traffic",
+                    st.share_traffic,
+                    Action::CoopToggleShareTraffic,
+                    "Players near each other see the same cars and people: the first one in an area owns its traffic, the others show copies of it",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Traffic",
+                    crate::coop::traffic_line(&st),
+                    "Whose traffic you see: your own, yours shared with players near you, or another player's (copies shown here)",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -17271,6 +17292,11 @@ impl MenyooState {
                 let next = !crate::coop::status().show_nametags;
                 crate::coop::set_show_nametags(next);
             }
+            Action::CoopToggleShareTraffic => {
+                self.cfg.coop_share_traffic = !self.cfg.coop_share_traffic;
+                crate::coop::set_share_traffic(self.cfg.coop_share_traffic);
+                let _ = self.cfg.save(&self.stuff_dir);
+            }
             Action::CoopTeleportToPeer => {
                 if let Some((peer_name, pos)) = crate::coop::first_peer_pos() {
                     let target = [pos[0] + 2.0, pos[1], pos[2] + 0.4];
@@ -18811,6 +18837,14 @@ mod tests {
         assert!(!crate::coop::status().show_nametags);
         s.execute(Action::CoopToggleNametags, 1);
         assert!(crate::coop::status().show_nametags);
+        // Share Traffic: on by default, toggled and kept in the config, with its status line.
+        let labels: Vec<String> = s.build_items().iter().map(|it| it.label.clone()).collect();
+        assert!(labels.iter().any(|l| l == "Share Traffic") && labels.iter().any(|l| l == "Traffic"), "{labels:?}");
+        let was = s.cfg.coop_share_traffic;
+        s.execute(Action::CoopToggleShareTraffic, 1);
+        assert_eq!((s.cfg.coop_share_traffic, crate::coop::share_traffic()), (!was, !was));
+        s.execute(Action::CoopToggleShareTraffic, 1);
+        assert_eq!((s.cfg.coop_share_traffic, crate::coop::share_traffic()), (was, was));
 
         s.enter_sub(SubmenuId::Scripts);
         assert!(s.build_items().iter().any(|it| it.label.contains("Reload Scripts Folder")));

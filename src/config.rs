@@ -557,6 +557,28 @@ pub struct MenyooConfig {
     /// Last dedicated server joined from the menu (empty until one is).
     pub coop_last_server: String,
     pub coop_port: u16,
+    /// Co-op "Share Traffic": players near each other see the same cars and people (default on).
+    pub coop_share_traffic: bool,
+    /// Population value written into traffic copies (internal 1..=15, docs/research/traffic
+    /// NOTES 3.3); 0 = keep the spawn's own (in-game test T2 decides).
+    pub coop_traffic_copy_pop: u8,
+    /// Internal population values never shared as traffic, as a bit mask (bit n = value n). The
+    /// ini lists them ("8" = TOOL until in-game test T1 says more).
+    pub coop_traffic_skip_pop: u16,
+}
+
+/// The population values in a `traffic_skip_pop` list ("8, 7"), as a bit mask.
+fn parse_pop_list(v: &str) -> Option<u16> {
+    let mut mask = 0u16;
+    for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let n = part.parse::<u8>().ok().filter(|&n| n < 16)?;
+        mask |= 1 << n;
+    }
+    Some(mask)
+}
+
+fn format_pop_list(mask: u16) -> String {
+    (0..16).filter(|n| mask & (1 << n) != 0).map(|n: u16| n.to_string()).collect::<Vec<_>>().join(", ")
 }
 
 /// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
@@ -809,6 +831,9 @@ impl Default for MenyooConfig {
             coop_last_peer: "[::1]:7788".to_owned(),
             coop_last_server: String::new(),
             coop_port: 7788,
+            coop_share_traffic: true,
+            coop_traffic_copy_pop: 0,
+            coop_traffic_skip_pop: 1 << 8,
         }
     }
 }
@@ -1250,6 +1275,19 @@ impl MenyooConfig {
                         cfg.coop_port = port;
                     }
                 }
+                ("coop", "share_traffic") => cfg.coop_share_traffic = b(),
+                ("coop", "traffic_copy_pop") => {
+                    if let Ok(n) = v.trim().parse::<u8>()
+                        && n < 16
+                    {
+                        cfg.coop_traffic_copy_pop = n;
+                    }
+                }
+                ("coop", "traffic_skip_pop") => {
+                    if let Some(mask) = parse_pop_list(v) {
+                        cfg.coop_traffic_skip_pop = mask;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1391,7 +1429,10 @@ impl MenyooConfig {
              player_name = {}\n\
              last_peer = {}\n\
              last_server = {}\n\
-             port = {}\n",
+             port = {}\n\
+             share_traffic = {}\n\
+             traffic_copy_pop = {}\n\
+             traffic_skip_pop = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1502,6 +1543,9 @@ impl MenyooConfig {
             if self.coop_last_peer.trim().is_empty() { "[::1]:7788" } else { self.coop_last_peer.trim() },
             self.coop_last_server.trim(),
             if self.coop_port < 1024 { 7788 } else { self.coop_port },
+            b(self.coop_share_traffic),
+            self.coop_traffic_copy_pop.min(15),
+            format_pop_list(self.coop_traffic_skip_pop),
         )
     }
 
@@ -1940,6 +1984,32 @@ mod tests {
         assert!(parsed.disable_clone_key);
         assert!(!parsed.startup_toast);
         assert!(!parsed.plugins_enabled);
+    }
+
+    #[test]
+    fn share_traffic_settings_round_trip() {
+        let cfg = MenyooConfig::default();
+        assert!(cfg.coop_share_traffic, "on by default");
+        assert_eq!((cfg.coop_traffic_copy_pop, cfg.coop_traffic_skip_pop), (0, 1 << 8));
+        let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
+        assert!(parsed.coop_share_traffic);
+        assert_eq!(parsed.coop_traffic_skip_pop, 1 << 8);
+        let mut off = cfg.clone();
+        off.coop_share_traffic = false;
+        off.coop_traffic_copy_pop = 6;
+        off.coop_traffic_skip_pop = (1 << 8) | (1 << 7);
+        let ini = off.format_ini();
+        assert!(ini.contains("share_traffic = false") && ini.contains("traffic_skip_pop = 7, 8"), "{ini}");
+        let parsed = MenyooConfig::parse_ini(&ini);
+        assert!(!parsed.coop_share_traffic);
+        assert_eq!(parsed.coop_traffic_copy_pop, 6);
+        assert_eq!(parsed.coop_traffic_skip_pop, (1 << 8) | (1 << 7));
+        // An empty list shares every value; a bad one keeps the default; old files keep it on.
+        let none = MenyooConfig::parse_ini("[coop]\ntraffic_skip_pop =\ntraffic_copy_pop = 99\n");
+        assert_eq!((none.coop_traffic_skip_pop, none.coop_traffic_copy_pop), (0, 0));
+        let bad = MenyooConfig::parse_ini("[coop]\ntraffic_skip_pop = 8, x\n");
+        assert_eq!(bad.coop_traffic_skip_pop, 1 << 8);
+        assert!(MenyooConfig::parse_ini("[coop]\nport = 7788\n").coop_share_traffic);
     }
 
     #[test]
