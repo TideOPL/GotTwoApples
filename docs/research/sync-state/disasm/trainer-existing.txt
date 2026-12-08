@@ -1,0 +1,31 @@
+==== veh_set_headlights_native @ 0x4a9e550
+0x04a9e550: push     rbx
+0x04a9e551: sub      rsp, 0x50
+0x04a9e555: mov      rax, qword ptr [rcx]
+0x04a9e558: mov      rcx, qword ptr [rcx + 8]
+0x04a9e55c: mov      qword ptr [rsp + 0x20], rax
+0x04a9e561: mov      qword ptr [rsp + 0x28], rcx
+0x04a9e566: test     rax, rax
+0x04a9e569: je       0x4a9e5b3
+0x04a9e56b: lea      rcx, [rsp + 0x20]
+0x04a9e570: mov      ebx, edx
+0x04a9e572: call     0xd35050
+0x04a9e577: test     rax, rax
+0x04a9e57a: je       0x4a9e5b3
+0x04a9e57c: mov      ecx, dword ptr [rax + 0x9c]
+0x04a9e582: call     0x4db7a10
+0x04a9e587: test     rax, rax
+0x04a9e58a: je       0x4a9e5b3
+0x04a9e58c: vmovups  ymm0, ymmword ptr [rax + 0x278]
+0x04a9e594: lea      rdx, [rsp + 0x20]
+0x04a9e599: vmovups  ymmword ptr [rdx], ymm0
+0x04a9e59d: mov      ecx, dword ptr [rax + 0x298]
+0x04a9e5a3: mov      byte ptr [rdx], bl
+0x04a9e5a5: mov      dword ptr [rdx + 0x20], ecx
+0x04a9e5a8: mov      rcx, rax
+0x04a9e5ab: vzeroupper 
+0x04a9e5ae: call     0xfb00b0
+0x04a9e5b3: nop      
+0x04a9e5b4: add      rsp, 0x50
+0x04a9e5b8: pop      rbx
+0x04a9e5b9: ret      

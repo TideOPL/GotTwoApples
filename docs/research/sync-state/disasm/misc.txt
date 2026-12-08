@@ -1,0 +1,64 @@
+==== health_comp_by_id @ 0x4e7da80
+0x04e7da80: mov      eax, 0x511
+0x04e7da85: lea      rdx, [rip + 0x5d41924]   ; -> rva 0xabbf3b0
+0x04e7da8c: bextr    eax, ecx, eax
+0x04e7da91: imul     r8, rax, 0x238
+0x04e7da98: mov      eax, dword ptr [r8 + rdx + 0x14]
+0x04e7da9d: test     eax, eax
+0x04e7da9f: je       0x4e7dacf
+0x04e7daa1: add      rdx, r8
+0x04e7daa4: movzx    r8d, byte ptr [rdx + 0x57]
+0x04e7daa9: cmp      r8d, 0xff
+0x04e7dab0: je       0x4e7dacf
+0x04e7dab2: and      ecx, 0x1ffff
+0x04e7dab8: mov      r9, qword ptr [rdx + 0x20]
+0x04e7dabc: imul     eax, ecx
+0x04e7dabf: add      eax, r8d
+0x04e7dac2: movzx    eax, word ptr [r9 + rax*2]
+0x04e7dac7: cmp      rax, 0xffff
+0x04e7dacd: jne      0x4e7dad2
+0x04e7dacf: xor      eax, eax
+0x04e7dad1: ret      
+0x04e7dad2: mov      rcx, qword ptr [rdx + 0x30]
+0x04e7dad6: shl      r8d, 4
+0x04e7dada: imul     rax, qword ptr [rcx + r8 + 8]
+0x04e7dae0: add      rax, qword ptr [rcx + r8]
+0x04e7dae4: ret      
+==== damage_comp_by_id @ 0x4db7b80
+0x04db7b80: mov      eax, 0x511
+0x04db7b85: lea      rdx, [rip + 0x5e07824]   ; -> rva 0xabbf3b0
+0x04db7b8c: bextr    eax, ecx, eax
+0x04db7b91: imul     r8, rax, 0x238
+0x04db7b98: mov      eax, dword ptr [r8 + rdx + 0x14]
+0x04db7b9d: test     eax, eax
+0x04db7b9f: je       0x4db7bcf
+0x04db7ba1: add      rdx, r8
+0x04db7ba4: movzx    r8d, byte ptr [rdx + 0x4d]
+0x04db7ba9: cmp      r8d, 0xff
+0x04db7bb0: je       0x4db7bcf
+0x04db7bb2: and      ecx, 0x1ffff
+0x04db7bb8: mov      r9, qword ptr [rdx + 0x20]
+0x04db7bbc: imul     eax, ecx
+0x04db7bbf: add      eax, r8d
+0x04db7bc2: movzx    eax, word ptr [r9 + rax*2]
+0x04db7bc7: cmp      rax, 0xffff
+0x04db7bcd: jne      0x4db7bd2
+0x04db7bcf: xor      eax, eax
+0x04db7bd1: ret      
+0x04db7bd2: mov      rcx, qword ptr [rdx + 0x30]
+0x04db7bd6: shl      r8d, 4
+0x04db7bda: imul     rax, qword ptr [rcx + r8 + 8]
+0x04db7be0: add      rax, qword ptr [rcx + r8]
+0x04db7be4: ret      
+==== steer_has_key @ 0x5048660
+0x05048660: sub      rsp, 0x28
+0x05048664: call     0x4ec2e20
+0x05048669: test     rax, rax
+0x0504866c: je       0x504867a
+0x0504866e: mov      al, byte ptr [rax + 6]
+0x05048671: and      al, 2
+0x05048673: shr      al, 1
+0x05048675: add      rsp, 0x28
+0x05048679: ret      
+0x0504867a: xor      eax, eax
+0x0504867c: jmp      0x5048675

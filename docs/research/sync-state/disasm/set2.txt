@@ -1,0 +1,19 @@
+==== set_petrol_impl @ 0x4a9ca40
+0x04a9ca40: sub      rsp, 0x68
+0x04a9ca44: vmovss   xmm0, dword ptr [rip + 0x152a48c]   ; -> rva 0x5fc6ed8
+0x04a9ca4c: lea      rax, [rsp + 0x50]
+0x04a9ca51: mov      edx, 0x1a5b72cc
+0x04a9ca56: mov      r9b, 1
+0x04a9ca59: vsubss   xmm2, xmm0, xmm1
+0x04a9ca5d: vxorps   xmm0, xmm0, xmm0
+0x04a9ca61: vmovaps  xmmword ptr [rax], xmm0
+0x04a9ca65: vmovups  xmm0, xmmword ptr [rcx]
+0x04a9ca69: lea      rcx, [rsp + 0x40]
+0x04a9ca6e: mov      qword ptr [rsp + 0x28], rax
+0x04a9ca73: mov      dword ptr [rsp + 0x30], 0
+0x04a9ca7b: mov      byte ptr [rsp + 0x20], 0
+0x04a9ca80: vmovaps  xmmword ptr [rcx], xmm0
+0x04a9ca84: call     0x5b3b140
+0x04a9ca89: nop      
+0x04a9ca8a: add      rsp, 0x68
+0x04a9ca8e: ret      

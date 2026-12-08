@@ -1,0 +1,90 @@
+==== ent_health @ 0x5dab190
+0x05dab190: push     rsi
+0x05dab191: sub      rsp, 0x40
+0x05dab195: mov      rax, qword ptr [rcx]
+0x05dab198: mov      rcx, qword ptr [rcx + 8]
+0x05dab19c: mov      qword ptr [rsp + 0x28], rax
+0x05dab1a1: mov      qword ptr [rsp + 0x30], rcx
+0x05dab1a6: test     rax, rax
+0x05dab1a9: je       0x5dab202
+0x05dab1ab: lea      rcx, [rsp + 0x28]
+0x05dab1b0: call     0x7ba630
+0x05dab1b5: test     rax, rax
+0x05dab1b8: je       0x5dab202
+0x05dab1ba: lea      rsi, [rsp + 0x28]
+0x05dab1bf: lea      r8, [rsp + 0x3c]
+0x05dab1c4: mov      rcx, rax
+0x05dab1c7: mov      rdx, rsi
+0x05dab1ca: mov      dword ptr [rsi], 0
+0x05dab1d0: call     0x2ba4e0
+0x05dab1d5: vmovss   xmm0, dword ptr [rsi]
+0x05dab1d9: vmovss   xmm1, dword ptr [rip + 0x21bcf7]   ; -> rva 0x5fc6ed8
+0x05dab1e1: mov      eax, 1
+0x05dab1e6: vucomiss xmm1, xmm0
+0x05dab1ea: vcvttss2si ecx, xmm0
+0x05dab1ee: vxorps   xmm1, xmm1, xmm1
+0x05dab1f2: cmovbe   eax, ecx
+0x05dab1f5: vucomiss xmm0, xmm1
+0x05dab1f9: cmovbe   eax, ecx
+0x05dab1fc: add      rsp, 0x40
+0x05dab200: pop      rsi
+0x05dab201: ret      
+0x05dab202: xor      eax, eax
+0x05dab204: jmp      0x5dab1fc
+==== ped_max_health @ 0x5e8f380
+0x05e8f380: sub      rsp, 0x28
+0x05e8f384: test     rcx, rcx
+0x05e8f387: je       0x5e8f397
+0x05e8f389: call     0x88b860
+0x05e8f38e: vcvttss2si eax, xmm0
+0x05e8f392: add      rsp, 0x28
+0x05e8f396: ret      
+0x05e8f397: xor      eax, eax
+0x05e8f399: jmp      0x5e8f392
+==== ped_total_armour @ 0x5e8f2c0
+0x05e8f2c0: push     rsi
+0x05e8f2c1: sub      rsp, 0x30
+0x05e8f2c5: test     rcx, rcx
+0x05e8f2c8: je       0x5e8f2ec
+0x05e8f2ca: lea      rsi, [rsp + 0x2c]
+0x05e8f2cf: lea      r8, [rsp + 0x28]
+0x05e8f2d4: mov      r9d, 6
+0x05e8f2da: mov      rdx, rsi
+0x05e8f2dd: call     0xfe08b0
+0x05e8f2e2: vmovss   xmm0, dword ptr [rsi]
+0x05e8f2e6: add      rsp, 0x30
+0x05e8f2ea: pop      rsi
+0x05e8f2eb: ret      
+0x05e8f2ec: vxorps   xmm0, xmm0, xmm0
+0x05e8f2f0: jmp      0x5e8f2e6
+==== set_armour @ 0x4be2430
+0x04be2430: push     rsi
+0x04be2431: sub      rsp, 0x20
+0x04be2435: test     rcx, rcx
+0x04be2438: je       0x4be246a
+0x04be243a: mov      esi, edx
+0x04be243c: call     0x24d7fb0
+0x04be2441: test     rax, rax
+0x04be2444: je       0x4be246a
+0x04be2446: test     esi, esi
+0x04be2448: jle      0x4be245d
+0x04be244a: imul     edx, esi, 0x3e8
+0x04be2450: mov      rcx, rax
+0x04be2453: add      rsp, 0x20
+0x04be2457: pop      rsi
+0x04be2458: jmp      0x2d9e200
+0x04be245d: mov      rcx, rax
+0x04be2460: add      rsp, 0x20
+0x04be2464: pop      rsi
+0x04be2465: jmp      0x2d9e220
+0x04be246a: nop      
+0x04be246b: add      rsp, 0x20
+0x04be246f: pop      rsi
+0x04be2470: ret      
+==== health_state @ 0x4be9a50
+0x04be9a50: test     rcx, rcx
+0x04be9a53: je       0x4be9a60
+0x04be9a55: mov      ecx, dword ptr [rcx + 0x9c]
+0x04be9a5b: jmp      0x4e23940
+0x04be9a60: mov      eax, 6
+0x04be9a65: ret      

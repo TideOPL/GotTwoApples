@@ -1,0 +1,77 @@
+==== set_ped_stance @ 0x4be0420
+0x04be0420: push     rsi
+0x04be0421: push     rdi
+0x04be0422: push     rbp
+0x04be0423: push     rbx
+0x04be0424: sub      rsp, 0x28
+0x04be0428: test     rcx, rcx
+0x04be042b: mov      esi, edx
+0x04be042d: sete     al
+0x04be0430: cmp      edx, 5
+0x04be0433: setge    dl
+0x04be0436: or       dl, al
+0x04be0438: jne      0x4be047b
+0x04be043a: mov      ebp, dword ptr [rcx + 0x9c]
+0x04be0440: mov      ebx, r8d
+0x04be0443: mov      ecx, ebp
+0x04be0445: call     0x4d9f7c0
+0x04be044a: test     rax, rax
+0x04be044d: je       0x4be047b
+0x04be044f: mov      ecx, ebp
+0x04be0451: mov      rdi, rax
+0x04be0454: call     0x4ef6280
+0x04be0459: test     rax, rax
+0x04be045c: je       0x4be048d
+0x04be045e: mov      ecx, dword ptr [rax + 0x1c]
+0x04be0461: lea      edx, [rsi - 1]
+0x04be0464: cmp      edx, 1
+0x04be0467: ja       0x4be0484
+0x04be0469: or       ecx, 0x8000000
+0x04be046f: mov      dword ptr [rax + 0x1c], ecx
+0x04be0472: and      byte ptr [rdi + 0x1688], 0xf7
+0x04be0479: jmp      0x4be048d
+0x04be047b: add      rsp, 0x28
+0x04be047f: pop      rbx
+0x04be0480: pop      rbp
+0x04be0481: pop      rdi
+0x04be0482: pop      rsi
+0x04be0483: ret      
+0x04be0484: and      ecx, 0xf7ffffff
+0x04be048a: mov      dword ptr [rax + 0x1c], ecx
+0x04be048d: mov      rcx, rdi
+0x04be0490: mov      edx, esi
+0x04be0492: mov      r8d, ebx
+0x04be0495: xor      r9d, r9d
+0x04be0498: add      rsp, 0x28
+0x04be049c: pop      rbx
+0x04be049d: pop      rbp
+0x04be049e: pop      rdi
+0x04be049f: pop      rsi
+0x04be04a0: jmp      0xa00f00
+==== TASK_SET_CROUCH_MOVEMENT @ 0x44c8120
+0x044c8120: push     rsi
+0x044c8121: push     rdi
+0x044c8122: sub      rsp, 0x38
+0x044c8126: cmp      dword ptr [rcx + 0x10], 0
+0x044c812a: mov      rsi, rcx
+0x044c812d: js       0x44c816c
+0x044c812f: lea      rdi, [rip + 0x660c3aa]   ; -> rva 0xaad44e0
+0x044c8136: mov      rcx, rdi
+0x044c8139: call     0x4b40
+0x044c813e: mov      rax, qword ptr [rsi]
+0x044c8141: lea      rcx, [rsp + 0x20]
+0x044c8146: vmovups  xmm0, xmmword ptr [rax]
+0x044c814a: cmp      dword ptr [rax + 0x18], 0
+0x044c814e: mov      edx, dword ptr [rax + 0x10]
+0x044c8151: setne    r8b
+0x044c8155: vmovaps  xmmword ptr [rcx], xmm0
+0x044c8159: call     0x44df180
+0x044c815e: mov      rcx, rdi
+0x044c8161: add      rsp, 0x38
+0x044c8165: pop      rdi
+0x044c8166: pop      rsi
+0x044c8167: jmp      0x4d9dab0
+0x044c816c: mov      rax, qword ptr [rsi]
+0x044c816f: movabs   rcx, 0x19790927da74ab5d
+0x044c8179: mov      qword ptr [rax], rcx
+0x044c817c: jmp      0x44c812f

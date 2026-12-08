@@ -1,0 +1,11 @@
+==== seat_index_of_tail @ 0x50e1e06
+0x050e1e06: mov      eax, r9d
+0x050e1e09: pop      rbx
+0x050e1e0a: pop      rbp
+0x050e1e0b: pop      rdi
+0x050e1e0c: pop      rsi
+0x050e1e0d: ret      
+0x050e1e0e: and      sil, bl
+0x050e1e11: cmp      sil, 1
+0x050e1e15: je       0x50e1de7
+0x050e1e17: jmp      0x50e1dfe

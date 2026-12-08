@@ -1,0 +1,137 @@
+==== body_health @ 0x1a9c9c0
+0x01a9c9c0: push     rsi
+0x01a9c9c1: push     rdi
+0x01a9c9c2: sub      rsp, 0xa8
+0x01a9c9c9: vmovaps  xmmword ptr [rsp + 0x90], xmm8
+0x01a9c9d2: vmovaps  xmmword ptr [rsp + 0x80], xmm7
+0x01a9c9db: vmovaps  xmmword ptr [rsp + 0x70], xmm6
+0x01a9c9e1: vmovups  xmm0, xmmword ptr [rcx]
+0x01a9c9e5: mov      rsi, rcx
+0x01a9c9e8: lea      rcx, [rsp + 0x60]
+0x01a9c9ed: mov      edx, 0x7570e9f7
+0x01a9c9f2: vmovaps  xmmword ptr [rcx], xmm0
+0x01a9c9f6: call     0x1733d90
+0x01a9c9fb: mov      rax, qword ptr [rsi]
+0x01a9c9fe: mov      rcx, qword ptr [rsi + 8]
+0x01a9ca02: vmovaps  xmm6, xmm0
+0x01a9ca06: mov      qword ptr [rsp + 0x28], rax
+0x01a9ca0b: mov      qword ptr [rsp + 0x30], rcx
+0x01a9ca10: test     rax, rax
+0x01a9ca13: je       0x1a9cab4
+0x01a9ca19: lea      rcx, [rsp + 0x28]
+0x01a9ca1e: call     0xd35050
+0x01a9ca23: vmovss   xmm8, dword ptr [rip + 0x46bd561]   ; -> rva 0x6159f8c
+0x01a9ca2b: test     rax, rax
+0x01a9ca2e: je       0x1a9cabc
+0x01a9ca34: mov      ecx, dword ptr [rax + 0x9c]
+0x01a9ca3a: mov      rsi, rax
+0x01a9ca3d: call     0x1a9cb10
+0x01a9ca42: mov      ecx, dword ptr [rsi + 0x9c]
+0x01a9ca48: vmovaps  xmm7, xmm0
+0x01a9ca4c: call     0x4e68150
+0x01a9ca51: test     rax, rax
+0x01a9ca54: je       0x1a9ca7d
+0x01a9ca56: lea      rdi, [rsp + 0x28]
+0x01a9ca5b: mov      rsi, rax
+0x01a9ca5e: mov      rcx, rdi
+0x01a9ca61: call     0x1a9cae0
+0x01a9ca66: vmovss   xmm8, dword ptr [rip + 0x46bd51e]   ; -> rva 0x6159f8c
+0x01a9ca6e: mov      rcx, rsi
+0x01a9ca71: mov      rdx, rdi
+0x01a9ca74: call     0x4e68240
+0x01a9ca79: test     al, al
+0x01a9ca7b: jne      0x1a9cac2
+0x01a9ca7d: vmovss   xmm0, dword ptr [rip + 0x452a453]   ; -> rva 0x5fc6ed8
+0x01a9ca85: vsubss   xmm1, xmm6, xmm7
+0x01a9ca89: vmovaps  xmm7, xmmword ptr [rsp + 0x80]
+  ... (truncated)
+==== engine_health @ 0x1733d60
+0x01733d60: sub      rsp, 0x38
+0x01733d64: vmovups  xmm0, xmmword ptr [rcx]
+0x01733d68: lea      rcx, [rsp + 0x20]
+0x01733d6d: mov      edx, 0xc647b0e0
+0x01733d72: vmovaps  xmmword ptr [rcx], xmm0
+0x01733d76: call     0x1733d90
+0x01733d7b: vmovss   xmm1, dword ptr [rip + 0x4893155]   ; -> rva 0x5fc6ed8
+0x01733d83: vsubss   xmm0, xmm1, xmm0
+0x01733d87: add      rsp, 0x38
+0x01733d8b: ret      
+==== petrol_health @ 0x4aaa890
+0x04aaa890: sub      rsp, 0x38
+0x04aaa894: vmovups  xmm0, xmmword ptr [rcx]
+0x04aaa898: lea      rcx, [rsp + 0x20]
+0x04aaa89d: mov      edx, 0x1a5b72cc
+0x04aaa8a2: vmovaps  xmmword ptr [rcx], xmm0
+0x04aaa8a6: call     0x1733d90
+0x04aaa8ab: vmovss   xmm1, dword ptr [rip + 0x151c625]   ; -> rva 0x5fc6ed8
+0x04aaa8b3: vsubss   xmm0, xmm1, xmm0
+0x04aaa8b7: add      rsp, 0x38
+0x04aaa8bb: ret      
+==== set_body_health @ 0x4a9ee20
+0x04a9ee20: sub      rsp, 0x68
+0x04a9ee24: vmovss   xmm0, dword ptr [rip + 0x15280ac]   ; -> rva 0x5fc6ed8
+0x04a9ee2c: lea      rax, [rsp + 0x50]
+0x04a9ee31: mov      edx, 0x7570e9f7
+0x04a9ee36: mov      r9b, 1
+0x04a9ee39: vsubss   xmm2, xmm0, xmm1
+0x04a9ee3d: vxorps   xmm0, xmm0, xmm0
+0x04a9ee41: vmovaps  xmmword ptr [rax], xmm0
+0x04a9ee45: vmovups  xmm0, xmmword ptr [rcx]
+0x04a9ee49: lea      rcx, [rsp + 0x40]
+0x04a9ee4e: mov      qword ptr [rsp + 0x28], rax
+0x04a9ee53: mov      dword ptr [rsp + 0x30], 0
+0x04a9ee5b: mov      byte ptr [rsp + 0x20], 0
+0x04a9ee60: vmovaps  xmmword ptr [rcx], xmm0
+0x04a9ee64: call     0x5b3b140
+0x04a9ee69: nop      
+0x04a9ee6a: add      rsp, 0x68
+0x04a9ee6e: ret      
+==== set_engine_health @ 0x4a9d900
+0x04a9d900: sub      rsp, 0x68
+0x04a9d904: vmovss   xmm0, dword ptr [rip + 0x15295cc]   ; -> rva 0x5fc6ed8
+0x04a9d90c: lea      rax, [rsp + 0x50]
+0x04a9d911: mov      edx, 0xc647b0e0
+0x04a9d916: mov      r9b, 1
+0x04a9d919: vsubss   xmm2, xmm0, xmm1
+0x04a9d91d: vxorps   xmm0, xmm0, xmm0
+0x04a9d921: vmovaps  xmmword ptr [rax], xmm0
+0x04a9d925: vmovups  xmm0, xmmword ptr [rcx]
+0x04a9d929: lea      rcx, [rsp + 0x40]
+0x04a9d92e: mov      qword ptr [rsp + 0x28], rax
+0x04a9d933: mov      dword ptr [rsp + 0x30], 0
+0x04a9d93b: mov      byte ptr [rsp + 0x20], 0
+0x04a9d940: vmovaps  xmmword ptr [rcx], xmm0
+0x04a9d944: call     0x5b3b140
+0x04a9d949: nop      
+0x04a9d94a: add      rsp, 0x68
+0x04a9d94e: ret      
+==== set_engine_on @ 0x1b8a8e0
+0x01b8a8e0: push     rsi
+0x01b8a8e1: push     rdi
+0x01b8a8e2: push     rbx
+0x01b8a8e3: sub      rsp, 0x40
+0x01b8a8e7: mov      rax, qword ptr [rcx]
+0x01b8a8ea: mov      rcx, qword ptr [rcx + 8]
+0x01b8a8ee: mov      ebx, edx
+0x01b8a8f0: mov      edi, r9d
+0x01b8a8f3: mov      esi, r8d
+0x01b8a8f6: mov      qword ptr [rsp + 0x30], rax
+0x01b8a8fb: mov      qword ptr [rsp + 0x38], rcx
+0x01b8a900: test     rax, rax
+0x01b8a903: je       0x1b8a932
+0x01b8a905: lea      rcx, [rsp + 0x30]
+0x01b8a90a: call     0xd35050
+0x01b8a90f: vmovss   xmm3, dword ptr [rip + 0x443c631]   ; -> rva 0x5fc6f48
+0x01b8a917: mov      rcx, rax
+0x01b8a91a: mov      edx, ebx
+0x01b8a91c: mov      r8d, esi
+0x01b8a91f: mov      byte ptr [rsp + 0x20], dil
+0x01b8a924: call     0x1b8a940
+0x01b8a929: nop      
+0x01b8a92a: add      rsp, 0x40
+0x01b8a92e: pop      rbx
+0x01b8a92f: pop      rdi
+0x01b8a930: pop      rsi
+0x01b8a931: ret      
+0x01b8a932: xor      eax, eax
+0x01b8a934: jmp      0x1b8a90f
