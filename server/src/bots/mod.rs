@@ -355,6 +355,13 @@ pub struct Report {
     pub traffic_lists: u64,
     pub traffic_checked: u64,
     pub traffic_kept: Vec<f32>,
+    /// Round 2: updates followers got, parts of sets, kills followers sent, kills owners got, and
+    /// kills that came back to the follower as a dead person.
+    pub traffic_updates: u64,
+    pub traffic_parts: u64,
+    pub traffic_hits_sent: u64,
+    pub traffic_hits_got: u64,
+    pub traffic_kills_seen: u64,
 }
 
 impl Report {
@@ -422,10 +429,15 @@ impl Report {
             let kept: Vec<String> = self.traffic_kept.iter().map(|k| format!("{:.0}%", k * 100.0)).collect();
             let _ = writeln!(
                 s,
-                "Traffic: {} lists to followers, {} records checked against what the owner sent, copy ids kept at the hand-over: {}",
+                "Traffic: {} whole lists or sets to followers ({} parts), {} updates, {} records checked against what the owner sent, copy ids kept at the hand-over: {}; kills: {} sent, {} reached the owner, {} came back dead",
                 self.traffic_lists,
+                self.traffic_parts,
+                self.traffic_updates,
                 self.traffic_checked,
-                if kept.is_empty() { "-".to_owned() } else { kept.join(", ") }
+                if kept.is_empty() { "-".to_owned() } else { kept.join(", ") },
+                self.traffic_hits_sent,
+                self.traffic_hits_got,
+                self.traffic_kills_seen
             );
         }
         for w in &self.warnings {
@@ -721,6 +733,11 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
         traffic_lists: bots.iter().map(|b| b.traffic.lists).sum(),
         traffic_checked: bots.iter().map(|b| b.traffic.checked).sum(),
         traffic_kept: sh.traffic.kept_on_handover.iter().map(|&(_, k)| k).collect(),
+        traffic_updates: bots.iter().map(|b| b.traffic.updates).sum(),
+        traffic_parts: bots.iter().map(|b| b.traffic.parts).sum(),
+        traffic_hits_sent: bots.iter().map(|b| b.traffic.hits_sent).sum(),
+        traffic_hits_got: bots.iter().map(|b| b.traffic.hits_got).sum(),
+        traffic_kills_seen: bots.iter().map(|b| b.traffic.kills_seen).sum(),
     }
 }
 
@@ -732,8 +749,23 @@ fn traffic_problems(bots: &[Bot], sh: &Shared, end: Instant, problems: &mut Vec<
             problems.push(format!("{} followed for {secs:.1} s but got {} traffic lists ({} records checked)", b.name, b.traffic.lists, b.traffic.checked));
         }
         if b.traffic.lists as f64 > secs * 10.6 + 3.0 {
-            problems.push(format!("{} got {} traffic lists in {secs:.1} s as a follower: more than 10 a second", b.name, b.traffic.lists));
+            problems.push(format!("{} got {} traffic lists or sets in {secs:.1} s as a follower: more than 10 a second", b.name, b.traffic.lists));
         }
+        if b.traffic.updates as f64 > secs * 21.0 + 3.0 {
+            problems.push(format!("{} got {} traffic updates in {secs:.1} s as a follower: more than 20 a second", b.name, b.traffic.updates));
+        }
+        if b.traffic.round1 && (b.traffic.updates > 0 || b.traffic.parts > 0 || b.traffic.hits_sent > 0) {
+            problems.push(format!("{} plays a build before round 2 but got updates or parts of sets, or sent hits", b.name));
+        }
+        if !b.traffic.round1 && secs >= 4.0 && b.traffic.updates == 0 {
+            problems.push(format!("{} followed for {secs:.1} s but got no traffic updates", b.name));
+        }
+    }
+    let hits_sent: u64 = bots.iter().map(|b| b.traffic.hits_sent).sum();
+    let hits_got: u64 = bots.iter().map(|b| b.traffic.hits_got).sum();
+    let kills_seen: u64 = bots.iter().map(|b| b.traffic.kills_seen).sum();
+    if hits_sent == 0 || hits_got == 0 || kills_seen == 0 {
+        problems.push(format!("traffic: followers sent {hits_sent} kills, owners got {hits_got}, {kills_seen} came back dead: a kill must make the round trip"));
     }
     let Some(leaver) = sh.traffic.leaver else {
         problems.push("traffic: no bot owned a group at 40% of the run, so nobody walked away".into());

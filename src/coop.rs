@@ -174,6 +174,12 @@ pub struct TrafficActions {
     pub spawn_peds: Vec<traffic::Spawn>,
     /// Drivers to put in spawned car copies: (car id, car entity, driver model).
     pub spawn_drivers: Vec<(u16, u64, u64)>,
+    /// Models to load now for copies to come (further out than the shown ring, and drivers).
+    pub preload: Vec<u64>,
+    /// Copies can be hurt (hits are sent to their owner); otherwise they are damage-proof.
+    pub damageable: bool,
+    /// Owners: hits from followers to apply to this game's traffic.
+    pub hit_orders: Vec<traffic::HitOrder>,
     /// Copies that are this game's own traffic from now on (give them their own life back).
     pub adopt: Vec<traffic::Adopted>,
     /// Your own traffic cars another player took: whoever the game sat in them goes.
@@ -495,6 +501,18 @@ static COOP_SHARE_TRAFFIC: AtomicBool = AtomicBool::new(true);
 /// never shared (bit mask), from the config.
 static TRAFFIC_COPY_POP: AtomicU8 = AtomicU8::new(0);
 static TRAFFIC_SKIP_POP: AtomicU16 = AtomicU16::new(1 << 8);
+static TRAFFIC_TUNING: Mutex<traffic::Settings> = Mutex::new(traffic::Settings {
+    radius_m: 320.0,
+    show_cars_m: 260.0,
+    show_peds_m: 150.0,
+    cars: tides_coop_proto::traffic::DEFAULT_CARS,
+    peds: tides_coop_proto::traffic::DEFAULT_PEDS,
+    set_hz: 10,
+    update_hz: 20,
+    near_m: 150.0,
+    grace_ms: 1500,
+    hits: true,
+});
 /// Entities a session took over as its own traffic and left behind when it ended: removed by
 /// `hook.rs` once they are far ([`traffic::ADOPTED_DROP_M`]).
 static TRAFFIC_LEFT: Mutex<Vec<traffic::Adopted>> = Mutex::new(Vec::new());
@@ -587,6 +605,15 @@ pub fn set_traffic_settings(share: bool, copy_pop: u8, skip_pop: u16) {
     COOP_SHARE_TRAFFIC.store(share, Ordering::Relaxed);
     TRAFFIC_COPY_POP.store(copy_pop.min(15), Ordering::Relaxed);
     TRAFFIC_SKIP_POP.store(skip_pop, Ordering::Relaxed);
+}
+
+/// The traffic tuning from the config (`[coop] traffic_*`): ranges, caps, rates, grace, hits.
+pub fn set_traffic_tuning(t: traffic::Settings) {
+    *TRAFFIC_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = t.clamped();
+}
+
+pub fn traffic_tuning() -> traffic::Settings {
+    *TRAFFIC_TUNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The population value to write into traffic copies (0 = keep the spawn's).
@@ -811,11 +838,37 @@ impl Session {
             self.last_tx = Some(now);
             self.send_states(now, clock_now, local);
         }
+        self.traffic.settings = traffic_tuning();
         if let Some((cars, peds)) = &local.traffic_seen {
             let mut points = vec![local.pos];
             points.extend(self.traffic.role.members.iter().filter_map(|m| self.players.iter().find(|p| p.id == *m).map(|p| p.latest.pos)));
-            let (cars, peds) = self.traffic.build_report(cars, peds.as_deref(), &points);
-            if let Some(b) = self.client.traffic_report(&cars, peds.as_deref()) {
+            if !self.traffic.role.round2 {
+                // An older server: one whole list (16 cars, 12 people at most).
+                let (cars, peds) = self.traffic.build_report(cars, peds.as_deref(), &points, now);
+                if let Some(b) = self.client.traffic_report(&cars, peds.as_deref()) {
+                    self.send(&b);
+                }
+            } else if peds.is_some() {
+                // A whole set (cars and people), in as many packets as it takes.
+                let (cars, peds) = self.traffic.build_report(cars, peds.as_deref(), &points, now);
+                for b in self.client.traffic_report_set(&cars, peds.as_deref()) {
+                    self.send(&b);
+                }
+            } else {
+                // Between sets: the cars near the group that moved.
+                let cars = self.traffic.build_update(cars, &points, now);
+                if !cars.is_empty()
+                    && let Some(b) = self.client.traffic_update(&cars, None)
+                {
+                    self.send(&b);
+                }
+            }
+        }
+        if self.traffic.hits_on() {
+            let hits = self.traffic.take_hits(now);
+            if !hits.is_empty()
+                && let Some(b) = self.client.traffic_hits(&hits)
+            {
                 self.send(&b);
             }
         }
@@ -876,6 +929,10 @@ impl Session {
                 let server_ms = self.client.clock.unwrap(m.server_time) as f64;
                 let clock_now = self.client.clock.now(at).map(|v| v as f64);
                 traffic_destroy_later(self.traffic.on_msg(&m, server_ms, clock_now));
+                None
+            }
+            ClientEvent::TrafficHits(h) => {
+                out.traffic.hit_orders.extend(self.traffic.on_hits(&h));
                 None
             }
         }
@@ -1209,7 +1266,7 @@ impl Session {
         for (vehicle_id, model, st) in self.book.spawn_wants() {
             out.spawn_cars.push(CoopCarSpawn { vehicle_id, model, pos: st.pos, rot: st.rot });
         }
-        (out.traffic.cars, out.traffic.peds) = self.traffic.draws(clock_now);
+        (out.traffic.cars, out.traffic.peds) = self.traffic.draws(clock_now, Instant::now());
     }
 
     /// Shared traffic this frame: the role, the copies to spawn (nearest to the player first),
@@ -1218,9 +1275,14 @@ impl Session {
         let t = &mut out.traffic;
         t.follower = self.traffic.is_follower();
         t.sweep = self.traffic.sweep_due(now);
-        (t.spawn_cars, t.spawn_peds, t.spawn_drivers) = self.traffic.spawn_wants(local.pos);
+        let w = self.traffic.spawn_wants(local.pos);
+        (t.spawn_cars, t.spawn_peds, t.spawn_drivers, t.preload) = (w.cars, w.peds, w.drivers, w.preload);
         t.copies = self.traffic.copy_entities();
         t.adopted = self.traffic.adopted.clone();
+        t.damageable = t.follower && self.traffic.hits_on();
+        if let Some(line) = self.traffic.stats_due(now) {
+            coop_log(&line);
+        }
     }
 
     /// Ends the session: says goodbye if joined and returns every entity it showed.
@@ -1650,8 +1712,9 @@ pub fn car_entity_gone(entity: u64, seated: bool) {
     }
 }
 
-/// For an owner, when its traffic is to be read now: Some(also the pedestrians). `hook.rs` reads
-/// it into [`LocalCoopFrame::traffic_seen`].
+/// For an owner, when its traffic is to be read now: Some(a whole set, with the pedestrians) or
+/// Some(false): only the cars, for an update (round 2) or a cars-only list (older servers).
+/// `hook.rs` reads it into [`LocalCoopFrame::traffic_seen`].
 pub fn traffic_scan_request() -> Option<bool> {
     if !is_active() {
         return None;
@@ -1699,6 +1762,16 @@ pub fn traffic_entities() -> Vec<u64> {
         Ok(rt) => rt.session.as_ref().map_or_else(Vec::new, |s| s.traffic.copy_entities()),
         Err(_) => Vec::new(),
     }
+}
+
+/// A follower: what `hook.rs` read from the copies near the player (hits for the owner; copies a
+/// kill or wreck here was never confirmed for are removed, to come back as the owner has them).
+pub fn traffic_observe(readings: &[traffic::CopyReading]) {
+    let destroy = match runtime().session.as_mut() {
+        Some(s) => s.traffic.observe(readings, Instant::now()),
+        None => return,
+    };
+    traffic_destroy_later(destroy);
 }
 
 /// Taken-over entities an ended session left behind (removed by `hook.rs` once far).

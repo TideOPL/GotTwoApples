@@ -10,3 +10,5 @@ menyooStuff/Outfits/*.json
 menyooStuff/Vehicles/*.json
 menyooStuff/Spooner/*.json
 !config/rvas.example.json
+
+__pycache__/

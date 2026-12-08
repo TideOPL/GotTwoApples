@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     COOP_PROTO_VER, DecodeError, DisconnectReason, Hello, Packet, PlayerState, Snapshot, StateMsg, TICK_RATE,
-    TrafficCar, TrafficMsg, TrafficPed, TrafficReport, TrafficRole, VehicleMsg, VehicleState, Welcome, World, v1,
+    TrafficCar, TrafficHit, TrafficHits, TrafficMsg, TrafficPed, TrafficReport, TrafficRole, VehicleMsg, VehicleState, Welcome, World, v1,
     version_mismatch_message,
 };
 
@@ -79,6 +79,8 @@ pub enum ClientEvent {
     Traffic(TrafficMsg),
     /// Our traffic role.
     TrafficRole(TrafficRole),
+    /// Hits other players made on our traffic (round 2: only sent to builds that know it).
+    TrafficHits(TrafficHits),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +261,10 @@ impl Client {
                 self.last_rx = Some(now);
                 Some(ClientEvent::TrafficRole(r))
             }
+            Packet::TrafficHits(h) if self.phase == Phase::Joined => {
+                self.last_rx = Some(now);
+                Some(ClientEvent::TrafficHits(h))
+            }
             _ => None,
         }
     }
@@ -294,11 +300,39 @@ impl Client {
             Packet::TrafficReport(TrafficReport {
                 session,
                 seq: self.traffic_seq,
+                kind: crate::ListKind::Whole,
                 cars: cars.to_vec(),
                 peds: peds.map(<[TrafficPed]>::to_vec),
             })
             .encode(),
         )
+    }
+
+    /// Round 2: our whole traffic as a set in parts (one packet per part, all with one seq;
+    /// empty until joined).
+    pub fn traffic_report_set(&mut self, cars: &[TrafficCar], peds: Option<&[TrafficPed]>) -> Vec<Vec<u8>> {
+        let Some(session) = self.welcome.as_ref().filter(|_| self.phase == Phase::Joined).map(|w| w.session) else {
+            return Vec::new();
+        };
+        self.traffic_seq = self.traffic_seq.wrapping_add(1);
+        TrafficReport::encode_set(session, self.traffic_seq, cars, peds)
+    }
+
+    /// Round 2: an update of some of our traffic (nothing is removed by it). It fits one packet
+    /// when the caller keeps it to a few dozen cars; what does not fit is left out.
+    pub fn traffic_update(&mut self, cars: &[TrafficCar], peds: Option<&[TrafficPed]>) -> Option<Vec<u8>> {
+        let session = self.welcome.as_ref().filter(|_| self.phase == Phase::Joined)?.session;
+        self.traffic_seq = self.traffic_seq.wrapping_add(1);
+        let (cars, peds) = crate::traffic::split_set(cars, peds, crate::traffic::REPORT_HEAD).swap_remove(0);
+        Some(Packet::TrafficReport(TrafficReport { session, seq: self.traffic_seq, kind: crate::ListKind::Partial, cars, peds }).encode())
+    }
+
+    /// Round 2: our hits on copies of our owner's traffic (None until joined, or with none).
+    pub fn traffic_hits(&mut self, hits: &[TrafficHit]) -> Option<Vec<u8>> {
+        let session = self.welcome.as_ref().filter(|_| self.phase == Phase::Joined)?.session;
+        (!hits.is_empty()).then(|| {
+            Packet::TrafficHits(TrafficHits { session, hits: hits.iter().take(crate::traffic::MAX_HITS).copied().collect() }).encode()
+        })
     }
 
     /// Forgets a car we registered (it is gone from our game), so its local id can be used again.

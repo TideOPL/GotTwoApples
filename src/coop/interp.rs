@@ -206,6 +206,12 @@ impl<T: Motion> Track<T> {
         self.hist.is_empty()
     }
 
+    /// Where it would be drawn when the estimated server clock reads `clock_now`, without moving
+    /// the track on (a copy about to be spawned goes where it is drawn, not where it will be).
+    pub fn peek(&self, clock_now: f64) -> Option<T> {
+        self.clone().sample(clock_now).map(|s| s.state)
+    }
+
     /// What to draw when the estimated server clock reads `clock_now` (None before any state).
     pub fn sample(&mut self, clock_now: f64) -> Option<Sampled<T>> {
         let mut target = clock_now - self.delay_ms();

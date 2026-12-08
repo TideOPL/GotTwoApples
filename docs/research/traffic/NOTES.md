@@ -680,6 +680,97 @@ writes 0x0A4A7D18 (read by fn 0x03110A40); the follower does not need it once th
   rule) and must suppress; expect one second of swapped cars. Hysteresis on distance keeps this rare.
 * **Existing global "Empty World" / Disable Traffic** writes the wrong floats today (2.1).
 
+## Round 2: earlier, further, smoother; damage both ways
+
+Reported on build 34855c3 (first two-player test): copies popped in and out late; a follower could not hurt
+copies; a person the owner killed stood there on the follower's screen. What round 2 changes, and on what it rests.
+Still protocol v2: everything new is a trailing byte, a record tail or a packet kind only sent to builds that say
+they know it (`tides_coop_proto` docs, "Round 2").
+
+### R2.1 Why copies came late, and what changed
+
+* **The cap, not the radius.** An owner shared the 16 cars and 12 people nearest its group. On a busy street those
+  are all within ~60 m, so anything further only appeared once it was among the nearest 16. Now an owner reads its
+  traffic within `traffic_radius` (320 m) and shares the `traffic_cars` (32) and `traffic_peds` (24) nearest its
+  group; the server sends each follower the ones nearest to it (at most 64 and 48 in a set).
+* **Rates.** Whole sets (cars and people) `traffic_hz` (10) a second; between them updates of the cars within 150 m
+  of the group that moved, so near cars get `traffic_update_hz` (20) samples a second, people 10. Older servers get
+  the old single list (16 + 12, 10 Hz cars, 5 Hz people).
+* **Packets.** A set no longer has to fit one packet: it goes in parts that share a seq. A part moves what it carries
+  at once; only a complete set removes what it lacks, so a lost packet never makes copies blink. Updates never
+  remove anything.
+* **Bytes.** Car record 47 B (51 with a damage tail), person 30 B (32). A full set of 32 cars and 24 people is about
+  2.3 KB in two packets: 23 KB/s at 10 Hz, plus updates (about 16 near cars x 47 B x 10 Hz = 7.5 KB/s): about
+  30 KB/s per follower. The server caps each follower at `traffic_kbps` (48 KB/s) and drops updates before sets
+  (bots test it at 10 % loss and 30 ms jitter).
+* **Model loading.** The follower spawns copies within `traffic_show_cars` (260 m) / `traffic_show_peds` (150 m)
+  of itself. Entries further out, and the drivers of cars about to spawn, only have their models requested (the
+  "announce ring", at most 24 models at a time, every 10th tick), so they are loaded when the entry comes in.
+* **Where a copy appears.** A copy is now placed where it is drawn this frame (the interpolation track's sample at
+  the drawn clock, `Track::peek`), not at its newest state, which is up to 300 ms ahead of it. Car copies still go
+  through the one-at-a-time spawn queue; the position is taken when the spawned car arrives, so a car whose model
+  loaded late still appears where it is.
+* **Grace.** A copy that leaves the list stays `traffic_grace_ms` (1.5 s; cars at least 1 s) and comes back as the
+  same entity if it returns: cars at the edge of the caps no longer blink.
+* **Stop-and-go.** The same reading again within 400 ms (an update and a set can carry it) is not pushed as a new
+  sample, or the copy would stop for a moment.
+
+### R2.2 Owner to follower: what the owner's game did
+
+Read on the owner at every scan, sent as record tails only when there is something to say (an unhurt car or person
+costs nothing):
+
+* **Person.** Dead (`is_ped_dead_safe` or health 0), knocked over (`read_ped_ragdolling`, the player-sync reader),
+  health share (`read_ped_health`, which does not create the component). The follower kills the copy once with
+  `set_ped_health_value(0)` (`health_comp_set_health`, the game's own death: the path player copies use), knocks it
+  over with `trigger_ped_nm_ragdoll` (again after 1.2 s if it got up while the owner's is still down), and sets its
+  health to the owner's share. A dead or knocked-over copy is not walked: the body lies where it fell until the
+  owner's game removes it (it leaves the list), then goes after the grace. People already dead when first seen are
+  spawned after the living, and killed on arrival.
+* **Car.** Part health from the verified getters (sync-state NOTES section 11: engine, body and petrol tank health
+  are one minus the part's damage, 0..1). **Wrecked** = engine at 0. **Blown up** = engine and petrol tank at 0,
+  said for 3 s after the owner's game saw the change (a car that was a wreck when first seen is never said to blow
+  up, so a follower arriving later does not set off old blasts). The follower puts the part health on the copy with
+  the verified setters (as player cars) and blows the copy up once with `spawn_explosion_at` (the explosive-ammo
+  helper: `add_explosion_native`, else `add_explosion`), tag 1 at the car 0.4 m up, as the trainer's own "explode
+  vehicle". *Inference, in game R2-5*: that an exploded car reads 0 for engine and petrol tank; nothing in the exe
+  was found that says "exploded" (no `EXPLODE_VEHICLE` or `IS_ENTITY_DEAD` key exists in this workspace).
+* **On fire.** No verified reader exists, so `cstat::ON_FIRE` is never set (the bit is kept for later). A blast
+  started by `spawn_explosion_at` sets fire by itself.
+
+### R2.3 Follower to owner: hits
+
+* **Copies can be hurt.** With hits on (`traffic_hits`, and a server that says round 2), copies spawn without the
+  damage proofs player copies get (`call_damage_proof(false)` clears the six proof flags), cars too. They still
+  ignore events (`set_traffic_person_inert`), so they do not flee, but bullets, blasts, melee and cars hurt them.
+  With hits off they are proofed as before.
+* **Detection.** Ten times a second the follower reads the copies within 150 m: person health share, dead,
+  knocked over; car part health and whether its cosmetic driver is dead. A health drop of 4 % or more, a part drop
+  of 3 % or more (collected and sent at most every 250 ms per copy), death, a knock-over the owner did not cause,
+  engine at 0 (wrecked), engine and petrol tank at 0 (blown up), and a dead driver become hits (`hit::DAMAGED`,
+  `KILLED`, `RAGDOLL`, `EXPLODED`, `DRIVER_KILLED`). Kills, wrecks and blasts are sent three times 150 ms apart with
+  one seq; the owner applies each (attacker, seq) once. At most 20 new damage hits a second; the server allows 30.
+* **No echoes.** Copies within 25 m of a blast the owner's game had (put on a copy here) are not read for hits for
+  3 s, and a copy is not read for 0.5 s after the owner's state was put on it: what happened there is not sent back.
+  A healthier state from the owner is not put back on a copy for 1.5 s after a hit (the hit may still be on its way).
+* **Confirmation.** A copy killed or wrecked here waits for the owner's game to say so too (its next set). If it
+  does not within 5 s (the hit was lost, or the owner's game disagrees), the copy is removed and spawned again as it
+  is there.
+* **Owner.** The server checks that the sender follows that owner, the id is one of the owner's entities of that
+  kind within 250 m of the sender, and the rate; it passes the hit with the owner's own key and the attacker. The
+  owner's game applies it to the real entity: `set_ped_health_value(0)`, `apply_ped_health_damage` (share x maximum),
+  `trigger_ped_nm_ragdoll`, part health lowered to the hit's (never raised) or the engine to 0, `spawn_explosion_at`
+  at the car, or the driver killed. Never the player, the car the player is in, or another player's copy.
+
+### R2.4 Cost of the readers
+
+Every reader is by entity pointer after the pool walk (`find_nearby_entities_in_pool`, `FastSafeReader`, no
+VirtualQuery per frame). The part health getters and setters take a script handle: `get_entity_script_handle`
+(`get_script_handle_for_entity` `0x02A6520`, mode 2) looks the entity's handle up and only creates one when it has
+none, so reading every shared car 20 times a second adds one handle per car, not one per read. No new rvas.json keys:
+every function used is already in `config/rvas.json`; a missing key disables only its part and says so once in the
+log ("traffic: ... missing from rvas.json ...").
+
 ## In-game tests (for the implementation task)
 
 * **T1 census.** Log for every live vehicle and ped within 100 m: internal pop `(u32[e+0xE8] >> 18) & 0xF`, previous
@@ -704,6 +795,29 @@ writes 0x0A4A7D18 (read by fn 0x03110A40); the follower does not need it once th
   three times. No crash; the follower's log shows "traffic: removals: ..." lines every few seconds while it sweeps,
   and any "not removing ... no delete record" line is a request the old code would have crashed on.
 
+Round 2 (both players on this build and its server):
+
+* **R2-1 range.** Drive side by side down a busy street, then 100 m apart. Copies should appear 200-260 m out (cars)
+  and 100-150 m (people), not pop in close. The follower's log line every 30 s ("traffic: showing player #N's: C cars
+  listed (S spawned) ...; L lists/s of which U updates/s") should show about 10 sets and 10 updates a second.
+* **R2-2 no blinking.** Stand where traffic thins out at the edge; copies should not vanish and come back.
+* **R2-3 owner kills.** The owner shoots a pedestrian: the follower's copy falls dead and stays there until the
+  owner's game removes the body. The owner knocks someone over with a car: the copy falls too.
+* **R2-4 owner wrecks.** The owner shoots a car's engine until it dies: the follower's copy shows the same damage
+  (smoke) and stops where the owner's car stops.
+* **R2-5 owner blows a car up** (explosive ammo or a grenade). The follower sees one blast at the copy; the owner's log
+  says "traffic: your traffic car #K blew up (engine E, body B, petrol tank P)". If it never says so, an exploded car
+  does not read 0 for engine and petrol tank: note the values in that line or in "damage set" lines and report.
+* **R2-6 follower kills.** The follower shoots a pedestrian copy and runs another over: the follower's log says "traffic:
+  you killed person #N: told player #M"; the owner's log says "traffic: player #F killed your person #N: done here
+  too" and that person dies in the owner's game. Bodies stay on both screens.
+* **R2-7 follower wrecks and blows up.** The follower shoots a moving car's driver ("you killed the driver of car #N"),
+  then blows the car up: the owner's car stops, then blows up where it is in the owner's game; one blast on each
+  screen, no second blast on the follower's.
+* **R2-8 lost hits.** With an owner on an older build (or `traffic_hits = false` on the owner), the follower kills a
+  person: after 5 s "traffic: person #N you killed is alive in player #M's game ...: shown alive again" and the
+  person is back.
+
 ## Confidence summary
 
 | Claim | Confidence |
@@ -722,6 +836,11 @@ writes 0x0A4A7D18 (read by fn 0x03110A40); the follower does not need it once th
 | Option B for copies (3.1) | high (reasoning), medium (looks, T5) |
 | Pop value for copies (3.3) | open (T2) |
 | Counts/bandwidth (4) | medium (estimates; T6) |
+| Round 2 rates, sets in parts, grace, bytes (R2.1) | high (unit, server and bots tests); looks: in game R2-1, R2-2 |
+| Part health getters/setters for traffic cars (R2.2) | high (sync-state section 11) |
+| "Blown up" = engine and petrol tank at 0 (R2.2) | **open** (in game R2-5) |
+| Kill / knock over / blast paths on copies and on the owner's traffic (R2.2, R2.3) | high (the player-sync and explosive-ammo paths); effect in game R2-3 to R2-7 |
+| Copies hurt by the world once their proof flags are cleared (R2.3) | medium (in game R2-6) |
 
 ## How to re-check
 

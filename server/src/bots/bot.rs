@@ -290,7 +290,8 @@ impl Bot {
             ride_seat: None,
             ride_pos: cfg.centre,
             traffic_on: cfg.traffic,
-            traffic: BotTraffic::default(),
+            // Each fourth bot plays a build before round 2.
+            traffic: BotTraffic::new(idx % 4 == 3),
         }
     }
 
@@ -362,6 +363,9 @@ impl Bot {
                 self.stats.joined_at = Some(now);
                 self.stats.join_ms = self.hello_at.map(|t| now.duration_since(t).as_secs_f64() * 1000.0);
                 sh.pid_bot.insert(w.player_id, self.idx);
+                if self.traffic.round1 {
+                    sh.traffic.round1.insert(w.player_id);
+                }
                 self.next_tick = now;
                 self.last_tick = now;
                 sh.names.insert(w.player_id, self.name.clone());
@@ -408,7 +412,7 @@ impl Bot {
                 if !self.traffic_on {
                     sh.problem("traffic-unasked", format!("{} was sent traffic without saying it shares traffic", self.name));
                 }
-                match sh.traffic.check(&m) {
+                match sh.traffic.check(self.me(), &m) {
                     Ok(n) => self.traffic.checked += n,
                     Err(e) => sh.problem("traffic-changed", e),
                 }
@@ -416,14 +420,30 @@ impl Bot {
                 if let Some(clash) = ids.iter().find(|id| self.cars.contains_key(id)) {
                     sh.problem("traffic-id-clash", format!("{} was sent traffic id {clash}, which is also a player's car", self.name));
                 }
-                if let Some((before_owner, before)) = self.traffic.on_msg(&m, now)
+                let taken = self.traffic.on_msg(&m, now);
+                let (max_cars, max_peds) = if self.traffic.round1 {
+                    (tides_coop_proto::traffic::MAX_CARS, tides_coop_proto::traffic::MAX_PEDS)
+                } else {
+                    (tides_coop_proto::traffic::DEFAULT_CARS, tides_coop_proto::traffic::DEFAULT_PEDS)
+                };
+                if let Some((c, p)) = taken.set
+                    && (c > max_cars || p > max_peds)
+                {
+                    sh.problem("traffic-over-caps", format!("{} was sent a set of {c} cars and {p} people, over {max_cars} + {max_peds}", self.name));
+                }
+                if let Some((before_owner, before, now_ids)) = taken.swapped
                     && before_owner != 0
                     && before_owner == sh.traffic.old_owner
                     && sh.traffic.left_at.is_some()
                     && !before.is_empty()
                 {
-                    let kept = before.iter().filter(|id| ids.contains(id)).count() as f32 / before.len() as f32;
+                    let kept = before.iter().filter(|id| now_ids.contains(id)).count() as f32 / before.len() as f32;
                     sh.traffic.kept_on_handover.push((self.me(), kept));
+                }
+            }
+            ClientEvent::TrafficHits(h) => {
+                for p in self.traffic.on_hits(&h, self.me(), now) {
+                    sh.problem("traffic-hit", p);
                 }
             }
         }
@@ -711,7 +731,8 @@ impl Bot {
             ext::push(&mut ext_bytes, ext::TAG_PED_LOOKS, &mover::ped_looks_for(self.idx).to_bytes());
         }
         if self.traffic_on {
-            ext::push(&mut ext_bytes, ext::TAG_TRAFFIC, &tides_coop_proto::traffic::capability(true));
+            let cap = if self.traffic.round1 { tides_coop_proto::traffic::capability_round1(true) } else { tides_coop_proto::traffic::capability(true) };
+            ext::push(&mut ext_bytes, ext::TAG_TRAFFIC, &cap);
         }
         if let Some(bytes) = self.client.state(World::default(), &state, &ext_bytes) {
             if let Ok(Packet::State(m)) = Packet::decode(&bytes) {
@@ -724,10 +745,13 @@ impl Bot {
         if self.traffic_on {
             let mut points = vec![state.pos];
             points.extend(self.traffic.role.members.iter().filter_map(|m| self.players.get(m).map(|p| p.latest.pos)));
-            if let Some((bytes, cars, peds)) = self.traffic.report(self.idx, now, &points, &mut self.client) {
-                if let Ok(Packet::TrafficReport(r)) = Packet::decode(&bytes) {
-                    sh.traffic.log_report(self.me(), r.seq, cars, peds);
+            if let Some(sent) = self.traffic.report(self.idx, now, &points, &mut self.client) {
+                sh.traffic.log_report(self.me(), sent.cars, sent.peds);
+                for bytes in sent.packets {
+                    self.link.send(bytes, now);
                 }
+            }
+            if let Some(bytes) = self.traffic.hit_due(now, state.pos, &mut self.client) {
                 self.link.send(bytes, now);
             }
         }

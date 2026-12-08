@@ -565,6 +565,19 @@ pub struct MenyooConfig {
     /// Internal population values never shared as traffic, as a bit mask (bit n = value n). The
     /// ini lists them ("8" = TOOL until in-game test T1 says more).
     pub coop_traffic_skip_pop: u16,
+    /// Shared traffic tuning (`[coop] traffic_*`): how far an owner shares (m), how far from a
+    /// follower copies are spawned (cars, people; further out only their models load), most cars
+    /// and people shared, whole sets and car sends a second, how long a copy that left the list
+    /// stays (ms), and whether copies can be hurt (hits sent to their owner, applied from followers).
+    pub coop_traffic_radius: u16,
+    pub coop_traffic_show_cars: u16,
+    pub coop_traffic_show_peds: u16,
+    pub coop_traffic_cars: u8,
+    pub coop_traffic_peds: u8,
+    pub coop_traffic_hz: u8,
+    pub coop_traffic_update_hz: u8,
+    pub coop_traffic_grace_ms: u16,
+    pub coop_traffic_hits: bool,
     /// Discord Rich Presence settings (`[discord]` section in `TidesTrainer.ini`).
     pub discord_rpc_enabled: bool,
     pub discord_app_title: String,
@@ -841,6 +854,15 @@ impl Default for MenyooConfig {
             coop_share_traffic: true,
             coop_traffic_copy_pop: 0,
             coop_traffic_skip_pop: 1 << 8,
+            coop_traffic_radius: 320,
+            coop_traffic_show_cars: 260,
+            coop_traffic_show_peds: 150,
+            coop_traffic_cars: 32,
+            coop_traffic_peds: 24,
+            coop_traffic_hz: 10,
+            coop_traffic_update_hz: 20,
+            coop_traffic_grace_ms: 1500,
+            coop_traffic_hits: true,
             discord_rpc_enabled: true,
             discord_app_title: "Claude Theft Auto".to_owned(),
             discord_large_image: "cta_cover".to_owned(),
@@ -851,6 +873,23 @@ impl Default for MenyooConfig {
 }
 
 impl MenyooConfig {
+    /// The shared traffic tuning from `[coop] traffic_*`.
+    pub fn traffic_tuning(&self) -> crate::coop::traffic::Settings {
+        crate::coop::traffic::Settings {
+            radius_m: f32::from(self.coop_traffic_radius),
+            show_cars_m: f32::from(self.coop_traffic_show_cars),
+            show_peds_m: f32::from(self.coop_traffic_show_peds),
+            cars: usize::from(self.coop_traffic_cars),
+            peds: usize::from(self.coop_traffic_peds),
+            set_hz: u32::from(self.coop_traffic_hz),
+            update_hz: u32::from(self.coop_traffic_update_hz),
+            grace_ms: u32::from(self.coop_traffic_grace_ms),
+            hits: self.coop_traffic_hits,
+            ..crate::coop::traffic::Settings::default()
+        }
+        .clamped()
+    }
+
     pub fn apply_theme(&mut self, theme: &MenyooTheme) {
         self.gradients = theme.gradients;
         self.rainbow_mode = theme.rainbow;
@@ -1300,6 +1339,33 @@ impl MenyooConfig {
                         cfg.coop_traffic_skip_pop = mask;
                     }
                 }
+                ("coop", key @ ("traffic_radius" | "traffic_show_cars" | "traffic_show_peds" | "traffic_cars" | "traffic_peds" | "traffic_hz" | "traffic_update_hz" | "traffic_grace_ms")) => {
+                    // Out of range or not a number: the default stays.
+                    let (lo, hi) = match key {
+                        "traffic_radius" => (100, 400),
+                        "traffic_show_cars" => (50, 400),
+                        "traffic_show_peds" => (30, 300),
+                        "traffic_cars" => (0, 64),
+                        "traffic_peds" => (0, 48),
+                        "traffic_hz" | "traffic_update_hz" => (1, 20),
+                        _ => (0, 10_000),
+                    };
+                    if let Ok(n) = v.trim().parse::<u16>()
+                        && (lo..=hi).contains(&n)
+                    {
+                        match key {
+                            "traffic_radius" => cfg.coop_traffic_radius = n,
+                            "traffic_show_cars" => cfg.coop_traffic_show_cars = n,
+                            "traffic_show_peds" => cfg.coop_traffic_show_peds = n,
+                            "traffic_cars" => cfg.coop_traffic_cars = n as u8,
+                            "traffic_peds" => cfg.coop_traffic_peds = n as u8,
+                            "traffic_hz" => cfg.coop_traffic_hz = n as u8,
+                            "traffic_update_hz" => cfg.coop_traffic_update_hz = n as u8,
+                            _ => cfg.coop_traffic_grace_ms = n,
+                        }
+                    }
+                }
+                ("coop", "traffic_hits") => cfg.coop_traffic_hits = b(),
                 ("discord", "enabled") | ("settings", "discord_rpc_enabled") => {
                     cfg.discord_rpc_enabled = b();
                 }
@@ -1470,7 +1536,16 @@ impl MenyooConfig {
              port = {}\n\
              share_traffic = {}\n\
              traffic_copy_pop = {}\n\
-             traffic_skip_pop = {}\n\n\
+             traffic_skip_pop = {}\n\
+             traffic_radius = {}\n\
+             traffic_show_cars = {}\n\
+             traffic_show_peds = {}\n\
+             traffic_cars = {}\n\
+             traffic_peds = {}\n\
+             traffic_hz = {}\n\
+             traffic_update_hz = {}\n\
+             traffic_grace_ms = {}\n\
+             traffic_hits = {}\n\n\
              [discord]\n\
              enabled = {}\n\
              app_title = {}\n\
@@ -1590,6 +1665,15 @@ impl MenyooConfig {
             b(self.coop_share_traffic),
             self.coop_traffic_copy_pop.min(15),
             format_pop_list(self.coop_traffic_skip_pop),
+            self.coop_traffic_radius,
+            self.coop_traffic_show_cars,
+            self.coop_traffic_show_peds,
+            self.coop_traffic_cars,
+            self.coop_traffic_peds,
+            self.coop_traffic_hz,
+            self.coop_traffic_update_hz,
+            self.coop_traffic_grace_ms,
+            b(self.coop_traffic_hits),
             b(self.discord_rpc_enabled),
             if self.discord_app_title.trim().is_empty() {
                 "Claude Theft Auto"
@@ -2067,6 +2151,35 @@ mod tests {
         let bad = MenyooConfig::parse_ini("[coop]\ntraffic_skip_pop = 8, x\n");
         assert_eq!(bad.coop_traffic_skip_pop, 1 << 8);
         assert!(MenyooConfig::parse_ini("[coop]\nport = 7788\n").coop_share_traffic);
+    }
+
+    #[test]
+    fn traffic_tuning_round_trips_and_bad_values_keep_the_defaults() {
+        let cfg = MenyooConfig::default();
+        assert_eq!(cfg.traffic_tuning(), crate::coop::traffic::Settings::default(), "the config's defaults are the tuned ones");
+        let ini = cfg.format_ini();
+        for key in [
+            "traffic_radius = 320",
+            "traffic_show_cars = 260",
+            "traffic_show_peds = 150",
+            "traffic_cars = 32",
+            "traffic_peds = 24",
+            "traffic_hz = 10",
+            "traffic_update_hz = 20",
+            "traffic_grace_ms = 1500",
+            "traffic_hits = true",
+        ] {
+            assert!(ini.contains(key), "{key} missing from:\n{ini}");
+        }
+        let mut c = cfg.clone();
+        (c.coop_traffic_radius, c.coop_traffic_cars, c.coop_traffic_peds, c.coop_traffic_hz, c.coop_traffic_update_hz) = (250, 48, 12, 5, 15);
+        (c.coop_traffic_show_cars, c.coop_traffic_show_peds, c.coop_traffic_grace_ms, c.coop_traffic_hits) = (200, 100, 0, false);
+        let t = MenyooConfig::parse_ini(&c.format_ini()).traffic_tuning();
+        assert_eq!(t, c.traffic_tuning());
+        assert_eq!((t.radius_m, t.show_cars_m, t.show_peds_m), (250.0, 200.0, 100.0));
+        assert_eq!((t.cars, t.peds, t.set_hz, t.update_hz, t.grace_ms, t.hits), (48, 12, 5, 15, 0, false));
+        let bad = MenyooConfig::parse_ini("[coop]\ntraffic_radius = 5000\ntraffic_cars = 65\ntraffic_hz = 0\ntraffic_peds = x\n");
+        assert_eq!(bad.traffic_tuning(), crate::coop::traffic::Settings::default());
     }
 
     #[test]

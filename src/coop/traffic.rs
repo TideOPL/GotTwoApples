@@ -2,10 +2,26 @@
 //!
 //! The server says what this player is ([`TrafficRole`]):
 //! - **solo**: its own traffic, nothing to do;
-//! - **owner**: its own traffic, reported 10 times a second (pedestrians 5) for its followers;
+//! - **owner**: its own traffic, reported for its followers;
 //! - **follower**: its own traffic is hidden (`hook.rs` holds the population at 0 and removes
 //!   what is left) and copies of the owner's are shown, moved from the owner's lists the way
 //!   other players' cars are ([`Track`]).
+//!
+//! With a server that knows round 2 ([`TrafficRole::round2`]):
+//! - an owner sends whole sets (cars and people, [`Settings::set_hz`] a second) and, between
+//!   them, updates of the cars near the group that moved ([`Settings::update_hz`] a second in
+//!   all), with what each one has been through (wrecked, blown up, part health; dead, knocked
+//!   over, health). Older servers get one whole list 10 times a second, as before;
+//! - a follower spawns copies within [`Settings::show_cars_m`] / [`Settings::show_peds_m`] of
+//!   itself and only loads the models of those further out (the "announce ring"), so they appear
+//!   at once when they come in, where they are drawn ([`super::interp::Track::peek`]);
+//! - a copy that leaves the owner's list stays [`Settings::grace_ms`] (it may come back);
+//! - the owner's damage is put on the copies once ([`CarDraw`], [`PedDraw`]);
+//! - what the player does to a copy here (shot, run over, blown up: `hook.rs` reads it,
+//!   [`CopyReading`]) is sent to the owner as hits ([`TrafficBook::observe`],
+//!   [`TrafficBook::take_hits`]); the owner's game applies them to its own traffic
+//!   ([`TrafficBook::on_hits`]) and its next lists say how it went. A kill or wreck the owner never
+//!   confirms is undone after [`CONFIRM`]: the copy is shown again as the owner has it.
 //!
 //! A follower that stops following (it became owner, or left the group) keeps its copies as its
 //! own traffic ("adopted"): nothing vanishes in front of anyone. As owner it reports them with the
@@ -18,17 +34,19 @@
 
 use std::time::{Duration, Instant};
 
-use tides_coop_proto::traffic::{MAX_CARS, MAX_PEDS, nearest_first, tflag};
-use tides_coop_proto::{PlayerState, RoleKind, TrafficCar, TrafficLink, TrafficMsg, TrafficPed, TrafficRole, VehicleState, seq_newer};
+use tides_coop_proto::traffic::{DEFAULT_CARS, DEFAULT_PEDS, MAX_CARS, MAX_CARS_SET, MAX_HITS, MAX_PEDS, MAX_PEDS_SET, SetAssembler, cstat, hit, nearest_first, pstat, tflag};
+use tides_coop_proto::{
+    ListKind, PlayerState, RoleKind, TrafficCar, TrafficCarStatus, TrafficHit, TrafficHits, TrafficLink, TrafficMsg, TrafficPed, TrafficPedStatus, TrafficRole,
+    VehicleState, health_from_u8, health_to_u8, seq_newer,
+};
 
 use super::interp::{Sampled, Track};
 
-/// How often an owner reads and reports its traffic (pedestrians every other time).
+/// How often an owner reads and reports its traffic to an older server (pedestrians every
+/// other time).
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// Pedestrian copies spawned per tick at most (cars spawn one at a time anyway).
 pub const PED_SPAWNS_PER_TICK: usize = 2;
-/// How far an owner looks for its traffic (m from itself; followers are within 120 m).
-pub const SCAN_RADIUS_M: f32 = 220.0;
 /// A follower removes its own leftover traffic within this distance, this many per tick, twice a
 /// second (drivers before their cars: the game deletes through a ring buffer that can overflow).
 pub const SWEEP_RADIUS_M: f32 = 150.0;
@@ -37,9 +55,10 @@ pub const SWEEP_EVERY: Duration = Duration::from_millis(500);
 /// Right after it starts following, a player sweeps every tick this long: its own traffic goes
 /// while the copies come, so the street never shows both.
 pub const SWEEP_FAST_FOR: Duration = Duration::from_secs(3);
-/// A car copy that left the owner's list waits this long (server ms) before it is removed: a
-/// traffic car someone got into leaves the list as it becomes a co-op car, which reuses the copy.
-const LEAVING_GRACE_MS: f64 = 1000.0;
+/// A car copy that left the owner's list waits at least this long (server ms) before it is
+/// removed: a traffic car someone got into leaves the list as it becomes a co-op car, which
+/// reuses the copy.
+const LEAVING_MIN_MS: f64 = 1000.0;
 /// Taken-over entities further than this from the player are removed (the game will not: they
 /// were spawned as copies).
 pub const ADOPTED_DROP_M: f32 = 200.0;
@@ -47,6 +66,118 @@ pub const ADOPTED_DROP_M: f32 = 200.0;
 const RESPAWN_AFTER_MS: f64 = 2000.0;
 /// Copies the player got into, remembered for the registration's link this long.
 const RELEASED_KEEP: Duration = Duration::from_secs(10);
+/// Models of copies further out than the shown ring loaded at most this many at once.
+const PRELOAD_MAX: usize = 24;
+/// The same state again within this long (server ms) is not a new sample: it would stop the copy
+/// for a moment (an update and a set can carry the same reading).
+const SAME_STATE_MS: f64 = 400.0;
+/// Copies within this of the player are read for hits (m).
+pub const WATCH_M: f32 = 150.0;
+/// How often `hook.rs` reads the copies near the player for hits.
+pub const WATCH_EVERY: Duration = Duration::from_millis(100);
+/// The owner's game has this long to say that a kill or wreck done here happened there too;
+/// then the copy is shown as it is there again (spawned anew).
+pub const CONFIRM: Duration = Duration::from_secs(5);
+/// After a hit here, a healthier state from the owner (sent before the hit got there) is not put
+/// back on the copy for this long.
+const HIT_HOLD: Duration = Duration::from_millis(1500);
+/// What a copy reads right after the owner's state was put on it is not a hit (it settles).
+const SETTLE: Duration = Duration::from_millis(500);
+/// Damage is sent at most this often per copy (collected meanwhile).
+const DAMAGE_EVERY: Duration = Duration::from_millis(250);
+/// Kills, wrecks and blasts are sent this many times, this far apart (one seq: applied once).
+const REPEATS: u8 = 3;
+const REPEAT_EVERY: Duration = Duration::from_millis(150);
+/// New hits a second at most (kills, wrecks and blasts always go).
+const HITS_PER_SEC: usize = 20;
+/// A person knocked over here counts as a hit again only after this long.
+const RAGDOLL_HIT_EVERY: Duration = Duration::from_millis(1500);
+/// A copy the owner says is still down but that got up here is knocked over again after this.
+const RAGDOLL_AGAIN: Duration = Duration::from_millis(1200);
+/// Owner side: a car seen blowing up is reported as blown up this long (followers blow their
+/// copy up once; a car that was a wreck already when first seen is never said to blow up).
+const EXPLODED_FOR: Duration = Duration::from_secs(3);
+/// Copies this near a blast the owner's game had (put on a copy here) are not read for hits for a
+/// moment: the blast here hurts them as it did there.
+const ECHO_M: f32 = 25.0;
+const ECHO_FOR: Duration = Duration::from_secs(3);
+/// Part health at or below this is gone (engine: wrecked; engine and petrol tank: blown up).
+const DEAD_PART: f32 = 0.002;
+/// Part health and health changes smaller than these are not worth a hit or a setter call.
+const PART_STEP: f32 = 0.03;
+const HEALTH_STEP: f32 = 0.04;
+/// Traffic events logged at most this many per window; the rest are counted.
+const LOG_WINDOW: Duration = Duration::from_secs(10);
+const LOG_PER_WINDOW: u32 = 12;
+/// How often a line on how sharing goes is logged.
+const STATS_EVERY: Duration = Duration::from_secs(30);
+
+/// Shared traffic settings (`[coop] traffic_*` in the config).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// How far an owner looks for its traffic (m from itself).
+    pub radius_m: f32,
+    /// A follower spawns car copies within this of itself (m); further out only their models
+    /// are loaded, so they appear at once when they come in.
+    pub show_cars_m: f32,
+    /// The same for people.
+    pub show_peds_m: f32,
+    /// Most cars and people an owner shares (nearest to its group first).
+    pub cars: usize,
+    pub peds: usize,
+    /// Whole sets an owner sends a second (with the people), and car sends a second in all
+    /// (updates of the cars near the group in between). Servers that know round 2 only.
+    pub set_hz: u32,
+    pub update_hz: u32,
+    /// Updates carry the cars within this of the group (m).
+    pub near_m: f32,
+    /// A copy that left the owner's list stays this long (ms), in case it comes back.
+    pub grace_ms: u32,
+    /// Copies can be hurt here and what is done to them is sent to their owner; hits from
+    /// followers are applied to this game's traffic.
+    pub hits: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            radius_m: 320.0,
+            show_cars_m: 260.0,
+            show_peds_m: 150.0,
+            cars: DEFAULT_CARS,
+            peds: DEFAULT_PEDS,
+            set_hz: 10,
+            update_hz: 20,
+            near_m: 150.0,
+            grace_ms: 1500,
+            hits: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Within what the protocol and the game allow.
+    pub fn clamped(self) -> Self {
+        let set_hz = self.set_hz.clamp(1, 20);
+        Self {
+            radius_m: self.radius_m.clamp(100.0, 400.0),
+            show_cars_m: self.show_cars_m.clamp(50.0, 400.0),
+            show_peds_m: self.show_peds_m.clamp(30.0, 300.0),
+            cars: self.cars.min(MAX_CARS_SET),
+            peds: self.peds.min(MAX_PEDS_SET),
+            set_hz,
+            update_hz: self.update_hz.clamp(set_hz, 20),
+            near_m: self.near_m.clamp(30.0, 300.0),
+            grace_ms: self.grace_ms.min(10_000),
+            hits: self.hits,
+        }
+    }
+
+    /// The time between sends at `hz` (a tenth short of it: frames do not land exactly).
+    fn every(hz: u32) -> Duration {
+        Duration::from_micros(900_000 / u64::from(hz.clamp(1, 20)))
+    }
+}
 
 /// A copy of one of the owner's cars.
 #[derive(Clone, Debug)]
@@ -56,11 +187,49 @@ pub struct CarCopy {
     pub flags: u8,
     /// The model of the owner's driver (0 = none).
     pub driver_model: u64,
+    /// What the owner's game says about it.
+    pub status: TrafficCarStatus,
     pub track: Track<VehicleState>,
     /// The car in this game (0 = not spawned yet), and its cosmetic driver (0 = none yet).
     pub entity: u64,
     pub driver: u64,
     respawn_at_ms: f64,
+    life: CarLife,
+}
+
+/// What was done to a car copy here, and read from it.
+#[derive(Clone, Debug)]
+struct CarLife {
+    /// The owner's part health last put on it (engine, body, petrol tank), and when.
+    applied: [f32; 3],
+    applied_at: Option<Instant>,
+    /// Part health last read here.
+    seen: Option<[f32; 3]>,
+    /// Blown up here (on the owner's word, or by the player here).
+    exploded: bool,
+    /// Wrecked or blown up by the player here: waiting for the owner's game to say so too.
+    wrecked_here: Option<Instant>,
+    driver_killed: bool,
+    /// Damage done here not sent yet (part health after it), and when it may be.
+    damage: Option<[f32; 3]>,
+    damage_due: Option<Instant>,
+    last_hit: Option<Instant>,
+}
+
+impl Default for CarLife {
+    fn default() -> Self {
+        Self {
+            applied: [1.0; 3],
+            applied_at: None,
+            seen: None,
+            exploded: false,
+            wrecked_here: None,
+            driver_killed: false,
+            damage: None,
+            damage_due: None,
+            last_hit: None,
+        }
+    }
 }
 
 /// A copy of one of the owner's pedestrians.
@@ -69,9 +238,60 @@ pub struct PedCopy {
     pub id: u16,
     pub model: u64,
     pub flags: u8,
+    /// What the owner's game says about them.
+    pub status: TrafficPedStatus,
     pub track: Track<PlayerState>,
     pub entity: u64,
     respawn_at_ms: f64,
+    life: PedLife,
+}
+
+impl PedCopy {
+    /// Dead in the owner's game.
+    fn owner_dead(&self) -> bool {
+        self.flags & tflag::DEAD != 0 || self.status.has(pstat::DEAD)
+    }
+}
+
+/// What was done to a person copy here, and read from them.
+#[derive(Clone, Debug)]
+struct PedLife {
+    /// Killed on the owner's word.
+    killed: bool,
+    /// Killed by the player here: waiting for the owner's game to say so too.
+    dead_here: Option<Instant>,
+    /// The owner's health share last put on them, and when.
+    applied_health: f32,
+    applied_at: Option<Instant>,
+    seen_health: Option<f32>,
+    seen_ragdoll: bool,
+    owner_ragdoll: bool,
+    /// Last knocked over on the owner's word, and last said to be knocked over here.
+    ragdoll_at: Option<Instant>,
+    ragdoll_sent: Option<Instant>,
+    /// Health share lost here not sent yet, and when it may be.
+    damage: f32,
+    damage_due: Option<Instant>,
+    last_hit: Option<Instant>,
+}
+
+impl Default for PedLife {
+    fn default() -> Self {
+        Self {
+            killed: false,
+            dead_here: None,
+            applied_health: 1.0,
+            applied_at: None,
+            seen_health: None,
+            seen_ragdoll: false,
+            owner_ragdoll: false,
+            ragdoll_at: None,
+            ragdoll_sent: None,
+            damage: 0.0,
+            damage_due: None,
+            last_hit: None,
+        }
+    }
 }
 
 /// A former copy that is this game's own traffic now.
@@ -97,6 +317,8 @@ pub struct SeenCar {
     /// [`tflag`] bits (parked, has a driver, ...).
     pub flags: u8,
     pub driver_model: u64,
+    /// Engine, body and petrol tank health (0..=1; None: not read).
+    pub parts: Option<[f32; 3]>,
 }
 
 /// One of this game's pedestrians, as `hook.rs` read it.
@@ -108,9 +330,11 @@ pub struct SeenPed {
     pub heading: f32,
     pub vel: [f32; 2],
     pub flags: u8,
+    /// Dead, knocked over, health (bits 0 when unhurt).
+    pub status: TrafficPedStatus,
 }
 
-/// A car copy to move this frame.
+/// A car copy to move this frame, and what the owner's game did to it since the last frame.
 #[derive(Clone, Debug)]
 pub struct CarDraw {
     pub id: u16,
@@ -118,14 +342,24 @@ pub struct CarDraw {
     pub driver: u64,
     pub flags: u8,
     pub sampled: Sampled<VehicleState>,
+    /// Put this engine, body and petrol tank health on it.
+    pub parts: Option<[f32; 3]>,
+    /// Blow it up (once).
+    pub explode: bool,
 }
 
-/// A pedestrian copy to move this frame.
+/// A pedestrian copy to move this frame, and what the owner's game did to them.
 #[derive(Clone, Debug)]
 pub struct PedDraw {
     pub id: u16,
     pub entity: u64,
     pub sampled: Sampled<PlayerState>,
+    /// Do not walk them: dead, or knocked over (here or at the owner's).
+    pub hold: bool,
+    /// Kill them (once), knock them over, set their health to this share of their maximum.
+    pub kill: bool,
+    pub ragdoll: bool,
+    pub health: Option<f32>,
 }
 
 /// A copy to spawn: car (`rot`) or pedestrian (`heading`).
@@ -138,6 +372,18 @@ pub struct Spawn {
     pub heading: f32,
 }
 
+/// What a follower wants spawned this frame ([`TrafficBook::spawn_wants`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wants {
+    /// Cars and people within the shown ring, nearest first (people a few per tick).
+    pub cars: Vec<Spawn>,
+    pub peds: Vec<Spawn>,
+    /// Drivers for spawned cars that have one at the owner's: (car id, car entity, driver model).
+    pub drivers: Vec<(u16, u64, u64)>,
+    /// Models to load now: copies further out (the announce ring), and the drivers to come.
+    pub preload: Vec<u64>,
+}
+
 /// What a role change means for the game.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoleChange {
@@ -145,6 +391,61 @@ pub struct RoleChange {
     pub destroy: Vec<u64>,
     /// Copies that are this game's own traffic from now on: give them their own life back.
     pub adopt: Vec<Adopted>,
+}
+
+/// What `hook.rs` read from a copy here (followers, [`WATCH_EVERY`], copies within [`WATCH_M`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CopyReading {
+    pub entity: u64,
+    pub pos: [f32; 3],
+    /// People: dead, knocked over, health share (None: not read).
+    pub dead: bool,
+    pub ragdoll: bool,
+    pub health: Option<f32>,
+    /// Cars: engine, body and petrol tank health (None: not read), and whether the copy's
+    /// driver is dead.
+    pub parts: Option<[f32; 3]>,
+    pub driver_dead: bool,
+}
+
+/// A follower's hit on this game's traffic, for `hook.rs` to apply to the real entity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HitOrder {
+    pub entity: u64,
+    pub car: bool,
+    /// [`hit`] kind, with its value and parts as in [`TrafficHit`].
+    pub kind: u8,
+    pub value: u8,
+    pub parts: [u8; 3],
+    pub attacker: u16,
+    /// The report key (for the log).
+    pub key: u16,
+}
+
+/// Owner side: one of its cars, to tell when it blows up.
+#[derive(Clone, Copy, Debug)]
+struct OwnCar {
+    entity: u64,
+    blown: bool,
+    blown_at: Option<Instant>,
+}
+
+/// Owner side: what was last sent about a car (updates carry only what changed).
+#[derive(Clone, Copy, Debug)]
+struct SentCar {
+    entity: u64,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    flags: u8,
+    status: TrafficCarStatus,
+}
+
+/// A hit waiting to be sent (again).
+#[derive(Clone, Copy, Debug)]
+struct Outgoing {
+    hit: TrafficHit,
+    left: u8,
+    next: Instant,
 }
 
 fn car_state(c: &TrafficCar) -> VehicleState {
@@ -159,14 +460,47 @@ fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
+/// Adds a car state, unless it is the same reading again shortly after (it would stop the copy).
+fn push_car(track: &mut Track<VehicleState>, server_ms: f64, st: VehicleState, clock_now: Option<f64>) {
+    let same = track.latest().is_some_and(|l| l.pos == st.pos && l.rot == st.rot);
+    if same && track.newest_ms().is_some_and(|t| server_ms - t < SAME_STATE_MS) {
+        return;
+    }
+    track.push(server_ms, st, clock_now);
+}
+
+fn push_ped(track: &mut Track<PlayerState>, server_ms: f64, st: PlayerState, clock_now: Option<f64>) {
+    let same = track.latest().is_some_and(|l| l.pos == st.pos && l.heading_deg == st.heading_deg);
+    if same && track.newest_ms().is_some_and(|t| server_ms - t < SAME_STATE_MS) {
+        return;
+    }
+    track.push(server_ms, st, clock_now);
+}
+
+fn dead_part(v: f32) -> bool {
+    v <= DEAD_PART
+}
+
+/// Wrecked (engine gone) and blown up (engine and petrol tank gone), from part health.
+fn wreck_of(p: [f32; 3]) -> (bool, bool) {
+    (dead_part(p[0]), dead_part(p[0]) && dead_part(p[2]))
+}
+
+fn since(t: Option<Instant>, now: Instant) -> Option<Duration> {
+    t.map(|t| now.saturating_duration_since(t))
+}
+
 /// This game's side of shared traffic.
 #[derive(Debug, Default)]
 pub struct TrafficBook {
     pub role: TrafficRole,
+    pub settings: Settings,
     /// The owner whose copies are shown, and the seqs of the lists taken in.
     shown_owner: u16,
     car_seq: Option<u16>,
     ped_seq: Option<u16>,
+    /// Round 2 sets coming in parts.
+    sets: SetAssembler,
     pub cars: Vec<CarCopy>,
     pub peds: Vec<PedCopy>,
     pub adopted: Vec<Adopted>,
@@ -176,17 +510,41 @@ pub struct TrafficBook {
     /// Copies the player got into at the wheel: (entity, id, when).
     released: Vec<(u64, u16, Instant)>,
     last_report: Option<Instant>,
+    last_set: Option<Instant>,
     reports: u64,
     last_sweep: Option<Instant>,
     /// When this player started following (fast sweeps first).
     follower_since: Option<Instant>,
-    /// Car copies that left the owner's list, removed at the server time given.
+    /// Copies that left the owner's list, removed at the server time given.
     leaving: Vec<(CarCopy, f64)>,
+    leaving_peds: Vec<(PedCopy, f64)>,
     newest_ms: f64,
+    /// The server clock the copies were last drawn at (spawned copies go where they are drawn).
+    clock_ms: Option<f64>,
+    /// Owner side: cars to tell when they blow up, and what was last sent about each.
+    own_cars: Vec<OwnCar>,
+    sent: Vec<SentCar>,
+    /// Hits on copies waiting to be sent, their seq, and when the last ones were made.
+    outbox: Vec<Outgoing>,
+    hit_seq: u16,
+    hit_times: Vec<Instant>,
+    /// Hits applied to this game's traffic lately (attacker, seq): one sent again is applied once.
+    hits_seen: Vec<(u16, u16)>,
+    /// Blasts the owner's game had, put on copies here (where, when).
+    echoes: Vec<([f32; 3], Instant)>,
     log: Vec<String>,
-    /// Lists taken in, and reports sent (for the status line).
+    log_window: Option<Instant>,
+    log_count: u32,
+    log_dropped: u32,
+    /// Lists, sets and updates taken in, reports sent, hits sent and applied (status line, log).
     pub lists_in: u64,
+    pub updates_in: u64,
     pub reports_out: u64,
+    pub hits_out: u64,
+    pub hits_in: u64,
+    /// The last stats line, and the counters then.
+    stats_at: Option<Instant>,
+    stats_base: [u64; 5],
 }
 
 impl TrafficBook {
@@ -194,8 +552,76 @@ impl TrafficBook {
         std::mem::take(&mut self.log)
     }
 
+    /// A traffic event for the log, at most [`LOG_PER_WINDOW`] per [`LOG_WINDOW`] (the rest are
+    /// counted and said once).
+    fn note(&mut self, msg: String) {
+        let now = Instant::now();
+        if self.log_window.is_none_or(|t| now.saturating_duration_since(t) >= LOG_WINDOW) {
+            if self.log_dropped > 0 {
+                self.log.push(format!("traffic: {} more traffic events in the last {} s not logged", self.log_dropped, LOG_WINDOW.as_secs()));
+            }
+            self.log_window = Some(now);
+            self.log_count = 0;
+            self.log_dropped = 0;
+        }
+        if self.log_count < LOG_PER_WINDOW {
+            self.log_count += 1;
+            self.log.push(msg);
+        } else {
+            self.log_dropped += 1;
+        }
+    }
+
+    /// Every [`STATS_EVERY`] while sharing: a line for the log on how it went.
+    pub fn stats_due(&mut self, now: Instant) -> Option<String> {
+        if self.role.role == RoleKind::Solo {
+            self.stats_at = None;
+            return None;
+        }
+        let counts = [self.lists_in, self.updates_in, self.reports_out, self.hits_out, self.hits_in];
+        let Some(at) = self.stats_at else {
+            (self.stats_at, self.stats_base) = (Some(now), counts);
+            return None;
+        };
+        let secs = now.saturating_duration_since(at).as_secs_f64();
+        if secs < STATS_EVERY.as_secs_f64() {
+            return None;
+        }
+        let d: Vec<f64> = counts.iter().zip(self.stats_base).map(|(c, b)| c.saturating_sub(b) as f64).collect();
+        (self.stats_at, self.stats_base) = (Some(now), counts);
+        let rate = |n: f64| n / secs;
+        Some(if self.is_follower() {
+            let shown = |e: &[u64]| e.iter().filter(|&&e| e != 0).count();
+            format!(
+                "traffic: showing player #{}'s: {} cars listed ({} spawned), {} people ({} spawned); {:.1} lists/s of which {:.1} updates/s; {} hits sent in {:.0} s",
+                self.role.owner,
+                self.cars.len(),
+                shown(&self.cars.iter().map(|c| c.entity).collect::<Vec<_>>()),
+                self.peds.len(),
+                shown(&self.peds.iter().map(|p| p.entity).collect::<Vec<_>>()),
+                rate(d[0]),
+                rate(d[1]),
+                d[3],
+                secs
+            )
+        } else {
+            format!(
+                "traffic: owner: {:.1} sends/s ({} keys), {} hits from followers applied in {:.0} s",
+                rate(d[2]),
+                self.keys.len() + self.adopted.len(),
+                d[4],
+                secs
+            )
+        })
+    }
+
     pub fn is_follower(&self) -> bool {
         self.role.role == RoleKind::Follower
+    }
+
+    /// Hits are on: the setting, and a server that passes them.
+    pub fn hits_on(&self) -> bool {
+        self.settings.hits && self.role.round2
     }
 
     /// A role from the server.
@@ -221,10 +647,18 @@ impl TrafficBook {
             for (c, _) in self.leaving.drain(..) {
                 ch.destroy.extend([c.driver, c.entity].into_iter().filter(|&e| e != 0));
             }
+            for (p, _) in self.leaving_peds.drain(..) {
+                if p.entity != 0 {
+                    ch.destroy.push(p.entity);
+                }
+            }
             self.follower_since = None;
             self.shown_owner = 0;
             self.car_seq = None;
             self.ped_seq = None;
+            self.sets = SetAssembler::default();
+            self.outbox.clear();
+            self.echoes.clear();
         }
         if now == RoleKind::Follower && was != RoleKind::Follower {
             // Our own traffic is hidden from now on: what we took over goes with it.
@@ -235,26 +669,31 @@ impl TrafficBook {
                 ch.destroy.push(a.entity);
             }
             self.keys.clear();
+            self.own_cars.clear();
+            self.sent.clear();
             self.follower_since = Some(Instant::now());
         }
-        if (was, self.role.owner) != (now, owner) {
+        if (was, self.role.owner, self.role.round2) != (now, owner, r.round2) {
             let what = match now {
                 RoleKind::Solo => "you keep your own traffic (nobody sharing near you)".to_owned(),
                 RoleKind::Owner => format!("you own the traffic here: your cars and people are shown to {} more player(s)", r.members.len()),
                 RoleKind::Follower => format!("you show player #{owner}'s traffic here (yours is hidden)"),
             };
             let adopted = if ch.adopt.is_empty() { String::new() } else { format!("; kept {} copies as your own traffic", ch.adopt.len()) };
-            self.log.push(format!("traffic: {what}{adopted}"));
+            let older = if now != RoleKind::Solo && !r.round2 { " (an older server: at most 16 cars and 12 people, no hits)" } else { "" };
+            self.log.push(format!("traffic: {what}{adopted}{older}"));
         }
         if now != RoleKind::Owner {
             self.last_report = None;
+            self.last_set = None;
         }
         self.role = r;
         ch
     }
 
-    /// An owner's list. Returns entities to remove (copies no longer in it). Lists of anyone but
-    /// our current owner are ignored, so the old copies stay until the new owner's first list.
+    /// An owner's list, set part or update. Returns entities to remove (copies that left it
+    /// longer ago than the grace). Lists of anyone but our current owner are ignored, so the old
+    /// copies stay until the new owner's first list.
     pub fn on_msg(&mut self, m: &TrafficMsg, server_ms: f64, clock_now: Option<f64>) -> Vec<u64> {
         let mut destroy = Vec::new();
         if self.role.role != RoleKind::Follower || m.owner != self.role.owner {
@@ -271,74 +710,54 @@ impl TrafficBook {
             self.shown_owner = m.owner;
             self.car_seq = None;
             self.ped_seq = None;
+            self.sets = SetAssembler::default();
         }
         self.lists_in += 1;
         let now_ms = self.newest_ms;
         for (c, _) in self.leaving.extract_if(.., |(_, until)| *until <= now_ms) {
             destroy.extend([c.driver, c.entity].into_iter().filter(|&e| e != 0));
         }
-        if self.car_seq.is_none_or(|last| !seq_newer(last, m.seq)) {
-            self.car_seq = Some(m.seq);
-            let keep = |c: &CarCopy| m.cars.iter().any(|n| n.id == c.id && n.model == c.model);
-            let until = self.newest_ms + LEAVING_GRACE_MS;
-            for c in self.cars.iter().filter(|c| !keep(c)) {
-                if c.entity != 0 {
-                    self.leaving.push((c.clone(), until));
-                } else if c.driver != 0 {
-                    destroy.push(c.driver);
-                }
-            }
-            self.cars.retain(keep);
-            for n in &m.cars {
-                let st = car_state(n);
-                match self.cars.iter_mut().find(|c| c.id == n.id) {
-                    Some(c) => {
-                        c.flags = n.flags;
-                        c.driver_model = n.driver_model;
-                        c.track.push(server_ms, st, clock_now);
-                    }
-                    None => {
-                        if let Some(i) = self.leaving.iter().position(|(c, _)| c.id == n.id && c.model == n.model) {
-                            let (mut c, _) = self.leaving.remove(i);
-                            c.flags = n.flags;
-                            c.track.push(server_ms, st, clock_now);
-                            self.cars.push(c);
-                            continue;
-                        }
-                        let mut track = Track::default();
-                        track.push(server_ms, st, clock_now);
-                        self.cars.push(CarCopy {
-                            id: n.id,
-                            model: n.model,
-                            flags: n.flags,
-                            driver_model: n.driver_model,
-                            track,
-                            entity: 0,
-                            driver: 0,
-                            respawn_at_ms: f64::MIN,
-                        });
-                    }
-                }
+        for (p, _) in self.leaving_peds.extract_if(.., |(_, until)| *until <= now_ms) {
+            if p.entity != 0 {
+                destroy.push(p.entity);
             }
         }
-        if let Some(peds) = &m.peds
-            && self.ped_seq.is_none_or(|last| !seq_newer(last, m.seq))
-        {
-            self.ped_seq = Some(m.seq);
-            let keep = |p: &PedCopy| peds.iter().any(|n| n.id == p.id && n.model == p.model);
-            destroy.extend(self.peds.iter().filter(|p| !keep(p) && p.entity != 0).map(|p| p.entity));
-            self.peds.retain(keep);
-            for n in peds {
-                let st = ped_state(n);
-                match self.peds.iter_mut().find(|p| p.id == n.id) {
-                    Some(p) => {
-                        p.flags = n.flags;
-                        p.track.push(server_ms, st, clock_now);
-                    }
-                    None => {
-                        let mut track = Track::default();
-                        track.push(server_ms, st, clock_now);
-                        self.peds.push(PedCopy { id: n.id, model: n.model, flags: n.flags, track, entity: 0, respawn_at_ms: f64::MIN });
+        match m.kind {
+            ListKind::Whole => {
+                if self.car_seq.is_none_or(|last| !seq_newer(last, m.seq)) {
+                    self.car_seq = Some(m.seq);
+                    self.keep_cars(&m.cars, &mut destroy);
+                    self.upsert_cars(&m.cars, server_ms, clock_now);
+                }
+                if let Some(peds) = &m.peds
+                    && self.ped_seq.is_none_or(|last| !seq_newer(last, m.seq))
+                {
+                    self.ped_seq = Some(m.seq);
+                    self.keep_peds(peds, &mut destroy);
+                    self.upsert_peds(peds, server_ms, clock_now);
+                }
+            }
+            ListKind::Partial => {
+                self.updates_in += 1;
+                self.upsert_cars(&m.cars, server_ms, clock_now);
+                if let Some(peds) = &m.peds {
+                    self.upsert_peds(peds, server_ms, clock_now);
+                }
+            }
+            ListKind::Part { part, parts } => {
+                // What a part carries moves at once; only the whole set says what is gone.
+                self.upsert_cars(&m.cars, server_ms, clock_now);
+                if let Some(peds) = &m.peds {
+                    self.upsert_peds(peds, server_ms, clock_now);
+                }
+                if let Some((cars, peds)) = self.sets.add(m.seq, part, parts, m.cars.clone(), m.peds.clone())
+                    && self.car_seq.is_none_or(|last| !seq_newer(last, m.seq))
+                {
+                    self.car_seq = Some(m.seq);
+                    self.keep_cars(&cars, &mut destroy);
+                    if let Some(peds) = &peds {
+                        self.ped_seq = Some(m.seq);
+                        self.keep_peds(peds, &mut destroy);
                     }
                 }
             }
@@ -346,62 +765,258 @@ impl TrafficBook {
         destroy
     }
 
-    /// Where every spawned copy is this frame.
-    pub fn draws(&mut self, clock_now: f64) -> (Vec<CarDraw>, Vec<PedDraw>) {
-        let cars = self
-            .cars
-            .iter_mut()
-            .filter(|c| c.entity != 0)
-            .filter_map(|c| Some(CarDraw { id: c.id, entity: c.entity, driver: c.driver, flags: c.flags, sampled: c.track.sample(clock_now)? }))
-            .collect();
-        let peds = self
-            .peds
-            .iter_mut()
-            .filter(|p| p.entity != 0)
-            .filter_map(|p| Some(PedDraw { id: p.id, entity: p.entity, sampled: p.track.sample(clock_now)? }))
-            .collect();
+    /// The car copies not in `list` leave: kept for the grace (at least a second), drivers of
+    /// unspawned ones go now.
+    fn keep_cars(&mut self, list: &[TrafficCar], destroy: &mut Vec<u64>) {
+        let until = self.newest_ms + f64::from(self.settings.grace_ms).max(LEAVING_MIN_MS);
+        let keep = |c: &CarCopy| list.iter().any(|n| n.id == c.id && n.model == c.model);
+        for c in self.cars.iter().filter(|c| !keep(c)) {
+            if c.entity != 0 {
+                self.leaving.push((c.clone(), until));
+            } else if c.driver != 0 {
+                destroy.push(c.driver);
+            }
+        }
+        self.cars.retain(keep);
+    }
+
+    fn keep_peds(&mut self, list: &[TrafficPed], destroy: &mut Vec<u64>) {
+        let grace = f64::from(self.settings.grace_ms);
+        let until = self.newest_ms + grace;
+        let keep = |p: &PedCopy| list.iter().any(|n| n.id == p.id && n.model == p.model);
+        for p in self.peds.iter().filter(|p| !keep(p) && p.entity != 0) {
+            if grace > 0.0 {
+                self.leaving_peds.push((p.clone(), until));
+            } else {
+                destroy.push(p.entity);
+            }
+        }
+        self.peds.retain(keep);
+    }
+
+    fn upsert_cars(&mut self, list: &[TrafficCar], server_ms: f64, clock_now: Option<f64>) {
+        for n in list {
+            let st = car_state(n);
+            if let Some(c) = self.cars.iter_mut().find(|c| c.id == n.id) {
+                c.flags = n.flags;
+                c.driver_model = n.driver_model;
+                c.status = n.status;
+                push_car(&mut c.track, server_ms, st, clock_now);
+                continue;
+            }
+            if let Some(i) = self.leaving.iter().position(|(c, _)| c.id == n.id && c.model == n.model) {
+                let (mut c, _) = self.leaving.remove(i);
+                c.flags = n.flags;
+                c.driver_model = n.driver_model;
+                c.status = n.status;
+                push_car(&mut c.track, server_ms, st, clock_now);
+                self.cars.push(c);
+                continue;
+            }
+            let mut track = Track::default();
+            track.push(server_ms, st, clock_now);
+            self.cars.push(CarCopy {
+                id: n.id,
+                model: n.model,
+                flags: n.flags,
+                driver_model: n.driver_model,
+                status: n.status,
+                track,
+                entity: 0,
+                driver: 0,
+                respawn_at_ms: f64::MIN,
+                life: CarLife::default(),
+            });
+        }
+    }
+
+    fn upsert_peds(&mut self, list: &[TrafficPed], server_ms: f64, clock_now: Option<f64>) {
+        for n in list {
+            let st = ped_state(n);
+            if let Some(p) = self.peds.iter_mut().find(|p| p.id == n.id) {
+                p.flags = n.flags;
+                p.status = n.status;
+                push_ped(&mut p.track, server_ms, st, clock_now);
+                continue;
+            }
+            if let Some(i) = self.leaving_peds.iter().position(|(p, _)| p.id == n.id && p.model == n.model) {
+                let (mut p, _) = self.leaving_peds.remove(i);
+                p.flags = n.flags;
+                p.status = n.status;
+                push_ped(&mut p.track, server_ms, st, clock_now);
+                self.peds.push(p);
+                continue;
+            }
+            let mut track = Track::default();
+            track.push(server_ms, st, clock_now);
+            self.peds.push(PedCopy {
+                id: n.id,
+                model: n.model,
+                flags: n.flags,
+                status: n.status,
+                track,
+                entity: 0,
+                respawn_at_ms: f64::MIN,
+                life: PedLife::default(),
+            });
+        }
+    }
+
+    /// Where every spawned copy is this frame, and what the owner's game did to it that the copy
+    /// has not been through yet (each put on once).
+    pub fn draws(&mut self, clock_now: f64, now: Instant) -> (Vec<CarDraw>, Vec<PedDraw>) {
+        self.clock_ms = Some(clock_now);
+        let owner = self.role.owner;
+        let mut said: Vec<String> = Vec::new();
+        let mut blasts: Vec<[f32; 3]> = Vec::new();
+        let mut cars = Vec::new();
+        for c in self.cars.iter_mut().filter(|c| c.entity != 0) {
+            let Some(sampled) = c.track.sample(clock_now) else { continue };
+            let l = &mut c.life;
+            let mut d = CarDraw { id: c.id, entity: c.entity, driver: c.driver, flags: c.flags, sampled, parts: None, explode: false };
+            if c.status.has(cstat::WRECKED) || c.status.has(cstat::EXPLODED) {
+                l.wrecked_here = None;
+            }
+            if c.status.has(cstat::EXPLODED) && !l.exploded {
+                l.exploded = true;
+                d.explode = true;
+                blasts.push(d.sampled.state.pos);
+                said.push(format!("traffic: car #{} blew up in player #{owner}'s game: blown up here too", c.id));
+            }
+            let target = if c.status.has(cstat::HAVE) { c.status.parts() } else { [1.0; 3] };
+            let changed = target.iter().zip(l.applied).any(|(t, a)| (t - a).abs() >= PART_STEP);
+            if changed {
+                let seen = l.seen.unwrap_or(l.applied);
+                let raises = target.iter().zip(seen).any(|(t, s)| *t > s + PART_STEP);
+                let held = raises && since(l.last_hit, now).is_some_and(|d| d < HIT_HOLD);
+                if !held {
+                    d.parts = Some(target);
+                    l.applied = target;
+                    l.seen = Some(target);
+                    l.applied_at = Some(now);
+                }
+            }
+            cars.push(d);
+        }
+        let mut peds = Vec::new();
+        for p in self.peds.iter_mut().filter(|p| p.entity != 0) {
+            let Some(sampled) = p.track.sample(clock_now) else { continue };
+            let dead = p.owner_dead();
+            let l = &mut p.life;
+            let mut d = PedDraw { id: p.id, entity: p.entity, sampled, hold: false, kill: false, ragdoll: false, health: None };
+            if dead {
+                if !l.killed && l.dead_here.is_none() {
+                    d.kill = true;
+                    said.push(format!("traffic: person #{} died in player #{owner}'s game: their copy dies here too", p.id));
+                }
+                l.killed = true;
+                l.dead_here = None;
+                d.hold = true;
+                peds.push(d);
+                continue;
+            }
+            if l.dead_here.is_some() {
+                // Killed here: lying there until the owner's game says so too, or the wait ends.
+                d.hold = true;
+                peds.push(d);
+                continue;
+            }
+            let owner_rag = p.status.has(pstat::RAGDOLL);
+            let again = since(l.ragdoll_at, now).is_none_or(|d| d >= RAGDOLL_AGAIN);
+            if owner_rag && again && (!l.owner_ragdoll || !l.seen_ragdoll) {
+                d.ragdoll = true;
+                l.ragdoll_at = Some(now);
+            }
+            l.owner_ragdoll = owner_rag;
+            d.hold = owner_rag || l.seen_ragdoll;
+            let target = if p.status.has(pstat::HAVE) { health_from_u8(p.status.health) } else { 1.0 };
+            if (target - l.applied_health).abs() >= HEALTH_STEP {
+                let seen = l.seen_health.unwrap_or(l.applied_health);
+                let held = target > seen + HEALTH_STEP && since(l.last_hit, now).is_some_and(|d| d < HIT_HOLD);
+                if !held && target > 0.0 {
+                    d.health = Some(target);
+                    l.applied_health = target;
+                    l.seen_health = Some(target);
+                    l.applied_at = Some(now);
+                }
+            }
+            peds.push(d);
+        }
+        for s in said {
+            self.note(s);
+        }
+        self.echoes.retain(|(_, t)| now.saturating_duration_since(*t) < ECHO_FOR);
+        self.echoes.extend(blasts.into_iter().map(|p| (p, now)));
         (cars, peds)
     }
 
-    /// Copies to spawn, nearest to `me` first: cars, pedestrians (a few per tick), and drivers for
-    /// spawned cars that have one at the owner's (car id, car entity, driver model).
-    pub fn spawn_wants(&self, me: [f32; 3]) -> (Vec<Spawn>, Vec<Spawn>, Vec<(u16, u64, u64)>) {
+    /// Copies to spawn, nearest to `me` first, within the shown ring: cars, pedestrians (a few
+    /// per tick, the living first), drivers for spawned cars that have one at the owner's; and the
+    /// models to load for copies further out.
+    pub fn spawn_wants(&self, me: [f32; 3]) -> Wants {
         let now = self.newest_ms;
-        let mut cars: Vec<Spawn> = self
-            .cars
-            .iter()
-            .filter(|c| c.entity == 0 && now >= c.respawn_at_ms)
-            .filter_map(|c| {
-                let s = c.track.latest()?;
-                Some(Spawn { id: c.id, model: c.model, pos: s.pos, rot: s.rot, heading: 0.0 })
-            })
-            .collect();
-        cars.sort_by(|a, b| dist2(a.pos, me).total_cmp(&dist2(b.pos, me)));
-        let mut peds: Vec<Spawn> = self
-            .peds
-            .iter()
-            .filter(|p| p.entity == 0 && now >= p.respawn_at_ms && p.flags & tflag::DEAD == 0)
-            .filter_map(|p| {
-                let s = p.track.latest()?;
-                Some(Spawn { id: p.id, model: p.model, pos: s.pos, rot: [0.0, 0.0, 0.0, 1.0], heading: s.heading_deg })
-            })
-            .collect();
-        peds.sort_by(|a, b| dist2(a.pos, me).total_cmp(&dist2(b.pos, me)));
+        let (ring_cars, ring_peds) = (self.settings.show_cars_m.powi(2), self.settings.show_peds_m.powi(2));
+        let mut w = Wants::default();
+        let mut preload: Vec<(f32, u64)> = Vec::new();
+        let mut cars: Vec<(f32, Spawn)> = Vec::new();
+        for c in self.cars.iter().filter(|c| c.entity == 0 && now >= c.respawn_at_ms) {
+            let Some(s) = c.track.latest() else { continue };
+            let d = dist2(s.pos, me);
+            if d <= ring_cars {
+                cars.push((d, Spawn { id: c.id, model: c.model, pos: s.pos, rot: s.rot, heading: 0.0 }));
+            } else {
+                preload.push((d, c.model));
+            }
+            if c.driver_model != 0 && c.flags & tflag::HAS_DRIVER != 0 && c.flags & tflag::PARKED == 0 {
+                preload.push((d, c.driver_model));
+            }
+        }
+        cars.sort_by(|a, b| a.0.total_cmp(&b.0));
+        w.cars = cars.into_iter().map(|(_, s)| s).collect();
+        let mut peds: Vec<(bool, f32, u16)> = Vec::new();
+        for p in self.peds.iter().filter(|p| p.entity == 0 && now >= p.respawn_at_ms) {
+            let Some(s) = p.track.latest() else { continue };
+            let d = dist2(s.pos, me);
+            if d <= ring_peds {
+                peds.push((p.owner_dead(), d, p.id));
+            } else if !p.owner_dead() {
+                preload.push((d, p.model));
+            }
+        }
+        peds.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         peds.truncate(PED_SPAWNS_PER_TICK);
-        let drivers = self
+        for (_, _, id) in peds {
+            let Some(p) = self.peds.iter().find(|p| p.id == id) else { continue };
+            // Where they are drawn now, not their newest state (which is ahead of it).
+            let Some(st) = self.clock_ms.and_then(|t| p.track.peek(t)).or_else(|| p.track.latest().cloned()) else { continue };
+            w.peds.push(Spawn { id, model: p.model, pos: st.pos, rot: [0.0, 0.0, 0.0, 1.0], heading: st.heading_deg });
+        }
+        w.drivers = self
             .cars
             .iter()
             .filter(|c| c.entity != 0 && c.driver == 0 && c.driver_model != 0 && c.flags & tflag::HAS_DRIVER != 0 && c.flags & tflag::PARKED == 0)
             .map(|c| (c.id, c.entity, c.driver_model))
             .collect();
-        (cars, peds, drivers)
+        preload.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, m) in preload {
+            if w.preload.len() >= PRELOAD_MAX {
+                break;
+            }
+            if !w.preload.contains(&m) {
+                w.preload.push(m);
+            }
+        }
+        w
     }
 
-    /// A car copy spawned: where to put it, or None when it is no longer wanted (remove it).
+    /// A car copy spawned: where to put it (where it is drawn now), or None when it is no longer
+    /// wanted (remove it).
     pub fn bind_car(&mut self, id: u16, model: u64, entity: u64) -> Option<([f32; 3], [f32; 4])> {
+        let clock = self.clock_ms;
         let c = self.cars.iter_mut().find(|c| c.id == id && c.model == model && c.entity == 0)?;
         c.entity = entity;
-        let s = c.track.latest()?;
+        c.life = CarLife::default();
+        let s = clock.and_then(|t| c.track.peek(t)).or_else(|| c.track.latest().cloned())?;
         Some((s.pos, s.rot))
     }
 
@@ -410,6 +1025,7 @@ impl TrafficBook {
         match self.peds.iter_mut().find(|p| p.id == id && p.entity == 0) {
             Some(p) => {
                 p.entity = entity;
+                p.life = PedLife::default();
                 true
             }
             None => false,
@@ -421,6 +1037,7 @@ impl TrafficBook {
         match self.cars.iter_mut().find(|c| c.id == id && c.entity != 0 && c.driver == 0) {
             Some(c) => {
                 c.driver = ped;
+                c.life.driver_killed = false;
                 true
             }
             None => false,
@@ -439,6 +1056,7 @@ impl TrafficBook {
                 c.entity = 0;
                 c.driver = 0;
                 c.respawn_at_ms = now + RESPAWN_AFTER_MS;
+                c.life = CarLife::default();
             }
             if c.driver == entity {
                 c.driver = 0;
@@ -447,6 +1065,7 @@ impl TrafficBook {
         for p in self.peds.iter_mut().filter(|p| p.entity == entity) {
             p.entity = 0;
             p.respawn_at_ms = now + RESPAWN_AFTER_MS;
+            p.life = PedLife::default();
         }
         self.leaving.retain(|(c, _)| c.entity != entity);
         for (c, _) in &mut self.leaving {
@@ -454,6 +1073,7 @@ impl TrafficBook {
                 c.driver = 0;
             }
         }
+        self.leaving_peds.retain(|(p, _)| p.entity != entity);
         self.adopted.retain(|a| a.entity != entity);
         for a in &mut self.adopted {
             if a.driver == entity {
@@ -470,7 +1090,7 @@ impl TrafficBook {
             .iter()
             .chain(self.leaving.iter().map(|(c, _)| c))
             .flat_map(|c| [c.driver, c.entity])
-            .chain(self.peds.iter().map(|p| p.entity))
+            .chain(self.peds.iter().chain(self.leaving_peds.iter().map(|(p, _)| p)).map(|p| p.entity))
             .filter(|&e| e != 0)
             .collect();
         v.extend(self.adopted.iter().filter(|a| a.driver != 0).map(|a| a.driver));
@@ -540,14 +1160,30 @@ impl TrafficBook {
         out
     }
 
-    /// For an owner: whether to read the traffic now, and whether with the pedestrians.
+    /// For an owner: whether to read the traffic now, and whether it is a whole set (with the
+    /// pedestrians) or, with a round 2 server, an update of the cars near the group.
     pub fn scan_due(&mut self, now: Instant) -> Option<bool> {
-        if self.role.role != RoleKind::Owner || self.last_report.is_some_and(|t| now.duration_since(t) < REPORT_EVERY) {
+        if self.role.role != RoleKind::Owner {
+            return None;
+        }
+        if !self.role.round2 {
+            if self.last_report.is_some_and(|t| now.duration_since(t) < REPORT_EVERY) {
+                return None;
+            }
+            self.last_report = Some(now);
+            self.reports += 1;
+            return Some(self.reports % 2 == 1);
+        }
+        let s = self.settings;
+        if self.last_report.is_some_and(|t| now.duration_since(t) < Settings::every(s.update_hz)) {
             return None;
         }
         self.last_report = Some(now);
-        self.reports += 1;
-        Some(self.reports % 2 == 1)
+        let set = self.last_set.is_none_or(|t| now.duration_since(t) >= Settings::every(s.set_hz));
+        if set {
+            self.last_set = Some(now);
+        }
+        Some(set)
     }
 
     fn key_of(&mut self, entity: u64) -> (u16, u8) {
@@ -567,36 +1203,113 @@ impl TrafficBook {
         }
     }
 
-    /// An owner's report from what the game shows: keyed (taken-over copies by the id they were
-    /// shown with), nearest to the group (`points`) first, within the budget. `peds` is None when
-    /// the pedestrians were not read this time.
-    pub fn build_report(&mut self, cars: &[SeenCar], peds: Option<&[SeenPed]>, points: &[[f32; 3]]) -> (Vec<TrafficCar>, Option<Vec<TrafficPed>>) {
-        let mut out_cars: Vec<TrafficCar> = cars
-            .iter()
-            .map(|c| {
-                let (id, f) = self.key_of(c.entity);
-                TrafficCar { id, model: c.model, pos: c.pos, rot: c.rot, vel: c.vel, steering: c.steering, flags: c.flags | f, driver_model: c.driver_model }
-            })
-            .collect();
-        nearest_first(&mut out_cars, |c| c.pos, points, MAX_CARS);
+    /// Owner side: what to say about a car from its part health. A car that blows up while
+    /// watched is said to have blown up for [`EXPLODED_FOR`]; unhurt cars say nothing (0 bytes).
+    fn own_car_status(&mut self, c: &SeenCar, key: u16, now: Instant) -> TrafficCarStatus {
+        let Some(p) = c.parts else { return TrafficCarStatus::default() };
+        let (wrecked, blown) = wreck_of(p);
+        let i = match self.own_cars.iter().position(|o| o.entity == c.entity) {
+            Some(i) => i,
+            None => {
+                // First seen: a wreck that was one already never blows up now.
+                self.own_cars.push(OwnCar { entity: c.entity, blown, blown_at: None });
+                self.own_cars.len() - 1
+            }
+        };
+        let o = &mut self.own_cars[i];
+        let went_up = blown && !o.blown;
+        if went_up {
+            o.blown_at = Some(now);
+        }
+        o.blown = blown;
+        let exploded = since(o.blown_at, now).is_some_and(|d| d < EXPLODED_FOR);
+        if went_up {
+            self.note(format!(
+                "traffic: your traffic car #{key} blew up (engine {:.2}, body {:.2}, petrol tank {:.2}): your followers see it blow up",
+                p[0], p[1], p[2]
+            ));
+        }
+        if !wrecked && p.iter().all(|v| *v >= 0.995) {
+            return TrafficCarStatus::default();
+        }
+        let mut bits = cstat::HAVE;
+        if wrecked {
+            bits |= cstat::WRECKED;
+        }
+        if exploded {
+            bits |= cstat::EXPLODED;
+        }
+        TrafficCarStatus { bits, engine: health_to_u8(p[0]), body: health_to_u8(p[1]), petrol: health_to_u8(p[2]) }
+    }
+
+    fn report_car(&mut self, c: &SeenCar, now: Instant) -> TrafficCar {
+        let (id, f) = self.key_of(c.entity);
+        let status = self.own_car_status(c, id, now);
+        TrafficCar { id, model: c.model, pos: c.pos, rot: c.rot, vel: c.vel, steering: c.steering, flags: c.flags | f, driver_model: c.driver_model, status }
+    }
+
+    fn remember_sent(&mut self, entity: u64, c: &TrafficCar) {
+        let s = SentCar { entity, pos: c.pos, rot: c.rot, flags: c.flags, status: c.status };
+        match self.sent.iter_mut().find(|x| x.entity == entity) {
+            Some(x) => *x = s,
+            None => self.sent.push(s),
+        }
+    }
+
+    /// An owner's whole set (or, to an older server, its list) from what the game shows: keyed
+    /// (taken-over copies by the id they were shown with), nearest to the group (`points`) first,
+    /// within the caps. `peds` is None when the pedestrians were not read this time.
+    pub fn build_report(&mut self, cars: &[SeenCar], peds: Option<&[SeenPed]>, points: &[[f32; 3]], now: Instant) -> (Vec<TrafficCar>, Option<Vec<TrafficPed>>) {
+        let (max_cars, max_peds) = if self.role.round2 { (self.settings.cars, self.settings.peds) } else { (MAX_CARS, MAX_PEDS) };
+        let mut seen: Vec<SeenCar> = cars.to_vec();
+        nearest_first(&mut seen, |c| c.pos, points, max_cars);
+        let out_cars: Vec<TrafficCar> = seen.iter().map(|c| self.report_car(c, now)).collect();
+        for (c, t) in seen.iter().zip(&out_cars) {
+            self.remember_sent(c.entity, t);
+        }
         let out_peds = peds.map(|peds| {
             let mut v: Vec<TrafficPed> = peds
                 .iter()
                 .map(|p| {
                     let (id, f) = self.key_of(p.entity);
-                    TrafficPed { id, model: p.model, pos: p.pos, heading: p.heading, vel: p.vel, flags: p.flags | f }
+                    TrafficPed { id, model: p.model, pos: p.pos, heading: p.heading, vel: p.vel, flags: p.flags | f, status: p.status }
                 })
                 .collect();
-            nearest_first(&mut v, |p| p.pos, points, MAX_PEDS);
+            nearest_first(&mut v, |p| p.pos, points, max_peds);
             v
         });
         // Keys of what was not seen this time are forgotten (cars every report, pedestrians when read).
-        let seen: Vec<u64> = cars.iter().map(|c| c.entity).chain(peds.into_iter().flatten().map(|p| p.entity)).collect();
+        let seen_all: Vec<u64> = cars.iter().map(|c| c.entity).chain(peds.into_iter().flatten().map(|p| p.entity)).collect();
         let peds_read = peds.is_some();
         let ped_entities: Vec<u64> = self.keys.iter().map(|k| k.0).filter(|e| !cars.iter().any(|c| c.entity == *e)).collect();
-        self.keys.retain(|k| seen.contains(&k.0) || (!peds_read && ped_entities.contains(&k.0)));
+        self.keys.retain(|k| seen_all.contains(&k.0) || (!peds_read && ped_entities.contains(&k.0)));
+        self.own_cars.retain(|o| cars.iter().any(|c| c.entity == o.entity));
+        self.sent.retain(|s| cars.iter().any(|c| c.entity == s.entity));
         self.reports_out += 1;
         (out_cars, out_peds)
+    }
+
+    /// An owner's update (round 2): the cars within [`Settings::near_m`] of the group that moved
+    /// or changed since they were last sent, nearest first.
+    pub fn build_update(&mut self, cars: &[SeenCar], points: &[[f32; 3]], now: Instant) -> Vec<TrafficCar> {
+        let r2 = self.settings.near_m.powi(2);
+        let mut near: Vec<SeenCar> = cars.iter().filter(|c| points.iter().any(|p| dist2(c.pos, *p) <= r2)).copied().collect();
+        nearest_first(&mut near, |c| c.pos, points, self.settings.cars);
+        let mut out = Vec::new();
+        for c in &near {
+            let t = self.report_car(c, now);
+            let changed = self.sent.iter().find(|s| s.entity == c.entity).is_none_or(|s| {
+                dist2(s.pos, t.pos) > 0.0004 || s.rot.iter().zip(t.rot).any(|(a, b)| (a - b).abs() > 0.0005) || s.flags != t.flags || s.status != t.status
+            });
+            if changed {
+                self.remember_sent(c.entity, &t);
+                out.push(t);
+            }
+        }
+        if !out.is_empty() {
+            self.reports_out += 1;
+        }
+        out
     }
 
     /// Whether a sweep of leftover own traffic is due (followers, twice a second).
@@ -609,6 +1322,210 @@ impl TrafficBook {
         true
     }
 
+    /// A follower: what `hook.rs` read from the copies near the player. Damage, kills, knock-overs
+    /// and blasts done here become hits for the owner ([`Self::take_hits`]); copies the owner's
+    /// game never confirmed dead or wrecked within [`CONFIRM`] are removed to be spawned again
+    /// as they are there (returned).
+    pub fn observe(&mut self, readings: &[CopyReading], now: Instant) -> Vec<u64> {
+        if !self.is_follower() {
+            return Vec::new();
+        }
+        let owner = self.role.owner;
+        self.echoes.retain(|(_, t)| now.saturating_duration_since(*t) < ECHO_FOR);
+        let mut hits: Vec<(u16, bool, u8, u8, [u8; 3])> = Vec::new();
+        let mut said: Vec<String> = Vec::new();
+        for r in readings {
+            let echo = self.echoes.iter().any(|(p, _)| dist2(*p, r.pos) <= ECHO_M * ECHO_M);
+            if let Some(c) = self.cars.iter_mut().find(|c| c.entity == r.entity) {
+                let (id, status) = (c.id, c.status);
+                let l = &mut c.life;
+                let quiet = echo || since(l.applied_at, now).is_some_and(|d| d < SETTLE);
+                let mut made = false;
+                if let Some(p) = r.parts {
+                    let prev = l.seen.unwrap_or(l.applied);
+                    l.seen = Some(p);
+                    if !quiet {
+                        let (wrecked, blown) = wreck_of(p);
+                        let (was_wrecked, was_blown) = wreck_of(prev);
+                        if p.iter().zip(prev).any(|(n, o)| o - n >= PART_STEP) {
+                            l.damage = Some(p);
+                        }
+                        if blown && !was_blown && !l.exploded && !status.has(cstat::EXPLODED) {
+                            l.exploded = true;
+                            l.wrecked_here = Some(now);
+                            hits.push((id, true, hit::EXPLODED, 0, [0; 3]));
+                            said.push(format!("traffic: you blew up car #{id}: told player #{owner}"));
+                            made = true;
+                        } else if wrecked && !was_wrecked && !status.has(cstat::WRECKED) {
+                            l.wrecked_here = Some(now);
+                            hits.push((id, true, hit::KILLED, 0, [0; 3]));
+                            said.push(format!("traffic: you wrecked car #{id}: told player #{owner}"));
+                            made = true;
+                        }
+                    }
+                }
+                if l.damage_due.is_none_or(|t| now >= t)
+                    && let Some(p) = l.damage.take()
+                {
+                    hits.push((id, true, hit::DAMAGED, 0, p.map(health_to_u8)));
+                    l.damage_due = Some(now + DAMAGE_EVERY);
+                    made = true;
+                }
+                if r.driver_dead && c.driver != 0 && !l.driver_killed && !quiet {
+                    l.driver_killed = true;
+                    hits.push((id, true, hit::DRIVER_KILLED, 0, [0; 3]));
+                    said.push(format!("traffic: you killed the driver of car #{id}: told player #{owner}"));
+                    made = true;
+                }
+                if made {
+                    l.last_hit = Some(now);
+                }
+                continue;
+            }
+            let Some(p) = self.peds.iter_mut().find(|p| p.entity == r.entity) else { continue };
+            let (id, dead_owner, owner_rag) = (p.id, p.owner_dead(), p.status.has(pstat::RAGDOLL));
+            let l = &mut p.life;
+            let quiet = echo || since(l.applied_at, now).is_some_and(|d| d < SETTLE);
+            if r.dead {
+                if !dead_owner && !l.killed && l.dead_here.is_none() {
+                    l.dead_here = Some(now);
+                    if !quiet {
+                        l.last_hit = Some(now);
+                        hits.push((id, false, hit::KILLED, 0, [0; 3]));
+                        said.push(format!("traffic: you killed person #{id}: told player #{owner}"));
+                    }
+                }
+                l.seen_health = Some(0.0);
+                continue;
+            }
+            let mut made = false;
+            if let Some(h) = r.health {
+                let prev = l.seen_health.unwrap_or(l.applied_health);
+                l.seen_health = Some(h);
+                if !quiet && prev - h >= HEALTH_STEP {
+                    l.damage += prev - h;
+                }
+            }
+            if l.damage > 0.0 && l.damage_due.is_none_or(|t| now >= t) {
+                hits.push((id, false, hit::DAMAGED, health_to_u8(l.damage.min(1.0)), [0; 3]));
+                l.damage = 0.0;
+                l.damage_due = Some(now + DAMAGE_EVERY);
+                made = true;
+            }
+            let ours = since(l.ragdoll_at, now).is_some_and(|d| d < RAGDOLL_HIT_EVERY);
+            if r.ragdoll && !l.seen_ragdoll && !quiet && !owner_rag && !ours && since(l.ragdoll_sent, now).is_none_or(|d| d >= RAGDOLL_HIT_EVERY) {
+                l.ragdoll_sent = Some(now);
+                hits.push((id, false, hit::RAGDOLL, 0, [0; 3]));
+                made = true;
+            }
+            l.seen_ragdoll = r.ragdoll;
+            if made {
+                l.last_hit = Some(now);
+            }
+        }
+        if self.hits_on() {
+            for (id, car, kind, value, parts) in hits {
+                self.queue_hit(id, car, kind, value, parts, now);
+            }
+        }
+        for s in said {
+            self.note(s);
+        }
+        self.expire_unconfirmed(now)
+    }
+
+    /// Copies killed or wrecked here that the owner's game still has alive and well after
+    /// [`CONFIRM`]: removed, to be spawned again as they are there.
+    fn expire_unconfirmed(&mut self, now: Instant) -> Vec<u64> {
+        let owner = self.role.owner;
+        let at = self.newest_ms;
+        let mut destroy = Vec::new();
+        let mut said = Vec::new();
+        for c in &mut self.cars {
+            if since(c.life.wrecked_here, now).is_some_and(|d| d >= CONFIRM) && c.entity != 0 {
+                destroy.extend([c.driver, c.entity].into_iter().filter(|&e| e != 0));
+                said.push(format!("traffic: car #{} you wrecked is fine in player #{owner}'s game (the hit did not take there): shown as it is there", c.id));
+                (c.entity, c.driver, c.respawn_at_ms, c.life) = (0, 0, at, CarLife::default());
+            }
+        }
+        for p in &mut self.peds {
+            if since(p.life.dead_here, now).is_some_and(|d| d >= CONFIRM) && p.entity != 0 && !p.owner_dead() {
+                destroy.push(p.entity);
+                said.push(format!("traffic: person #{} you killed is alive in player #{owner}'s game (the hit did not take there): shown alive again", p.id));
+                (p.entity, p.respawn_at_ms, p.life) = (0, at, PedLife::default());
+            }
+        }
+        for s in said {
+            self.note(s);
+        }
+        destroy
+    }
+
+    fn queue_hit(&mut self, id: u16, car: bool, kind: u8, value: u8, parts: [u8; 3], now: Instant) {
+        self.hit_times.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(1));
+        let big = matches!(kind, hit::KILLED | hit::EXPLODED | hit::DRIVER_KILLED);
+        if !big && self.hit_times.len() >= HITS_PER_SEC {
+            return;
+        }
+        self.hit_times.push(now);
+        self.hit_seq = self.hit_seq.wrapping_add(1);
+        let hit = TrafficHit { id, car, kind, seq: self.hit_seq, value, parts, attacker: 0 };
+        self.outbox.push(Outgoing { hit, left: if big { REPEATS } else { 1 }, next: now });
+    }
+
+    /// Hits to send now (kills, wrecks and blasts go [`REPEATS`] times with one seq).
+    pub fn take_hits(&mut self, now: Instant) -> Vec<TrafficHit> {
+        let mut out = Vec::new();
+        for o in &mut self.outbox {
+            if o.next <= now && out.len() < MAX_HITS {
+                out.push(o.hit);
+                o.left -= 1;
+                o.next = now + REPEAT_EVERY;
+            }
+        }
+        self.outbox.retain(|o| o.left > 0);
+        self.hits_out += out.len() as u64;
+        out
+    }
+
+    /// An owner: hits from followers on its traffic, for `hook.rs` to apply to the entities (each
+    /// hit once, however many times it was sent).
+    pub fn on_hits(&mut self, h: &TrafficHits) -> Vec<HitOrder> {
+        let mut out = Vec::new();
+        if self.role.role != RoleKind::Owner || !self.settings.hits {
+            return out;
+        }
+        for x in &h.hits {
+            if self.hits_seen.contains(&(x.attacker, x.seq)) {
+                continue;
+            }
+            self.hits_seen.push((x.attacker, x.seq));
+            if self.hits_seen.len() > 256 {
+                self.hits_seen.remove(0);
+            }
+            let entity = self
+                .adopted
+                .iter()
+                .find(|a| a.id == x.id && a.car == x.car)
+                .map(|a| a.entity)
+                .or_else(|| self.keys.iter().find(|k| k.1 == x.id).map(|k| k.0));
+            let Some(entity) = entity else { continue };
+            self.hits_in += 1;
+            let what = match (x.car, x.kind) {
+                (false, hit::KILLED) => Some(format!("killed your person #{}", x.id)),
+                (true, hit::KILLED) => Some(format!("wrecked your car #{}", x.id)),
+                (true, hit::EXPLODED) => Some(format!("blew up your car #{}", x.id)),
+                (true, hit::DRIVER_KILLED) => Some(format!("killed the driver of your car #{}", x.id)),
+                _ => None,
+            };
+            if let Some(w) = what {
+                self.note(format!("traffic: player #{} {w}: done here too", x.attacker));
+            }
+            out.push(HitOrder { entity, car: x.car, kind: x.kind, value: x.value, parts: x.parts, attacker: x.attacker, key: x.id });
+        }
+        out
+    }
+
     /// Ends sharing (the session ends): copies to remove; taken-over entities are left to
     /// [`ADOPTED_DROP_M`] (returned separately).
     pub fn clear(&mut self) -> (Vec<u64>, Vec<Adopted>) {
@@ -616,7 +1533,13 @@ impl TrafficBook {
         self.cars.clear();
         self.peds.clear();
         self.leaving.clear();
+        self.leaving_peds.clear();
         self.keys.clear();
+        self.own_cars.clear();
+        self.sent.clear();
+        self.outbox.clear();
+        self.echoes.clear();
+        self.sets = SetAssembler::default();
         self.role = TrafficRole::default();
         (destroy, std::mem::take(&mut self.adopted))
     }
@@ -627,7 +1550,11 @@ mod tests {
     use super::*;
 
     fn role(r: RoleKind, owner: u16) -> TrafficRole {
-        TrafficRole { role: r, owner, members: vec![], taken: vec![] }
+        TrafficRole { role: r, owner, members: vec![], taken: vec![], round2: false }
+    }
+
+    fn role2(r: RoleKind, owner: u16) -> TrafficRole {
+        TrafficRole { round2: true, ..role(r, owner) }
     }
 
     fn tc(id: u16, x: f32, flags: u8) -> TrafficCar {
@@ -640,27 +1567,49 @@ mod tests {
     }
 
     fn msg(owner: u16, seq: u16, cars: Vec<TrafficCar>, peds: Option<Vec<TrafficPed>>) -> TrafficMsg {
-        TrafficMsg { server_time: 0, owner, seq, cars, peds }
+        TrafficMsg { server_time: 0, owner, seq, kind: ListKind::Whole, cars, peds }
+    }
+
+    fn part(seq: u16, part: u8, parts: u8, cars: Vec<TrafficCar>, peds: Option<Vec<TrafficPed>>) -> TrafficMsg {
+        TrafficMsg { server_time: 0, owner: 2, seq, kind: ListKind::Part { part, parts }, cars, peds }
+    }
+
+    fn seen_car(entity: u64, x: f32, parts: Option<[f32; 3]>) -> SeenCar {
+        SeenCar { entity, model: 0x555, pos: [x, 0.0, 0.0], rot: [0.0, 0.0, 0.0, 1.0], vel: [0.0; 3], steering: 0, flags: 0, driver_model: 0, parts }
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// The book of a follower that keeps no grace for people and the least for cars (1 s).
+    fn follower(owner: u16) -> TrafficBook {
+        let mut b = TrafficBook::default();
+        b.settings.grace_ms = 0;
+        b.on_role(role(RoleKind::Follower, owner));
+        b
     }
 
     #[test]
     fn a_follower_shows_its_owners_lists_and_drops_what_left_them() {
         let mut b = TrafficBook::default();
+        b.settings.grace_ms = 0;
         assert!(b.on_msg(&msg(2, 1, vec![tc(10, 0.0, 0)], None), 0.0, None).is_empty());
         assert!(b.cars.is_empty(), "not a follower yet: ignored");
         b.on_role(role(RoleKind::Follower, 2));
         b.on_msg(&msg(2, 1, vec![tc(10, 5.0, tflag::HAS_DRIVER), tc(11, 50.0, tflag::PARKED)], Some(vec![tp(20, 3.0)])), 0.0, None);
         assert_eq!((b.cars.len(), b.peds.len()), (2, 1));
         // Spawn nearest first; the moving car with a driver gets one once spawned, the parked one never.
-        let (cars, peds, drivers) = b.spawn_wants([0.0; 3]);
-        assert_eq!(cars.iter().map(|s| s.id).collect::<Vec<_>>(), vec![10, 11]);
-        assert_eq!(peds.len(), 1);
-        assert!(drivers.is_empty());
+        let w = b.spawn_wants([0.0; 3]);
+        assert_eq!(w.cars.iter().map(|s| s.id).collect::<Vec<_>>(), vec![10, 11]);
+        assert_eq!(w.peds.len(), 1);
+        assert!(w.drivers.is_empty());
+        assert_eq!(w.preload, vec![0x30A], "the driver to come is loaded meanwhile");
         assert_eq!(b.bind_car(10, 0x10A, 0xA000), Some(([5.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])));
         assert_eq!(b.bind_car(11, 0x999, 0xB000), None, "wrong model: not it");
         assert!(b.bind_car(11, 0x10B, 0xB000).is_some());
         assert!(b.bind_ped(20, 0xC000));
-        assert_eq!(b.spawn_wants([0.0; 3]).2, vec![(10, 0xA000, 0x30A)]);
+        assert_eq!(b.spawn_wants([0.0; 3]).drivers, vec![(10, 0xA000, 0x30A)]);
         assert!(b.bind_driver(10, 0xD000));
         assert_eq!(b.copy_entities().len(), 4);
         // An older list is ignored; a newer one without car 11: it goes, a second later (a car
@@ -680,15 +1629,14 @@ mod tests {
         // Another player's list is not ours.
         assert!(b.on_msg(&msg(9, 6, vec![], Some(vec![])), 1200.0, None).is_empty());
         assert_eq!(b.cars.len(), 1);
-        let (draws, _) = b.draws(1150.0);
+        let (draws, _) = b.draws(1150.0, Instant::now());
         assert_eq!(draws.len(), 1);
         assert_eq!((draws[0].entity, draws[0].driver), (0xA000, 0xD000));
     }
 
     #[test]
     fn a_new_owners_list_swaps_the_copies_keeping_the_same_ids() {
-        let mut b = TrafficBook::default();
-        b.on_role(role(RoleKind::Follower, 2));
+        let mut b = follower(2);
         b.on_msg(&msg(2, 7, vec![tc(10, 0.0, 0), tc(11, 9.0, 0)], Some(vec![tp(20, 0.0)])), 0.0, None);
         b.bind_car(10, 0x10A, 0xA000);
         b.bind_car(11, 0x10B, 0xB000);
@@ -708,14 +1656,13 @@ mod tests {
 
     #[test]
     fn a_follower_that_takes_over_keeps_its_copies_and_reports_them_with_their_ids() {
-        let mut b = TrafficBook::default();
-        b.on_role(role(RoleKind::Follower, 2));
+        let mut b = follower(2);
         b.on_msg(&msg(2, 1, vec![tc(10, 0.0, tflag::HAS_DRIVER), tc(11, 9.0, 0)], Some(vec![tp(20, 0.0)])), 0.0, None);
         b.bind_car(10, 0x10A, 0xA000);
         b.bind_driver(10, 0xD000);
         b.bind_ped(20, 0xC000);
         // 11 was never spawned: nothing to keep.
-        let ch = b.on_role(TrafficRole { role: RoleKind::Owner, owner: 5, members: vec![3], taken: vec![] });
+        let ch = b.on_role(TrafficRole { role: RoleKind::Owner, owner: 5, members: vec![3], taken: vec![], round2: false });
         assert_eq!(ch.adopt.len(), 2);
         assert!(ch.destroy.is_empty());
         assert!(b.cars.is_empty() && b.peds.is_empty());
@@ -725,17 +1672,17 @@ mod tests {
         assert_eq!(b.scan_due(now), Some(true));
         assert_eq!(b.scan_due(now), None, "10 a second");
         let seen = [
-            SeenCar { entity: 0xA000, model: 0x10A, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], vel: [0.0; 3], steering: 0, flags: tflag::HAS_DRIVER, driver_model: 0x30A },
-            SeenCar { entity: 0xE000, model: 0x555, pos: [30.0, 0.0, 0.0], rot: [0.0, 0.0, 0.0, 1.0], vel: [0.0; 3], steering: 0, flags: 0, driver_model: 0 },
+            SeenCar { flags: tflag::HAS_DRIVER, driver_model: 0x30A, model: 0x10A, ..seen_car(0xA000, 0.0, None) },
+            seen_car(0xE000, 30.0, None),
         ];
-        let peds = [SeenPed { entity: 0xC000, model: 0x214, pos: [1.0, 0.0, 0.0], heading: 0.0, vel: [0.0; 2], flags: 0 }];
-        let (cars, peds_out) = b.build_report(&seen, Some(&peds), &[[0.0; 3]]);
+        let peds = [SeenPed { entity: 0xC000, model: 0x214, pos: [1.0, 0.0, 0.0], heading: 0.0, vel: [0.0; 2], flags: 0, status: TrafficPedStatus::default() }];
+        let (cars, peds_out) = b.build_report(&seen, Some(&peds), &[[0.0; 3]], now);
         assert_eq!((cars[0].id, cars[0].flags), (10, tflag::HAS_DRIVER | tflag::ADOPTED));
         assert_eq!(cars[1].flags, 0);
         assert!(cars[1].id != 10 && cars[1].id != 20);
         assert_eq!(peds_out.unwrap()[0].id, 20);
         // The same entity keeps its key.
-        let (again, none) = b.build_report(&seen, None, &[[0.0; 3]]);
+        let (again, none) = b.build_report(&seen, None, &[[0.0; 3]], now);
         assert_eq!(again[1].id, cars[1].id);
         assert!(none.is_none());
         // Becoming a follower again: our own traffic (and what we kept) goes.
@@ -746,8 +1693,7 @@ mod tests {
 
     #[test]
     fn taking_the_wheel_of_a_copy_makes_it_your_car_and_links_its_registration() {
-        let mut b = TrafficBook::default();
-        b.on_role(role(RoleKind::Follower, 2));
+        let mut b = follower(2);
         b.on_msg(&msg(2, 1, vec![tc(10, 0.0, tflag::HAS_DRIVER)], None), 0.0, None);
         b.bind_car(10, 0x10A, 0xA000);
         b.bind_driver(10, 0xD000);
@@ -763,8 +1709,7 @@ mod tests {
 
     #[test]
     fn a_car_someone_else_took_is_handed_to_the_co_op_cars() {
-        let mut b = TrafficBook::default();
-        b.on_role(role(RoleKind::Follower, 2));
+        let mut b = follower(2);
         b.on_msg(&msg(2, 1, vec![tc(10, 0.0, tflag::HAS_DRIVER)], None), 0.0, None);
         b.bind_car(10, 0x10A, 0xA000);
         b.bind_driver(10, 0xD000);
@@ -775,24 +1720,22 @@ mod tests {
         // Owner side: its own car (by key) or a kept copy (by id) someone took.
         let mut o = TrafficBook::default();
         o.on_role(role(RoleKind::Owner, 1));
-        let seen = [SeenCar { entity: 0xE000, model: 0x555, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], vel: [0.0; 3], steering: 0, flags: 0, driver_model: 0 }];
-        let (cars, _) = o.build_report(&seen, None, &[[0.0; 3]]);
+        let (cars, _) = o.build_report(&[seen_car(0xE000, 0.0, None)], None, &[[0.0; 3]], Instant::now());
         assert_eq!(o.link_for(0xE000), Some(TrafficLink::OwnKey(cars[0].id)));
-        o.on_role(TrafficRole { role: RoleKind::Owner, owner: 1, members: vec![2], taken: vec![(cars[0].id, 300)] });
+        o.on_role(TrafficRole { role: RoleKind::Owner, owner: 1, members: vec![2], taken: vec![(cars[0].id, 300)], round2: false });
         assert_eq!(o.taken_own_cars(), vec![((0xE000, 0), 300)]);
         assert!(o.taken_own_cars().is_empty(), "once");
     }
 
     #[test]
     fn a_vanished_copy_comes_back_later_and_sweeps_are_twice_a_second() {
-        let mut b = TrafficBook::default();
-        b.on_role(role(RoleKind::Follower, 2));
+        let mut b = follower(2);
         b.on_msg(&msg(2, 1, vec![tc(10, 0.0, 0)], None), 1000.0, None);
         b.bind_car(10, 0x10A, 0xA000);
         b.entity_gone(0xA000);
-        assert!(b.spawn_wants([0.0; 3]).0.is_empty());
+        assert!(b.spawn_wants([0.0; 3]).cars.is_empty());
         b.on_msg(&msg(2, 2, vec![tc(10, 0.0, 0)], None), 1000.0 + RESPAWN_AFTER_MS, None);
-        assert_eq!(b.spawn_wants([0.0; 3]).0.len(), 1);
+        assert_eq!(b.spawn_wants([0.0; 3]).cars.len(), 1);
         // Every tick right after starting to follow, then twice a second.
         let t0 = b.follower_since.expect("following");
         assert!(b.sweep_due(t0 + Duration::from_millis(1000)));
@@ -803,5 +1746,259 @@ mod tests {
         assert!(b.sweep_due(t + SWEEP_EVERY));
         let (destroy, kept) = b.clear();
         assert!(destroy.is_empty() && kept.is_empty());
+    }
+
+    #[test]
+    fn round2_sets_in_parts_remove_only_when_whole_and_updates_never_remove() {
+        let mut b = TrafficBook::default();
+        b.settings.grace_ms = 0;
+        b.on_role(role2(RoleKind::Follower, 2));
+        // Set 1 in two parts, in any order: both cars and the person, as each part comes.
+        b.on_msg(&part(1, 1, 2, vec![tc(11, 5.0, 0)], Some(vec![])), 0.0, None);
+        assert_eq!(b.cars.len(), 1, "a part moves what it carries at once");
+        b.on_msg(&part(1, 0, 2, vec![tc(10, 0.0, 0)], Some(vec![tp(20, 1.0)])), 0.0, None);
+        assert_eq!((b.cars.len(), b.peds.len()), (2, 1));
+        b.bind_car(10, 0x10A, 0xA000);
+        b.bind_car(11, 0x10B, 0xB000);
+        b.bind_ped(20, 0xC000);
+        // Set 2 loses a part: nothing is removed.
+        assert!(b.on_msg(&part(2, 0, 2, vec![tc(10, 1.0, 0)], Some(vec![])), 100.0, None).is_empty());
+        assert_eq!((b.cars.len(), b.peds.len()), (2, 1), "a set with a part missing removes nothing");
+        // An update moves car 11 and removes nothing.
+        let upd = TrafficMsg { server_time: 0, owner: 2, seq: 3, kind: ListKind::Partial, cars: vec![tc(11, 6.0, 0)], peds: None };
+        assert!(b.on_msg(&upd, 150.0, None).is_empty());
+        assert_eq!(b.updates_in, 1);
+        assert_eq!(b.cars.iter().find(|c| c.id == 11).unwrap().track.latest().unwrap().pos[0], 6.0);
+        assert_eq!(b.cars.len(), 2);
+        // Set 4, whole, without car 11 and the person: the person goes now (no grace here), the
+        // car a second later.
+        assert_eq!(b.on_msg(&part(4, 0, 1, vec![tc(10, 2.0, 0)], Some(vec![])), 200.0, None), vec![0xC000]);
+        assert_eq!((b.cars.len(), b.peds.len()), (1, 0));
+        assert_eq!(b.on_msg(&part(5, 0, 1, vec![tc(10, 3.0, 0)], Some(vec![])), 1200.0, None), vec![0xB000]);
+        // A part of an older set changes nothing.
+        assert!(b.on_msg(&part(4, 0, 1, vec![], Some(vec![])), 1300.0, None).is_empty());
+        assert_eq!(b.cars.len(), 1);
+        // The same reading again shortly after is not a new sample (the copy would stop); later it is.
+        let same = TrafficMsg { kind: ListKind::Partial, seq: 6, cars: vec![tc(10, 3.0, 0)], ..upd.clone() };
+        b.on_msg(&same, 1350.0, None);
+        assert_eq!(b.cars[0].track.newest_ms(), Some(1200.0));
+        b.on_msg(&TrafficMsg { seq: 7, ..same.clone() }, 1700.0, None);
+        assert_eq!(b.cars[0].track.newest_ms(), Some(1700.0));
+    }
+
+    #[test]
+    fn copies_stay_for_the_grace_and_far_ones_only_load_their_models() {
+        let mut b = TrafficBook::default();
+        b.settings.show_cars_m = 100.0;
+        b.settings.show_peds_m = 50.0;
+        b.on_role(role2(RoleKind::Follower, 2));
+        b.on_msg(&msg(2, 1, vec![tc(10, 20.0, tflag::HAS_DRIVER), tc(11, 300.0, tflag::HAS_DRIVER)], Some(vec![tp(20, 10.0), tp(21, 80.0)])), 0.0, None);
+        let w = b.spawn_wants([0.0; 3]);
+        assert_eq!(w.cars.iter().map(|s| s.id).collect::<Vec<_>>(), vec![10], "car 11 is out of the shown ring");
+        assert_eq!(w.peds.iter().map(|s| s.id).collect::<Vec<_>>(), vec![20]);
+        assert_eq!(w.preload, vec![0x30A, 0x215, 0x10B, 0x30B], "nearest first: its driver, the far person, the far car and its driver");
+        // Once it comes in, it is spawned (its model loaded already).
+        b.on_msg(&msg(2, 2, vec![tc(10, 20.0, tflag::HAS_DRIVER), tc(11, 90.0, tflag::HAS_DRIVER)], Some(vec![tp(20, 10.0), tp(21, 80.0)])), 100.0, None);
+        assert_eq!(b.spawn_wants([0.0; 3]).cars.len(), 2);
+        // A copy that leaves the list stays for the grace (1.5 s) and comes back as it was.
+        b.bind_car(10, 0x10A, 0xA000);
+        b.bind_ped(20, 0xC000);
+        assert!(b.on_msg(&msg(2, 3, vec![tc(11, 90.0, 0)], Some(vec![tp(21, 80.0)])), 200.0, None).is_empty());
+        assert!(b.copy_entities().contains(&0xA000) && b.copy_entities().contains(&0xC000));
+        assert!(b.on_msg(&msg(2, 4, vec![tc(10, 21.0, 0), tc(11, 90.0, 0)], Some(vec![tp(20, 11.0), tp(21, 80.0)])), 1000.0, None).is_empty());
+        assert_eq!(b.cars.iter().find(|c| c.id == 10).unwrap().entity, 0xA000, "came back: the same copy");
+        assert_eq!(b.peds.iter().find(|p| p.id == 20).unwrap().entity, 0xC000);
+        // Gone for longer than the grace: removed.
+        assert!(b.on_msg(&msg(2, 5, vec![tc(11, 90.0, 0)], Some(vec![tp(21, 80.0)])), 1100.0, None).is_empty());
+        let mut gone = b.on_msg(&msg(2, 6, vec![tc(11, 90.0, 0)], Some(vec![tp(21, 80.0)])), 2700.0, None);
+        gone.sort_unstable();
+        assert_eq!(gone, vec![0xA000, 0xC000]);
+        // A copy spawns where it is drawn, not at its newest state (which is ahead of it).
+        let mut f = follower(2);
+        f.on_msg(&msg(2, 1, vec![tc(30, 0.0, 0)], None), 1000.0, None);
+        f.on_msg(&msg(2, 2, vec![tc(30, 1.0, 0)], None), 1100.0, None);
+        f.draws(1150.0, Instant::now());
+        let (pos, _) = f.bind_car(30, 0x11E, 0xF000).unwrap();
+        assert!(pos[0] > 0.0 && pos[0] < 1.0, "between its states: {pos:?}");
+        assert!(Settings { cars: 99, set_hz: 0, update_hz: 50, ..Settings::default() }.clamped() == Settings { cars: MAX_CARS_SET, set_hz: 1, update_hz: 20, ..Settings::default() });
+    }
+
+    #[test]
+    fn the_owners_damage_is_put_on_the_copies_once() {
+        let mut b = TrafficBook::default();
+        b.on_role(role2(RoleKind::Follower, 2));
+        let mut car = tc(10, 0.0, 0);
+        let mut ped = tp(20, 5.0);
+        let mut near = tp(21, 10.0);
+        b.on_msg(&msg(2, 1, vec![car], Some(vec![ped, near])), 0.0, None);
+        b.bind_car(10, 0x10A, 0xA000);
+        b.bind_ped(20, 0xC000);
+        b.bind_ped(21, 0xC100);
+        let t0 = Instant::now();
+        let (cars, peds) = b.draws(0.0, t0);
+        assert!(cars[0].parts.is_none() && !cars[0].explode, "unhurt: nothing to set");
+        assert!(peds.iter().all(|p| !p.kill && !p.ragdoll && p.health.is_none() && !p.hold));
+        // The owner's car is hurt; person 20 is knocked over, 21 hurt.
+        car.status = TrafficCarStatus { bits: cstat::HAVE, engine: 128, body: 204, petrol: 255 };
+        ped.status = TrafficPedStatus { bits: pstat::HAVE | pstat::RAGDOLL, health: 204 };
+        near.status = TrafficPedStatus { bits: pstat::HAVE, health: 128 };
+        b.on_msg(&msg(2, 2, vec![car], Some(vec![ped, near])), 100.0, None);
+        let (cars, peds) = b.draws(100.0, t0 + ms(100));
+        assert_eq!(cars[0].parts, Some([128.0 / 255.0, 0.8, 1.0]));
+        let p20 = peds.iter().find(|p| p.id == 20).unwrap();
+        assert!(p20.ragdoll && p20.hold && !p20.kill);
+        assert_eq!(p20.health, Some(0.8));
+        let p21 = peds.iter().find(|p| p.id == 21).unwrap();
+        assert_eq!((p21.health, p21.hold), (Some(128.0 / 255.0), false));
+        // Once: nothing the next frame.
+        let (cars, peds) = b.draws(110.0, t0 + ms(110));
+        assert!(cars[0].parts.is_none());
+        assert!(peds.iter().all(|p| !p.ragdoll && p.health.is_none()));
+        // Blown up, and dead.
+        car.status = TrafficCarStatus { bits: cstat::HAVE | cstat::WRECKED | cstat::EXPLODED, engine: 0, body: 0, petrol: 0 };
+        ped.status = TrafficPedStatus { bits: pstat::HAVE | pstat::DEAD, health: 0 };
+        b.on_msg(&msg(2, 3, vec![car], Some(vec![ped, near])), 200.0, None);
+        let (cars, peds) = b.draws(200.0, t0 + ms(200));
+        assert!(cars[0].explode);
+        assert_eq!(cars[0].parts, Some([0.0; 3]));
+        let p20 = peds.iter().find(|p| p.id == 20).unwrap();
+        assert!(p20.kill && p20.hold && p20.health.is_none());
+        let (cars, peds) = b.draws(210.0, t0 + ms(210));
+        assert!(!cars[0].explode);
+        let p20 = peds.iter().find(|p| p.id == 20).unwrap();
+        assert!(!p20.kill && p20.hold, "a body lies where it fell");
+        // The blast here hurt person 21 next to it: not a hit (it happened at the owner's too).
+        let r = CopyReading { entity: 0xC100, pos: [10.0, 1.0, 0.0], dead: true, ..CopyReading::default() };
+        assert!(b.observe(&[r], t0 + ms(300)).is_empty());
+        assert!(b.take_hits(t0 + ms(300)).is_empty());
+        // The body stays until the owner's game removes it, then goes after the grace.
+        assert!(b.on_msg(&msg(2, 4, vec![car], Some(vec![near])), 300.0, None).is_empty());
+        assert_eq!(b.on_msg(&msg(2, 5, vec![car], Some(vec![near])), 1900.0, None), vec![0xC000]);
+        // A dead person further out is not spawned before the living.
+        let mut f = follower(2);
+        let mut body = tp(40, 1.0);
+        body.status = TrafficPedStatus { bits: pstat::DEAD, health: 0 };
+        f.on_msg(&msg(2, 1, vec![], Some(vec![body, tp(41, 30.0), tp(42, 20.0)])), 0.0, None);
+        assert_eq!(f.spawn_wants([0.0; 3]).peds.iter().map(|s| s.id).collect::<Vec<_>>(), vec![42, 41]);
+    }
+
+    #[test]
+    fn hits_here_go_to_the_owner_once_and_unconfirmed_kills_are_undone() {
+        let mut b = TrafficBook::default();
+        b.on_role(role2(RoleKind::Follower, 2));
+        b.on_msg(&msg(2, 1, vec![tc(10, 0.0, tflag::HAS_DRIVER)], Some(vec![tp(20, 50.0), tp(21, 60.0)])), 0.0, None);
+        b.bind_car(10, 0x10A, 0xA000);
+        b.bind_driver(10, 0xD000);
+        b.bind_ped(20, 0xC000);
+        b.bind_ped(21, 0xC100);
+        let t0 = Instant::now();
+        b.draws(0.0, t0);
+        let car = |parts: [f32; 3]| CopyReading { entity: 0xA000, parts: Some(parts), ..CopyReading::default() };
+        let ped = |e: u64, health: f32, dead: bool, ragdoll: bool| CopyReading { entity: e, pos: [50.0, 1.0, 0.0], health: Some(health), dead, ragdoll, ..CopyReading::default() };
+        assert!(b.observe(&[car([1.0; 3]), ped(0xC000, 1.0, false, false)], t0).is_empty());
+        assert!(b.take_hits(t0).is_empty(), "unhurt: nothing");
+        // Shot: the person loses 30 %, the car half its body.
+        b.observe(&[car([1.0, 0.5, 1.0]), ped(0xC000, 0.7, false, false)], t0 + ms(100));
+        let hits = b.take_hits(t0 + ms(100));
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].id, hits[0].car, hits[0].kind, hits[0].parts), (10, true, hit::DAMAGED, [255, 128, 255]));
+        assert_eq!((hits[1].id, hits[1].car, hits[1].kind, hits[1].value), (20, false, hit::DAMAGED, health_to_u8(0.3)));
+        // More damage within a quarter second is collected and sent once.
+        b.observe(&[ped(0xC000, 0.5, false, false)], t0 + ms(200));
+        assert!(b.take_hits(t0 + ms(200)).is_empty());
+        b.observe(&[ped(0xC000, 0.5, false, false)], t0 + ms(360));
+        let hits = b.take_hits(t0 + ms(360));
+        assert_eq!((hits.len(), hits[0].value), (1, health_to_u8(0.2)));
+        // Knocked over by a car: once.
+        b.observe(&[ped(0xC100, 1.0, false, true)], t0 + ms(370));
+        b.observe(&[ped(0xC100, 1.0, false, true)], t0 + ms(470));
+        let hits = b.take_hits(t0 + ms(470));
+        assert_eq!((hits.len(), hits[0].kind, hits[0].id), (1, hit::RAGDOLL, 21));
+        // Killed: sent three times with one seq (applied once).
+        b.observe(&[ped(0xC000, 0.0, true, false)], t0 + ms(400));
+        let k: Vec<TrafficHit> = [400, 550, 700, 850].iter().flat_map(|&t| b.take_hits(t0 + ms(t))).collect();
+        assert_eq!(k.len(), 3);
+        assert!(k.iter().all(|h| h.kind == hit::KILLED && h.id == 20 && h.seq == k[0].seq));
+        // The car is blown up here, its driver dead.
+        b.observe(&[CopyReading { driver_dead: true, ..car([0.0, 0.1, 0.0]) }], t0 + ms(500));
+        let kinds: Vec<u8> = b.take_hits(t0 + ms(500)).iter().map(|h| h.kind).collect();
+        assert!(kinds.contains(&hit::EXPLODED) && kinds.contains(&hit::DRIVER_KILLED) && kinds.contains(&hit::DAMAGED), "{kinds:?}");
+        let (_, peds) = b.draws(500.0, t0 + ms(500));
+        assert!(peds.iter().find(|p| p.id == 20).unwrap().hold, "lying there while the owner's game catches up");
+        // The owner's game never says so: shown as it is there again (spawned anew).
+        assert!(b.observe(&[], t0 + ms(4000)).is_empty());
+        let mut gone = b.observe(&[], t0 + ms(400) + CONFIRM + ms(200));
+        gone.sort_unstable();
+        assert_eq!(gone, vec![0xA000, 0xC000, 0xD000]);
+        let w = b.spawn_wants([0.0; 3]);
+        assert_eq!((w.cars.len(), w.peds.len()), (1, 1));
+        // With an older server (no hits passed), nothing is sent.
+        let mut old = follower(2);
+        old.on_msg(&msg(2, 1, vec![], Some(vec![tp(20, 5.0)])), 0.0, None);
+        old.bind_ped(20, 0xC000);
+        old.observe(&[ped(0xC000, 0.0, true, false)], t0);
+        assert!(old.take_hits(t0).is_empty());
+    }
+
+    #[test]
+    fn an_owner_applies_each_hit_once_and_says_when_its_car_blew_up() {
+        let mut o = TrafficBook::default();
+        o.on_role(role2(RoleKind::Owner, 1));
+        let now = Instant::now();
+        let ped = SeenPed { entity: 0xF000, model: 0x214, pos: [1.0, 0.0, 0.0], heading: 0.0, vel: [0.0; 2], flags: 0, status: TrafficPedStatus::default() };
+        let (cars, peds) = o.build_report(&[seen_car(0xE000, 0.0, Some([1.0; 3]))], Some(&[ped]), &[[0.0; 3]], now);
+        assert_eq!(cars[0].status, TrafficCarStatus::default(), "unhurt: nothing said");
+        let (ck, pk) = (cars[0].id, peds.unwrap()[0].id);
+        let h = |id: u16, car: bool, kind: u8, seq: u16, attacker: u16| TrafficHit { id, car, kind, seq, value: 0, parts: [0; 3], attacker };
+        let orders = o.on_hits(&TrafficHits { session: 0, hits: vec![h(pk, false, hit::KILLED, 7, 3), h(pk, false, hit::KILLED, 7, 3), h(ck, true, hit::EXPLODED, 8, 3), h(999, false, hit::KILLED, 9, 3)] });
+        assert_eq!(orders.len(), 2, "a hit sent twice is applied once; an unknown key is dropped");
+        assert_eq!((orders[0].entity, orders[0].car, orders[0].kind, orders[0].attacker), (0xF000, false, hit::KILLED, 3));
+        assert_eq!((orders[1].entity, orders[1].kind), (0xE000, hit::EXPLODED));
+        assert!(o.on_hits(&TrafficHits { session: 0, hits: vec![h(pk, false, hit::KILLED, 7, 3)] }).is_empty());
+        assert_eq!(o.on_hits(&TrafficHits { session: 0, hits: vec![h(pk, false, hit::KILLED, 7, 4)] }).len(), 1, "another player's hit");
+        // The car blows up: said for 3 s, wrecked after.
+        let (cars, _) = o.build_report(&[seen_car(0xE000, 0.0, Some([0.0, 0.2, 0.0])), seen_car(0xE100, 5.0, Some([0.0; 3]))], None, &[[0.0; 3]], now + ms(100));
+        assert!(cars[0].status.has(cstat::EXPLODED) && cars[0].status.has(cstat::WRECKED));
+        assert_eq!((cars[0].status.engine, cars[0].status.body), (0, health_to_u8(0.2)));
+        assert!(cars[1].status.has(cstat::WRECKED) && !cars[1].status.has(cstat::EXPLODED), "a wreck when first seen never blows up");
+        let (cars, _) = o.build_report(&[seen_car(0xE000, 0.0, Some([0.0, 0.2, 0.0]))], None, &[[0.0; 3]], now + ms(100) + EXPLODED_FOR);
+        assert!(cars[0].status.has(cstat::WRECKED) && !cars[0].status.has(cstat::EXPLODED));
+        // Hits off in the settings, or not an owner: none applied.
+        o.settings.hits = false;
+        assert!(o.on_hits(&TrafficHits { session: 0, hits: vec![h(pk, false, hit::KILLED, 20, 3)] }).is_empty());
+        let mut f = follower(2);
+        assert!(f.on_hits(&TrafficHits { session: 0, hits: vec![h(1, false, hit::KILLED, 1, 3)] }).is_empty());
+    }
+
+    #[test]
+    fn an_owner_sends_sets_and_updates_of_the_near_cars_that_moved() {
+        let mut o = TrafficBook::default();
+        o.on_role(role2(RoleKind::Owner, 1));
+        let t0 = Instant::now();
+        assert_eq!(o.scan_due(t0), Some(true), "a set first");
+        assert_eq!(o.scan_due(t0 + ms(20)), None);
+        assert_eq!(o.scan_due(t0 + ms(50)), Some(false), "an update between sets");
+        assert_eq!(o.scan_due(t0 + ms(100)), Some(true));
+        o.settings.cars = 2;
+        o.settings.near_m = 50.0;
+        let seen = [seen_car(1, 10.0, None), seen_car(2, 100.0, None), seen_car(3, 200.0, None)];
+        let (set, _) = o.build_report(&seen, None, &[[0.0; 3]], t0);
+        assert_eq!(set.len(), 2, "the nearest within the cap");
+        assert!(o.build_update(&seen, &[[0.0; 3]], t0).is_empty(), "nothing moved");
+        let moved = [seen_car(1, 11.0, None), seen_car(2, 101.0, None), seen_car(3, 210.0, None)];
+        let upd = o.build_update(&moved, &[[0.0; 3]], t0 + ms(50));
+        assert_eq!(upd.iter().map(|c| c.id).collect::<Vec<_>>(), vec![set[0].id], "only the near car that moved");
+        assert!(o.build_update(&moved, &[[0.0; 3]], t0 + ms(100)).is_empty(), "sent already");
+        // A near car that got hurt is sent although it did not move.
+        let hurt = [seen_car(1, 11.0, Some([0.5, 1.0, 1.0]))];
+        assert_eq!(o.build_update(&hurt, &[[0.0; 3]], t0 + ms(150)).len(), 1);
+        // An older server: a whole list 10 times a second, 16 cars at most.
+        let mut old = TrafficBook::default();
+        old.on_role(role(RoleKind::Owner, 1));
+        assert_eq!(old.scan_due(t0), Some(true));
+        assert_eq!(old.scan_due(t0 + ms(50)), None);
+        assert_eq!(old.scan_due(t0 + ms(100)), Some(false));
+        let many: Vec<SeenCar> = (0..40).map(|i| seen_car(0x1000 + i, i as f32, None)).collect();
+        assert_eq!(old.build_report(&many, None, &[[0.0; 3]], t0).0.len(), MAX_CARS);
     }
 }

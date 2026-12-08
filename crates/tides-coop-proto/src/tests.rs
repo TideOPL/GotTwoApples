@@ -619,32 +619,34 @@ fn tcar(id: u16, x: f32) -> TrafficCar {
         steering: -40,
         flags: traffic::tflag::HAS_DRIVER | traffic::tflag::LIGHTS,
         driver_model: 0xD1_0000 + u64::from(id),
+        status: TrafficCarStatus::default(),
     }
 }
 
 fn tped(id: u16, x: f32) -> TrafficPed {
-    TrafficPed { id, model: 0xAA00 + u64::from(id), pos: [x, 10.0, 5.5], heading: -90.5, vel: [1.25, -0.5], flags: 0 }
+    TrafficPed { id, model: 0xAA00 + u64::from(id), pos: [x, 10.0, 5.5], heading: -90.5, vel: [1.25, -0.5], flags: 0, status: TrafficPedStatus::default() }
 }
 
 #[test]
 fn traffic_packets_roundtrip_and_the_full_budget_fits_one_packet() {
     let cars: Vec<TrafficCar> = (1..=traffic::MAX_CARS as u16).map(|i| tcar(i, f32::from(i) * 7.0)).collect();
     let peds: Vec<TrafficPed> = (1..=traffic::MAX_PEDS as u16).map(|i| tped(i, f32::from(i))).collect();
-    roundtrip(Packet::TrafficReport(TrafficReport { session: 9, seq: 65535, cars: cars.clone(), peds: Some(peds.clone()) }));
-    roundtrip(Packet::TrafficReport(TrafficReport { session: 9, seq: 1, cars: cars.clone(), peds: None }));
-    roundtrip(Packet::Traffic(TrafficMsg { server_time: 77_000, owner: 3, seq: 12, cars, peds: Some(peds) }));
-    roundtrip(Packet::Traffic(TrafficMsg { server_time: 1, owner: 3, seq: 13, cars: vec![], peds: Some(vec![]) }));
+    roundtrip(Packet::TrafficReport(TrafficReport { session: 9, seq: 65535, kind: ListKind::Whole, cars: cars.clone(), peds: Some(peds.clone()) }));
+    roundtrip(Packet::TrafficReport(TrafficReport { session: 9, seq: 1, kind: ListKind::Whole, cars: cars.clone(), peds: None }));
+    roundtrip(Packet::Traffic(TrafficMsg { server_time: 77_000, owner: 3, seq: 12, kind: ListKind::Whole, cars, peds: Some(peds) }));
+    roundtrip(Packet::Traffic(TrafficMsg { server_time: 1, owner: 3, seq: 13, kind: ListKind::Whole, cars: vec![], peds: Some(vec![]) }));
     roundtrip(Packet::TrafficRole(TrafficRole {
         role: RoleKind::Owner,
         owner: 3,
         members: vec![4, 9],
         taken: vec![(17, 300)],
+        round2: true,
     }));
-    roundtrip(Packet::TrafficRole(TrafficRole { role: RoleKind::Follower, owner: 3, members: vec![3], taken: vec![] }));
+    roundtrip(Packet::TrafficRole(TrafficRole { role: RoleKind::Follower, owner: 3, members: vec![3], taken: vec![], round2: false }));
     roundtrip(Packet::TrafficRole(TrafficRole::default()));
     // More than the budget is cut, never split or refused.
     let many: Vec<TrafficCar> = (1..=40).map(|i| tcar(i, f32::from(i))).collect();
-    let raw = Packet::TrafficReport(TrafficReport { session: 1, seq: 1, cars: many, peds: Some((1..40).map(|i| tped(i, 0.0)).collect()) }).encode();
+    let raw = Packet::TrafficReport(TrafficReport { session: 1, seq: 1, kind: ListKind::Whole, cars: many, peds: Some((1..40).map(|i| tped(i, 0.0)).collect()) }).encode();
     assert!(raw.len() <= COOP_MAX_PACKET, "{} bytes", raw.len());
     let Ok(Packet::TrafficReport(r)) = Packet::decode(&raw) else { panic!() };
     assert_eq!((r.cars.len(), r.peds.map(|p| p.len())), (traffic::MAX_CARS, Some(traffic::MAX_PEDS)));
@@ -661,6 +663,7 @@ fn traffic_records_are_compact_but_close() {
         steering: 3,
         flags: 0,
         driver_model: 0x1234_5678_9ABC,
+        status: TrafficCarStatus::default(),
     };
     let raw = Packet::Traffic(TrafficMsg { cars: vec![c], ..TrafficMsg::default() }).encode();
     let Ok(Packet::Traffic(t)) = Packet::decode(&raw) else { panic!() };
@@ -745,7 +748,7 @@ fn client_passes_traffic_on_once_joined_and_numbers_its_reports() {
     let t = Instant::now();
     let mut c = Client::new("Tester", t);
     let msg = Packet::Traffic(TrafficMsg { owner: 2, seq: 1, cars: vec![tcar(1, 0.0)], ..TrafficMsg::default() }).encode();
-    let role = Packet::TrafficRole(TrafficRole { role: RoleKind::Follower, owner: 2, members: vec![2], taken: vec![] }).encode();
+    let role = Packet::TrafficRole(TrafficRole { role: RoleKind::Follower, owner: 2, members: vec![2], taken: vec![], round2: true }).encode();
     assert_eq!(c.receive(&msg, t), None, "nothing before joining");
     assert!(c.traffic_report(&[], None).is_none());
     let w = welcome_for(&mut c, t);
@@ -762,4 +765,195 @@ fn client_passes_traffic_on_once_joined_and_numbers_its_reports() {
         })
         .collect();
     assert_eq!(seqs[1], seqs[0].wrapping_add(1));
+}
+
+fn tcar_hurt(id: u16, x: f32) -> TrafficCar {
+    TrafficCar {
+        status: TrafficCarStatus { bits: traffic::cstat::HAVE | traffic::cstat::WRECKED | traffic::cstat::EXPLODED, engine: 0, body: 77, petrol: 12 },
+        flags: traffic::tflag::DEAD,
+        ..tcar(id, x)
+    }
+}
+
+fn tped_hurt(id: u16, x: f32) -> TrafficPed {
+    TrafficPed { status: TrafficPedStatus { bits: traffic::pstat::HAVE | traffic::pstat::DEAD, health: 0 }, flags: traffic::tflag::DEAD, ..tped(id, x) }
+}
+
+#[test]
+fn traffic_status_tails_roundtrip_and_cost_nothing_when_unhurt() {
+    // Unhurt records keep their round 1 size; hurt ones carry 4 (car) and 2 (pedestrian) bytes more.
+    assert_eq!((tcar(1, 0.0).wire_len(), tped(1, 0.0).wire_len()), (47, 30));
+    assert_eq!((tcar_hurt(1, 0.0).wire_len(), tped_hurt(1, 0.0).wire_len()), (51, 32));
+    let ragdoll = TrafficPed { status: TrafficPedStatus { bits: traffic::pstat::HAVE | traffic::pstat::RAGDOLL, health: 140 }, ..tped(3, 2.0) };
+    let burning = TrafficCar { status: TrafficCarStatus { bits: traffic::cstat::HAVE | traffic::cstat::ON_FIRE, engine: 255, body: 30, petrol: 200 }, ..tcar(4, 9.0) };
+    let msg = TrafficMsg { owner: 2, seq: 5, cars: vec![tcar(1, 1.0), tcar_hurt(2, 2.0), burning], peds: Some(vec![tped_hurt(1, 0.0), ragdoll, tped(5, 1.0)]), ..TrafficMsg::default() };
+    let back = roundtrip(Packet::Traffic(msg.clone()));
+    let Packet::Traffic(t) = back else { panic!() };
+    assert_eq!(t.cars[1].status, tcar_hurt(2, 2.0).status);
+    assert!(t.cars[1].status.has(traffic::cstat::EXPLODED) && t.cars[2].status.has(traffic::cstat::ON_FIRE));
+    assert!((t.cars[1].status.parts()[1] - 77.0 / 255.0).abs() < 1e-6);
+    assert_eq!(t.cars[0].status, TrafficCarStatus::default());
+    let peds = t.peds.unwrap();
+    assert!(peds[0].status.has(traffic::pstat::DEAD) && peds[1].status.has(traffic::pstat::RAGDOLL));
+    assert_eq!((peds[1].status.health, peds[2].status), (140, TrafficPedStatus::default()));
+    // A round 1 reader sees a hurt record as a grown one: it reads the known fields, skips the rest
+    // (the length byte says 50; the 46 known bytes come first, unchanged).
+    let raw = Packet::Traffic(TrafficMsg { cars: vec![tcar_hurt(9, 3.0)], ..TrafficMsg::default() }).encode();
+    let at = HEADER_SIZE + 8 + 2;
+    assert_eq!(raw[at], 50);
+    let plain = Packet::Traffic(TrafficMsg { cars: vec![TrafficCar { status: TrafficCarStatus::default(), ..tcar_hurt(9, 3.0) }], ..TrafficMsg::default() }).encode();
+    assert_eq!(raw[at + 1..at + 47], plain[at + 1..at + 47]);
+}
+
+#[test]
+fn whole_lists_stay_one_packet_even_with_every_record_hurt() {
+    let cars: Vec<TrafficCar> = (1..=40).map(|i| tcar_hurt(i, f32::from(i))).collect();
+    let peds: Vec<TrafficPed> = (1..=40).map(|i| tped_hurt(i, f32::from(i))).collect();
+    for p in [
+        Packet::TrafficReport(TrafficReport { session: 1, seq: 1, kind: ListKind::Whole, cars: cars.clone(), peds: Some(peds.clone()) }),
+        Packet::Traffic(TrafficMsg { cars: cars.clone(), peds: Some(peds.clone()), ..TrafficMsg::default() }),
+    ] {
+        let raw = p.encode();
+        assert!(raw.len() <= COOP_MAX_PACKET, "{} bytes", raw.len());
+        let (c, pd) = match Packet::decode(&raw).unwrap() {
+            Packet::TrafficReport(r) => (r.cars, r.peds.unwrap()),
+            Packet::Traffic(t) => (t.cars, t.peds.unwrap()),
+            other => panic!("{other:?}"),
+        };
+        // Cars come first: all 16 a whole list holds, then the pedestrians that still fit.
+        assert_eq!(c.len(), traffic::MAX_CARS);
+        assert!(!pd.is_empty() && pd.len() <= traffic::MAX_PEDS, "{}", pd.len());
+    }
+}
+
+#[test]
+fn round2_sets_split_into_packets_and_assemble_in_any_order() {
+    let cars: Vec<TrafficCar> = (1..=traffic::DEFAULT_CARS as u16).map(|i| if i % 3 == 0 { tcar_hurt(i, f32::from(i)) } else { tcar(i, f32::from(i)) }).collect();
+    let peds: Vec<TrafficPed> = (1..=traffic::DEFAULT_PEDS as u16).map(|i| if i % 4 == 0 { tped_hurt(i, 0.0) } else { tped(i, f32::from(i)) }).collect();
+    let packets = TrafficMsg::encode_set(500, 3, 40, &cars, Some(&peds));
+    assert!(packets.len() >= 2, "32 cars and 24 people do not fit one packet");
+    let mut msgs = Vec::new();
+    for raw in &packets {
+        assert!(raw.len() <= COOP_MAX_PACKET, "{} bytes", raw.len());
+        let Ok(Packet::Traffic(t)) = Packet::decode(raw) else { panic!() };
+        assert_eq!((t.server_time, t.owner, t.seq), (500, 3, 40));
+        assert!(t.peds.is_some(), "every part says the set has a pedestrian list");
+        msgs.push(t);
+    }
+    // Backwards, with a duplicate and a part of an older set mixed in: the set comes out whole
+    // exactly once.
+    let mut asm = traffic::SetAssembler::default();
+    let mut done = Vec::new();
+    let feed = |asm: &mut traffic::SetAssembler, t: &TrafficMsg| {
+        let ListKind::Part { part, parts } = t.kind else { panic!("{:?}", t.kind) };
+        asm.add(t.seq, part, parts, t.cars.clone(), t.peds.clone())
+    };
+    for t in msgs.iter().rev() {
+        if let Some(set) = feed(&mut asm, t) {
+            done.push(set);
+        }
+        assert!(feed(&mut asm, t).is_none(), "a duplicate adds nothing");
+    }
+    let old = Packet::decode(&TrafficMsg::encode_set(1, 3, 39, &cars[..2], None)[0]).unwrap();
+    let Packet::Traffic(old) = old else { panic!() };
+    assert!(feed(&mut asm, &old).is_none(), "an older set is dropped");
+    assert_eq!(done.len(), 1);
+    let (c, p) = done.pop().unwrap();
+    assert_eq!(c.len(), cars.len());
+    assert_eq!(p.unwrap().len(), peds.len());
+    assert_eq!(c.iter().map(|c| c.id).collect::<Vec<_>>(), cars.iter().map(|c| c.id).collect::<Vec<_>>());
+    // A lost part leaves the set incomplete: nothing comes out, and the next set replaces it.
+    let mut asm = traffic::SetAssembler::default();
+    let next = TrafficMsg::encode_set(1, 3, 41, &cars, Some(&peds));
+    for raw in &next[1..] {
+        let Ok(Packet::Traffic(t)) = Packet::decode(raw) else { panic!() };
+        assert!(feed(&mut asm, &t).is_none());
+    }
+    let small = TrafficMsg::encode_set(1, 3, 42, &cars[..1], None);
+    assert_eq!(small.len(), 1);
+    let Ok(Packet::Traffic(t)) = Packet::decode(&small[0]) else { panic!() };
+    let (c, p) = feed(&mut asm, &t).unwrap();
+    assert_eq!((c.len(), p), (1, None));
+    // An empty set is one empty part (it says: nothing is left).
+    let empty = TrafficReport::encode_set(7, 9, &[], Some(&[]));
+    assert_eq!(empty.len(), 1);
+    let Ok(Packet::TrafficReport(r)) = Packet::decode(&empty[0]) else { panic!() };
+    assert_eq!((r.session, r.seq, r.kind, r.cars.len(), r.peds), (7, 9, ListKind::Part { part: 0, parts: 1 }, 0, Some(vec![])));
+    // Updates roundtrip and say so.
+    roundtrip(Packet::TrafficReport(TrafficReport { session: 7, seq: 10, kind: ListKind::Partial, cars: cars[..5].to_vec(), peds: None }));
+    roundtrip(Packet::Traffic(TrafficMsg { server_time: 2, owner: 3, seq: 11, kind: ListKind::Partial, cars: cars[..5].to_vec(), peds: Some(peds[..2].to_vec()) }));
+    // An update with more than a packet holds is cut, cars first, never refused.
+    let many: Vec<TrafficCar> = (1..=60).map(|i| tcar_hurt(i, f32::from(i))).collect();
+    let raw = Packet::TrafficReport(TrafficReport { session: 7, seq: 12, kind: ListKind::Partial, cars: many.clone(), peds: Some(peds.clone()) }).encode();
+    assert!(raw.len() <= COOP_MAX_PACKET, "{} bytes", raw.len());
+    let Ok(Packet::TrafficReport(r)) = Packet::decode(&raw) else { panic!() };
+    assert!(r.cars.len() >= 20 && r.cars.len() < 60 && r.peds == Some(vec![]), "{} cars", r.cars.len());
+    assert_eq!(r.cars[..], many[..r.cars.len()]);
+    // A part number past the count is refused.
+    let mut bad = TrafficMsg::encode_set(1, 3, 43, &cars[..1], None).remove(0);
+    let at = HEADER_SIZE + 8;
+    assert_eq!((bad[at] & 4, bad[at + 1], bad[at + 2]), (4, 0, 1));
+    bad[at + 1] = 1;
+    assert_eq!(Packet::decode(&bad), Err(DecodeError::Malformed));
+}
+
+#[test]
+fn traffic_hits_roundtrip_and_capabilities_say_round2() {
+    let hits = vec![
+        TrafficHit { id: 40, car: false, kind: traffic::hit::KILLED, seq: 1, value: 0, parts: [0; 3], attacker: 0 },
+        TrafficHit { id: 41, car: true, kind: traffic::hit::DAMAGED, seq: 2, value: 0, parts: [10, 200, 255], attacker: 0 },
+        TrafficHit { id: 41, car: true, kind: traffic::hit::EXPLODED, seq: 3, value: 0, parts: [0; 3], attacker: 9 },
+        TrafficHit { id: 2, car: false, kind: traffic::hit::DAMAGED, seq: 65535, value: 64, parts: [0; 3], attacker: 9 },
+    ];
+    roundtrip(Packet::TrafficHits(TrafficHits { session: 77, hits: hits.clone() }));
+    roundtrip(Packet::TrafficHits(TrafficHits { session: 0, hits: vec![] }));
+    let many: Vec<TrafficHit> = (0..100).map(|i| TrafficHit { id: i, ..hits[0] }).collect();
+    let raw = Packet::TrafficHits(TrafficHits { session: 1, hits: many }).encode();
+    assert!(raw.len() <= COOP_MAX_PACKET);
+    let Ok(Packet::TrafficHits(h)) = Packet::decode(&raw) else { panic!() };
+    assert_eq!(h.hits.len(), traffic::MAX_HITS);
+    // A cut-short hit spoils the packet.
+    let raw = Packet::TrafficHits(TrafficHits { session: 1, hits: hits.clone() }).encode();
+    assert_eq!(Packet::decode(&raw[..raw.len() - 1]), Err(DecodeError::Malformed));
+    // This build says it knows round 2; a round 1 record does not, and both read the sharing bit.
+    assert!(traffic::read_round2(&traffic::capability(false)) && traffic::read_round2(&traffic::capability(true)));
+    assert!(!traffic::read_round2(&traffic::capability_round1(true)));
+    assert!(traffic::read_capability(&traffic::capability_round1(true)) && !traffic::read_capability(&traffic::capability(false)));
+    // A role from a server before round 2 (no trailing byte) reads as round2 = false.
+    let mut raw = Packet::TrafficRole(TrafficRole { role: RoleKind::Owner, owner: 1, members: vec![], taken: vec![], round2: true }).encode();
+    raw.pop();
+    let Ok(Packet::TrafficRole(r)) = Packet::decode(&raw) else { panic!() };
+    assert!(!r.round2 && r.role == RoleKind::Owner);
+}
+
+#[test]
+fn client_sends_round2_sets_updates_and_hits_once_joined() {
+    let t = Instant::now();
+    let mut c = Client::new("Tester", t);
+    let cars: Vec<TrafficCar> = (1..=30).map(|i| tcar(i, f32::from(i))).collect();
+    assert!(c.traffic_report_set(&cars, None).is_empty() && c.traffic_update(&cars, None).is_none());
+    let hit = TrafficHit { id: 4, car: false, kind: traffic::hit::KILLED, seq: 1, ..TrafficHit::default() };
+    assert!(c.traffic_hits(&[hit]).is_none());
+    let w = welcome_for(&mut c, t);
+    c.receive(&Packet::Welcome(w).encode(), t);
+    let set = c.traffic_report_set(&cars, Some(&[]));
+    assert!(set.len() >= 2);
+    let seqs: Vec<u16> = set
+        .iter()
+        .map(|raw| match Packet::decode(raw) {
+            Ok(Packet::TrafficReport(r)) => {
+                assert!(matches!(r.kind, ListKind::Part { .. }) && r.session == 77);
+                r.seq
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(seqs.iter().all(|s| *s == seqs[0]), "one seq per set");
+    let Ok(Packet::TrafficReport(u)) = Packet::decode(&c.traffic_update(&cars[..6], None).unwrap()) else { panic!() };
+    assert_eq!((u.kind, u.cars.len(), u.seq), (ListKind::Partial, 6, seqs[0].wrapping_add(1)));
+    let Ok(Packet::TrafficHits(h)) = Packet::decode(&c.traffic_hits(&[hit]).unwrap()) else { panic!() };
+    assert_eq!((h.session, h.hits), (77, vec![hit]));
+    assert!(c.traffic_hits(&[]).is_none());
+    let to_owner = Packet::TrafficHits(TrafficHits { session: 0, hits: vec![TrafficHit { attacker: 5, ..hit }] }).encode();
+    assert!(matches!(c.receive(&to_owner, t), Some(ClientEvent::TrafficHits(h)) if h.hits[0].attacker == 5));
 }

@@ -2756,6 +2756,7 @@ impl MenyooState {
             state.cfg.coop_traffic_copy_pop,
             state.cfg.coop_traffic_skip_pop,
         );
+        crate::coop::set_traffic_tuning(state.cfg.traffic_tuning());
         hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
         hook::set_animal_jump(state.cfg.animal_jump);
         hook::set_freecam_mouse_look(state.cfg.freecam_mouse_look, state.cfg.freecam_mouse_sens);
@@ -2868,6 +2869,7 @@ impl MenyooState {
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
         crate::coop::set_traffic_settings(self.cfg.coop_share_traffic, self.cfg.coop_traffic_copy_pop, self.cfg.coop_traffic_skip_pop);
+        crate::coop::set_traffic_tuning(self.cfg.traffic_tuning());
         self.disable_all_npcs = self.cfg.disable_all_npcs;
         self.disable_all_traffic = self.cfg.disable_all_traffic;
         self.ped_density = if self.disable_all_npcs {

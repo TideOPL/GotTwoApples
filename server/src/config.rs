@@ -52,6 +52,15 @@ pub struct Config {
     /// Ask the router to open `port` (UPnP) while the server runs, and find the address friends
     /// join at (`[network] upnp`).
     pub upnp: bool,
+    /// Shared traffic (`[traffic]`): cars and people an owner shares with each follower (nearest
+    /// to them first), whole sets and updates of the near cars a second, and the most KB a second
+    /// one follower is sent (updates are left out first). Builds before round 2 get 16 + 12 at
+    /// 10 a second whatever these say.
+    pub traffic_cars: u16,
+    pub traffic_peds: u16,
+    pub traffic_hz: u32,
+    pub traffic_update_hz: u32,
+    pub traffic_kbps: u32,
 }
 
 impl Default for Config {
@@ -66,6 +75,11 @@ impl Default for Config {
             weather: -1,
             stream_radius: DEFAULT_STREAM_RADIUS,
             upnp: true,
+            traffic_cars: 32,
+            traffic_peds: 24,
+            traffic_hz: 10,
+            traffic_update_hz: 20,
+            traffic_kbps: 48,
         }
     }
 }
@@ -105,6 +119,18 @@ stream_radius = 500
 ; stops. The console then says the address friends join at (also the `status` command).
 ; false = you forward the port yourself.
 upnp = true
+
+[traffic]
+; Shared traffic: players near each other see the same cars and people (the trainer's
+; Share Traffic). The first player in an area shares its traffic with the others.
+; Most cars (up to 64) and people (up to 48) each player is shown, nearest first.
+traffic_cars = 32
+traffic_peds = 24
+; Whole lists a second (1 to 20), and updates of the cars near each player a second (1 to 20).
+traffic_hz = 10
+traffic_update_hz = 20
+; Most KB a second one player is sent for traffic (4 to 1000); updates are left out first.
+traffic_kbps = 48
 ";
 
 pub fn parse_time(s: &str) -> Option<(u8, u8)> {
@@ -186,6 +212,26 @@ impl Config {
                 self.stream_radius = r;
             }
             "upnp" => self.upnp = parse_bool(v).ok_or(format!("upnp: true or false, not {v}"))?,
+            "traffic_cars" | "traffic_peds" | "traffic_hz" | "traffic_update_hz" | "traffic_kbps" => {
+                let key = key.to_ascii_lowercase();
+                let n: u32 = v.parse().map_err(|_| format!("{key}: not a number: {v}"))?;
+                let (lo, hi) = match key.as_str() {
+                    "traffic_cars" => (0, 64),
+                    "traffic_peds" => (0, 48),
+                    "traffic_hz" | "traffic_update_hz" => (1, 20),
+                    _ => (4, 1000),
+                };
+                if !(lo..=hi).contains(&n) {
+                    return Err(format!("{key}: {lo} to {hi}"));
+                }
+                match key.as_str() {
+                    "traffic_cars" => self.traffic_cars = n as u16,
+                    "traffic_peds" => self.traffic_peds = n as u16,
+                    "traffic_hz" => self.traffic_hz = n,
+                    "traffic_update_hz" => self.traffic_update_hz = n,
+                    _ => self.traffic_kbps = n,
+                }
+            }
             other => return Err(format!("unknown setting: {other}")),
         }
         Ok(())
@@ -256,5 +302,25 @@ upnp = maybe").len(), 1);
         assert!(!c.upnp, "a bad value leaves the setting alone");
         assert!(c.apply_ini("upnp = yes").is_empty());
         assert!(c.upnp);
+    }
+
+    #[test]
+    fn traffic_settings_are_read_and_checked() {
+        let d = Config::default();
+        assert_eq!((d.traffic_cars, d.traffic_peds, d.traffic_hz, d.traffic_update_hz, d.traffic_kbps), (32, 24, 10, 20, 48));
+        assert!(DEFAULT_INI.contains("[traffic]") && DEFAULT_INI.contains("traffic_cars = 32"));
+        let mut c = Config::default();
+        assert!(c.apply_ini("[traffic]
+traffic_cars = 40
+traffic_peds = 0
+traffic_hz = 5
+traffic_update_hz = 10
+traffic_kbps = 100").is_empty());
+        assert_eq!((c.traffic_cars, c.traffic_peds, c.traffic_hz, c.traffic_update_hz, c.traffic_kbps), (40, 0, 5, 10, 100));
+        let p = c.apply_ini("traffic_cars = 65
+traffic_hz = 0
+traffic_kbps = x");
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert_eq!((c.traffic_cars, c.traffic_hz, c.traffic_kbps), (40, 5, 100), "bad values leave the settings alone");
     }
 }

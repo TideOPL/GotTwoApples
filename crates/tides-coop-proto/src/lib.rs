@@ -28,6 +28,7 @@
 //! | [`PKT_TRAFFIC_REPORT`] 9 | client → server | session u32, seq u16, then the traffic lists (below) |
 //! | [`PKT_TRAFFIC`] 10 | server → client | server time u32, owner (player id) u16, seq u16 (the owner's report seq), then the traffic lists |
 //! | [`PKT_TRAFFIC_ROLE`] 11 | server → client | role u8 (0 solo, 1 owner, 2 follower), owner u16, u8 count + other members' player ids u16, u8 count + (key u16, vehicle id u16) of the owner's traffic cars a player took |
+//! | [`PKT_TRAFFIC_HIT`] 12 | both (round 2 only) | session u32 (0 from the server), u8 count of [`TrafficHit`]s (length u8, id u16, flags u8 (1 = car), kind u8, seq u16, value u8, part health 3×u8, attacker u16: 12 bytes) |
 //!
 //! Records:
 //!
@@ -54,11 +55,15 @@
 //!   Records are read field by field and bytes after the known fields are ignored, so a record can
 //!   grow at its end (like the kit tail of [`VehLooks`]) without breaking any v2 build.
 //!
-//! - Traffic lists ([`traffic`]): flags u8 (1 = a pedestrian list follows), u8 count of
+//! - Traffic lists ([`traffic`]): flags u8 (1 = a pedestrian list follows; round 2: 2 = an
+//!   update, 4 = part of a set, then part u8 and parts u8), u8 count of
 //!   [`TrafficCar`]s (length u8, id u16, model u64, position 3×f32, rotation 4×i16 (/32767),
-//!   velocity 3×i16 (cm/s), steering i8, flags u8, driver model u64 (0 = none): 46 bytes), then if flagged a u8 count of
-//!   [`TrafficPed`]s (length u8, id u16, model u64, position 3×f32, heading i16 (degrees × 100),
-//!   horizontal velocity 2×i16 (cm/s), flags u8: 29 bytes). Each list is the whole set.
+//!   velocity 3×i16 (cm/s), steering i8, flags u8, driver model u64 (0 = none): 46 bytes; round 2
+//!   adds, when there is one, a status: bits u8, engine, body and petrol tank health u8 each: 50
+//!   bytes), then if flagged a u8 count of [`TrafficPed`]s (length u8, id u16, model u64, position
+//!   3×f32, heading i16 (degrees × 100), horizontal velocity 2×i16 (cm/s), flags u8: 29 bytes;
+//!   round 2 status: bits u8, health u8: 31 bytes). A whole list is the whole set; see
+//!   [`traffic`] for sets in parts and updates.
 //! - Extension tags [`ext::TAG_TRAFFIC`] (on `STATE`: the client knows traffic packets, and
 //!   whether it shares) and [`ext::TAG_TRAFFIC_LINK`] (on a registering `VEHICLE_STATE`: the car
 //!   was traffic) are read by the server and not relayed.
@@ -115,6 +120,12 @@
 //!   keeps the id it carries when that id was the group's previous owner's. A registering
 //!   `VEHICLE_STATE` with a [`ext::TAG_TRAFFIC_LINK`] turns that traffic car into a vehicle with
 //!   the same id; its owner is told in its role ([`TrafficRole::taken`]).
+//! - Traffic, round 2 (clients whose capability has [`traffic::cap::ROUND2`]): owners report sets
+//!   in parts (up to the server's caps, 32 cars and 24 pedestrians by default) and updates of the
+//!   cars near their group in between; followers get the same, nearest to them first, every set
+//!   (10 a second) and every update (up to 20 a second), within a byte budget per follower
+//!   (updates are dropped first). Hits from a follower on its owner's traffic go to that owner
+//!   with the owner's own key and the attacker's id, at most 30 a second per follower.
 //!
 //! # Client rules
 //!
@@ -154,7 +165,10 @@ pub mod seat;
 pub mod traffic;
 pub mod v1;
 
-pub use traffic::{RoleKind, TrafficCar, TrafficLink, TrafficMsg, TrafficPed, TrafficReport, TrafficRole};
+pub use traffic::{
+    ListKind, RoleKind, TrafficCar, TrafficCarStatus, TrafficHit, TrafficHits, TrafficLink, TrafficMsg, TrafficPed, TrafficPedStatus,
+    TrafficReport, TrafficRole,
+};
 
 /// Packet magic (`MYCP`), the same in every protocol version.
 pub const COOP_MAGIC: [u8; 4] = *b"MYCP";
@@ -197,6 +211,8 @@ pub const PKT_TRAFFIC_REPORT: u8 = 9;
 pub const PKT_TRAFFIC: u8 = 10;
 /// server → client: the player's traffic role ([`TrafficRole`]).
 pub const PKT_TRAFFIC_ROLE: u8 = 11;
+/// Both ways, round 2 only: hits on shared traffic ([`TrafficHits`]).
+pub const PKT_TRAFFIC_HIT: u8 = 12;
 
 /// [`PlayerState::flags`] bits.
 pub mod pflag {
@@ -659,6 +675,7 @@ pub enum Packet {
     TrafficReport(TrafficReport),
     Traffic(TrafficMsg),
     TrafficRole(TrafficRole),
+    TrafficHits(TrafficHits),
 }
 
 /// The version byte of a `MYCP` packet of any version.
@@ -680,6 +697,7 @@ impl Packet {
             Self::TrafficReport(_) => PKT_TRAFFIC_REPORT,
             Self::Traffic(_) => PKT_TRAFFIC,
             Self::TrafficRole(_) => PKT_TRAFFIC_ROLE,
+            Self::TrafficHits(_) => PKT_TRAFFIC_HIT,
         }
     }
 
@@ -731,13 +749,20 @@ impl Packet {
             }
             Self::TrafficReport(t) => {
                 w.u32(t.session).u16(t.seq);
-                traffic::write_lists(&mut w, &t.cars, t.peds.as_deref());
+                match t.kind {
+                    ListKind::Whole => traffic::write_lists(&mut w, &t.cars, t.peds.as_deref(), COOP_MAX_PACKET - traffic::REPORT_HEAD),
+                    k => traffic::write_lists_v2(&mut w, k, &t.cars, t.peds.as_deref(), COOP_MAX_PACKET - traffic::REPORT_HEAD),
+                }
             }
             Self::Traffic(t) => {
                 w.u32(t.server_time).u16(t.owner).u16(t.seq);
-                traffic::write_lists(&mut w, &t.cars, t.peds.as_deref());
+                match t.kind {
+                    ListKind::Whole => traffic::write_lists(&mut w, &t.cars, t.peds.as_deref(), COOP_MAX_PACKET - traffic::MSG_HEAD),
+                    k => traffic::write_lists_v2(&mut w, k, &t.cars, t.peds.as_deref(), COOP_MAX_PACKET - traffic::MSG_HEAD),
+                }
             }
             Self::TrafficRole(t) => t.write(&mut w),
+            Self::TrafficHits(h) => h.write(&mut w),
             Self::Snapshot(_) => unreachable!(),
         }
         w.0
@@ -784,15 +809,16 @@ impl Packet {
                 PKT_VEHICLE_ASSIGN => Self::VehicleAssign { local_id: r.u16()?, vehicle_id: r.u16()? },
                 PKT_TRAFFIC_REPORT => {
                     let (session, seq) = (r.u32()?, r.u16()?);
-                    let (cars, peds) = traffic::read_lists(&mut r)?;
-                    Self::TrafficReport(TrafficReport { session, seq, cars, peds })
+                    let (kind, cars, peds) = traffic::read_lists(&mut r)?;
+                    Self::TrafficReport(TrafficReport { session, seq, kind, cars, peds })
                 }
                 PKT_TRAFFIC => {
                     let (server_time, owner, seq) = (r.u32()?, r.u16()?, r.u16()?);
-                    let (cars, peds) = traffic::read_lists(&mut r)?;
-                    Self::Traffic(TrafficMsg { server_time, owner, seq, cars, peds })
+                    let (kind, cars, peds) = traffic::read_lists(&mut r)?;
+                    Self::Traffic(TrafficMsg { server_time, owner, seq, kind, cars, peds })
                 }
                 PKT_TRAFFIC_ROLE => Self::TrafficRole(TrafficRole::read(&mut r)?),
+                PKT_TRAFFIC_HIT => Self::TrafficHits(TrafficHits::read(&mut r)?),
                 _ => return None,
             })
         })();

@@ -5,7 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-use tides_coop_proto::traffic::{ENTER_M, LEAVE_M, MAX_CARS, MAX_PEDS, nearest_first, tflag};
+use tides_coop_proto::traffic::{
+    DEFAULT_CARS, DEFAULT_PEDS, ENTER_M, LEAVE_M, MAX_CARS_SET, MAX_PEDS_SET, SetAssembler, nearest_first, tflag,
+};
 use tides_coop_proto::{RoleKind, TrafficCar, TrafficLink, TrafficPed, TrafficRole};
 
 /// How long an owner's traffic is kept after it stops owning (so the next owner can take the
@@ -19,6 +21,85 @@ pub const ROLE_EVERY: Duration = Duration::from_millis(500);
 pub const CARS_EVERY: Duration = Duration::from_millis(95);
 /// Pedestrians are passed on at most this often per owner (5 Hz).
 pub const PEDS_EVERY: Duration = Duration::from_millis(195);
+/// A follower's hit on a copy further than this from it is dropped (m).
+pub const HIT_RANGE_M: f32 = 250.0;
+/// Hits a follower may send a second; packets of traffic reports an owner may send a second.
+pub const HITS_PER_SECOND: u32 = 30;
+pub const REPORTS_PER_SECOND: u32 = 120;
+
+/// What round 2 followers are sent (the server's `traffic_*` settings).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// Cars and pedestrians an owner may share, and a follower is sent (nearest to it first).
+    pub cars: usize,
+    pub peds: usize,
+    /// Whole sets (every car and pedestrian) at most this often per owner.
+    pub set_every: Duration,
+    /// Updates (cars that moved, near the follower) at most this often per owner.
+    pub update_every: Duration,
+    /// Updates carry the cars within this of the follower (m).
+    pub near_m: f32,
+    /// Bytes a second each follower may be sent at most (updates are dropped first).
+    pub bytes_per_sec: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            cars: DEFAULT_CARS,
+            peds: DEFAULT_PEDS,
+            set_every: Duration::from_millis(95),
+            update_every: Duration::from_millis(45),
+            near_m: 150.0,
+            bytes_per_sec: 48_000,
+        }
+    }
+}
+
+impl Limits {
+    /// From settings: caps (clamped to what a set may hold), sets and updates a second, KB/s.
+    pub fn new(cars: usize, peds: usize, set_hz: u32, update_hz: u32, kbps: u32) -> Self {
+        let every = |hz: u32| Duration::from_micros(950_000 / u64::from(hz.clamp(1, 20)));
+        Self {
+            cars: cars.min(MAX_CARS_SET),
+            peds: peds.min(MAX_PEDS_SET),
+            set_every: every(set_hz),
+            update_every: every(update_hz),
+            near_m: Self::default().near_m,
+            bytes_per_sec: kbps.clamp(4, 1000) * 1000,
+        }
+    }
+}
+
+/// A byte budget that fills continuously (one follower's traffic stream), holding at most a
+/// second's worth (never less than [`ByteBudget::MIN_HOLD`], so one whole set always fits).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ByteBudget {
+    tokens: f64,
+    at: Option<Instant>,
+}
+
+impl ByteBudget {
+    pub const MIN_HOLD: f64 = 16_000.0;
+
+    /// Whether `n` bytes may be sent now with `reserve` bytes still left after them; taken off
+    /// when so.
+    pub fn take(&mut self, now: Instant, rate: u32, n: usize, reserve: usize) -> bool {
+        let rate = f64::from(rate);
+        let hold = rate.max(Self::MIN_HOLD);
+        self.tokens = match self.at {
+            Some(t) => (self.tokens + now.saturating_duration_since(t).as_secs_f64() * rate).min(hold),
+            None => hold,
+        };
+        self.at = Some(now);
+        if self.tokens >= (n + reserve) as f64 {
+            self.tokens -= n as f64;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// A sharing player, for [`regroup`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,6 +220,31 @@ pub struct PlayerTraffic {
     pub peds_fresh: bool,
     pub last_cars: Option<Instant>,
     pub last_peds: Option<Instant>,
+    /// Their client knows round 2 (sets in parts, updates, status, hits).
+    pub round2: bool,
+    /// Owner: the parts of its sets as they come.
+    pub asm: SetAssembler,
+    /// Owner: a whole set came in that round 2 followers have not been sent yet, and entries
+    /// moved since the last set or update they were sent.
+    pub set_fresh: bool,
+    pub moved_fresh: bool,
+    /// Owner: when its last set, and its last set or update, went to round 2 followers (and
+    /// [`Traffic::rev`] then).
+    pub last_set: Option<Instant>,
+    pub last_pass: Option<Instant>,
+    pub pass_rev: Option<u64>,
+    /// Owner: seq of the sets and updates passed on to round 2 followers (one run for good).
+    pub out_seq: u16,
+    /// Follower: what it may still be sent, and the size of the last set made for it.
+    pub bytes: ByteBudget,
+    pub set_bytes: usize,
+    /// Follower: bytes it was sent, and sets / updates left out for want of budget.
+    pub sent_bytes: u64,
+    pub dropped_sets: u64,
+    pub dropped_updates: u64,
+    /// Follower: hits it sent that went to the owner, and that were dropped.
+    pub hits_passed: u64,
+    pub hits_dropped: u64,
 }
 
 /// A car or pedestrian of an owner's game.
@@ -156,7 +262,7 @@ impl Body {
         }
     }
 
-    fn is_car(&self) -> bool {
+    pub fn is_car(&self) -> bool {
         matches!(self, Self::Car(_))
     }
 }
@@ -174,6 +280,8 @@ pub struct TrafficEnt {
     pub body: Body,
     /// The last report that had it.
     pub seen: Instant,
+    /// [`Traffic::rev`] when a report last had it.
+    pub rev: u64,
 }
 
 /// A traffic car a player took (got into and registered).
@@ -186,29 +294,60 @@ pub struct Taken {
 }
 
 /// All shared traffic.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Traffic {
     pub ents: Vec<TrafficEnt>,
     pub taken: Vec<Taken>,
+    /// The most cars and pedestrians kept per owner (nearest to its group first, as reported).
+    pub caps: (usize, usize),
+    /// Counts the reports taken in (what moved since a given one is passed on as an update).
+    pub rev: u64,
+}
+
+impl Default for Traffic {
+    fn default() -> Self {
+        Self { ents: Vec::new(), taken: Vec::new(), caps: (DEFAULT_CARS, DEFAULT_PEDS), rev: 0 }
+    }
 }
 
 impl Traffic {
-    /// Takes in an owner's lists (`cars`, and `peds` when the report has them): entries keep
-    /// their server ids from report to report; an entry flagged [`tflag::ADOPTED`] keeps the id it
-    /// carries when that id is someone else's; what a list no longer has is gone. `alloc` gives a
-    /// fresh id. Cars a player took are skipped while their owner still reports them.
+    /// Takes in a whole set of an owner's (`cars`, and `peds` when the report has them): see
+    /// [`Traffic::upsert`]; then what the set no longer has is gone (pedestrians only when it
+    /// has a pedestrian list).
     pub fn take_report(
         &mut self,
         owner: u16,
         cars: &[TrafficCar],
         peds: Option<&[TrafficPed]>,
         now: Instant,
-        mut alloc: impl FnMut(&Self) -> u16,
+        alloc: impl FnMut(&Self) -> u16,
     ) {
-        let mut incoming: Vec<(u16, u8, Body)> = cars.iter().take(MAX_CARS).map(|c| (c.id, c.flags, Body::Car(*c))).collect();
+        let kept = self.upsert(owner, cars, peds, now, alloc);
+        let has_peds = peds.is_some();
+        self.ents.retain(|e| e.owner != owner || kept.contains(&e.id) || (!e.body.is_car() && !has_peds));
+    }
+
+    /// Takes in entries of an owner's (an update, or a part of a set): entries keep their server
+    /// ids from report to report; an entry flagged [`tflag::ADOPTED`] keeps the id it carries
+    /// when that id is someone else's; nothing is removed. `alloc` gives a fresh id; new entries
+    /// past the caps are left out. Cars a player took are skipped while their owner still
+    /// reports them. Returns the server ids of the entries taken in.
+    pub fn upsert(
+        &mut self,
+        owner: u16,
+        cars: &[TrafficCar],
+        peds: Option<&[TrafficPed]>,
+        now: Instant,
+        mut alloc: impl FnMut(&Self) -> u16,
+    ) -> Vec<u16> {
+        let mut incoming: Vec<(u16, u8, Body)> = cars.iter().take(MAX_CARS_SET).map(|c| (c.id, c.flags, Body::Car(*c))).collect();
         if let Some(peds) = peds {
-            incoming.extend(peds.iter().take(MAX_PEDS).map(|p| (p.id, p.flags, Body::Ped(*p))));
+            incoming.extend(peds.iter().take(MAX_PEDS_SET).map(|p| (p.id, p.flags, Body::Ped(*p))));
         }
+        let count = |car: bool| self.ents.iter().filter(|e| e.owner == owner && e.body.is_car() == car).count();
+        let mut have = [count(false), count(true)];
+        self.rev += 1;
+        let rev = self.rev;
         let mut kept: Vec<u16> = Vec::new();
         for (key, flags, body) in incoming {
             if let Some(t) = self.taken.iter_mut().find(|t| t.owner == owner && t.key == key && body.is_car()) {
@@ -224,8 +363,13 @@ impl Traffic {
             let i = match at {
                 Some(i) => i,
                 None => {
+                    let car = body.is_car();
+                    if have[usize::from(car)] >= if car { self.caps.0 } else { self.caps.1 } {
+                        continue;
+                    }
+                    have[usize::from(car)] += 1;
                     let id = alloc(self);
-                    self.ents.push(TrafficEnt { id, owner, key, body, seen: now });
+                    self.ents.push(TrafficEnt { id, owner, key, body, seen: now, rev });
                     self.ents.len() - 1
                 }
             };
@@ -236,14 +380,14 @@ impl Traffic {
             e.owner = owner;
             e.key = key;
             e.seen = now;
+            e.rev = rev;
             e.body = match body {
                 Body::Car(c) => Body::Car(TrafficCar { id: e.id, flags: c.flags & !tflag::ADOPTED, ..c }),
                 Body::Ped(p) => Body::Ped(TrafficPed { id: e.id, flags: p.flags & !tflag::ADOPTED, ..p }),
             };
             kept.push(e.id);
         }
-        let has_peds = peds.is_some();
-        self.ents.retain(|e| e.owner != owner || kept.contains(&e.id) || (!e.body.is_car() && !has_peds));
+        kept
     }
 
     /// A traffic car a player gets into and registers: the id the vehicle takes (the car leaves
@@ -274,8 +418,9 @@ impl Traffic {
         self.ents.iter().any(|e| e.id == id)
     }
 
-    /// An owner's cars and pedestrians for a follower at `at`: nearest first, within budget.
-    pub fn lists_for(&self, owner: u16, at: [f32; 3], with_peds: bool) -> (Vec<TrafficCar>, Option<Vec<TrafficPed>>) {
+    /// An owner's cars and pedestrians for a follower at `at`: nearest first, at most
+    /// `max_cars` and `max_peds`.
+    pub fn lists_for(&self, owner: u16, at: [f32; 3], with_peds: bool, max_cars: usize, max_peds: usize) -> (Vec<TrafficCar>, Option<Vec<TrafficPed>>) {
         let mut cars: Vec<TrafficCar> = self
             .ents
             .iter()
@@ -285,7 +430,7 @@ impl Traffic {
                 Body::Ped(_) => None,
             })
             .collect();
-        nearest_first(&mut cars, |c| c.pos, &[at], MAX_CARS);
+        nearest_first(&mut cars, |c| c.pos, &[at], max_cars);
         let peds = with_peds.then(|| {
             let mut peds: Vec<TrafficPed> = self
                 .ents
@@ -296,10 +441,32 @@ impl Traffic {
                     Body::Car(_) => None,
                 })
                 .collect();
-            nearest_first(&mut peds, |p| p.pos, &[at], MAX_PEDS);
+            nearest_first(&mut peds, |p| p.pos, &[at], max_peds);
             peds
         });
         (cars, peds)
+    }
+
+    /// An owner's cars within `radius` of a follower at `at` that its reports moved after
+    /// [`Traffic::rev`] was `since` (all of them when None), nearest first, at most `max`.
+    pub fn near_for(&self, owner: u16, at: [f32; 3], radius: f32, since: Option<u64>, max: usize) -> Vec<TrafficCar> {
+        let r2 = radius * radius;
+        let mut cars: Vec<TrafficCar> = self
+            .ents
+            .iter()
+            .filter(|e| e.owner == owner && since.is_none_or(|r| e.rev > r))
+            .filter_map(|e| match e.body {
+                Body::Car(c) if dist(c.pos, at).powi(2) <= r2 => Some(c),
+                _ => None,
+            })
+            .collect();
+        nearest_first(&mut cars, |c| c.pos, &[at], max);
+        cars
+    }
+
+    /// The owner's key of shared entity `id` (a car when `car`) of `owner`, and where it is.
+    pub fn target(&self, owner: u16, id: u16, car: bool) -> Option<(u16, [f32; 3])> {
+        self.ents.iter().find(|e| e.id == id && e.owner == owner && e.body.is_car() == car).map(|e| (e.key, e.body.pos()))
     }
 
     /// The (key, vehicle id) of an owner's cars that players took lately.
@@ -311,6 +478,7 @@ impl Traffic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tides_coop_proto::traffic::{MAX_CARS, MAX_PEDS};
 
     fn slot(id: u16, x: f32, since: u64, owner: u16) -> Slot {
         Slot { id, pos: [x, 0.0, 0.0], since, owner }
@@ -517,11 +685,63 @@ mod tests {
         let cars: Vec<TrafficCar> = (1..=16).map(|i| tc(i, f32::from(i) * 10.0, 0)).collect();
         let peds: Vec<TrafficPed> = (1..=12).map(|i| tp(i, f32::from(i) * -10.0)).collect();
         t.take_report(1, &cars, Some(&peds), t0, &mut alloc);
-        let (c, p) = t.lists_for(1, [160.0, 0.0, 0.0], true);
+        let (c, p) = t.lists_for(1, [160.0, 0.0, 0.0], true, MAX_CARS, MAX_PEDS);
         assert_eq!(c.len(), MAX_CARS);
         assert_eq!(c[0].pos[0], 160.0, "nearest to the follower first");
         assert_eq!(p.unwrap().len(), MAX_PEDS);
-        assert!(t.lists_for(1, [0.0; 3], false).1.is_none());
-        assert!(t.lists_for(2, [0.0; 3], true).0.is_empty());
+        assert!(t.lists_for(1, [0.0; 3], false, MAX_CARS, MAX_PEDS).1.is_none());
+        assert!(t.lists_for(2, [0.0; 3], true, MAX_CARS, MAX_PEDS).0.is_empty());
+        let (c, _) = t.lists_for(1, [0.0; 3], false, 4, 0);
+        assert_eq!(c.iter().map(|c| c.pos[0]).collect::<Vec<_>>(), vec![10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn updates_move_without_removing_and_caps_hold_per_owner() {
+        let t0 = Instant::now();
+        let mut t = Traffic { caps: (3, 2), ..Traffic::default() };
+        let mut alloc = counter();
+        let cars: Vec<TrafficCar> = (1..=5).map(|i| tc(i, f32::from(i), 0)).collect();
+        t.take_report(1, &cars, Some(&[tp(1, 0.0), tp(2, 0.0), tp(3, 0.0)]), t0, &mut alloc);
+        let n = |t: &Traffic, car: bool| t.ents.iter().filter(|e| e.owner == 1 && e.body.is_car() == car).count();
+        assert_eq!((n(&t, true), n(&t, false)), (3, 2), "the nearest first, the rest left out");
+        assert!(t.ents.iter().all(|e| e.key <= 3));
+        // An update moves car 2 and brings nothing new past the cap; car 1 and 3 stay.
+        let t1 = t0 + Duration::from_millis(50);
+        let kept = t.upsert(1, &[tc(2, 40.0, 0), tc(9, 1.0, 0)], None, t1, &mut alloc);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(n(&t, true), 3);
+        assert_eq!(t.ents.iter().find(|e| e.key == 2 && e.body.is_car()).unwrap().body.pos()[0], 40.0);
+        // Only what the update moved is near and new since t0; everything when asked for all.
+        let moved = t.near_for(1, [40.0, 0.0, 0.0], 10.0, Some(t.rev - 1), 8);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(t.near_for(1, [0.0; 3], 100.0, None, 8).len(), 3);
+        assert_eq!(t.near_for(1, [0.0; 3], 100.0, None, 2).len(), 2);
+        assert!(t.near_for(1, [0.0; 3], 100.0, Some(t.rev), 8).is_empty());
+        // Hits find their target by server id and kind, with the owner's key.
+        let id2 = moved[0].id;
+        assert_eq!(t.target(1, id2, true), Some((2, [40.0, 0.0, 0.0])));
+        assert_eq!(t.target(1, id2, false), None);
+        assert_eq!(t.target(2, id2, true), None);
+    }
+
+    #[test]
+    fn byte_budget_fills_over_time_and_keeps_a_reserve() {
+        let t0 = Instant::now();
+        let mut b = ByteBudget::default();
+        // Starts full (16 000 at least); a set of 10 000 goes, a second one does not.
+        assert!(b.take(t0, 8_000, 10_000, 0));
+        assert!(!b.take(t0, 8_000, 10_000, 0));
+        // Half a second later 4 000 more: 10 000 now, enough for the set but not with a reserve.
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(!b.take(t1, 8_000, 1_000, 9_500));
+        assert!(b.take(t1, 8_000, 10_000, 0));
+        // It never holds more than its cap.
+        let t2 = t1 + Duration::from_secs(60);
+        assert!(b.take(t2, 8_000, 16_000, 0));
+        assert!(!b.take(t2, 8_000, 1, 0));
+        let l = Limits::new(100, 10, 10, 20, 48);
+        assert_eq!((l.cars, l.peds, l.bytes_per_sec), (MAX_CARS_SET, 10, 48_000));
+        assert_eq!((l.set_every, l.update_every), (Duration::from_millis(95), Duration::from_micros(47_500)));
+        assert_eq!(Limits::new(32, 24, 0, 99, 0).set_every, Duration::from_millis(950));
     }
 }

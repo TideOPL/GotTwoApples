@@ -176,10 +176,18 @@ fn four_bots_share_traffic_and_hand_it_over_when_the_owner_leaves() {
     drop(server);
 
     assert!(report.ok(), "the bots found problems:\n{summary}");
-    // Three followers for most of the run, ~10 lists a second each.
+    // Three followers for most of the run (two of this build, one older), ~10 lists or whole sets
+    // a second each.
     assert!(report.traffic_lists > 150, "only {} traffic lists\n{summary}", report.traffic_lists);
     assert!(report.traffic_checked > 2000, "only {} records checked\n{summary}", report.traffic_checked);
     assert!(!report.traffic_kept.is_empty() && report.traffic_kept.iter().all(|k| *k >= 0.8), "{summary}");
+    // Round 2 followers get updates of the near cars between sets, and kills make the round trip
+    // (follower → server → owner → the owner's next set → follower), most of them.
+    assert!(report.traffic_updates > 60, "only {} updates
+{summary}", report.traffic_updates);
+    assert!(report.traffic_kills_seen * 10 >= report.traffic_hits_sent * 6 && report.traffic_kills_seen >= 4, "{summary}");
+    assert!(report.traffic_hits_got <= report.traffic_hits_sent, "a kill applied twice
+{summary}");
     let lost: u64 = report.bots.iter().map(|b| b.lost.0 + b.lost.1).sum();
     assert!(lost > 50, "only {lost} packets lost\n{summary}");
 }

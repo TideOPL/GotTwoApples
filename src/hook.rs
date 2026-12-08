@@ -2884,24 +2884,46 @@ fn read_coop_car_reading(base: u64, rvas: &RvaTable, veh: u64, horn_ped: Option<
             unsafe { std::mem::transmute((base + rvas.fn_veh_get_steering_from_comp) as usize) };
         r.steer = Some(f(c)).filter(|a| a.is_finite());
     }
-    if rvas.fn_veh_get_engine_health_h != 0
-        && rvas.fn_veh_get_body_health_h != 0
-        && rvas.fn_veh_get_petrol_tank_health_h != 0
-        && let Some(h) = get_entity_script_handle(base, rvas, veh)
-    {
-        // SAFETY: verified `(*const ScriptHandle) -> f32` part health getters; each resolves the
-        // handle and the damage component and returns full health when either is missing.
-        let get = |rva: u64| {
-            let f: extern "system" fn(*const trainer::ScriptHandle) -> f32 =
-                unsafe { std::mem::transmute((base + rva) as usize) };
-            f(&h)
-        };
-        let d = [get(rvas.fn_veh_get_engine_health_h), get(rvas.fn_veh_get_body_health_h), get(rvas.fn_veh_get_petrol_tank_health_h)];
-        if d.iter().all(|v| v.is_finite()) {
-            r.damage = Some(d.map(|v| v.clamp(0.0, 1.0)));
+    r.damage = read_car_parts(base, rvas, veh);
+    r
+}
+
+/// A car's engine, body and petrol tank health (0..=1: one minus the part's damage, NOTES §11 of
+/// docs/research/sync-state), or None when a getter key is missing.
+fn read_car_parts(base: u64, rvas: &RvaTable, veh: u64) -> Option<[f32; 3]> {
+    if rvas.fn_veh_get_engine_health_h == 0 || rvas.fn_veh_get_body_health_h == 0 || rvas.fn_veh_get_petrol_tank_health_h == 0 {
+        return None;
+    }
+    let h = get_entity_script_handle(base, rvas, veh)?;
+    // SAFETY: verified `(*const ScriptHandle) -> f32` part health getters; each resolves the
+    // handle and the damage component and returns full health when either is missing.
+    let get = |rva: u64| {
+        let f: extern "system" fn(*const trainer::ScriptHandle) -> f32 = unsafe { std::mem::transmute((base + rva) as usize) };
+        f(&h)
+    };
+    let d = [get(rvas.fn_veh_get_engine_health_h), get(rvas.fn_veh_get_body_health_h), get(rvas.fn_veh_get_petrol_tank_health_h)];
+    d.iter().all(|v| v.is_finite()).then(|| d.map(|v| v.clamp(0.0, 1.0)))
+}
+
+/// Sets a car's engine, body and petrol tank health (0..=1) with the verified part health
+/// setters (as `apply_coop_car_status`); a missing key leaves its part alone. False when none
+/// could be set.
+fn set_car_parts(base: u64, rvas: &RvaTable, veh: u64, parts: [f32; 3]) -> bool {
+    let setters = [rvas.fn_veh_set_engine_health_h, rvas.fn_veh_set_body_health_h, rvas.fn_veh_set_petrol_tank_health_h];
+    if setters.iter().all(|&r| r == 0) {
+        return false;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return false;
+    };
+    for (rva, v) in setters.into_iter().zip(parts) {
+        if rva != 0 && v.is_finite() {
+            // SAFETY: verified `(*const ScriptHandle, f32 health 0..1)` part health setters.
+            let f: extern "system" fn(*const trainer::ScriptHandle, f32) = unsafe { std::mem::transmute((base + rva) as usize) };
+            f(&h, v.clamp(0.0, 1.0));
         }
     }
-    r
+    true
 }
 
 /// What was last logged about each car you report: switches, raw light state, steering range.
@@ -30829,11 +30851,15 @@ fn spawn_coop_peer_ped(
 // ---- Co-op: shared traffic (docs/research/traffic/NOTES.md) ---------------------------------
 //
 // Players near each other share one traffic (`crate::coop::traffic`): the owner reads its own
-// cars and people for its followers (`scan_own_traffic`, 10 times a second, people every other
-// time); a follower holds its own population at 0 (`step_population_hold`), removes what is
-// left of it (`sweep_own_traffic`) and shows copies of the owner's: cars moved like other
-// players' cars (`drive_coop_car`) with a cosmetic driver, people walked with a go-straight
-// order at their speed. Copies are never this game's own traffic: every reader here skips them.
+// cars and people for its followers (`scan_own_traffic`: whole sets with the people 10 times a
+// second and, with a round 2 server, the cars near the group in between, with their damage); a
+// follower holds its own population at 0 (`step_population_hold`), removes what is left of it
+// (`sweep_own_traffic`) and shows copies of the owner's: cars moved like other players' cars
+// (`drive_coop_car`) with a cosmetic driver, people walked with a go-straight order at their
+// speed, both put through what the owner's game did to them. With hits on, copies can be hurt:
+// what the player does to them is read (`read_traffic_copies`) and sent to the owner, whose game
+// applies it (`apply_traffic_hit`). Copies are never this game's own traffic: every reader here
+// skips them.
 // Every removal goes through the queue in `crate::coop` (at most 8 a tick, drivers first): the
 // game deletes through a ring buffer that must not overflow (NOTES 2.5). Every request goes
 // through `destroy_entity_checked` (`crate::coop::removal`, NOTES 2.7): asking the game to remove
@@ -30867,6 +30893,21 @@ static TRAFFIC_CENSUS_LOGGED: AtomicBool = AtomicBool::new(false);
 static TRAFFIC_ADOPTED_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 /// Removals the follower's sweep made this tick (the removal queue gets what is left of 8).
 static TRAFFIC_SWEPT_THIS_TICK: AtomicUsize = AtomicUsize::new(0);
+/// Traffic copies can be hurt (hits on, with a server that passes them): spawned without damage
+/// proofs. Otherwise they are proofed, as before.
+static TRAFFIC_DAMAGEABLE: AtomicBool = AtomicBool::new(false);
+/// When the copies near the player were last read for hits.
+static TRAFFIC_WATCH_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Traffic damage paths whose rvas.json keys are missing, said once each (bit 0: car part
+/// health setters, 1: explosions, 2: person health).
+static TRAFFIC_MISSING_SAID: AtomicU8 = AtomicU8::new(0);
+
+/// Says once that a traffic damage path cannot work for want of its keys.
+fn traffic_missing_once(bit: u8, what: &str) {
+    if TRAFFIC_MISSING_SAID.fetch_or(1 << bit, Ordering::Relaxed) & (1 << bit) == 0 {
+        crate::coop::coop_log(&format!("traffic: {what}"));
+    }
+}
 
 /// The walk order a pedestrian copy has.
 #[derive(Clone, Copy, Debug)]
@@ -31240,8 +31281,9 @@ fn scan_own_traffic(
     with_peds: bool,
     now: Instant,
 ) -> (Vec<crate::coop::traffic::SeenCar>, Option<Vec<crate::coop::traffic::SeenPed>>) {
-    use crate::coop::traffic::{SCAN_RADIUS_M, SeenCar, SeenPed};
-    use tides_coop_proto::traffic::tflag;
+    use crate::coop::traffic::{SeenCar, SeenPed};
+    use tides_coop_proto::traffic::{MAX_CARS_SET, MAX_PEDS_SET, pstat, tflag};
+    let radius = crate::coop::traffic_tuning().radius_m;
     let skip = crate::coop::traffic_skip_pop();
     let exclude = traffic_exclusions(base, rvas, local_ped, cur_veh);
     let peers = coop_peer_peds();
@@ -31249,7 +31291,7 @@ fn scan_own_traffic(
     let mut census = ([0u16; 16], [0u16; 16], 0u32);
     let mut in_cars: Vec<u64> = Vec::new();
     let mut cars = Vec::new();
-    for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, SCAN_RADIUS_M, &exclude, 64) {
+    for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, radius, &exclude, MAX_CARS_SET) {
         let (driver, occupants) = read_vehicle_seats(base, rvas, v);
         in_cars.extend(&occupants);
         let pop = read_entity_pop(rvas, v);
@@ -31295,11 +31337,12 @@ fn scan_own_traffic(
             steering: read_vehicle_steering_i8(base, rvas, v),
             flags,
             driver_model,
+            parts: read_car_parts(base, rvas, v),
         });
     }
     let peds = with_peds.then(|| {
         let mut out = Vec::new();
-        for (_, q) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, SCAN_RADIUS_M, &exclude, 48) {
+        for (_, q) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, radius, &exclude, MAX_PEDS_SET) {
             // People in cars travel with them.
             if in_cars.contains(&q) {
                 continue;
@@ -31324,7 +31367,23 @@ fn scan_own_traffic(
                 continue;
             }
             let vel = traffic_measured_vel(&mut motion, q, p, now);
-            let dead = is_ped_dead_safe(base, rvas, q);
+            // Health as a share of their maximum (read without creating the component), dead,
+            // knocked over: what the followers' copies are put through.
+            let health = read_ped_health(base, rvas, q).filter(|&(_, max)| max > 0.0).map(|(cur, max)| (cur / max).clamp(0.0, 1.0));
+            let dead = is_ped_dead_safe(base, rvas, q) || health.is_some_and(|h| h <= 0.0);
+            let ragdoll = !dead && read_ped_ragdolling(base, rvas, q).unwrap_or(false);
+            let status = if dead || ragdoll || health.is_some_and(|h| h < 0.995) {
+                let mut bits = if health.is_some() { pstat::HAVE } else { 0 };
+                if dead {
+                    bits |= pstat::DEAD;
+                }
+                if ragdoll {
+                    bits |= pstat::RAGDOLL;
+                }
+                tides_coop_proto::TrafficPedStatus { bits, health: tides_coop_proto::health_to_u8(health.unwrap_or(1.0)) }
+            } else {
+                tides_coop_proto::TrafficPedStatus::default()
+            };
             if TRAFFIC_POP_LOGGED.load(Ordering::Relaxed) < 12 {
                 log_traffic_pop("person", q, model, pop, if dead { ", dead" } else { "" });
             }
@@ -31335,6 +31394,7 @@ fn scan_own_traffic(
                 heading: (-f[0]).atan2(f[1]).to_degrees(),
                 vel: [vel[0], vel[1]],
                 flags: if dead { tflag::DEAD } else { 0 },
+                status,
             });
         }
         out
@@ -31350,7 +31410,7 @@ fn scan_own_traffic(
             .flatten()
             .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
         crate::coop::coop_log(&format!(
-            "traffic: first look at your traffic within {SCAN_RADIUS_M:.0} m: {} cars, {} people shared; population values of cars [{}], of people [{}]; {} left out (players, skipped values); delete ring holds {ring}",
+            "traffic: first look at your traffic within {radius:.0} m: {} cars, {} people shared; population values of cars [{}], of people [{}]; {} left out (players, skipped values); delete ring holds {ring}",
             cars.len(),
             peds.as_ref().map_or(0, Vec::len),
             list(&census.0),
@@ -31487,6 +31547,10 @@ fn spawn_traffic_person(base: u64, rvas: &RvaTable, local_ped: u64, hash64: u64,
     if p > 0x10000 {
         set_traffic_person_inert(base, rvas, p, true);
         write_copy_pop(rvas, p);
+        if TRAFFIC_DAMAGEABLE.load(Ordering::Relaxed) {
+            // Shot, run over, blown up here: it happens to them (and is sent to their owner).
+            let _ = call_damage_proof(base, rvas, p, false);
+        }
     }
     p
 }
@@ -31547,8 +31611,95 @@ fn apply_traffic_car_spawned(base: u64, rvas: &RvaTable, veh: u64, id: u16, hash
     let (r, f, _) = crate::coop::interp::basis_from_quat(rot);
     let _ = teleport_entity_native(base, rvas, veh, pos, Some((r, f)), false);
     let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
-    let _ = call_damage_proof(base, rvas, veh, true);
+    if !TRAFFIC_DAMAGEABLE.load(Ordering::Relaxed) {
+        let _ = call_damage_proof(base, rvas, veh, true);
+    }
     write_copy_pop(rvas, veh);
+}
+
+/// What the copies near the player went through here, for hits ([`crate::coop::traffic_observe`]).
+fn read_traffic_copies(base: u64, rvas: &RvaTable, cars: &[&crate::coop::traffic::CarDraw], peds: &[&crate::coop::traffic::PedDraw], me: [f32; 3]) -> Vec<crate::coop::traffic::CopyReading> {
+    use crate::coop::interp::dist;
+    use crate::coop::traffic::{CopyReading, WATCH_M};
+    let mut out = Vec::new();
+    for c in cars {
+        let Some((_, _, _, p)) = trainer::read_entity_basis_and_pos(c.entity, rvas) else { continue };
+        if dist(p, me) > WATCH_M {
+            continue;
+        }
+        let driver_dead = c.driver > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, c.driver) && is_ped_dead_safe(base, rvas, c.driver);
+        out.push(CopyReading { entity: c.entity, pos: p, parts: read_car_parts(base, rvas, c.entity), driver_dead, ..CopyReading::default() });
+    }
+    for q in peds {
+        let Some((_, _, _, p)) = trainer::read_entity_basis_and_pos(q.entity, rvas) else { continue };
+        if dist(p, me) > WATCH_M {
+            continue;
+        }
+        let hp = read_ped_health(base, rvas, q.entity);
+        let dead = is_ped_dead_safe(base, rvas, q.entity) || hp.is_some_and(|(cur, _)| cur <= 0.0);
+        let health = hp.filter(|&(_, max)| max > 0.0).map(|(cur, max)| (cur / max).clamp(0.0, 1.0));
+        let ragdoll = !dead && read_ped_ragdolling(base, rvas, q.entity).unwrap_or(false);
+        out.push(CopyReading { entity: q.entity, pos: p, dead, ragdoll, health, ..CopyReading::default() });
+    }
+    out
+}
+
+/// An owner: a follower's hit on this game's traffic, done to the real car or person (never to
+/// the player or the car the player is in).
+fn apply_traffic_hit(base: u64, rvas: &RvaTable, o: &crate::coop::traffic::HitOrder, local_ped: u64, cur_veh: Option<u64>) {
+    use tides_coop_proto::health_from_u8;
+    use tides_coop_proto::traffic::hit;
+    let pool = if o.car { rvas.vehicle_pool } else { rvas.ped_pool };
+    if o.entity == local_ped || Some(o.entity) == cur_veh || !trainer::is_entity_live_in_pool(base, rvas, pool, o.entity) {
+        return;
+    }
+    if !o.car && is_player_ped(base, rvas, o.entity) {
+        return;
+    }
+    match (o.car, o.kind) {
+        (false, hit::KILLED) => {
+            if !set_ped_health_value(base, rvas, o.entity, 0.0) {
+                traffic_missing_once(2, "get_ped_health_comp or health_comp_set_health missing from rvas.json: people cannot be hurt or killed by hits");
+            }
+        }
+        (false, hit::DAMAGED) => {
+            if let Some((cur, max)) = ensure_read_ped_health(base, rvas, o.entity)
+                && cur > 0.0
+                && max > 0.0
+                && apply_ped_health_damage(base, rvas, o.entity, health_from_u8(o.value) * max).is_none()
+            {
+                traffic_missing_once(2, "get_ped_health_comp or health_comp_set_health missing from rvas.json: people cannot be hurt or killed by hits");
+            }
+        }
+        (false, hit::RAGDOLL) => trigger_ped_nm_ragdoll(base, rvas, o.entity, 1500, 3000),
+        (true, hit::DAMAGED) | (true, hit::KILLED) => {
+            let have = read_car_parts(base, rvas, o.entity).unwrap_or([1.0; 3]);
+            let mut want = if o.kind == hit::KILLED { [0.0, have[1], have[2]] } else { o.parts.map(health_from_u8) };
+            for (w, h) in want.iter_mut().zip(have) {
+                *w = w.min(h);
+            }
+            if want != have && !set_car_parts(base, rvas, o.entity, want) {
+                traffic_missing_once(0, "the car part health setters are missing from rvas.json: car damage is not passed on");
+            }
+        }
+        (true, hit::EXPLODED) => {
+            if rvas.fn_add_explosion_native == 0 && rvas.fn_add_explosion == 0 {
+                traffic_missing_once(1, "add_explosion_native and add_explosion are missing from rvas.json: cars are not blown up by hits");
+            } else if let Some((_, _, _, p)) = trainer::read_entity_basis_and_pos(o.entity, rvas) {
+                spawn_explosion_at(base, rvas, 1, [p[0], p[1], p[2] + 0.4]);
+            }
+        }
+        (true, hit::DRIVER_KILLED) => {
+            if let (Some(d), _) = read_vehicle_seats(base, rvas, o.entity)
+                && d != local_ped
+                && !is_player_ped(base, rvas, d)
+                && !coop_peer_peds().contains(&d)
+            {
+                let _ = set_ped_health_value(base, rvas, d, 0.0);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Walks a pedestrian copy to where the owner's person is: a go-straight order towards a little
@@ -31693,8 +31844,19 @@ fn step_coop_traffic(
     now: Instant,
 ) {
     TRAFFIC_FOLLOWER.store(t.follower, Ordering::Relaxed);
+    if TRAFFIC_DAMAGEABLE.swap(t.damageable, Ordering::Relaxed) != t.damageable && t.follower {
+        crate::coop::coop_log(if t.damageable {
+            "traffic: the copies can be shot, run over and blown up here: what you do to them is sent to their owner's game"
+        } else {
+            "traffic: the copies cannot be hurt here (hits are off, or the server is an older build)"
+        });
+    }
     if let Some(v) = cur_veh {
         TRAFFIC_LAST_CAR.store(v, Ordering::Relaxed);
+    }
+    // Owners: what followers did to this game's traffic.
+    for o in &t.hit_orders {
+        apply_traffic_hit(base, rvas, o, local_ped, cur_veh);
     }
     let swept = if t.follower && t.sweep { sweep_own_traffic(base, rvas, local_ped, cur_veh, pos, &t.copies) } else { 0 };
     TRAFFIC_SWEPT_THIS_TICK.store(swept, Ordering::Relaxed);
@@ -31716,7 +31878,9 @@ fn step_coop_traffic(
             );
         }
     }
-    // Cars: moved like other players' cars (not the one you drive).
+    // Cars: moved like other players' cars (not the one you drive), with what the owner's game
+    // did to them (part health, blown up).
+    let mut live_cars = Vec::with_capacity(t.cars.len());
     for c in &t.cars {
         if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, c.entity) {
             crate::coop::traffic_entity_gone(c.entity);
@@ -31724,6 +31888,21 @@ fn step_coop_traffic(
         }
         if c.driver != 0 && !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, c.driver) {
             crate::coop::traffic_entity_gone(c.driver);
+        }
+        live_cars.push(c);
+        if let Some(parts) = c.parts
+            && !set_car_parts(base, rvas, c.entity, parts)
+        {
+            traffic_missing_once(0, "the car part health setters are missing from rvas.json: car damage is not passed on");
+        }
+        if c.explode {
+            if rvas.fn_add_explosion_native == 0 && rvas.fn_add_explosion == 0 {
+                traffic_missing_once(1, "add_explosion_native and add_explosion are missing from rvas.json: cars are not blown up by hits");
+            } else if let Some((_, _, _, p)) = trainer::read_entity_basis_and_pos(c.entity, rvas) {
+                // A proofed copy (hits off) would shrug the blast off.
+                let _ = call_damage_proof(base, rvas, c.entity, false);
+                spawn_explosion_at(base, rvas, 1, [p[0], p[1], p[2] + 0.4]);
+            }
         }
         if at_wheel && Some(c.entity) == cur_veh {
             continue;
@@ -31745,13 +31924,38 @@ fn step_coop_traffic(
         };
         drive_coop_car(base, rvas, &render);
     }
-    // People: walked.
+    // People: walked, unless dead or knocked over (here or at the owner's), with what the
+    // owner's game did to them (killed, knocked over, health).
+    let mut live_peds = Vec::with_capacity(t.peds.len());
     {
         let mut sides = TRAFFIC_PED_SIDE.lock().unwrap_or_else(|e| e.into_inner());
         sides.retain(|s| t.peds.iter().any(|p| p.entity == s.entity));
         for p in &t.peds {
             if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p.entity) {
                 crate::coop::traffic_entity_gone(p.entity);
+                continue;
+            }
+            live_peds.push(p);
+            if p.kill {
+                if !set_ped_health_value(base, rvas, p.entity, 0.0) {
+                    traffic_missing_once(2, "get_ped_health_comp or health_comp_set_health missing from rvas.json: people cannot be hurt or killed by hits");
+                }
+            } else {
+                if p.ragdoll {
+                    trigger_ped_nm_ragdoll(base, rvas, p.entity, 1500, 4000);
+                }
+                if let Some(share) = p.health
+                    && let Some((_, max)) = ensure_read_ped_health(base, rvas, p.entity)
+                    && max > 0.0
+                {
+                    let _ = set_ped_health_value(base, rvas, p.entity, share * max);
+                }
+            }
+            if p.hold {
+                // Lying there: walked again from scratch when back on their feet.
+                if let Some(s) = sides.iter_mut().find(|s| s.entity == p.entity) {
+                    (s.at, s.pace) = (None, 0);
+                }
                 continue;
             }
             let i = match sides.iter().position(|s| s.entity == p.entity) {
@@ -31762,6 +31966,27 @@ fn step_coop_traffic(
                 }
             };
             walk_traffic_ped(base, rvas, &mut sides[i], p, now);
+        }
+    }
+    // Followers with hits on: the copies near the player, read for what was done to them here.
+    if t.follower && t.damageable {
+        let due = {
+            let mut at = TRAFFIC_WATCH_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let due = at.is_none_or(|w| now.saturating_duration_since(w) >= crate::coop::traffic::WATCH_EVERY);
+            if due {
+                *at = Some(now);
+            }
+            due
+        };
+        if due {
+            let readings = read_traffic_copies(base, rvas, &live_cars, &live_peds, pos);
+            crate::coop::traffic_observe(&readings);
+        }
+    }
+    // Models of copies to come (further out, drivers), asked for early so they appear at once.
+    if tick % 10 == 5 {
+        for &m in &t.preload {
+            let _ = traffic_model_ready(base, rvas, m);
         }
     }
     // Spawns: a car when no co-op car waits for one; people a few every third tick; one driver.
@@ -32032,7 +32257,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let driver_ped = cur_veh.filter(|_| at_wheel).map(|_| ped);
     let car_states = crate::coop::cars_to_report()
         .map_or_else(Vec::new, |ents| read_coop_car_states(base, rvas, &ents, cur_veh, driver_ped, vel, now));
-    // Your own traffic, read for the players who show it (only while you own it, 10 times a second).
+    // Your own traffic, read for the players who show it (only while you own it: sets 10 times a
+    // second, near-car updates in between).
     let traffic_seen = crate::coop::traffic_scan_request().map(|with_peds| scan_own_traffic(base, rvas, ped, cur_veh, pos, with_peds, now));
     let local_frame = crate::coop::LocalCoopFrame {
         ped_model,
