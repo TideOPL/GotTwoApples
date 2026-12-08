@@ -1,0 +1,431 @@
+==== NETWORK_GET_ENTITY_IS_NETWORKED @ 0x4c14a70
+0x04c14a70: push     rsi
+0x04c14a71: push     rdi
+0x04c14a72: sub      rsp, 0x28
+0x04c14a76: cmp      dword ptr [rcx + 0x10], 0
+0x04c14a7a: mov      rsi, rcx
+0x04c14a7d: js       0x4c14aa7
+0x04c14a7f: lea      rdi, [rip + 0x5ebfa5a]   ; -> rva 0xaad44e0
+0x04c14a86: mov      rcx, rdi
+0x04c14a89: call     0x4b40
+0x04c14a8e: mov      rax, qword ptr [rsi + 8]
+0x04c14a92: mov      rcx, rdi
+0x04c14a95: mov      qword ptr [rax], 0
+0x04c14a9c: add      rsp, 0x28
+0x04c14aa0: pop      rdi
+0x04c14aa1: pop      rsi
+0x04c14aa2: jmp      0x4d9dab0
+0x04c14aa7: mov      rax, qword ptr [rsi]
+0x04c14aaa: movabs   rcx, 0xb8623387387d86a6
+0x04c14ab4: mov      qword ptr [rax], rcx
+0x04c14ab7: jmp      0x4c14a7f
+
+==== _NETWORK_GET_ENTITY_OWNER @ 0x4c14ac0
+0x04c14ac0: push     rsi
+0x04c14ac1: push     rdi
+0x04c14ac2: sub      rsp, 0x28
+0x04c14ac6: cmp      dword ptr [rcx + 0x10], 0
+0x04c14aca: mov      rsi, rcx
+0x04c14acd: js       0x4c14af7
+0x04c14acf: lea      rdi, [rip + 0x5ebfa0a]   ; -> rva 0xaad44e0
+0x04c14ad6: mov      rcx, rdi
+0x04c14ad9: call     0x4b40
+0x04c14ade: mov      rax, qword ptr [rsi + 8]
+0x04c14ae2: mov      rcx, rdi
+0x04c14ae5: mov      qword ptr [rax], 0xff
+0x04c14aec: add      rsp, 0x28
+0x04c14af0: pop      rdi
+0x04c14af1: pop      rsi
+0x04c14af2: jmp      0x4d9dab0
+0x04c14af7: mov      rax, qword ptr [rsi]
+0x04c14afa: movabs   rcx, 0xbc36a7c1593f878b
+0x04c14b04: mov      qword ptr [rax], rcx
+0x04c14b07: jmp      0x4c14acf
+
+==== _GET_PHYSICAL_ENTITY_OWNER_PLAYER @ 0x3c0bfe0
+0x03c0bfe0: push     rsi
+0x03c0bfe1: push     rdi
+0x03c0bfe2: sub      rsp, 0x28
+0x03c0bfe6: cmp      dword ptr [rcx + 0x10], 0
+0x03c0bfea: mov      rsi, rcx
+0x03c0bfed: js       0x3c0c017
+0x03c0bfef: lea      rdi, [rip + 0x6ec84ea]   ; -> rva 0xaad44e0
+0x03c0bff6: mov      rcx, rdi
+0x03c0bff9: call     0x4b40
+0x03c0bffe: mov      rax, qword ptr [rsi + 8]
+0x03c0c002: mov      rcx, rdi
+0x03c0c005: mov      qword ptr [rax], 0xff
+0x03c0c00c: add      rsp, 0x28
+0x03c0c010: pop      rdi
+0x03c0c011: pop      rsi
+0x03c0c012: jmp      0x4d9dab0
+0x03c0c017: mov      rax, qword ptr [rsi]
+0x03c0c01a: movabs   rcx, 0x3df2532e5acd9a72
+0x03c0c024: mov      qword ptr [rax], rcx
+0x03c0c027: jmp      0x3c0bfef
+
+==== NETWORK_HAS_CONTROL_OF_NETWORK_ID @ 0x4c14ee0
+0x04c14ee0: push     rsi
+0x04c14ee1: push     rdi
+0x04c14ee2: sub      rsp, 0x28
+0x04c14ee6: cmp      dword ptr [rcx + 0x10], 0
+0x04c14eea: mov      rsi, rcx
+0x04c14eed: js       0x4c14f17
+0x04c14eef: lea      rdi, [rip + 0x5ebf5ea]   ; -> rva 0xaad44e0
+0x04c14ef6: mov      rcx, rdi
+0x04c14ef9: call     0x4b40
+0x04c14efe: mov      rax, qword ptr [rsi + 8]
+0x04c14f02: mov      rcx, rdi
+0x04c14f05: mov      qword ptr [rax], 1
+0x04c14f0c: add      rsp, 0x28
+0x04c14f10: pop      rdi
+0x04c14f11: pop      rsi
+0x04c14f12: jmp      0x4d9dab0
+0x04c14f17: mov      rax, qword ptr [rsi]
+0x04c14f1a: movabs   rcx, 0x1fdeae79b2c9f8f0
+0x04c14f24: mov      qword ptr [rax], rcx
+0x04c14f27: jmp      0x4c14eef
+
+==== NETWORK_REQUEST_CONTROL_OF_NETWORK_ID @ 0x4c152b0
+0x04c152b0: push     rsi
+0x04c152b1: sub      rsp, 0x20
+0x04c152b5: cmp      dword ptr [rcx + 0x10], 0
+0x04c152b9: js       0x4c152d7
+0x04c152bb: lea      rsi, [rip + 0x5ebf21e]   ; -> rva 0xaad44e0
+0x04c152c2: mov      rcx, rsi
+0x04c152c5: call     0x4b40
+0x04c152ca: mov      rcx, rsi
+0x04c152cd: add      rsp, 0x20
+0x04c152d1: pop      rsi
+0x04c152d2: jmp      0x4d9dab0
+0x04c152d7: mov      rax, qword ptr [rcx]
+0x04c152da: movabs   rcx, 0xd050042f598f4c99
+0x04c152e4: mov      qword ptr [rax], rcx
+0x04c152e7: jmp      0x4c152bb
+
+==== SET_NETWORK_ID_EXISTS_ON_ALL_MACHINES @ 0x4c16f00
+0x04c16f00: push     rsi
+0x04c16f01: sub      rsp, 0x20
+0x04c16f05: cmp      dword ptr [rcx + 0x10], 0
+0x04c16f09: js       0x4c16f27
+0x04c16f0b: lea      rsi, [rip + 0x5ebd5ce]   ; -> rva 0xaad44e0
+0x04c16f12: mov      rcx, rsi
+0x04c16f15: call     0x4b40
+0x04c16f1a: mov      rcx, rsi
+0x04c16f1d: add      rsp, 0x20
+0x04c16f21: pop      rsi
+0x04c16f22: jmp      0x4d9dab0
+0x04c16f27: mov      rax, qword ptr [rcx]
+0x04c16f2a: movabs   rcx, 0x77059c371fa17e57
+0x04c16f34: mov      qword ptr [rax], rcx
+0x04c16f37: jmp      0x4c16f0b
+
+==== NETWORK_UNREGISTER_NETWORKED_ENTITY @ 0x4c15ec0
+0x04c15ec0: push     rsi
+0x04c15ec1: sub      rsp, 0x20
+0x04c15ec5: cmp      dword ptr [rcx + 0x10], 0
+0x04c15ec9: js       0x4c15ee7
+0x04c15ecb: lea      rsi, [rip + 0x5ebe60e]   ; -> rva 0xaad44e0
+0x04c15ed2: mov      rcx, rsi
+0x04c15ed5: call     0x4b40
+0x04c15eda: mov      rcx, rsi
+0x04c15edd: add      rsp, 0x20
+0x04c15ee1: pop      rsi
+0x04c15ee2: jmp      0x4d9dab0
+0x04c15ee7: mov      rax, qword ptr [rcx]
+0x04c15eea: movabs   rcx, 0x446fc7298c97197c
+0x04c15ef4: mov      qword ptr [rax], rcx
+0x04c15ef7: jmp      0x4c15ecb
+
+==== _SET_LOCAL_PED_NETWORK_VISIBLE @ 0x4c16e00
+0x04c16e00: push     rsi
+0x04c16e01: sub      rsp, 0x20
+0x04c16e05: cmp      dword ptr [rcx + 0x10], 0
+0x04c16e09: js       0x4c16e27
+0x04c16e0b: lea      rsi, [rip + 0x5ebd6ce]   ; -> rva 0xaad44e0
+0x04c16e12: mov      rcx, rsi
+0x04c16e15: call     0x4b40
+0x04c16e1a: mov      rcx, rsi
+0x04c16e1d: add      rsp, 0x20
+0x04c16e21: pop      rsi
+0x04c16e22: jmp      0x4d9dab0
+0x04c16e27: mov      rax, qword ptr [rcx]
+0x04c16e2a: movabs   rcx, 0xa928622dd3031b6
+0x04c16e34: mov      qword ptr [rax], rcx
+0x04c16e37: jmp      0x4c16e0b
+
+==== _IS_REPLICATED_OBJECT_REGISTERED @ 0x4c143e0
+0x04c143e0: push     rsi
+0x04c143e1: push     rdi
+0x04c143e2: sub      rsp, 0x28
+0x04c143e6: cmp      dword ptr [rcx + 0x10], 0
+0x04c143ea: mov      rsi, rcx
+0x04c143ed: js       0x4c14417
+0x04c143ef: lea      rdi, [rip + 0x5ec00ea]   ; -> rva 0xaad44e0
+0x04c143f6: mov      rcx, rdi
+0x04c143f9: call     0x4b40
+0x04c143fe: mov      rax, qword ptr [rsi + 8]
+0x04c14402: mov      rcx, rdi
+0x04c14405: mov      qword ptr [rax], 0
+0x04c1440c: add      rsp, 0x28
+0x04c14410: pop      rdi
+0x04c14411: pop      rsi
+0x04c14412: jmp      0x4d9dab0
+0x04c14417: mov      rax, qword ptr [rsi]
+0x04c1441a: movabs   rcx, 0x217b4d9ee3a7e6bb
+0x04c14424: mov      qword ptr [rax], rcx
+0x04c14427: jmp      0x4c143ef
+
+==== _IS_REPLICATED_OBJECT_LOCAL @ 0x4c14390
+0x04c14390: push     rsi
+0x04c14391: push     rdi
+0x04c14392: sub      rsp, 0x28
+0x04c14396: cmp      dword ptr [rcx + 0x10], 0
+0x04c1439a: mov      rsi, rcx
+0x04c1439d: js       0x4c143c7
+0x04c1439f: lea      rdi, [rip + 0x5ec013a]   ; -> rva 0xaad44e0
+0x04c143a6: mov      rcx, rdi
+0x04c143a9: call     0x4b40
+0x04c143ae: mov      rax, qword ptr [rsi + 8]
+0x04c143b2: mov      rcx, rdi
+0x04c143b5: mov      qword ptr [rax], 1
+0x04c143bc: add      rsp, 0x28
+0x04c143c0: pop      rdi
+0x04c143c1: pop      rsi
+0x04c143c2: jmp      0x4d9dab0
+0x04c143c7: mov      rax, qword ptr [rsi]
+0x04c143ca: movabs   rcx, 0x92c37c7c312577e2
+0x04c143d4: mov      qword ptr [rax], rcx
+0x04c143d7: jmp      0x4c1439f
+
+==== _HAS_CONTROL_OF_REPLICATED_OBJECT @ 0x4c13e90
+0x04c13e90: push     rsi
+0x04c13e91: push     rdi
+0x04c13e92: sub      rsp, 0x28
+0x04c13e96: cmp      dword ptr [rcx + 0x10], 0
+0x04c13e9a: mov      rsi, rcx
+0x04c13e9d: js       0x4c13ec7
+0x04c13e9f: lea      rdi, [rip + 0x5ec063a]   ; -> rva 0xaad44e0
+0x04c13ea6: mov      rcx, rdi
+0x04c13ea9: call     0x4b40
+0x04c13eae: mov      rax, qword ptr [rsi + 8]
+0x04c13eb2: mov      rcx, rdi
+0x04c13eb5: mov      qword ptr [rax], 1
+0x04c13ebc: add      rsp, 0x28
+0x04c13ec0: pop      rdi
+0x04c13ec1: pop      rsi
+0x04c13ec2: jmp      0x4d9dab0
+0x04c13ec7: mov      rax, qword ptr [rsi]
+0x04c13eca: movabs   rcx, 0x3b2296a3689a826f
+0x04c13ed4: mov      qword ptr [rax], rcx
+0x04c13ed7: jmp      0x4c13e9f
+
+==== _GET_LOCAL_ID_OF_REPLICATED_OBJECT @ 0x4c13550
+0x04c13550: push     rsi
+0x04c13551: push     rdi
+0x04c13552: sub      rsp, 0x28
+0x04c13556: cmp      dword ptr [rcx + 0x10], 0
+0x04c1355a: mov      rsi, rcx
+0x04c1355d: js       0x4c13587
+0x04c1355f: lea      rdi, [rip + 0x5ec0f7a]   ; -> rva 0xaad44e0
+0x04c13566: mov      rcx, rdi
+0x04c13569: call     0x4b40
+0x04c1356e: mov      rax, qword ptr [rsi + 8]
+0x04c13572: mov      rcx, rdi
+0x04c13575: mov      qword ptr [rax], 0
+0x04c1357c: add      rsp, 0x28
+0x04c13580: pop      rdi
+0x04c13581: pop      rsi
+0x04c13582: jmp      0x4d9dab0
+0x04c13587: mov      rax, qword ptr [rsi]
+0x04c1358a: movabs   rcx, 0xf4e94f908573b33d
+0x04c13594: mov      qword ptr [rax], rcx
+0x04c13597: jmp      0x4c1355f
+
+==== _NETWORK_SET_REPLICATED_OBJECT_FLAGS @ 0x4c15430
+0x04c15430: push     rsi
+0x04c15431: sub      rsp, 0x20
+0x04c15435: cmp      dword ptr [rcx + 0x10], 0
+0x04c15439: js       0x4c15457
+0x04c1543b: lea      rsi, [rip + 0x5ebf09e]   ; -> rva 0xaad44e0
+0x04c15442: mov      rcx, rsi
+0x04c15445: call     0x4b40
+0x04c1544a: mov      rcx, rsi
+0x04c1544d: add      rsp, 0x20
+0x04c15451: pop      rsi
+0x04c15452: jmp      0x4d9dab0
+0x04c15457: mov      rax, qword ptr [rcx]
+0x04c1545a: movabs   rcx, 0xb84489c0821288c7
+0x04c15464: mov      qword ptr [rax], rcx
+0x04c15467: jmp      0x4c1543b
+
+==== _UNREGISTER_REPLICATED_OBJECT @ 0x4c180e0
+0x04c180e0: push     rsi
+0x04c180e1: sub      rsp, 0x20
+0x04c180e5: cmp      dword ptr [rcx + 0x10], 0
+0x04c180e9: js       0x4c18107
+0x04c180eb: lea      rsi, [rip + 0x5ebc3ee]   ; -> rva 0xaad44e0
+0x04c180f2: mov      rcx, rsi
+0x04c180f5: call     0x4b40
+0x04c180fa: mov      rcx, rsi
+0x04c180fd: add      rsp, 0x20
+0x04c18101: pop      rsi
+0x04c18102: jmp      0x4d9dab0
+0x04c18107: mov      rax, qword ptr [rcx]
+0x04c1810a: movabs   rcx, 0xe62a9e552d9c4407
+0x04c18114: mov      qword ptr [rax], rcx
+0x04c18117: jmp      0x4c180eb
+
+==== NETWORK_IS_SIGNED_ONLINE @ 0x4c15260
+0x04c15260: push     rsi
+0x04c15261: push     rdi
+0x04c15262: sub      rsp, 0x28
+0x04c15266: cmp      dword ptr [rcx + 0x10], 0
+0x04c1526a: mov      rsi, rcx
+0x04c1526d: js       0x4c15297
+0x04c1526f: lea      rdi, [rip + 0x5ebf26a]   ; -> rva 0xaad44e0
+0x04c15276: mov      rcx, rdi
+0x04c15279: call     0x4b40
+0x04c1527e: mov      rax, qword ptr [rsi + 8]
+0x04c15282: mov      rcx, rdi
+0x04c15285: mov      qword ptr [rax], 0
+0x04c1528c: add      rsp, 0x28
+0x04c15290: pop      rdi
+0x04c15291: pop      rsi
+0x04c15292: jmp      0x4d9dab0
+0x04c15297: mov      rax, qword ptr [rsi]
+0x04c1529a: movabs   rcx, 0x68f3a3fa45ce9514
+0x04c152a4: mov      qword ptr [rax], rcx
+0x04c152a7: jmp      0x4c1526f
+
+==== _CAN_ACCESS_MULTIPLAYER @ 0x4c12540
+0x04c12540: push     rsi
+0x04c12541: push     rdi
+0x04c12542: sub      rsp, 0x28
+0x04c12546: cmp      dword ptr [rcx + 0x10], 0
+0x04c1254a: mov      rsi, rcx
+0x04c1254d: js       0x4c12577
+0x04c1254f: lea      rdi, [rip + 0x5ec1f8a]   ; -> rva 0xaad44e0
+0x04c12556: mov      rcx, rdi
+0x04c12559: call     0x4b40
+0x04c1255e: mov      rax, qword ptr [rsi + 8]
+0x04c12562: mov      rcx, rdi
+0x04c12565: mov      qword ptr [rax], 0
+0x04c1256c: add      rsp, 0x28
+0x04c12570: pop      rdi
+0x04c12571: pop      rsi
+0x04c12572: jmp      0x4d9dab0
+0x04c12577: mov      rax, qword ptr [rsi]
+0x04c1257a: movabs   rcx, 0x6db0eed6aecc307e
+0x04c12584: mov      qword ptr [rax], rcx
+0x04c12587: jmp      0x4c1254f
+
+==== NETWORK_IS_HOST_OF_THIS_SCRIPT @ 0x4c15040
+0x04c15040: push     rsi
+0x04c15041: push     rdi
+0x04c15042: sub      rsp, 0x28
+0x04c15046: cmp      dword ptr [rcx + 0x10], 0
+0x04c1504a: mov      rsi, rcx
+0x04c1504d: js       0x4c15077
+0x04c1504f: lea      rdi, [rip + 0x5ebf48a]   ; -> rva 0xaad44e0
+0x04c15056: mov      rcx, rdi
+0x04c15059: call     0x4b40
+0x04c1505e: mov      rax, qword ptr [rsi + 8]
+0x04c15062: mov      rcx, rdi
+0x04c15065: mov      qword ptr [rax], 1
+0x04c1506c: add      rsp, 0x28
+0x04c15070: pop      rdi
+0x04c15071: pop      rsi
+0x04c15072: jmp      0x4d9dab0
+0x04c15077: mov      rax, qword ptr [rsi]
+0x04c1507a: movabs   rcx, 0x19f9e54a7c32665e
+0x04c15084: mov      qword ptr [rax], rcx
+0x04c15087: jmp      0x4c1504f
+
+==== NETWORK_GET_THIS_SCRIPT_IS_NETWORK_SCRIPT @ 0x4c14cb0
+0x04c14cb0: push     rsi
+0x04c14cb1: push     rdi
+0x04c14cb2: sub      rsp, 0x28
+0x04c14cb6: cmp      dword ptr [rcx + 0x10], 0
+0x04c14cba: mov      rsi, rcx
+0x04c14cbd: js       0x4c14ce7
+0x04c14cbf: lea      rdi, [rip + 0x5ebf81a]   ; -> rva 0xaad44e0
+0x04c14cc6: mov      rcx, rdi
+0x04c14cc9: call     0x4b40
+0x04c14cce: mov      rax, qword ptr [rsi + 8]
+0x04c14cd2: mov      rcx, rdi
+0x04c14cd5: mov      qword ptr [rax], 0
+0x04c14cdc: add      rsp, 0x28
+0x04c14ce0: pop      rdi
+0x04c14ce1: pop      rsi
+0x04c14ce2: jmp      0x4d9dab0
+0x04c14ce7: mov      rax, qword ptr [rsi]
+0x04c14cea: movabs   rcx, 0x9616aca1d6ef9966
+0x04c14cf4: mov      qword ptr [rax], rcx
+0x04c14cf7: jmp      0x4c14cbf
+
+==== NETWORK_IS_IN_TUTORIAL_SESSION @ 0x4c15090
+0x04c15090: push     rsi
+0x04c15091: push     rdi
+0x04c15092: sub      rsp, 0x28
+0x04c15096: cmp      dword ptr [rcx + 0x10], 0
+0x04c1509a: mov      rsi, rcx
+0x04c1509d: js       0x4c150c7
+0x04c1509f: lea      rdi, [rip + 0x5ebf43a]   ; -> rva 0xaad44e0
+0x04c150a6: mov      rcx, rdi
+0x04c150a9: call     0x4b40
+0x04c150ae: mov      rax, qword ptr [rsi + 8]
+0x04c150b2: mov      rcx, rdi
+0x04c150b5: mov      qword ptr [rax], 0
+0x04c150bc: add      rsp, 0x28
+0x04c150c0: pop      rdi
+0x04c150c1: pop      rsi
+0x04c150c2: jmp      0x4d9dab0
+0x04c150c7: mov      rax, qword ptr [rsi]
+0x04c150ca: movabs   rcx, 0x3bcd389ece902be9
+0x04c150d4: mov      qword ptr [rax], rcx
+0x04c150d7: jmp      0x4c1509f
+
+==== NETWORK_GET_PLAYER_FROM_GAMER_HANDLE @ 0x4c14bb0
+0x04c14bb0: push     rsi
+0x04c14bb1: push     rdi
+0x04c14bb2: sub      rsp, 0x28
+0x04c14bb6: cmp      dword ptr [rcx + 0x10], 0
+0x04c14bba: mov      rsi, rcx
+0x04c14bbd: js       0x4c14be7
+0x04c14bbf: lea      rdi, [rip + 0x5ebf91a]   ; -> rva 0xaad44e0
+0x04c14bc6: mov      rcx, rdi
+0x04c14bc9: call     0x4b40
+0x04c14bce: mov      rax, qword ptr [rsi + 8]
+0x04c14bd2: mov      rcx, rdi
+0x04c14bd5: mov      qword ptr [rax], 0xff
+0x04c14bdc: add      rsp, 0x28
+0x04c14be0: pop      rdi
+0x04c14be1: pop      rsi
+0x04c14be2: jmp      0x4d9dab0
+0x04c14be7: mov      rax, qword ptr [rsi]
+0x04c14bea: movabs   rcx, 0xa5f5b6231a09763
+0x04c14bf4: mov      qword ptr [rax], rcx
+0x04c14bf7: jmp      0x4c14bbf
+
+==== PLAYER::GET_PLAYER_INDEX @ 0x4501320
+0x04501320: push     rsi
+0x04501321: push     rdi
+0x04501322: sub      rsp, 0x28
+0x04501326: cmp      dword ptr [rcx + 0x10], 0
+0x0450132a: mov      rsi, rcx
+0x0450132d: js       0x4501357
+0x0450132f: lea      rdi, [rip + 0x65d31aa]   ; -> rva 0xaad44e0
+0x04501336: mov      rcx, rdi
+0x04501339: call     0x4b40
+0x0450133e: mov      rax, qword ptr [rsi + 8]
+0x04501342: mov      rcx, rdi
+0x04501345: mov      qword ptr [rax], 0
+0x0450134c: add      rsp, 0x28
+0x04501350: pop      rdi
+0x04501351: pop      rsi
+0x04501352: jmp      0x4d9dab0
+0x04501357: mov      rax, qword ptr [rsi]
+0x0450135a: movabs   rcx, 0x26a8372bb81c7a4f
+0x04501364: mov      qword ptr [rax], rcx
+0x04501367: jmp      0x450132f
