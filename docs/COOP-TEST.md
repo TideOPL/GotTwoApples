@@ -17,8 +17,12 @@ Tick each line, or note what you saw instead.
 
 ## 2. Cars
 - [ ] Your friend drives. Their car shows up once and follows smoothly.
-- [ ] Ride along: press F (pad Y) next to their car. You stay in the passenger seat, and their car does not flip between `you now simulate` and `simulated by player #2`.
+- [ ] Ride along: press F (pad Y) next to their car. The log says `you ride in car #N, seat 1 (a passenger: the game says so)`. You stay in the passenger seat, your friend keeps driving, and there is no `you now simulate car #N` for the car you ride in.
+  - If it says `you were put in that seat` or `you were a passenger in it already` instead, the game's seat could not be read: send the log.
+- [ ] Park a car and ride away together more than 200 m. `you now simulate car #X` / `car #X is now simulated by player #2` shows up only once when you pass 150 or 250 m from it, not every second.
+- [ ] Spawn your own car, ride far away with your friend and come back. Your car is still there (if not, the log says `your car #N is gone from your game`).
 - [ ] Swap cars, park and walk away. Cars never show up twice.
+- [ ] If you see `car #X vanished from your game (D m from you ...)`, send the log: the distance tells us when the game cleans cars up.
 
 ## 3. Looks
 - [ ] A car with custom paint or parts shows their paint on your side. Log: `fitting a player's car ... it looks like theirs`.
