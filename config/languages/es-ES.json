@@ -379,6 +379,7 @@
     "Favorite": "Favorito",
     "Unfavorite": "Quitar Favorito",
     "Reset": "Restablecer",
-    "No Favorites Yet": "Sin Favoritos"
+    "No Favorites Yet": "Sin Favoritos",
+    "Discord Rich Presence": "Discord Rich Presence"
   }
 }

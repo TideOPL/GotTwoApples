@@ -7340,6 +7340,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_ped_retry = pending_ped && (tick % 5 == 0);
     let need_ped_queue = pending_ped_q && !pending_ped && (tick % 6 == 0);
     let need_escort = pending_escort && (tick % 4 == 0);
+    let need_discord_snap =
+        tick % 60 == 0 && crate::discord::status() == crate::discord::DiscordStatus::Connected;
 
     // Ultra-fast idle path (~10 ns) when no commands, no pending spawns, and no active loops.
     if batch.is_empty()
@@ -7361,6 +7363,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_ped_retry
         && !need_ped_queue
         && !need_escort
+        && !need_discord_snap
         && !pending_weps
         && !pending_text
         && !has_plugins
@@ -7779,6 +7782,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
     if has_coop || need_ex || POP_HOLD_ACTIVE.load(Ordering::Relaxed) || crate::coop::traffic_work_pending() {
         step_traffic_world(base, &rvas, loops_ex, has_coop);
+    }
+    if need_discord_snap {
+        let ped_live = read_local_ped(base, &rvas).is_some();
+        let in_veh = ped_live && read_current_vehicle(base, &rvas).is_some();
+        BRIDGE.player_spawned.store(ped_live, Ordering::Relaxed);
+        BRIDGE.player_in_vehicle.store(in_veh, Ordering::Relaxed);
     }
     MAIN_TICKS.store(tick, Ordering::Release);
 }

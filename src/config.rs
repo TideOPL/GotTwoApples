@@ -565,6 +565,13 @@ pub struct MenyooConfig {
     /// Internal population values never shared as traffic, as a bit mask (bit n = value n). The
     /// ini lists them ("8" = TOOL until in-game test T1 says more).
     pub coop_traffic_skip_pop: u16,
+    /// Discord Rich Presence settings (`[discord]` section in `TidesTrainer.ini`).
+    pub discord_rpc_enabled: bool,
+    pub discord_app_title: String,
+    pub discord_large_image: String,
+    pub discord_large_text: String,
+    /// Discord `status_display_type`: `0` = App Name, `1` = State, `2` = Details (default `2`).
+    pub discord_status_display_type: u8,
 }
 
 /// The population values in a `traffic_skip_pop` list ("8, 7"), as a bit mask.
@@ -834,6 +841,11 @@ impl Default for MenyooConfig {
             coop_share_traffic: true,
             coop_traffic_copy_pop: 0,
             coop_traffic_skip_pop: 1 << 8,
+            discord_rpc_enabled: true,
+            discord_app_title: "Claude Theft Auto".to_owned(),
+            discord_large_image: "cta_cover".to_owned(),
+            discord_large_text: "Claude Theft Auto".to_owned(),
+            discord_status_display_type: 2,
         }
     }
 }
@@ -1288,6 +1300,32 @@ impl MenyooConfig {
                         cfg.coop_traffic_skip_pop = mask;
                     }
                 }
+                ("discord", "enabled") | ("settings", "discord_rpc_enabled") => {
+                    cfg.discord_rpc_enabled = b();
+                }
+                ("discord", "app_title") | ("discord", "name") => {
+                    let title = v.trim();
+                    if !title.is_empty() && title.len() <= 128 {
+                        cfg.discord_app_title = title.to_owned();
+                    }
+                }
+                ("discord", "large_image") => {
+                    let img = v.trim();
+                    if img.len() <= 256 {
+                        cfg.discord_large_image = img.to_owned();
+                    }
+                }
+                ("discord", "large_text") => {
+                    let txt = v.trim();
+                    if txt.len() <= 128 {
+                        cfg.discord_large_text = txt.to_owned();
+                    }
+                }
+                ("discord", "status_display_type") => {
+                    if let Ok(mode) = v.trim().parse::<u8>() {
+                        cfg.discord_status_display_type = mode.min(2);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1432,7 +1470,13 @@ impl MenyooConfig {
              port = {}\n\
              share_traffic = {}\n\
              traffic_copy_pop = {}\n\
-             traffic_skip_pop = {}\n",
+             traffic_skip_pop = {}\n\n\
+             [discord]\n\
+             enabled = {}\n\
+             app_title = {}\n\
+             large_image = {}\n\
+             large_text = {}\n\
+             status_display_type = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1546,6 +1590,19 @@ impl MenyooConfig {
             b(self.coop_share_traffic),
             self.coop_traffic_copy_pop.min(15),
             format_pop_list(self.coop_traffic_skip_pop),
+            b(self.discord_rpc_enabled),
+            if self.discord_app_title.trim().is_empty() {
+                "Claude Theft Auto"
+            } else {
+                self.discord_app_title.trim()
+            },
+            self.discord_large_image.trim(),
+            if self.discord_large_text.trim().is_empty() {
+                "Claude Theft Auto"
+            } else {
+                self.discord_large_text.trim()
+            },
+            self.discord_status_display_type.min(2),
         )
     }
 
@@ -2150,5 +2207,40 @@ mod tests {
         assert!(ini.contains("grapple = V"));
         assert_eq!(MenyooConfig::parse_ini(&ini).freecam_grapple_vk, 0x56);
         assert_eq!(MenyooConfig::parse_ini("[freecam]\nfly = F\n").freecam_grapple_vk, 0x46);
+    }
+
+    #[test]
+    fn discord_rpc_config_defaults_and_round_trips() {
+        let mut cfg = MenyooConfig::default();
+        assert!(cfg.discord_rpc_enabled);
+        assert_eq!(cfg.discord_app_title, "Claude Theft Auto");
+        assert_eq!(cfg.discord_large_image, "cta_cover");
+        assert_eq!(cfg.discord_large_text, "Claude Theft Auto");
+        assert_eq!(cfg.discord_status_display_type, 2);
+
+        cfg.discord_rpc_enabled = false;
+        cfg.discord_app_title = "Claude Theft Auto VI".into();
+        cfg.discord_large_image = "https://example.com/cta.jpg".into();
+        cfg.discord_large_text = "Vice City".into();
+        cfg.discord_status_display_type = 0;
+
+        let ini = cfg.format_ini();
+        assert!(ini.contains("[discord]"));
+        assert!(ini.contains("enabled = false"));
+        assert!(!ini.contains("client_id"));
+        assert!(ini.contains("app_title = Claude Theft Auto VI"));
+        assert!(ini.contains("large_image = https://example.com/cta.jpg"));
+        assert!(ini.contains("status_display_type = 0"));
+
+        let parsed = MenyooConfig::parse_ini(&ini);
+        assert!(!parsed.discord_rpc_enabled);
+        assert_eq!(parsed.discord_app_title, "Claude Theft Auto VI");
+        assert_eq!(parsed.discord_large_image, "https://example.com/cta.jpg");
+        assert_eq!(parsed.discord_large_text, "Vice City");
+        assert_eq!(parsed.discord_status_display_type, 0);
+
+        // status_display_type clamps to 2 safely.
+        let bad = MenyooConfig::parse_ini("[discord]\nstatus_display_type = 99\n");
+        assert_eq!(bad.discord_status_display_type, 2);
     }
 }
