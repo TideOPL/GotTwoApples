@@ -1,19 +1,45 @@
-# Known Issues & Fixes
+# Known Issues
 
-- **Menu doesn't open in-game / nothing appears:**
-  - Make sure `dxgi.dll` + `menyooStuff\` are in the **exact same folder as the Windows `.exe` that renders DirectX 12** — **NOT** next to a desktop GUI launcher/shortcut wrapper (which only spawns the real engine `.exe` in another folder such as `%LOCALAPPDATA%\<Launcher>\engine\` or `target\*\release\`), and **NOT** in a raw console data folder. Re-run **`Install-Menyoo.cmd` (`v2.0.3+`)** to auto-detect the real DirectX 12 engine folder!
-  - Check **`menyooStuff\menyoo_proxy.log`** right after launching:
-    - If `menyoo_proxy.log` does **not** exist -> `dxgi.dll` was never loaded by the game/engine `.exe` (wrong folder or blocked by antivirus).
-    - If it says `Skipped non-DX12 swapchain` -> `dxgi.dll` is next to a D3D11/WebView2 GUI launcher instead of the actual DX12 engine `.exe`.
-    - If it says `SwapChain Present active — overlay ready!` -> Menyoo is loaded; press **`F7`** (or **`Fn+F7`** on laptops with Fn-lock, or **`RB + D-Pad Left`** on controller).
-  - To change the hotkey in `menyooStuff\menyooConfig.ini`, set `open_key = F10` (or `open_key = 121`).
-  - Set `MENYOO_DX12=0` to disable temporarily without deleting `dxgi.dll`.
-- **Anti-cheat / online games:** Do **not** drop `dxgi.dll` into multiplayer/anti-cheat games — offline single-player only.
-- **Trainer cheats say "Hook Off":** `rvas.example.json` is all `"0x0"` by design. Put your local `rvas.json` inside `<game-folder>\menyooStuff\` and press **`Ctrl + F7`** to reload live.
-- **Weapons won't equip in safe zones:** Engine restriction inside certain hubs/neighborhoods. Step outside the zone or use Fun Guns.
-- **Invisible bodyguards / clones:** Set `meta_ped_outfit_store`, `get_ped_metaped_comp`, `lookup_metaped_outfit`, `pick_random_metaped_outfit`, `apply_metaped_outfit_direct`, and `reset_entity_alpha` in your local `rvas.json`.
-- **FOV slider doesn't visually zoom:** Set `hooks.cam_update_callsite`, `hooks.cam_update_orig_target`, and `globals.cam_fov_deg` in `rvas.json`.
-- **FPS drop with menu closed:** Keep persistent HUD widgets (`display_clock`, `display_xyzh`, `display_fps`, etc.) OFF in `menyooConfig.ini` for `0.00 ms` closed overhead.
-- **No preview cards showing:** Re-run `Install-Menyoo.cmd` (copies `assets/Previews/` to `menyooStuff/Previews/`) and turn **Settings → Preview Cards** ON.
-- **Default Windows fonts used:** Drop `.ttf`/`.otf` fonts you own into `menyooStuff/Fonts/`.
-- **Vehicles spawning in water / walls:** Move to flat open ground before spawning large vehicles.
+Tide's Trainer is only set up for LarpCity. Paths below are relative to `<LarpCity>\bin`.
+
+## The menu does not open
+
+1. Check that `dxgi.dll` is in `bin`, next to `larp.exe`, and that the `TidesTrainer` folder is there too. Re-run **Install Tide's Trainer** if not.
+2. Close the game, start it again, and open `TidesTrainer\TidesTrainer.log`.
+   - No log file at all: the game never loaded `dxgi.dll`. Check the file is in the right folder and that antivirus did not remove it.
+   - There is a log: the trainer loaded. Press **F7**, or hold **RB** and press **D-pad Left**. On a laptop with Fn-lock, try **Fn + F7**.
+3. The hotkey is set in Settings, or in `TidesTrainer.ini` as `open_key = F10` (a key name or a VK number such as `121`).
+4. Setting the environment variable `MENYOO_DX12=0` turns the trainer off without deleting `dxgi.dll`.
+
+## The menu opens but options do nothing
+
+The trainer finds game functions through addresses in `TidesTrainer\rvas.json`. They match one version of the game files, so a different version can leave options without effect. Features whose address is missing or zero show as off. After editing `rvas.json`, press **Ctrl + F7** to reload it without restarting.
+
+## The controller does not work in the menu
+
+larp has to be started with `LARP_TRAINER=1` so the trainer can hold the buttons it uses. The installer adds this to `bin\launch.ps1` if it is missing. A larp update can overwrite `launch.ps1` and drop it, so check it after updating.
+
+## Another `dxgi.dll` (ReShade, OptiScaler, Special K)
+
+The installer saves an existing, non-Tide `dxgi.dll` to `TidesTrainer-backup\dxgi.dll`. The proxy also loads `dxgi_chain.dll` or `dxgi.dll.bak` from `bin` if either exists. Do not save our own `dxgi.dll` as `dxgi.dll.bak`.
+
+## Co-op
+
+- It is a test feature (Testing > Online (P2P Co-Op)). Not everything has been tried in game.
+- Everyone, the server included, must run the same build. An older build drops newer data without saying so.
+- Traffic and NPCs are not shared: each game runs its own. A peer in a car is drawn in that car, but gunshots and damage are not sent, only the weapon in hand.
+- Players outside your network need UDP port 7788 (or the port you chose) forwarded to the host.
+
+## Vehicle photos
+
+Cars show a preview in the spawner only when a photo for that exact car exists in `TidesTrainer\Previews\vehicles`. Vehicle Spawner > Photo Studio makes missing ones. It has not been confirmed to work in game yet. Opening the menu stops it, and running it again continues.
+
+## Weather
+
+There is no snow. The game's weather data has no snow type, and the Snow Lab writes show nothing.
+
+## Other
+
+- **Weapons will not equip in some safe zones.** This is an engine restriction. Step outside the zone.
+- **Vehicles spawn into water or walls.** Move to flat, open ground before spawning large vehicles.
+- **FPS drops with the menu closed.** Leave the persistent HUD widgets (clock, coordinates, FPS and so on) off. The profiler (HUD Options > Performance Profiler) writes `TidesTrainer\profile.log`, which shows where the time goes.

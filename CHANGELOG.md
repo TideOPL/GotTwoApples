@@ -2,6 +2,41 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## Tide's Trainer (fork of Menyoo DX12 v3.1.0)
+
+Menyoo DX12 was renamed Tide's Trainer and cut down to what works on LarpCity. The upstream history below is unchanged and still says Menyoo.
+
+### Renamed
+- Data folder `menyooStuff` is now `TidesTrainer`, settings `menyooConfig.ini` is now `TidesTrainer.ini`, and the log is `TidesTrainer.log`. An old folder is renamed on first start and an old ini is still read. `MENYOO_*` environment variables, crate names and the credit to menyoo-dx12 are unchanged.
+- The installer and uninstaller are `Install Tide's Trainer` and `Uninstall Tide's Trainer`, built by `scripts/make-share-zip.ps1`. They find the LarpCity folder, back up the `dxgi.dll` they replace, and turn on `LARP_TRAINER` in `bin\launch.ps1`. The old `Install-Menyoo.cmd`, `scripts/install.ps1` and `scripts/package-release.ps1` are removed.
+
+### Removed
+- Menu sounds, the joke menu items, and the AI-made category preview images. A preview card now shows only for an exact per-item picture.
+- Old docs art: `hero.svg`, `architecture.svg` and the UI screenshots.
+
+### Menu
+- New main menu: Player, Vehicles, Teleport, Weapons, Inventory, Weather, Time, World, Object Spooner, Fun & Chaos, Testing, Settings. Features that have not been checked in game are under Testing.
+- UI text no longer uses "LIVE" and exclamation marks.
+
+### Added and changed
+- **FreeCam** reworked: smooth flight, right stick or mouse to look, up/down on RT/LT or E/Q, fast and slow on L3/R3 or Shift/Ctrl, roll on Z/C.
+- **Wardrobe** is now category based, with the camera on your character. Backing out restores what you were wearing.
+- **Vehicles:** Photo Studio takes the car previews. Spawned cars get the key and tracker bypass automatically.
+- **Fix:** closing the menu with B after changing the player model no longer fires the transformed-ped melee key, which left the character stuck.
+- **Performance:** memory reads use `ReadProcessMemory` instead of `VirtualQuery`, which was very slow under larp. A performance profiler (HUD Options) writes `profile.log`.
+- **Controller:** menu input is held through larp's `LARP_TRAINER` page (`src/larp_hold.rs`), which works with a DualSense.
+- A test renders the menu to images for UI review (`src/ui_snapshots.rs`).
+
+The model-change fix, Photo Studio, the Wardrobe backing-out restore and the spawned-car keys were built but had not been confirmed in game when this was written.
+
+### Co-op
+- New `tides-coop-proto` crate holds the packet format used by both the trainer and the server.
+- New dedicated server, `tides-server.exe`, with a console, `tides-server.ini`, IPv4 and IPv6, and an end-to-end test.
+- Synced: time and weather, player positions, cars and the weapon in hand, plus actions (aiming, jumping, melee, ragdoll, emotes, walk style) and clothing and car mods.
+- Everyone, the server included, must run the same build.
+
+---
+
 ## v3.1.0 — Wear Any Character Appearance, 100% Named NPCs (`2,714 / 2,714`), Animal Jumping, 5-Layer Vehicle Unlock, FreeCam Mouse-Look, Custom Map Pins, Full Base-Body Strip & True 6-Star Wanted
 
 ### 8 Community-Requested Features & Fixes (Schema v28 — `923` Active RVAs, `15,873` Catalog Entries)
