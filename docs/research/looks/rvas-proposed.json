@@ -1,0 +1,115 @@
+{
+  "_comment": "Proposed rvas.json additions for co-op looks (task 529f3af3), game_scarlett_master.exe 1.0.2.1 (PE timestamp 1794606036). NOT loaded by the trainer: copy a key into the real rvas.json as \"key\": \"<rva>\" (functions / globals / offsets section as named here). Every rva below is re-found on the exe by `python -I verify_looks.py check` (native hash -> handler -> inner call, or a unique byte signature with ?? wildcards, or first bytes) and quoted in NOTES.md. Names marked 'upstream name' are borrowed from the upstream menyoo-dx12 v3.3.3 key list (their values are not public; ours come from this exe).",
+  "functions": {
+    "get_veh_mod_comp": {
+      "rva": "0x04E68150",
+      "sig": "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 1E 0F B7 04",
+      "comment": "upstream name. fn(ecs_id: u32 = *(u32*)(veh+0x9C)) -> *mut ModComp or null. ECS column 0x1E of a vehicle. Leaf, no locks. The game's mod natives call this and then use the result WITHOUT a null check (NOTES E4): call this first and skip the car when it returns null."
+    },
+    "veh_has_mod_comp": {
+      "rva": "0x05301D10",
+      "sig": "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 31 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 1E 66 83 3C",
+      "comment": "fn(ecs_id: u32) -> bool. Same column as get_veh_mod_comp; what _GET_MOD_ITEMS_ON_VEHICLE checks first. Optional (get_veh_mod_comp != null says the same)."
+    },
+    "veh_apply_preset_native": {
+      "rva": "0x04ABD8E0",
+      "native": "0x6641A3E95C5A9BCF",
+      "via": "inner",
+      "sig": "56 48 83 EC 30 48 8B 01 48 8B 49 08 48 89 44 24 20 48 89 4C 24 28 48 85 C0 74 26 48 8D 4C 24 20 89 D6 E8 ?? ?? ?? ?? 48 85 C0 74 15 48 89 C1 31",
+      "comment": "_APPLY_VEHICLE_PRESET_BY_HASH inner. extern \"system\" fn(veh: *const ScriptHandle /*16 bytes*/, preset_hash: u32). Same shape as veh_add_mod_item_native. Sets kit (+0x2E0) and preset (+0x2E4), removes fitted items the preset doesn't have, fits the preset's items. Requires: mod component present (no null check inside, NOTES E15), preset belongs to this model (checked, silently ignored otherwise). Same preset already set = no-op."
+    },
+    "get_veh_kit_preset_items": {
+      "rva": "0x03816A40",
+      "sig": "56 48 83 EC 20 48 89 D6 E8 ?? ?? ?? ?? 48 85 C0 74 13 8B 88 E0 02 00 00",
+      "comment": "upstream name. fn(ecs_id: u32, out: *mut EngineAtArrayU32 {cap,count,data}) - preset hashes of the car's current kit. Null-checked. Array grown with the game heap: free with copy_and_free_engine_u32_array (game_heap_free 0x04D9C130). This is what _GET_POSSIBLE_PRESETS_FOR_VEHICLE reads. Only lists presets of the CURRENT kit."
+    },
+    "veh_get_mod_in_slot_native": {
+      "rva": "0x04AB35E0",
+      "native": "0x5F92584040AFFA8B",
+      "via": "inner",
+      "sig": "56 57 48 83 EC 38 48 8B 01 48 8B 49 08 48 89 44 24 28 48 89 4C 24 30 48 85 C0 74 2B",
+      "comment": "_GET_CURRENT_MOD_ITEM_IN_SLOT_ON_VEHICLE inner. fn(veh: *const ScriptHandle, slot_hash: u32) -> u32 item (0 = slot empty, 0xFFFFFFFF = handle didn't resolve). Wrapper of the trainer's get_veh_mod_by_cat; optional."
+    },
+    "native_lock_acquire": {
+      "rva": "0x00004B40",
+      "sig": "41 57 41 56 56 57 55 53 48 83 EC 28 8B 69 1C 48",
+      "comment": "FALLBACK ONLY. fn(lock: *mut c_void = image+0x0AAD44E0). Recursive lock every native handler takes around its inner call (NOTES E1/E3). The trainer calls inners without it today; add only if a mod/preset call ever races the game."
+    },
+    "native_lock_release": {
+      "rva": "0x04D9DAB0",
+      "sig": "48 8B 01 FF 49 10 75 2A 49 B8 00 00",
+      "comment": "FALLBACK ONLY. fn(lock) - pairs with native_lock_acquire."
+    }
+  },
+  "globals": {
+    "native_lock": {
+      "rva": "0x0AAD44E0",
+      "comment": "Lock object passed to native_lock_acquire/release (lea rcx in every handler, NOTES E1)."
+    },
+    "veh_shop_data_base": {
+      "rva": "0x0AB83EC0",
+      "comment": "u8* base: entries of the item, preset and kit stores are base + u32 offset (NOTES E8/E15/E21). Entry +0x19 == 1 valid, +0x20 hash."
+    },
+    "veh_preset_store": {
+      "rva": "0x0A922F18",
+      "comment": "Preset index: +0x14 count, +0x18 u32 offsets, +0x20/+0x21 sorted flags. Preset entry +0x28 = model hash64 it belongs to, +0x10 -> kit (NOTES E15)."
+    },
+    "veh_kit_store": {
+      "rva": "0x0A922F20",
+      "comment": "Kit index, same layout. Kit entry +0x2C preset count, +0x30 preset pointers (NOTES E18)."
+    },
+    "g_veh_shop_item_store": {
+      "rva": "0x0AB83EB8",
+      "existing": true,
+      "comment": "Already in rvas.json; re-checked (NOTES E8)."
+    }
+  },
+  "offsets": {
+    "veh_mod_comp_kit_hash_off": { "value": "0x2E0", "comment": "upstream name. u32 kit hash (E16 cmp, E18 read)." },
+    "veh_mod_comp_preset_off": { "value": "0x2E4", "comment": "u32 current preset hash, written by 0x03D45450 (E16). 0 = none." },
+    "veh_mod_comp_installed_count_off": { "value": "0x304", "comment": "upstream name. u32 number of fitted items (E9, E11, E12)." },
+    "veh_mod_comp_installed_arr_off": { "value": "0x308", "comment": "upstream name. *const *const ModItem fitted items (E9, E11, E12)." },
+    "veh_mod_item_hash_off": { "value": "0x20", "comment": "upstream name. u32 item hash in a fitted item (E9 0x03D1E9C5, E11, E12)." },
+    "veh_mod_item_def_off": { "value": "0x10", "comment": "pointer to the item's definition; slot hash = *(u32*)(def+0x0C) (E12 0x01244E09..0x01244E10)." },
+    "veh_mod_def_slot_off": { "value": "0x0C", "comment": "u32 slot (category) hash in the item definition (E12)." },
+    "veh_mod_comp_flags_off": { "value": "0x4E9", "comment": "bit 0x02 set = re-apply a preset even when +0x2E4 already equals it (E15 0x03815DD3). Read only; do not set." },
+    "metaped_part_count_off": { "value": "0x160", "comment": "in the object get_ped_metaped_data (0x00FE83B0) returns: u32 equipped part count = list at +0xC8 (+0x98) (P7). Matches read_equipped_metaped_parts." },
+    "metaped_part_blocks_off": { "value": "0x168", "comment": "blocks of 3 parts, part i = blocks[i/3] + (i%3)*0x28 (P7)." },
+    "metaped_part_stride": { "value": "0x28", "comment": "(P7 0x027A9AFB..0x027A9B06)." },
+    "metaped_part_item_off": { "value": "0x50", "comment": "u32 item hash, in the definition the part's first pointer points to (P7 0x027A9B60)." },
+    "metaped_part_cat_off": { "value": "0x54", "comment": "u32 category hash, same definition (P7 0x027A9B15)." }
+  },
+  "verified_existing": {
+    "veh_add_mod_item_native": { "rva": "0x04ABE000", "native": "0xF8D9720AB9633C40", "via": "inner", "existing": true, "comment": "fn(veh16*, item). Works outside the shop if the mod component exists; NO null check (E4) - guard with get_veh_mod_comp." },
+    "veh_remove_mod_item_native": { "rva": "0x04AA5360", "native": "0xBAF45734DD937C4E", "via": "inner", "existing": true, "comment": "fn(veh16*, item). Same guard (E5)." },
+    "get_veh_mod_by_cat": { "rva": "0x01244DC0", "first_bytes": "41 57 41 56 41 55 41 54 56 57 53 48 83 EC 30 48 89 CE 89 D1 44 89 C7", "existing": true, "comment": "fn(out: *mut u32, ecs_id, slot_hash); null-checked (E12)." },
+    "veh_get_available_categories": { "rva": "0x03816DB0", "sig": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 89 D6 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B 15", "existing": true, "comment": "Slots of the car's KIT, not what is fitted (E21). Null-checked." },
+    "game_heap_free": { "rva": "0x04D9C130", "first_bytes": "E9 1B 00 00 00", "existing": true, "comment": "Frees arrays grown by 0x04D9C140 (E22)." },
+    "apply_metaped_item_direct": { "rva": "0x019E4E60", "sig": "56 57 53 48 81 EC 90 00 00 00 48 8B B4 24 D8 00", "existing": true, "comment": "fn(ped: *mut CPed, h12: *const [u8;12], mode: u8, extra: u64, del_a: *const [u8;32], del_b: *const [u8;32]) -> bool. No player check (G, P1, P2)." },
+    "build_metaped_item_handle_12b": { "rva": "0x01A67930", "sig": "56 57 55 53 48 83 EC 28 44 89 C0 44 89 C5 89 11", "existing": true, "comment": "(P3)" },
+    "is_metaped_handle_loaded": { "rva": "0x019E4DD0", "sig": "56 57 48 83 EC 28 48 89 CE 48 8D 7C 24 20 48 89 F9 48 89 F2 E8 ?? ?? ?? ?? 8A 56 0A", "existing": true, "comment": "(P4)" },
+    "stream_and_apply_metaped_outfit": { "rva": "0x02797AE0", "sig": "56 57 48 81 EC 98 00 00 00 4D 89 CA", "existing": true, "comment": "Any pooled ped; game-owned callbacks (P5)." },
+    "metaped_remove_categories": { "rva": "0x027AB720", "sig": "41 56 56 57 55 53 48 83 EC 30 48 85 C9 74 48 83", "existing": true, "comment": "fn(ped: *mut CPed, cats: *const {*const u32, u32 count, u32 pad}, removed_out, flags: u8). Any ped (P6)." },
+    "remove_shop_item_by_cat": { "rva": "0x03E99E20", "native": "0xD91AA37E72B91618", "via": "inner", "existing": true, "comment": "PED::_REMOVE_OUTFIT_KIT_FROM_PED inner; fn(ped16*, item_or_cat). Any ped's handle (P8)." },
+    "get_ped_metaped_data": { "rva": "0x00FE83B0", "first_bytes": "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 34", "existing": true, "comment": "fn(ecs_id) -> MetaPed object or null (P2, P6, P9)." }
+  },
+  "reference_only": {
+    "apply_veh_mod_item_by_hash": { "rva": "0x03D1E490", "sig": "56 57 48 8B 05 ?? ?? ?? ?? 48 85 C0 41 0F 94 C0 85 D2 41 0F 94 C1 45 08 C1 0F 85 ?? ?? ?? ?? 80 78 20 01 75 06 80 78 21 01 75 3E 44", "comment": "upstream name. fn(comp, item). What veh_add_mod_item_native tail-jumps to (E8). No reason to call it directly." },
+    "veh_mod_comp_apply_item": { "rva": "0x03D1E560", "sig": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 58 04 00 00 48 89 CE 45 89", "comment": "upstream name. fn(comp, item_entry*, u32, u8). Fitting core; no shop or player gate (E9, G)." },
+    "remove_veh_mod_item_by_hash": { "rva": "0x03D1E200", "sig": "41 57 41 56 56 57 55 53 48 83 EC 68 48 89 CE 48 8B 49 08 44", "comment": "upstream name. fn(comp, item, 0). What veh_remove_mod_item_native tail-jumps to (E10)." },
+    "veh_apply_preset": { "rva": "0x03815BE0", "sig": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 78 48 8B 2D ??", "comment": "fn(veh: *mut CVehicle, 0, preset, 0) -> bool (E14/E15)." },
+    "veh_get_possible_presets_native": { "rva": "0x04AAC8C0", "native": "0xC16C62D9131B10A7", "via": "inner", "comment": "Copies get_veh_kit_preset_items into a script array; call get_veh_kit_preset_items instead (E17)." },
+    "veh_get_mod_items_on_vehicle_native": { "rva": "0x04AB04A0", "native": "0xA94B764BC661FD57", "via": "inner", "comment": "Script-array version of reading +0x304/+0x308 (E11); read the component directly instead." },
+    "get_veh_mod_comp_any": { "rva": "0x04E681D0", "first_bytes": "B8 11 05 00 00 48 8D 15", "comment": "Kerosene's accessor (per-archetype column table, E20); same component, null when absent." },
+    "metaped_apply_core": { "rva": "0x02778520", "sig": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 08 01 00 00 48 89 CE 49 89", "comment": "Preconditions of the direct item apply (P2). Never call directly." },
+    "cped_from_script_handle": { "rva": "0x0526E340", "sig": "56 48 83 EC 20 E8 ?? ?? ?? ?? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA 59 16", "comment": "fn(h16*) -> CPed* (P8, P9)." }
+  },
+  "do_not_use": {
+    "metaped_redress_headphones": { "rva": "0x01CF4740", "sig": "41 57 41 56 56 57 55 53 48 81 EC C8 02 00 00 48 89 CF 48 85 D2", "comment": "Kerosene's 're-dress' (their signature, unique on our exe). Only re-applies the headphones category 0xBCC9A791 (P10). Not a way to dress anyone." },
+    "metaped_script_callback_lookup": { "rva": "0x01C17700", "first_bytes": "41 56 56 57 55 53 48 83 EC 50 48 89 D7", "comment": "Reads the calling thread's script context (TLS gs:[0x58] -> +0x1478, P12). The look-inventory natives depend on it; not usable from the trainer's hook." }
+  },
+  "suspect": {
+    "veh_get_livery_byte": { "rva": "0x04AB43E0", "native": "0xF15B520E5BC58EDA", "via": "inner", "existing": true, "comment": "Inner of the native VISE names VEHICLE::_GET_AUTOPILOT_ACTIVE: byte +0xBC of an object at +0x200 of ECS column 0x11 (E19). Nothing in the exe ties it to the livery. Do not use it to sync liveries; the livery is a mod slot ('Livery' 0x805D8F10) and travels with the fitted-item list." },
+    "veh_set_livery_byte": { "rva": "0x04AA3BB0", "native": "0xBA00E44BE991C666", "via": "inner", "existing": true, "comment": "Inner of VEHICLE::_SET_AUTOPILOT_ACTIVE (VISE name). Same object and byte as above (E19). Writing it on a remote copy may toggle an AI/autopilot state; leave it out of co-op." }
+  }
+}
