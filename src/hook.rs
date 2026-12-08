@@ -6808,6 +6808,18 @@ pub fn uninstall() -> Result<(), &'static str> {
     }
     RAPID_FIRE_ACTIVE.store(false, Ordering::Relaxed);
     ONE_HIT_KILL_ACTIVE.store(false, Ordering::Relaxed);
+    AMMO_FX_LAST_WEP.store(0, Ordering::Relaxed);
+    AMMO_FX_LAST_NEXT_MS.store(0, Ordering::Relaxed);
+    AMMO_FX_CLIP_WEP.store(0, Ordering::Relaxed);
+    AMMO_FX_PREV_CLIP.store(u32::MAX, Ordering::Relaxed);
+    EXPLOSIVE_MELEE_PREV_BTN.store(false, Ordering::Relaxed);
+    EXPLOSIVE_MELEE_COOLDOWN.store(0, Ordering::Relaxed);
+    EXPLOSIVE_MELEE_SWING_TICKS.store(0, Ordering::Relaxed);
+    if EXPLOSIVE_MELEE_PROOF_TICKS.swap(0, Ordering::AcqRel) > 0
+        && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) == 0
+    {
+        restore_melee_self_blast_shield(h.base, &h.rvas);
+    }
     if let Ok(mut st) = RAINBO_STATE.lock() {
         release_rainbo_wild_pins_locked(h.base, &h.rvas, &mut st, true, true);
     }
@@ -7295,6 +7307,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed)
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
+        || EXPLOSIVE_MELEE_PROOF_TICKS.load(Ordering::Relaxed) > 0
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
         || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
@@ -7475,6 +7488,13 @@ extern "system" fn menyoo_main_tick_trampoline() {
 
     // 4. Per-tick 3D physics, movement & Spooner keyboard manipulation (only when menu closed!).
     let menu_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    if (loops & (LOOP_EXPLOSIVE_AMMO | LOOP_FIRE_AMMO | LOOP_EXPLOSIVE_MELEE)) != 0
+        || EXPLOSIVE_MELEE_PROOF_TICKS.load(Ordering::Relaxed) > 0
+    {
+        step_explosive_and_fire_combat(base, &rvas, loops, menu_open);
+    } else {
+        reset_ammo_melee_fx_detectors();
+    }
     let freecam_active =
         (loops & LOOP_FREECAM_NOCLIP) != 0 || (loops_ex & LOOP_EX_DETACHED_CAM) != 0;
     if freecam_active || FREECAM_LOOK_SEEDED.load(Ordering::Relaxed) {
@@ -7883,6 +7903,348 @@ fn apply_player_reset_flags(base: u64, rvas: &RvaTable, mask: u8) {
         if trainer::safe_write::<u8>(addr, next) {
             DIAG_RESET_FLAGS_WRITTEN.store(u32::from(next), Ordering::Relaxed);
         }
+    }
+}
+
+static AMMO_FX_LAST_WEP: AtomicU64 = AtomicU64::new(0);
+static AMMO_FX_LAST_NEXT_MS: AtomicU32 = AtomicU32::new(0);
+static AMMO_FX_CLIP_WEP: AtomicU64 = AtomicU64::new(0);
+static AMMO_FX_PREV_CLIP: AtomicU32 = AtomicU32::new(u32::MAX);
+static EXPLOSIVE_MELEE_PREV_BTN: AtomicBool = AtomicBool::new(false);
+static EXPLOSIVE_MELEE_COOLDOWN: AtomicU32 = AtomicU32::new(0);
+static EXPLOSIVE_MELEE_SWING_TICKS: AtomicU32 = AtomicU32::new(0);
+static EXPLOSIVE_MELEE_PROOF_TICKS: AtomicU32 = AtomicU32::new(0);
+static USER_MANUAL_PROOF_MASK: AtomicU32 = AtomicU32::new(0);
+
+const EXPLOSIVE_MELEE_COOLDOWN_TICKS: u32 = 22;
+const EXPLOSIVE_MELEE_SWING_WINDOW_TICKS: u32 = 16;
+const EXPLOSIVE_MELEE_WINDUP_TICKS: u32 = 4;
+const EXPLOSIVE_MELEE_SHIELD_TICKS: u32 = 20;
+const DPF_FLAMES_IDX: u32 = 1;
+const DPF_EXPLOSIONS_IDX: u32 = 6;
+const EXP_TAG_DIR_FLAME: i32 = 9;
+
+fn reset_ammo_melee_fx_detectors() {
+    if AMMO_FX_LAST_WEP.load(Ordering::Relaxed) != 0 {
+        AMMO_FX_LAST_WEP.store(0, Ordering::Relaxed);
+        AMMO_FX_LAST_NEXT_MS.store(0, Ordering::Relaxed);
+    }
+    if AMMO_FX_CLIP_WEP.load(Ordering::Relaxed) != 0 {
+        AMMO_FX_CLIP_WEP.store(0, Ordering::Relaxed);
+        AMMO_FX_PREV_CLIP.store(u32::MAX, Ordering::Relaxed);
+    }
+    if EXPLOSIVE_MELEE_PREV_BTN.load(Ordering::Relaxed) {
+        EXPLOSIVE_MELEE_PREV_BTN.store(false, Ordering::Relaxed);
+    }
+    if EXPLOSIVE_MELEE_COOLDOWN.load(Ordering::Relaxed) != 0 {
+        EXPLOSIVE_MELEE_COOLDOWN.store(0, Ordering::Relaxed);
+    }
+    if EXPLOSIVE_MELEE_SWING_TICKS.load(Ordering::Relaxed) != 0 {
+        EXPLOSIVE_MELEE_SWING_TICKS.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Pure helper deciding whether Explosive/Fire Ammo should detonate on the current tick.
+#[inline]
+fn should_fire_ammo_fx(shot_edge: bool, clip_dropped: bool, holding_firearm: bool) -> bool {
+    holding_firearm && (shot_edge || clip_dropped)
+}
+
+/// Pure helper computing a safe, punch-aligned Explosive Melee blast coordinate on a struck
+/// Ped or Vehicle (ensuring at least 2.1 m horizontal clearance from the player so enemies and
+/// vehicles are launched away cleanly).
+fn compute_melee_blast_point(
+    ppos: [f32; 3],
+    aim_dir: [f32; 3],
+    target_pos: [f32; 3],
+) -> [f32; 3] {
+    let hlen = aim_dir[0].hypot(aim_dir[1]);
+    let (fx, fy) = if hlen.is_finite() && hlen > 1e-3 {
+        (aim_dir[0] / hlen, aim_dir[1] / hlen)
+    } else {
+        (0.0, 1.0)
+    };
+    const MIN_CLEARANCE_M: f32 = 2.1;
+    let dx = target_pos[0] - ppos[0];
+    let dy = target_pos[1] - ppos[1];
+    let horiz = dx.hypot(dy);
+    if horiz >= MIN_CLEARANCE_M {
+        [target_pos[0], target_pos[1], target_pos[2] + 0.35]
+    } else if horiz > 1e-3 {
+        let ux = dx / horiz;
+        let uy = dy / horiz;
+        [
+            ppos[0] + ux * MIN_CLEARANCE_M,
+            ppos[1] + uy * MIN_CLEARANCE_M,
+            target_pos[2] + 0.35,
+        ]
+    } else {
+        [
+            ppos[0] + fx * MIN_CLEARANCE_M,
+            ppos[1] + fy * MIN_CLEARANCE_M,
+            ppos[2] + 0.35,
+        ]
+    }
+}
+
+/// Pure geometric strike filter for Explosive Melee: returns `true` only when a live Ped or
+/// Vehicle is within melee fist-contact range and roughly in front of the player.
+fn is_melee_target_in_strike_range(
+    ppos: [f32; 3],
+    fwd_xy: [f32; 2],
+    target_pos: [f32; 3],
+    is_vehicle: bool,
+) -> bool {
+    let dz = (target_pos[2] - ppos[2]).abs();
+    let max_dz = if is_vehicle { 2.2 } else { 1.8 };
+    if !dz.is_finite() || dz > max_dz {
+        return false;
+    }
+    let dx = target_pos[0] - ppos[0];
+    let dy = target_pos[1] - ppos[1];
+    let dist = dx.hypot(dy);
+    let max_dist = if is_vehicle { 4.2 } else { 2.6 };
+    if !dist.is_finite() || dist > max_dist {
+        return false;
+    }
+    let point_blank = if is_vehicle { 2.4 } else { 1.45 };
+    if dist <= point_blank {
+        return true;
+    }
+    let dot = (dx * fwd_xy[0] + dy * fwd_xy[1]) / dist.max(1e-3);
+    let min_dot = if is_vehicle { 0.30 } else { 0.25 };
+    dot >= min_dot
+}
+
+fn restore_melee_self_blast_shield(base: u64, rvas: &RvaTable) {
+    let manual = USER_MANUAL_PROOF_MASK.load(Ordering::Relaxed);
+    if (manual & (1u32 << DPF_EXPLOSIONS_IDX)) == 0 {
+        apply_player_single_proof(base, rvas, DPF_EXPLOSIONS_IDX, false);
+    }
+    if (manual & (1u32 << DPF_FLAMES_IDX)) == 0 {
+        apply_player_single_proof(base, rvas, DPF_FLAMES_IDX, false);
+    }
+}
+
+fn resolve_bullet_impact(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    cur_veh: Option<u64>,
+    ppos: [f32; 3],
+    pfwd: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let (mut ray_origin, ray_dir) =
+        if let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+            (cp, cf)
+        } else {
+            let len = pfwd[0].hypot(pfwd[1]).max(0.001);
+            ([ppos[0], ppos[1], ppos[2] + 0.65], [pfwd[0] / len, pfwd[1] / len, 0.0])
+        };
+
+    let exclude = cur_veh.unwrap_or(ped);
+    let mut ray_hit = worldprobe_raycast_camera(base, rvas, exclude, ray_origin, ray_dir, 300.0);
+    // Avoid self-detonating on our own vehicle chassis/roof when firing drive-by shots.
+    if let Some(veh) = cur_veh
+        && let Some((hp, _)) = ray_hit
+        && let Some((_, _, _, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+    {
+        let d_sq = (hp[0] - vpos[0]).powi(2) + (hp[1] - vpos[1]).powi(2) + (hp[2] - vpos[2]).powi(2);
+        if d_sq < 4.5 {
+            ray_origin = [
+                ray_origin[0] + ray_dir[0] * 2.6,
+                ray_origin[1] + ray_dir[1] * 2.6,
+                ray_origin[2] + ray_dir[2] * 2.6,
+            ];
+            ray_hit = worldprobe_raycast_camera(base, rvas, exclude, ray_origin, ray_dir, 300.0);
+        }
+    }
+
+    if let Some((hp, hn)) = ray_hit {
+        return (hp, hn);
+    }
+    let excl_list: [u64; 2] = [ped, cur_veh.unwrap_or(0)];
+    if let Some((_, ent)) = read_native_aimed_entity(base, rvas, ped, &excl_list, true)
+        && let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas)
+    {
+        return ([epos[0], epos[1], epos[2] + 0.45], [0.0, 0.0, 1.0]);
+    }
+    (
+        [
+            ray_origin[0] + ray_dir[0] * 32.0,
+            ray_origin[1] + ray_dir[1] * 32.0,
+            (ray_origin[2] + ray_dir[2] * 32.0).max(ppos[2] - 1.5),
+        ],
+        [0.0, 0.0, 1.0],
+    )
+}
+
+/// Returns a blast point ONLY when a live Ped or Vehicle is within melee fist-contact range.
+/// Never detonates on empty air, walls, or props.
+fn resolve_melee_ped_or_vehicle_hit(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    ppos: [f32; 3],
+    pfwd: [f32; 3],
+) -> Option<[f32; 3]> {
+    let aim_dir = trainer::read_camera_mat34(base, rvas)
+        .map(|(_cr, cf, _cu, _cp)| cf)
+        .unwrap_or(pfwd);
+    let hlen = aim_dir[0].hypot(aim_dir[1]);
+    let (fx, fy) = if hlen.is_finite() && hlen > 1e-3 {
+        (aim_dir[0] / hlen, aim_dir[1] / hlen)
+    } else {
+        let plen = pfwd[0].hypot(pfwd[1]).max(0.001);
+        (pfwd[0] / plen, pfwd[1] / plen)
+    };
+    let fwd_xy = [fx, fy];
+
+    let mut best_target: Option<(f32, [f32; 3])> = None;
+    for (pool_rva, is_vehicle, radius) in [
+        (rvas.ped_pool, false, 2.8f32),
+        (rvas.vehicle_pool, true, 4.4f32),
+    ] {
+        let nearby =
+            trainer::find_nearby_entities_in_pool(base, rvas, pool_rva, ppos, radius, &[ped], 6);
+        for (dist, ent) in nearby {
+            if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas)
+                && is_melee_target_in_strike_range(ppos, fwd_xy, epos, is_vehicle)
+            {
+                let dx = epos[0] - ppos[0];
+                let dy = epos[1] - ppos[1];
+                let dot = (dx * fx + dy * fy) / dx.hypot(dy).max(0.001);
+                let score = dist - dot * 1.2;
+                if best_target.is_none_or(|(best, _)| score < best) {
+                    best_target = Some((score, epos));
+                }
+            }
+        }
+    }
+    best_target.map(|(_, tpos)| compute_melee_blast_point(ppos, [fx, fy, 0.0], tpos))
+}
+
+/// Live Explosive Ammo, Fire Ammo, and Explosive Melee runtime handler.
+///
+/// `CPlayerInfo + 0x14` frame flags are not consumed for ammo/melee explosions in this title,
+/// so we pair live engine shot detection (`detect_weapon_shot_rising_edge` + clip fallback),
+/// 3D `WorldProbe` raycasts, `ADD_EXPLOSION` (`add_explosion_native`), and `start_script_fire_timed`.
+fn step_explosive_and_fire_combat(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
+    let shield_rem = EXPLOSIVE_MELEE_PROOF_TICKS.load(Ordering::Relaxed);
+    if shield_rem > 0 {
+        let next = shield_rem - 1;
+        EXPLOSIVE_MELEE_PROOF_TICKS.store(next, Ordering::Relaxed);
+        if next == 0 && (loops & LOOP_PLAYER_GOD) == 0 {
+            restore_melee_self_blast_shield(base, rvas);
+        }
+    }
+
+    let explosive_ammo = (loops & LOOP_EXPLOSIVE_AMMO) != 0;
+    let fire_ammo = (loops & LOOP_FIRE_AMMO) != 0;
+    let explosive_melee = (loops & LOOP_EXPLOSIVE_MELEE) != 0;
+    if !explosive_ammo && !fire_ammo && !explosive_melee {
+        reset_ammo_melee_fx_detectors();
+        return;
+    }
+
+    let Some(ped) = read_local_ped(base, rvas) else {
+        reset_ammo_melee_fx_detectors();
+        return;
+    };
+    let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let cur_veh = read_current_vehicle(base, rvas);
+
+    // Check held weapon firearm status + live engine shot edges.
+    let active_wep = get_active_weapon_mgr_and_cur(base, rvas)
+        .map(|(_, cur)| cur)
+        .filter(|&w| w > 0x10000);
+    let mut holding_firearm = cur_veh.is_some();
+    let mut clip_dropped = false;
+    if let Some(wep) = active_wep {
+        let (clip_now, max_clip) = read_weapon_clip_counts(wep, rvas);
+        if max_clip > 0 {
+            holding_firearm = true;
+        }
+        let clip_u = clip_now.max(0) as u32;
+        let prev_wep = AMMO_FX_CLIP_WEP.swap(wep, Ordering::Relaxed);
+        let prev_clip = AMMO_FX_PREV_CLIP.swap(clip_u, Ordering::Relaxed);
+        if prev_wep == wep && prev_clip != u32::MAX && clip_u < prev_clip && max_clip > 0 {
+            clip_dropped = true;
+        }
+    } else {
+        AMMO_FX_CLIP_WEP.store(0, Ordering::Relaxed);
+        AMMO_FX_PREV_CLIP.store(u32::MAX, Ordering::Relaxed);
+    }
+
+    let raw_shot_edge = detect_weapon_shot_rising_edge(
+        base,
+        rvas,
+        ped,
+        &AMMO_FX_LAST_WEP,
+        &AMMO_FX_LAST_NEXT_MS,
+    );
+
+    if (explosive_ammo || fire_ammo)
+        && !menu_open
+        && should_fire_ammo_fx(raw_shot_edge, clip_dropped, holding_firearm)
+    {
+        let (impact_pt, impact_nrm) =
+            resolve_bullet_impact(base, rvas, ped, cur_veh, ppos, pfwd);
+        if explosive_ammo && FUN_GUN_MODE.load(Ordering::Relaxed) != 2 {
+            let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
+            spawn_explosion_at(base, rvas, tag, impact_pt);
+        }
+        if fire_ammo {
+            let _ = start_script_fire_at(base, rvas, impact_pt, impact_nrm, 15.0);
+            spawn_explosion_at(base, rvas, EXP_TAG_DIR_FLAME, impact_pt);
+        }
+    }
+
+    // Explosive Melee: on-foot melee strike (`Square`/`X`, `R`, or unarmed `LMB`/`RT`) detonates
+    // ONLY when the punch contacts a live Ped or Vehicle during the swing window.
+    let cd = EXPLOSIVE_MELEE_COOLDOWN.load(Ordering::Relaxed);
+    if cd > 0 {
+        EXPLOSIVE_MELEE_COOLDOWN.store(cd - 1, Ordering::Relaxed);
+    }
+    if explosive_melee && cur_veh.is_none() && !hotkeys_held_by_menu(menu_open) {
+        let melee_btn = key_down(0x52) // R (KB melee)
+            || pad_btn(PAD_X) // Square (PS) / X (Xbox) — NOT Circle/B (Crouch)
+            || (!holding_firearm && (key_down(0x01) || pad_rt()));
+        let melee_edge = melee_btn && !EXPLOSIVE_MELEE_PREV_BTN.swap(melee_btn, Ordering::Relaxed);
+        if !melee_btn {
+            EXPLOSIVE_MELEE_PREV_BTN.store(false, Ordering::Relaxed);
+        }
+        let melee_swing_edge = !holding_firearm && raw_shot_edge;
+        if (melee_edge || melee_swing_edge) && cd == 0 {
+            EXPLOSIVE_MELEE_COOLDOWN.store(EXPLOSIVE_MELEE_COOLDOWN_TICKS, Ordering::Relaxed);
+            EXPLOSIVE_MELEE_SWING_TICKS.store(EXPLOSIVE_MELEE_SWING_WINDOW_TICKS, Ordering::Relaxed);
+        }
+
+        let swing_rem = EXPLOSIVE_MELEE_SWING_TICKS.load(Ordering::Relaxed);
+        if swing_rem > 0 {
+            EXPLOSIVE_MELEE_SWING_TICKS.store(swing_rem - 1, Ordering::Relaxed);
+            // Wait brief wind-up so detonation fires as the fist connects with the Ped or Vehicle.
+            let elapsed = EXPLOSIVE_MELEE_SWING_WINDOW_TICKS.saturating_sub(swing_rem);
+            if elapsed >= EXPLOSIVE_MELEE_WINDUP_TICKS
+                && let Some(blast_pt) =
+                    resolve_melee_ped_or_vehicle_hit(base, rvas, ped, ppos, pfwd)
+            {
+                EXPLOSIVE_MELEE_SWING_TICKS.store(0, Ordering::Relaxed);
+                if (loops & LOOP_PLAYER_GOD) == 0 {
+                    apply_player_single_proof(base, rvas, DPF_EXPLOSIONS_IDX, true);
+                    apply_player_single_proof(base, rvas, DPF_FLAMES_IDX, true);
+                    EXPLOSIVE_MELEE_PROOF_TICKS
+                        .store(EXPLOSIVE_MELEE_SHIELD_TICKS, Ordering::Relaxed);
+                }
+                let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
+                spawn_explosion_at(base, rvas, tag, blast_pt);
+            }
+        }
+    } else {
+        EXPLOSIVE_MELEE_PREV_BTN.store(false, Ordering::Relaxed);
+        EXPLOSIVE_MELEE_SWING_TICKS.store(0, Ordering::Relaxed);
     }
 }
 
@@ -9407,6 +9769,14 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_vehicle_doors(base, rvas, mode, door_idx);
         }
         MainThreadCmd::SetPlayerDamageProofFlag { flag, enable } => {
+            if flag < 32 {
+                let bit = 1u32 << flag;
+                if enable {
+                    USER_MANUAL_PROOF_MASK.fetch_or(bit, Ordering::Relaxed);
+                } else {
+                    USER_MANUAL_PROOF_MASK.fetch_and(!bit, Ordering::Relaxed);
+                }
+            }
             apply_player_single_proof(base, rvas, flag, enable);
         }
         MainThreadCmd::ForcePlayerSkyfall => apply_player_skyfall(base, rvas),
@@ -33425,6 +33795,39 @@ mod tests {
 
     extern "system" fn dummy_cb() {
         CB_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn explosive_and_fire_ammo_and_melee_blast_point_guards() {
+        // Ammo FX triggers on firearm shot edges (either CWeapon timer or clip drop), never unarmed.
+        assert!(should_fire_ammo_fx(true, false, true));
+        assert!(should_fire_ammo_fx(false, true, true));
+        assert!(!should_fire_ammo_fx(false, false, true));
+        assert!(!should_fire_ammo_fx(true, true, false));
+
+        let ppos = [10.0, 20.0, 5.0];
+        let fwd_east = [1.0, 0.0];
+
+        // Ped in front within melee reach hits; ped behind or too far does not.
+        assert!(is_melee_target_in_strike_range(ppos, fwd_east, [12.0, 20.0, 5.0], false));
+        assert!(!is_melee_target_in_strike_range(ppos, fwd_east, [7.8, 20.0, 5.0], false));
+        assert!(!is_melee_target_in_strike_range(ppos, fwd_east, [14.0, 20.0, 5.0], false));
+
+        // Vehicle center up to 4.2m ahead hits (standing by hood/door); far car or car below bridge does not.
+        assert!(is_melee_target_in_strike_range(ppos, fwd_east, [13.5, 20.0, 5.0], true));
+        assert!(!is_melee_target_in_strike_range(ppos, fwd_east, [13.5, 20.0, 1.0], true));
+        assert!(!is_melee_target_in_strike_range(ppos, fwd_east, [16.0, 20.0, 5.0], true));
+
+        // Close melee target (< 2.1m) is pushed cleanly to >= 2.1m away along the strike vector.
+        let close = compute_melee_blast_point(ppos, [1.0, 0.0, 0.0], [10.8, 20.0, 5.0]);
+        assert!((close[0] - 12.1).abs() < 1e-4);
+        assert!((close[1] - 20.0).abs() < 1e-4);
+
+        // Farther target (>= 2.1m) detonates right on the target's exact position.
+        let exact = compute_melee_blast_point(ppos, [1.0, 0.0, 0.0], [13.2, 20.5, 5.2]);
+        assert!((exact[0] - 13.2).abs() < 1e-4);
+        assert!((exact[1] - 20.5).abs() < 1e-4);
+        assert!((exact[2] - 5.55).abs() < 1e-4);
     }
 
     /// Real x64 execution test: synthesizes an authentic `CALL rel32` caller in executable
