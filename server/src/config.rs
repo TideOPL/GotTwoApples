@@ -49,6 +49,9 @@ pub struct Config {
     pub weather: i32,
     /// Players and cars farther than this (m) from a player are not sent to them.
     pub stream_radius: u16,
+    /// Ask the router to open `port` (UPnP) while the server runs, and find the address friends
+    /// join at (`[network] upnp`).
+    pub upnp: bool,
 }
 
 impl Default for Config {
@@ -62,6 +65,7 @@ impl Default for Config {
             minute_secs: 2.0,
             weather: -1,
             stream_radius: DEFAULT_STREAM_RADIUS,
+            upnp: true,
         }
     }
 }
@@ -72,8 +76,9 @@ pub const DEFAULT_INI: &str = "\
 ; Name players see in the trainer's Online menu (the first 12 characters).
 name = Tide's Server
 
-; UDP port. Friends join <your address>:<port>. Forward this UDP port on your router for
-; friends outside your home network.
+; UDP port. Friends join <your address>:<port>. The server asks your router to open it (see
+; upnp below); if the router won't, forward this UDP port on your router to this PC for friends
+; outside your home network.
 port = 7788
 
 ; Most players at once (1 to 8).
@@ -94,6 +99,12 @@ weather = off
 ; Players and cars farther than this many metres from a player are not sent to them (50 to
 ; 10000). Bigger means more traffic.
 stream_radius = 500
+
+[network]
+; Open the port on your router automatically (UPnP) while the server runs, and close it when it
+; stops. The console then says the address friends join at (also the `status` command).
+; false = you forward the port yourself.
+upnp = true
 ";
 
 pub fn parse_time(s: &str) -> Option<(u8, u8)> {
@@ -101,6 +112,14 @@ pub fn parse_time(s: &str) -> Option<(u8, u8)> {
     let h: u8 = h.trim().parse().ok()?;
     let m: u8 = m.trim().parse().ok()?;
     (h < 24 && m < 60).then_some((h, m))
+}
+
+pub fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn parse_weather(s: &str) -> Option<i32> {
@@ -118,6 +137,10 @@ impl Config {
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split(';').next().unwrap_or("").trim();
             if line.is_empty() {
+                continue;
+            }
+            // Sections only group the settings: every key has one meaning wherever it is.
+            if line.starts_with('[') && line.ends_with(']') {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
@@ -162,6 +185,7 @@ impl Config {
                 }
                 self.stream_radius = r;
             }
+            "upnp" => self.upnp = parse_bool(v).ok_or(format!("upnp: true or false, not {v}"))?,
             other => return Err(format!("unknown setting: {other}")),
         }
         Ok(())
@@ -213,5 +237,24 @@ mod tests {
         assert_eq!(c.weather, 4);
         assert_eq!(c.max_players, 8);
         assert_eq!(p.len(), 3, "{p:?}");
+    }
+
+    #[test]
+    fn upnp_is_on_by_default_and_read_from_the_network_section() {
+        assert!(Config::default().upnp);
+        assert!(DEFAULT_INI.contains("[network]
+") && DEFAULT_INI.contains("upnp = true"));
+        let mut c = Config::default();
+        assert!(c.apply_ini("port = 7790
+
+[network]
+upnp = false ; forward it myself
+").is_empty());
+        assert_eq!((c.port, c.upnp), (7790, false));
+        assert_eq!(c.apply_ini("[network]
+upnp = maybe").len(), 1);
+        assert!(!c.upnp, "a bad value leaves the setting alone");
+        assert!(c.apply_ini("upnp = yes").is_empty());
+        assert!(c.upnp);
     }
 }

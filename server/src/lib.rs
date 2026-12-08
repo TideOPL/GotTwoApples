@@ -10,8 +10,11 @@
 //! [`Server`] is the logic with no sockets, so it can be tested and embedded; [`run`] wires it to
 //! UDP on the calling thread (the `tides-server` program), and [`start`] runs it on a thread of its
 //! own for a game that hosts its own server ("Host in Your Game"), returning a [`ServerHandle`].
+//! Both ask the home router to open the port (see [`upnp`]) unless `upnp = false`, and report the
+//! address friends outside the home network join at.
 
 pub mod config;
+pub mod upnp;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -22,6 +25,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use config::{Config, WorldMode};
+pub use upnp::{UpnpState, UpnpStatus};
 use tides_coop_proto::{
     COOP_MAX_PACKET, COOP_PROTO_VER, DecodeError, DisconnectReason, HEADER_SIZE, Hello, MAX_EXT, MAX_VEHICLES_PER_PLAYER,
     Packet, PlayerEntry, PlayerState, ServerInfo, Snapshot, StateMsg, TICK_RATE, VehicleEntry, VehicleMsg, VehicleState,
@@ -152,6 +156,8 @@ pub struct Server {
     hello_budget: HashMap<IpAddr, Budget>,
     /// Lines for the console (joins, leaves).
     pub log: Vec<String>,
+    /// Whether the router opened the port, shown by `status`. Set by whoever runs the sockets.
+    pub upnp: UpnpState,
 }
 
 fn clean_name(s: &str) -> String {
@@ -191,6 +197,7 @@ impl Server {
             refused: HashMap::new(),
             hello_budget: HashMap::new(),
             log: Vec::new(),
+            upnp: UpnpState::default(),
         }
     }
 
@@ -706,9 +713,12 @@ impl Server {
                     "time HH:MM           set the clock (switches to world fixed)",
                     "timespeed <secs>     real seconds per game minute; 0 stops the clock",
                     "weather <n>|off      weather number for everyone (switches to world fixed)",
-                    "status               server name, port, players, world",
+                    "status               server name, port, players, world, and the address friends join at",
                     "stop                 tell everyone and shut down",
                     "<who> is the player's number from `players` or the start of their name.",
+                    "Friends outside your home network: the server asks your router to open its UDP port",
+                    "(UPnP) and `status` shows the address they join at, or why it couldn't. Turn it off",
+                    "with upnp = false under [network] in tides-server.ini to forward the port yourself.",
                 ] {
                     say(&mut r, l.to_owned());
                 }
@@ -830,6 +840,7 @@ impl Server {
                     self.cfg.stream_radius
                 ));
                 say(&mut r, format!("World: {}", self.fmt_world()));
+                say(&mut r, format!("Internet: {}", self.upnp.get().describe(self.cfg.port)));
             }
             "stop" | "quit" | "exit" => {
                 r.send.extend(self.stop_all());
@@ -900,13 +911,34 @@ impl Sockets {
 
 /// Runs the server on this thread until `stop` is set or a `stop` command arrives. Console lines
 /// go in through `commands`; joins, leaves and command output come out through `events`.
+///
+/// Unless `cfg.upnp` is false, the router is asked to open the port on a thread of its own (players
+/// can join meanwhile); a line says where friends join, or why that couldn't be set up, and the
+/// port is closed again on the way out.
 pub fn run(cfg: Config, commands: Receiver<String>, events: Sender<Event>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     let (socks, port) = Sockets::bind(cfg.port)?;
-    serve(cfg, socks, port, commands, events, stop)
+    serve(cfg, socks, port, commands, events, stop, UpnpState::default())
 }
 
-fn serve(cfg: Config, socks: Sockets, port: u16, commands: Receiver<String>, events: Sender<Event>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
+fn serve(
+    cfg: Config,
+    socks: Sockets,
+    port: u16,
+    commands: Receiver<String>,
+    events: Sender<Event>,
+    stop: Arc<AtomicBool>,
+    upnp: UpnpState,
+) -> std::io::Result<()> {
     let _ = events.send(Event::Ready { port, v4: socks.v4.is_some(), v6: socks.v6.is_some() });
+    let mapper = if cfg.upnp && socks.v4.is_some() {
+        let ev = events.clone();
+        Some(upnp::PortMapper::start(port, upnp::MapperOptions::default(), upnp.clone(), move |l| {
+            let _ = ev.send(Event::Line(l));
+        }))
+    } else {
+        upnp.set(UpnpStatus::Off);
+        None
+    };
     let socks = Arc::new(socks);
     let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>();
     let mut readers = Vec::new();
@@ -934,6 +966,7 @@ fn serve(cfg: Config, socks: Sockets, port: u16, commands: Receiver<String>, eve
 
     let mut server = Server::new(cfg, Instant::now());
     server.cfg.port = port;
+    server.upnp = upnp;
     let mut next_tick = Instant::now() + TICK;
     while !stop.load(Ordering::Relaxed) {
         let wait = next_tick.saturating_duration_since(Instant::now()).min(TICK);
@@ -977,6 +1010,8 @@ fn serve(cfg: Config, socks: Sockets, port: u16, commands: Receiver<String>, eve
         socks.send(&d);
     }
     stop.store(true, Ordering::Relaxed);
+    // Close the port on the router (bounded by the router's answer time).
+    drop(mapper);
     for r in readers {
         let _ = r.join();
     }
@@ -994,6 +1029,7 @@ pub struct ServerHandle {
     events: Receiver<Event>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<std::io::Result<()>>>,
+    upnp: UpnpState,
 }
 
 /// Binds the server's port (an error comes back here, e.g. the port is in use) and runs it on a
@@ -1004,11 +1040,13 @@ pub fn start(cfg: Config) -> std::io::Result<ServerHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
+    let upnp = UpnpState::new(if cfg.upnp && v4 { UpnpStatus::Mapping } else { UpnpStatus::Off });
     let thread = {
         let stop = stop.clone();
-        std::thread::Builder::new().name("tides-server".into()).spawn(move || serve(cfg, socks, port, cmd_rx, ev_tx, stop))?
+        let upnp = upnp.clone();
+        std::thread::Builder::new().name("tides-server".into()).spawn(move || serve(cfg, socks, port, cmd_rx, ev_tx, stop, upnp))?
     };
-    Ok(ServerHandle { port, v4, v6, commands: cmd_tx, events: ev_rx, stop, thread: Some(thread) })
+    Ok(ServerHandle { port, v4, v6, commands: cmd_tx, events: ev_rx, stop, thread: Some(thread), upnp })
 }
 
 impl ServerHandle {
@@ -1035,6 +1073,21 @@ impl ServerHandle {
     /// The event stream itself, to wait on.
     pub fn events(&self) -> &Receiver<Event> {
         &self.events
+    }
+
+    /// Whether the router opened the port, and where friends join. Safe to poll every frame.
+    pub fn upnp(&self) -> UpnpStatus {
+        self.upnp.get()
+    }
+
+    /// The address friends outside the home network join at, once the router opened the port.
+    pub fn public_endpoint(&self) -> Option<SocketAddr> {
+        self.upnp.public_endpoint()
+    }
+
+    /// One line saying where friends join, or why the router couldn't be set up.
+    pub fn join_hint(&self) -> String {
+        self.upnp.get().describe(self.port)
     }
 
     pub fn is_running(&self) -> bool {

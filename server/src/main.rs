@@ -91,14 +91,17 @@ fn main() {
                 if let (true, Some(ip)) = (v4, lan4) {
                     println!("  Same home network:     {ip}:{port}");
                 }
-                if v4 {
-                    println!("  Over the internet:     <your public IP>:{port}  (forward UDP port {port} on your router to this PC)");
+                if v4 && cfg.upnp {
+                    println!("  Over the internet:     asking your router to open UDP port {port}... (the address follows)");
+                } else if v4 {
+                    println!("  Over the internet:     <your public IP>:{port}  (forward UDP port {port} on your router to this PC;");
+                    println!("                         or set upnp = true in the .ini to have the server ask the router)");
                 }
                 if let (true, Some(ip)) = (v6, pub6) {
                     println!("  Over the internet, IPv6: [{ip}]:{port}  (no forwarding if your router lets it in)");
                 }
                 println!();
-                println!("Type help for commands, stop to shut down.");
+                println!("Type help for commands, status for the address friends join at, stop to shut down.");
             }
             Event::Line(l) => println!("{l}"),
             Event::Stopped => break,
