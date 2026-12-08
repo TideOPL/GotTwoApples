@@ -37,6 +37,64 @@ const LOOK_RATE: f32 = 2.4;
 /// Highest and lowest the camera can look (radians from level).
 pub const PITCH_LIMIT: f32 = 1.45;
 
+/// Base per-tick Grapple FreeCam distance on foot and inside a vehicle at `1.0x` Fly Speed.
+pub const GRAPPLE_FOOT_STEP: f32 = 0.85;
+pub const GRAPPLE_VEH_STEP: f32 = 1.15;
+pub const GRAPPLE_FAST_MULT: f32 = 2.5;
+pub const GRAPPLE_SLOW_MULT: f32 = 0.25;
+pub const GRAPPLE_BASE_VEL: f32 = 26.0;
+
+/// Computes per-tick `(delta_pos, velocity)` for Grapple FreeCam along camera forward `cf`.
+///
+/// - When `noclip` is `true`, moves strictly along `cf` (no upward bias) and returns zero
+///   velocity so the player hovers cleanly in place on release without falling through floors.
+/// - When `noclip` is `false`, applies slight anti-gravity lift and forward glide velocity.
+pub fn compute_grapple_step(
+    cf: [f32; 3],
+    speed_setting: f32,
+    fast: bool,
+    slow: bool,
+    in_vehicle: bool,
+    noclip: bool,
+) -> ([f32; 3], [f32; 3]) {
+    let mut mult = if speed_setting.is_finite() {
+        speed_setting.clamp(0.25, 5.0)
+    } else {
+        1.0
+    };
+    if fast {
+        mult *= GRAPPLE_FAST_MULT;
+    }
+    if slow {
+        mult *= GRAPPLE_SLOW_MULT;
+    }
+    let base_step = if in_vehicle { GRAPPLE_VEH_STEP } else { GRAPPLE_FOOT_STEP };
+    let step = base_step * mult;
+    let max_axis = 18.0;
+    if noclip {
+        let delta = [
+            (cf[0] * step).clamp(-max_axis, max_axis),
+            (cf[1] * step).clamp(-max_axis, max_axis),
+            (cf[2] * step).clamp(-max_axis, max_axis),
+        ];
+        (delta, [0.0, 0.0, 0.0])
+    } else {
+        let lift = 0.18 * mult.min(1.5);
+        let delta = [
+            (cf[0] * step).clamp(-max_axis, max_axis),
+            (cf[1] * step).clamp(-max_axis, max_axis),
+            (cf[2] * step + lift).clamp(-max_axis, max_axis),
+        ];
+        let vel_scale = GRAPPLE_BASE_VEL * mult.clamp(0.25, 4.0);
+        let vel = [
+            cf[0] * vel_scale,
+            cf[1] * vel_scale,
+            (cf[2] * vel_scale + 5.5).clamp(-45.0, 65.0),
+        ];
+        (delta, vel)
+    }
+}
+
 /// Carried between ticks: the current velocity, so starts and stops ease in and out.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FlightState {
@@ -173,5 +231,24 @@ mod tests {
         assert_eq!(p, PITCH_LIMIT);
         let (y, _) = apply_look(3.1, 0.0, 0.2, 0.0);
         assert!(y < 0.0, "yaw wraps: {y}");
+    }
+
+    #[test]
+    fn grapple_step_scales_speed_and_handles_noclip_mode() {
+        // Default 1.0x on foot with No-Clip ON follows exact 3D aim with zero velocity.
+        let (d_nc, v_nc) = compute_grapple_step([0.0, 0.0, -1.0], 1.0, false, false, false, true);
+        assert!((d_nc[2] + GRAPPLE_FOOT_STEP).abs() < 1e-5, "{d_nc:?}");
+        assert_eq!(v_nc, [0.0, 0.0, 0.0]);
+
+        // Speed slider scales proportionally and Shift/Ctrl multiply by fast/slow factors.
+        let (d_fast, _) = compute_grapple_step([0.0, 1.0, 0.0], 2.0, true, false, false, true);
+        assert!((d_fast[1] - GRAPPLE_FOOT_STEP * 2.0 * GRAPPLE_FAST_MULT).abs() < 1e-4);
+        let (d_slow, _) = compute_grapple_step([0.0, 1.0, 0.0], 1.0, false, true, true, true);
+        assert!((d_slow[1] - GRAPPLE_VEH_STEP * GRAPPLE_SLOW_MULT).abs() < 1e-4);
+
+        // No-Clip OFF preserves slight upward lift and forward velocity, without the old 1.2m cap.
+        let (d_up, v_up) = compute_grapple_step([0.0, 0.0, 1.0], 4.0, false, false, false, false);
+        assert!(d_up[2] > 3.0, "high-speed vertical grapple should not cap at 1.2: {d_up:?}");
+        assert!(v_up[2] > 40.0, "{v_up:?}");
     }
 }

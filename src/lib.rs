@@ -121,6 +121,9 @@ static PAD_CAPTURE_XINPUT_HELD: [AtomicU16; 4] = [
 
 /// XInput `wButtons` mask for normal open-menu mode: D-Pad only (`UP | DOWN | LEFT | RIGHT`).
 pub const XINPUT_MENU_DPAD_MASK: u16 = 0x000F;
+/// XInput `wButtons` mask for shoulder bumpers (`LB | RB`), suppressed while Grapple FreeCam is ON
+/// so holding `LB + RB` to fly never opens the in-game weapon wheel.
+pub const XINPUT_SHOULDERS_MASK: u16 = 0x0300;
 /// XInput `wButtons` mask while `text_prompt` or `awaiting_rebind` (or its exit latch) is active:
 /// D-Pad (`0x000F`) + Start/Back (`0x0030`) + LB/RB (`0x0300`) + A/B/X/Y (`0xF000`).
 pub const XINPUT_CAPTURE_BUTTONS_MASK: u16 = 0xF33F;
@@ -1338,7 +1341,8 @@ fn tick_larp_hold() {
     let want = enabled()
         && (BRIDGE.menu_open.load(Ordering::Relaxed)
             || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
-            || full_keyboard_capture_active());
+            || full_keyboard_capture_active()
+            || blocks_game_shoulder_buttons());
     larp_hold::tick(want, monotonic_ms());
 }
 
@@ -1955,11 +1959,32 @@ pub fn blocks_game_vk(vk: u32) -> bool {
     matches!(vk, 0x25..=0x28)
 }
 
-/// While FreeCam or No-Clip is flying, its keys move the camera, not the player.
+/// While FreeCam is active, block its trigger/flight keys from leaking to the game.
 fn freecam_blocks_vk(vk: u32) -> bool {
-    let flying = (hook::active_loop_mask_ex() & hook::LOOP_EX_DETACHED_CAM) != 0
+    if vk == 0 {
+        return false;
+    }
+    let loops_ex = hook::active_loop_mask_ex();
+    if (loops_ex & hook::LOOP_EX_GRAPPLE_PULL) != 0 {
+        let grapple_vk = BRIDGE.fc_grapple_vk.load(Ordering::Relaxed);
+        if grapple_vk != 0 {
+            if vk == grapple_vk {
+                return true;
+            }
+            if key_down(grapple_vk as i32) {
+                let turbo_vk = BRIDGE.fc_turbo_vk.load(Ordering::Relaxed);
+                let is_turbo = (turbo_vk == 0x10 && matches!(vk, 0x10 | 0xA0 | 0xA1))
+                    || (turbo_vk != 0 && vk == turbo_vk);
+                let is_slow = matches!(vk, 0x11 | 0xA2 | 0xA3);
+                if is_turbo || is_slow {
+                    return true;
+                }
+            }
+        }
+    }
+    let legacy_flying = (loops_ex & hook::LOOP_EX_DETACHED_CAM) != 0
         || (hook::active_loop_mask() & hook::LOOP_FREECAM_NOCLIP) != 0;
-    if !flying || vk == 0 {
+    if !legacy_flying {
         return false;
     }
     let binds = [
@@ -2052,23 +2077,38 @@ pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> 
             let still_held = prev_held & held_now;
             PAD_CAPTURE_XINPUT_HELD[slot].store(still_held, Ordering::Relaxed);
             if still_held != 0 {
-                let normal = if BRIDGE.menu_open.load(Ordering::Relaxed)
+                let mut normal = if BRIDGE.menu_open.load(Ordering::Relaxed)
                     || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
                 {
                     XINPUT_MENU_DPAD_MASK
                 } else {
                     0
                 };
+                if blocks_game_shoulder_buttons() {
+                    normal |= XINPUT_SHOULDERS_MASK;
+                }
                 return still_held | normal;
             }
             maybe_clear_pad_capture_close_latch();
         }
     }
-    if BRIDGE.menu_open.load(Ordering::Relaxed) || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed) {
+    let mut mask = if BRIDGE.menu_open.load(Ordering::Relaxed)
+        || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
+    {
         XINPUT_MENU_DPAD_MASK
     } else {
         0
+    };
+    if blocks_game_shoulder_buttons() {
+        mask |= XINPUT_SHOULDERS_MASK;
     }
+    mask
+}
+
+/// Returns `true` when LB/RB (L1/R1) should be suppressed from the host game so holding
+/// `LB + RB` to fly in Grapple FreeCam never opens the in-game weapon wheel.
+pub fn blocks_game_shoulder_buttons() -> bool {
+    enabled() && (hook::active_loop_mask_ex() & hook::LOOP_EX_GRAPPLE_PULL) != 0
 }
 
 /// Convenience wrapper around [`xinput_suppressed_buttons_mask_for`] for controller slot `0`.
@@ -3154,5 +3194,38 @@ mod tests {
         r1.dw_pov = 27000;
         let (r1_left_mask, ..) = translate_joy_to_bridge(&r1, PAD_KIND_PLAYSTATION);
         assert_eq!(compute_freecam_roll_input(false, false, r1_left_mask), 0);
+    }
+
+    #[test]
+    fn grapple_freecam_suppresses_shoulders_and_fly_key_without_blocking_wasd() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        PREVIEW_FORCED.store(true, Ordering::Release);
+        clear_capture_close_latch();
+        with_state_mut(|s| s.close_menu());
+        let prev_ex = hook::active_loop_mask_ex();
+        let prev_vk = BRIDGE.fc_grapple_vk.swap(0x47, Ordering::Relaxed);
+
+        // Inactive: no shoulder suppression and G passes through.
+        hook::set_loop_mask_ex(prev_ex & !hook::LOOP_EX_GRAPPLE_PULL);
+        assert!(!blocks_game_shoulder_buttons());
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), 0);
+        assert!(!freecam_blocks_vk(0x47));
+
+        // Active: LB|RB suppressed (weapon wheel blocked), G blocked, WASD stays free!
+        hook::set_loop_mask_ex(prev_ex | hook::LOOP_EX_GRAPPLE_PULL);
+        assert!(blocks_game_shoulder_buttons());
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_SHOULDERS_MASK);
+        assert!(freecam_blocks_vk(0x47));
+        assert!(!freecam_blocks_vk(0x57)); // W stays unblocked
+        assert!(!freecam_blocks_vk(0x41)); // A stays unblocked
+
+        // Custom rebind to V (0x56) blocks V instead of G.
+        BRIDGE.fc_grapple_vk.store(0x56, Ordering::Relaxed);
+        assert!(freecam_blocks_vk(0x56));
+        assert!(!freecam_blocks_vk(0x47));
+
+        // Restore previous state cleanly.
+        BRIDGE.fc_grapple_vk.store(prev_vk, Ordering::Relaxed);
+        hook::set_loop_mask_ex(prev_ex);
     }
 }

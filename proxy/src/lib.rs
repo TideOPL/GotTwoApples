@@ -2334,10 +2334,26 @@ unsafe extern "system" fn hook_hidp_get_usages(
         && report_type == HIDP_INPUT_REPORT
         && usage_page == HID_USAGE_PAGE_BUTTON
         && !usage_length.is_null()
-        && menyoo_dx12::blocks_game_pad_capture()
     {
-        unsafe {
-            *usage_length = 0;
+        if menyoo_dx12::blocks_game_pad_capture() {
+            unsafe {
+                *usage_length = 0;
+            }
+        } else if menyoo_dx12::blocks_game_shoulder_buttons() && !usage_list.is_null() {
+            // Suppress DualSense/DS4 L1 (usage 5) & R1 (usage 6) while Grapple FreeCam is active
+            // so holding L1 + R1 to fly never opens the weapon wheel.
+            unsafe {
+                let len = *usage_length as usize;
+                let mut write = 0usize;
+                for read in 0..len {
+                    let u = *usage_list.add(read);
+                    if u != 5 && u != 6 {
+                        *usage_list.add(write) = u;
+                        write += 1;
+                    }
+                }
+                *usage_length = write as u32;
+            }
         }
     }
     status
@@ -3302,6 +3318,42 @@ mod tests {
         menyoo_dx12::menu::BRIDGE
             .text_prompt_active
             .store(false, Ordering::Release);
+
+        // Grapple FreeCam active: strips ONLY HID L1 (5) and R1 (6), leaving face buttons intact!
+        unsafe extern "system" fn mock_hid_shoulders(
+            _rt: u32,
+            _up: u16,
+            _lc: u16,
+            list: *mut u16,
+            len: *mut u32,
+            _ppd: *mut c_void,
+            _rep: *mut u8,
+            _rlen: u32,
+        ) -> i32 {
+            unsafe {
+                if !list.is_null() && !len.is_null() && *len >= 4 {
+                    *list.add(0) = 2; // Cross
+                    *list.add(1) = 5; // L1
+                    *list.add(2) = 6; // R1
+                    *list.add(3) = 4; // Triangle
+                    *len = 4;
+                }
+            }
+            HIDP_STATUS_SUCCESS
+        }
+        ORIG_HIDP_GET_USAGES.store(mock_hid_shoulders as *const () as usize, Ordering::Release);
+        let prev_ex = menyoo_dx12::hook::active_loop_mask_ex();
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex | menyoo_dx12::hook::LOOP_EX_GRAPPLE_PULL);
+        blen = 8;
+        assert_eq!(
+            unsafe {
+                hook_hidp_get_usages(0, 0x09, 0, btns.as_mut_ptr(), &mut blen, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            },
+            HIDP_STATUS_SUCCESS
+        );
+        assert_eq!(blen, 2);
+        assert_eq!(&btns[..2], &[2, 4]);
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
 
         // Cleanup
         let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
