@@ -374,6 +374,11 @@
     "Zombie Apocalypse": "Apocalypse Zombie",
     "Zombie Apocalypse Mode": "Mode Apocalypse Zombie",
     "Player No-Clip": "No-Clip Joueur",
-    "Fly / Grapple (hold)": "Voler / Grappin (maintenir)"
+    "Fly / Grapple (hold)": "Voler / Grappin (maintenir)",
+    "Favorites": "Favoris",
+    "Favorite": "Favori",
+    "Unfavorite": "Retirer Favori",
+    "Reset": "Réinitialiser",
+    "No Favorites Yet": "Aucun Favori"
   }
 }

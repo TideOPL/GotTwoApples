@@ -6,7 +6,7 @@
 //! option taxonomy follow MAFINS's original MenyooSP (GPL-3.0).
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -363,6 +363,7 @@ fn catalog_worker_loop() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmenuId {
     MainMenu,
+    Favorites,
     Players,
     PlayerOptions,
     InventoryItems,
@@ -448,6 +449,279 @@ pub enum SubmenuId {
     PluginCustom(u32),
     Scripts,
     CoopOnline,
+}
+
+impl SubmenuId {
+    /// Stable string key persisted inside `TidesTrainer/favorites.json`.
+    pub fn key_name(self) -> String {
+        format!("{self:?}")
+    }
+
+    /// Parses a key previously produced by [`Self::key_name`].
+    pub fn from_key_name(key: &str) -> Option<Self> {
+        let s = key.trim();
+        if let Some(inner) = s.strip_prefix("SettingsColourEdit(").and_then(|v| v.strip_suffix(')')) {
+            let t = match inner {
+                "TitleBox" => ColourTarget::TitleBox,
+                "Background" => ColourTarget::Background,
+                "TitleText" => ColourTarget::TitleText,
+                "OptionText" => ColourTarget::OptionText,
+                "SelectedText" => ColourTarget::SelectedText,
+                "OptionBreaks" => ColourTarget::OptionBreaks,
+                "OptionCount" => ColourTarget::OptionCount,
+                "SelectionBox" => ColourTarget::SelectionBox,
+                "Accent" => ColourTarget::Accent,
+                _ => return None,
+            };
+            return Some(Self::SettingsColourEdit(t));
+        }
+        if let Some(inner) = s.strip_prefix("SettingsFontEdit(").and_then(|v| v.strip_suffix(')')) {
+            let t = match inner {
+                "Title" => FontTarget::Title,
+                "Options" => FontTarget::Options,
+                "Selection" => FontTarget::Selection,
+                "Breaks" => FontTarget::Breaks,
+                _ => return None,
+            };
+            return Some(Self::SettingsFontEdit(t));
+        }
+        if let Some(inner) = s.strip_prefix("PluginCustom(").and_then(|v| v.strip_suffix(')')) {
+            return inner.parse::<u32>().ok().map(Self::PluginCustom);
+        }
+        Some(match s {
+            "MainMenu" => Self::MainMenu,
+            "Favorites" => Self::Favorites,
+            "Players" => Self::Players,
+            "PlayerOptions" => Self::PlayerOptions,
+            "InventoryItems" => Self::InventoryItems,
+            "SurvivalCores" => Self::SurvivalCores,
+            "CashEditor" => Self::CashEditor,
+            "Wardrobe" => Self::Wardrobe,
+            "WardrobeCategory" => Self::WardrobeCategory,
+            "WardrobeOutfits" => Self::WardrobeOutfits,
+            "SavedOutfits" => Self::SavedOutfits,
+            "WardrobePartTransfer" => Self::WardrobePartTransfer,
+            "WardrobeItemsBrowser" => Self::WardrobeItemsBrowser,
+            "TattooStudio" => Self::TattooStudio,
+            "PlayerModelChanger" => Self::PlayerModelChanger,
+            "PlayAsAnimals" => Self::PlayAsAnimals,
+            "PlayerBodyPhysique" => Self::PlayerBodyPhysique,
+            "BodyProfiles" => Self::BodyProfiles,
+            "BodyMorphs" => Self::BodyMorphs,
+            "LiveStatsBrowser" => Self::LiveStatsBrowser,
+            "PlayerAnimations" => Self::PlayerAnimations,
+            "AnimationPlayer" => Self::AnimationPlayer,
+            "PlayerProofs" => Self::PlayerProofs,
+            "PedSpawner" => Self::PedSpawner,
+            "NpcWeaponAssign" => Self::NpcWeaponAssign,
+            "PlayerControls" => Self::PlayerControls,
+            "VehicleOptions" => Self::VehicleOptions,
+            "VehicleTechSystems" => Self::VehicleTechSystems,
+            "VehicleSpawner" => Self::VehicleSpawner,
+            "VehicleCustoms" => Self::VehicleCustoms,
+            "VehicleLscMods" => Self::VehicleLscMods,
+            "VehicleTuningIds" => Self::VehicleTuningIds,
+            "VehicleExtras" => Self::VehicleExtras,
+            "VehicleDoors" => Self::VehicleDoors,
+            "SavedVehicles" => Self::SavedVehicles,
+            "TeleportOptions" => Self::TeleportOptions,
+            "WaypointManager" => Self::WaypointManager,
+            "WaypointLandmarks" => Self::WaypointLandmarks,
+            "WaypointFavourites" => Self::WaypointFavourites,
+            "TeleportMetro" => Self::TeleportMetro,
+            "TeleportCustomCoords" => Self::TeleportCustomCoords,
+            "TeleportFavourites" => Self::TeleportFavourites,
+            "TeleportBookmarks" => Self::TeleportBookmarks,
+            "WeaponOptions" => Self::WeaponOptions,
+            "WeaponAttachments" => Self::WeaponAttachments,
+            "GravityGun" => Self::GravityGun,
+            "VehicleLaunchGun" => Self::VehicleLaunchGun,
+            "WeatherLighting" => Self::WeatherLighting,
+            "TimeOptions" => Self::TimeOptions,
+            "ObjectSpooner" => Self::ObjectSpooner,
+            "SpoonerDatabase" => Self::SpoonerDatabase,
+            "SpoonerSettings" => Self::SpoonerSettings,
+            "SpoonerScenes" => Self::SpoonerScenes,
+            "SpoonerMaps" => Self::SpoonerMaps,
+            "MiscOptions" => Self::MiscOptions,
+            "FunChaos" => Self::FunChaos,
+            "Testing" => Self::Testing,
+            "Rainbomizer" => Self::Rainbomizer,
+            "WaterSeaLevel" => Self::WaterSeaLevel,
+            "ZombieApocalypse" => Self::ZombieApocalypse,
+            "MissionLauncher" => Self::MissionLauncher,
+            "ChaosRandomizer" => Self::ChaosRandomizer,
+            "StudioPresets" => Self::StudioPresets,
+            "VisionHax" => Self::VisionHax,
+            "HudOptions" => Self::HudOptions,
+            "EngineTools" => Self::EngineTools,
+            "MemoryScanner" => Self::MemoryScanner,
+            "RvaInspector" => Self::RvaInspector,
+            "Settings" => Self::Settings,
+            "SettingsThemes" => Self::SettingsThemes,
+            "SettingsColours" => Self::SettingsColours,
+            "SettingsFonts" => Self::SettingsFonts,
+            "SettingsMenuPos" => Self::SettingsMenuPos,
+            "SettingsFreeCamBinds" => Self::SettingsFreeCamBinds,
+            "Plugins" => Self::Plugins,
+            "Scripts" => Self::Scripts,
+            "CoopOnline" => Self::CoopOnline,
+            _ => return None,
+        })
+    }
+}
+
+/// One user-starred favorite item persisted in `TidesTrainer/favorites.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavoriteEntry {
+    pub sub_key: String,
+    pub action_key: String,
+    pub label: String,
+}
+
+const FAVORITES_FILE_NAME: &str = "favorites.json";
+
+fn escape_fav_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parses a JSON string literal starting at `bytes[start] == b'"'`, returning `(unescaped, next_index)`.
+fn parse_json_str_at(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                match bytes[i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => out.push(other as char),
+                }
+                i += 1;
+            }
+            b'"' => return Some((out, i + 1)),
+            _ => {
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+pub fn load_favorites(stuff_dir: &Path) -> Vec<FavoriteEntry> {
+    let path = stuff_dir.join(FAVORITES_FILE_NAME);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut in_obj = false;
+    let mut cur_sub = String::new();
+    let mut cur_act = String::new();
+    let mut cur_lbl = String::new();
+    let mut pending_key: Option<String> = None;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                in_obj = true;
+                cur_sub.clear();
+                cur_act.clear();
+                cur_lbl.clear();
+                pending_key = None;
+                i += 1;
+            }
+            b'}' => {
+                if in_obj && !cur_sub.is_empty() && !cur_act.is_empty() {
+                    let entry = FavoriteEntry {
+                        sub_key: std::mem::take(&mut cur_sub),
+                        action_key: std::mem::take(&mut cur_act),
+                        label: std::mem::take(&mut cur_lbl),
+                    };
+                    if !out
+                        .iter()
+                        .any(|e: &FavoriteEntry| e.sub_key == entry.sub_key && e.action_key == entry.action_key)
+                    {
+                        out.push(entry);
+                    }
+                }
+                in_obj = false;
+                pending_key = None;
+                i += 1;
+            }
+            b'"' => {
+                if let Some((val, next)) = parse_json_str_at(&text, i) {
+                    if in_obj {
+                        if let Some(k) = pending_key.take() {
+                            match k.as_str() {
+                                "sub" => cur_sub = val,
+                                "action" => cur_act = val,
+                                "label" => cur_lbl = val,
+                                _ => {}
+                            }
+                        } else {
+                            let mut j = next;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if bytes.get(j) == Some(&b':') {
+                                pending_key = Some(val);
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    i = next;
+                } else {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+pub fn save_favorites(stuff_dir: &Path, favs: &[FavoriteEntry]) -> std::io::Result<()> {
+    std::fs::create_dir_all(stuff_dir)?;
+    let mut json = String::from("{\n  \"favorites\": [\n");
+    for (idx, f) in favs.iter().enumerate() {
+        let comma = if idx + 1 < favs.len() { "," } else { "" };
+        json.push_str(&format!(
+            "    {{\"sub\": \"{}\", \"action\": \"{}\", \"label\": \"{}\"}}{comma}\n",
+            escape_fav_json(&f.sub_key),
+            escape_fav_json(&f.action_key),
+            escape_fav_json(&f.label),
+        ));
+    }
+    json.push_str("  ]\n}\n");
+    std::fs::write(stuff_dir.join(FAVORITES_FILE_NAME), json)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2024,6 +2298,8 @@ pub struct MenyooState {
     pub movement_clipset_style: u8,
     pub wear_appearance_mode: bool,
     pub appearance_variant_idx: u32,
+    /// User-starred favorite items persisted in `TidesTrainer/favorites.json`.
+    pub favorites: Vec<FavoriteEntry>,
 }
 
 impl MenyooState {
@@ -2066,6 +2342,7 @@ impl MenyooState {
         let permanent_skin_hash64 = cfg.permanent_skin_hash64;
         let disable_clone_key = cfg.disable_clone_key;
         let saved_part_presets = trainer::load_saved_part_presets(&stuff_dir);
+        let favorites = load_favorites(&stuff_dir);
         let wardrobe_items_catalog = crate::names::wardrobe_items();
         let anim_catalog = crate::names::animations();
         let mut anim_categories = vec!["All".to_string()];
@@ -2464,6 +2741,7 @@ impl MenyooState {
             movement_clipset_style: 0,
             wear_appearance_mode: false,
             appearance_variant_idx: 0,
+            favorites,
         };
         hook::set_keep_weapons_on_swap(state.cfg.keep_weapons_on_model_change);
         hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
@@ -5099,6 +5377,678 @@ impl MenyooState {
         self.dirty = true;
     }
 
+    /// Stable action identifier used to match favorites across rebuilds and restarts.
+    pub fn item_action_key(action: Action) -> String {
+        format!("{action:?}")
+    }
+
+    /// Returns `true` when `item` in submenu `sub` can be starred/unstarred with Triangle / Y / F.
+    pub fn item_is_favoritable(&self, sub: SubmenuId, item: &MenuItem) -> bool {
+        if item.is_break {
+            return false;
+        }
+        if sub == SubmenuId::Favorites {
+            return !self.favorites.is_empty();
+        }
+        !matches!(item.action, Action::None | Action::OpenSub(SubmenuId::Favorites))
+    }
+
+    /// Returns `true` when `item` in submenu `sub` is currently in the user's Favorites list.
+    pub fn is_item_favorited(&self, sub: SubmenuId, item: &MenuItem) -> bool {
+        if item.is_break {
+            return false;
+        }
+        if sub == SubmenuId::Favorites {
+            return !self.favorites.is_empty();
+        }
+        let sub_key = sub.key_name();
+        let action_key = Self::item_action_key(item.action);
+        self.favorites
+            .iter()
+            .any(|f| f.sub_key == sub_key && f.action_key == action_key)
+    }
+
+    /// Stars or unstars the currently hovered item (`Triangle` / `Y` / `F`) and persists `favorites.json`.
+    pub fn nav_favorite(&mut self, via_controller: bool) {
+        if self.text_prompt.is_some() || self.pending_rebind.is_some() {
+            return;
+        }
+        self.using_controller = via_controller;
+        if self.current_sub == SubmenuId::Favorites {
+            if self.current_op < self.favorites.len() {
+                let removed = self.favorites.remove(self.current_op);
+                let _ = save_favorites(&self.stuff_dir, &self.favorites);
+                self.clamp_selection(false);
+                self.push_toast(
+                    "Favorites",
+                    "Removed",
+                    &format!("Removed \"{}\" from Favorites.", removed.label),
+                    Duration::from_secs(2),
+                    false,
+                );
+                self.dirty = true;
+            }
+            return;
+        }
+        let items = self.build_items();
+        let Some(item) = items.get(self.current_op) else {
+            return;
+        };
+        if !self.item_is_favoritable(self.current_sub, item) {
+            return;
+        }
+        let sub_key = self.current_sub.key_name();
+        let action_key = Self::item_action_key(item.action);
+        let label = item.label.clone();
+        if let Some(pos) = self
+            .favorites
+            .iter()
+            .position(|f| f.sub_key == sub_key && f.action_key == action_key)
+        {
+            self.favorites.remove(pos);
+            let _ = save_favorites(&self.stuff_dir, &self.favorites);
+            self.push_toast(
+                "Favorites",
+                "Removed",
+                &format!("Removed \"{label}\" from Favorites."),
+                Duration::from_secs(2),
+                false,
+            );
+        } else {
+            self.favorites.push(FavoriteEntry {
+                sub_key,
+                action_key,
+                label: label.clone(),
+            });
+            let _ = save_favorites(&self.stuff_dir, &self.favorites);
+            self.push_toast(
+                "Favorites",
+                "Starred",
+                &format!("Added \"{label}\" to Favorites."),
+                Duration::from_secs(2),
+                true,
+            );
+        }
+        self.dirty = true;
+    }
+
+    /// Default boolean state for every `Toggle*` action (all unlisted toggles default to `false`).
+    pub fn toggle_default_on(action: Action) -> bool {
+        matches!(
+            action,
+            Action::ToggleBodyguardFollow
+                | Action::TogglePedSpawnInvincible
+                | Action::ToggleSpoonerDynamic
+                | Action::ToggleSpoonerInvincible
+                | Action::ToggleSpoonerBox
+                | Action::SpoonerToggleSelectedCollision
+                | Action::ToggleVehicleEngine
+                | Action::ToggleVehEnginePower
+                | Action::ToggleVehAlarm
+                | Action::ToggleFpHidePed
+                | Action::ToggleWaypointHotkey
+                | Action::ToggleAnimLooped
+                | Action::ToggleWardrobeStackMode
+                | Action::ToggleDollyLoop
+                | Action::ToggleKeepSpawnedVehicles
+                | Action::ToggleClock24h
+                | Action::ToggleShowNotifications
+                | Action::ToggleStartupToast
+                | Action::ToggleShowInstructional
+                | Action::ToggleShowDescriptionBar
+                | Action::ToggleQuickHotkeys
+                | Action::ToggleMouseSupport
+                | Action::ToggleCategoryBanners
+                | Action::ToggleProxyLog
+                | Action::ToggleModernUi
+                | Action::ToggleGravityGunProps
+                | Action::ToggleCarLaunchRandom
+                | Action::ToggleSyncConfig
+                | Action::ToggleTitleboxGlobe
+                | Action::ToggleCentreTitle
+                | Action::ToggleCentreBreaks
+                | Action::ToggleStartupPresetAutoApply
+                | Action::ToggleKeepWeaponsOnSwap
+                | Action::ToggleNpcAnimalAttackHotkey
+                | Action::ToggleAnimalJump
+                | Action::ToggleFreeCamMouseLook
+                | Action::CoopToggleSyncWorld
+                | Action::CoopToggleNametags
+        )
+    }
+
+    /// Returns `Some(is_modified)` for sliders, cyclers, and keybinds that support Reset-to-Default,
+    /// or `None` for non-resettable sliders.
+    pub fn slider_is_modified(&self, action: Action) -> Option<bool> {
+        let def_cfg = MenyooConfig::default();
+        let neq_f = |a: f32, b: f32| (a - b).abs() > 1e-3;
+        Some(match action {
+            Action::AdjustWantedLevel => self.player_wanted_level != 0,
+            Action::AdjustNoclipSpeed => neq_f(self.noclip_speed, 1.0),
+            Action::AdjustPlayerScale => neq_f(self.player_scale, 1.0),
+            Action::AdjustPlayerAlpha => self.player_alpha != 255,
+            Action::AdjustVehPowerMult => neq_f(self.veh_power_mult, 1.0),
+            Action::AdjustVehGripMult => neq_f(self.veh_grip_mult, 1.0),
+            Action::AdjustVehMaxSpeed => neq_f(self.veh_max_speed, 90.0),
+            Action::AdjustVehSlamZ => neq_f(self.veh_slam_z, 0.0),
+            Action::AdjustVehAlpha => self.veh_alpha != 255,
+            Action::AdjustVehDirtLevel => neq_f(self.veh_dirt_level, 0.0),
+            Action::AdjustVehGloss => neq_f(self.veh_gloss, 0.5),
+            Action::AdjustVehFuelRate => neq_f(self.veh_fuel_rate, 1.0),
+            Action::AdjustVehLightMult => neq_f(self.veh_light_mult, 1.0),
+            Action::AdjustVehLightMode => self.veh_light_mode != 0,
+            Action::AdjustVehGravity => self.veh_gravity_idx != 3,
+            Action::AdjustVehTintParam => neq_f(self.veh_tint_param, 0.0),
+            Action::AdjustAutoPilotSpeed => neq_f(self.autopilot_speed, 28.0),
+            Action::CycleAutoPilotStyle => self.autopilot_style != 0,
+            Action::AdjustWeaponDamage => neq_f(self.wep_damage_mult, 1.0),
+            Action::AdjustEngineRapidFireMult => neq_f(self.wep_engine_rapid_fire_mult, 4.0),
+            Action::AdjustWeaponSoot => neq_f(self.wep_soot, 0.0),
+            Action::AdjustWeaponDirt => neq_f(self.wep_dirt, 0.0),
+            Action::AdjustWeaponRust => neq_f(self.wep_rust, 0.0),
+            Action::CycleFunGunMode => self.fun_gun_mode != 0,
+            Action::CycleExplosionTag => self.explosion_tag_idx != 0,
+            Action::AdjustGravityGunDist => neq_f(self.gravity_gun_dist, def_cfg.gravity_gun_dist),
+            Action::AdjustGravityGunForce => neq_f(self.gravity_gun_force, def_cfg.gravity_gun_force),
+            Action::AdjustCarLaunchSpeed => neq_f(self.car_launch_speed, def_cfg.car_launch_speed),
+            Action::AdjustWorldGravity => neq_f(self.world_gravity, 1.0),
+            Action::AdjustPedDensity => neq_f(self.ped_density, 1.0),
+            Action::AdjustVehDensity => neq_f(self.veh_density, 1.0),
+            Action::AdjustLodScale => neq_f(self.lod_scale, 1.0),
+            Action::AdjustWorldTimeScale => neq_f(self.world_time_scale, 1.0),
+            Action::CycleDayCycleSpeed => self.clock_speed_idx != 0,
+            Action::AdjustWeatherIntensity => neq_f(self.weather_intensity, 0.5),
+            Action::AdjustWaterPlaneZ => neq_f(self.water_plane_z, 0.45),
+            Action::AdjustSeaLevelOffset => neq_f(self.sea_level_offset, 0.0),
+            Action::CycleWaterSeaState => self.water_sea_state_idx != 0,
+            Action::AdjustCameraFov => neq_f(self.cam_fov_deg, 0.0),
+            Action::AdjustCamRollDeg => neq_f(self.cam_roll_deg, 0.0),
+            Action::AdjustDollySegSecs => neq_f(self.dolly_seg_secs, 3.0),
+            Action::AdjustFpFov => neq_f(self.fp_fov_deg, 82.0),
+            Action::AdjustFpEyeZ => neq_f(self.fp_eye_z, 0.66),
+            Action::AdjustFpFwdOff => neq_f(self.fp_fwd_off, 0.14),
+            Action::CycleFpVehMode => self.fp_veh_mode != 0,
+            Action::AdjustFreeCamMouseSens => neq_f(self.cfg.freecam_mouse_sens, 1.0),
+            Action::AdjustVisionStrength => neq_f(self.cfg.vision_strength, def_cfg.vision_strength),
+            Action::AdjustVisionExposure => neq_f(self.cfg.vision_exposure, def_cfg.vision_exposure),
+            Action::AdjustVisionContrast => neq_f(self.cfg.vision_contrast, def_cfg.vision_contrast),
+            Action::AdjustVisionSaturation => neq_f(self.cfg.vision_saturation, def_cfg.vision_saturation),
+            Action::AdjustBodyFat => neq_f(self.body_fat, 0.0),
+            Action::AdjustBodyMuscle => neq_f(self.body_muscle, 0.0),
+            Action::AdjustBodyPhysiqueScale => neq_f(self.body_physique_scale, 1.0),
+            Action::AdjustGymFatLevel => self.gym_fat_level != 3,
+            Action::AdjustAppearanceVariant => self.appearance_variant_idx != 0,
+            Action::CycleMovementClipSet => self.movement_clipset_style != 0,
+            Action::AdjustMenuPosX => neq_f(self.cfg.menu_pos_x, def_cfg.menu_pos_x),
+            Action::AdjustMenuPosY => neq_f(self.cfg.menu_pos_y, def_cfg.menu_pos_y),
+            Action::CycleOpenKey => self.cfg.open_key_vk != def_cfg.open_key_vk,
+            Action::CycleFpsCap => self.cfg.fps_cap_idx != def_cfg.fps_cap_idx,
+            Action::CycleCrosshair => self.cfg.crosshair_style != def_cfg.crosshair_style,
+            Action::CycleControllerGlyphs => self.cfg.controller_glyphs != def_cfg.controller_glyphs,
+            Action::CycleMenuLanguage => !self.cfg.language.eq_ignore_ascii_case("en"),
+            Action::RebindFreeCam(slot) => {
+                let def_vk = match slot {
+                    0 => def_cfg.freecam_fwd_vk,
+                    1 => def_cfg.freecam_back_vk,
+                    2 => def_cfg.freecam_left_vk,
+                    3 => def_cfg.freecam_right_vk,
+                    4 => def_cfg.freecam_up_vk,
+                    5 => def_cfg.freecam_down_vk,
+                    6 => def_cfg.freecam_turbo_vk,
+                    7 => def_cfg.freecam_toggle_vk,
+                    _ => return None,
+                };
+                self.freecam_vk(slot) != def_vk
+            }
+            _ => return None,
+        })
+    }
+
+    /// Returns `true` when pressing Square / X / R on `item` can reset it back to a default value.
+    pub fn item_is_resettable(&self, item: &MenuItem) -> bool {
+        if item.is_break {
+            return false;
+        }
+        match item.right {
+            ItemRight::ToggleGlobe(_) => true,
+            ItemRight::Slider { adjustable: true, .. } => self.slider_is_modified(item.action).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when `item` is currently changed from its default value.
+    pub fn item_is_modified(&self, item: &MenuItem) -> bool {
+        if item.is_break {
+            return false;
+        }
+        match item.right {
+            ItemRight::ToggleGlobe(on) => on != Self::toggle_default_on(item.action),
+            ItemRight::Slider { adjustable: true, .. } => {
+                self.slider_is_modified(item.action).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    /// Resets a slider/cycler/keybind action back to its default value and syncs live hooks/config.
+    /// Returns `Some(true)` if changed, `Some(false)` if already default, `None` if unsupported.
+    fn reset_slider_to_default(&mut self, action: Action) -> Option<bool> {
+        let was_mod = self.slider_is_modified(action)?;
+        if !was_mod {
+            return Some(false);
+        }
+        let def_cfg = MenyooConfig::default();
+        let mut save_cfg = false;
+        match action {
+            Action::AdjustWantedLevel => {
+                self.player_wanted_level = 0;
+                let _ = hook::enqueue(MainThreadCmd::SetWantedLevel(0));
+            }
+            Action::AdjustNoclipSpeed => {
+                self.noclip_speed = 1.0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustPlayerScale => {
+                self.player_scale = 1.0;
+                let _ = hook::enqueue(MainThreadCmd::SetPlayerScale(1.0));
+            }
+            Action::AdjustPlayerAlpha => {
+                self.player_alpha = 255;
+                let _ = hook::enqueue(MainThreadCmd::SetPlayerAlpha(255));
+            }
+            Action::AdjustVehPowerMult => {
+                self.veh_power_mult = 1.0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustVehGripMult => {
+                self.veh_grip_mult = 1.0;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleGripMult(1.0));
+            }
+            Action::AdjustVehMaxSpeed => {
+                self.veh_max_speed = 90.0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustVehSlamZ => {
+                self.veh_slam_z = 0.0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustVehAlpha => {
+                self.veh_alpha = 255;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleAlpha(255));
+            }
+            Action::AdjustVehDirtLevel => {
+                self.veh_dirt_level = 0.0;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleDirtLevel(0.0));
+            }
+            Action::AdjustVehGloss => {
+                self.veh_gloss = 0.5;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleGloss(0.5));
+            }
+            Action::AdjustVehFuelRate => {
+                self.veh_fuel_rate = 1.0;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleFuelRate(1.0));
+            }
+            Action::AdjustVehLightMult => {
+                self.veh_light_mult = 1.0;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleLightMult(1.0));
+            }
+            Action::AdjustVehLightMode => {
+                self.veh_light_mode = 0;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleLightMode(0));
+            }
+            Action::AdjustVehGravity => {
+                self.veh_gravity_idx = 3;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleGravityFloat(9.8));
+            }
+            Action::AdjustVehTintParam => {
+                self.veh_tint_param = 0.0;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleTintParam(0.0));
+            }
+            Action::AdjustAutoPilotSpeed => {
+                self.autopilot_speed = 28.0;
+                self.sync_hook_loops();
+            }
+            Action::CycleAutoPilotStyle => {
+                self.autopilot_style = 0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustWeaponDamage => {
+                self.wep_damage_mult = 1.0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustEngineRapidFireMult => {
+                self.wep_engine_rapid_fire_mult = 4.0;
+                if self.wep_engine_rapid_fire {
+                    let _ = hook::enqueue(MainThreadCmd::SetRapidFire {
+                        enabled: true,
+                        mult: 4.0,
+                    });
+                }
+            }
+            Action::AdjustWeaponSoot => {
+                self.wep_soot = 0.0;
+                let _ = hook::enqueue(MainThreadCmd::SetWeaponWearChannels {
+                    soot: self.wep_soot,
+                    dirt: self.wep_dirt,
+                    rust: self.wep_rust,
+                });
+            }
+            Action::AdjustWeaponDirt => {
+                self.wep_dirt = 0.0;
+                let _ = hook::enqueue(MainThreadCmd::SetWeaponWearChannels {
+                    soot: self.wep_soot,
+                    dirt: self.wep_dirt,
+                    rust: self.wep_rust,
+                });
+            }
+            Action::AdjustWeaponRust => {
+                self.wep_rust = 0.0;
+                let _ = hook::enqueue(MainThreadCmd::SetWeaponWearChannels {
+                    soot: self.wep_soot,
+                    dirt: self.wep_dirt,
+                    rust: self.wep_rust,
+                });
+            }
+            Action::CycleFunGunMode => {
+                self.fun_gun_mode = 0;
+                self.sync_hook_loops();
+            }
+            Action::CycleExplosionTag => {
+                self.explosion_tag_idx = 0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustGravityGunDist => {
+                self.gravity_gun_dist = def_cfg.gravity_gun_dist;
+                self.cfg.gravity_gun_dist = def_cfg.gravity_gun_dist;
+                hook::set_gravity_gun_params(
+                    self.gravity_gun_dist,
+                    self.gravity_gun_force,
+                    self.gravity_gun_include_props,
+                );
+                save_cfg = true;
+            }
+            Action::AdjustGravityGunForce => {
+                self.gravity_gun_force = def_cfg.gravity_gun_force;
+                self.cfg.gravity_gun_force = def_cfg.gravity_gun_force;
+                hook::set_gravity_gun_params(
+                    self.gravity_gun_dist,
+                    self.gravity_gun_force,
+                    self.gravity_gun_include_props,
+                );
+                save_cfg = true;
+            }
+            Action::AdjustCarLaunchSpeed => {
+                self.car_launch_speed = def_cfg.car_launch_speed;
+                self.cfg.car_launch_speed = def_cfg.car_launch_speed;
+                hook::set_car_launch_params(self.car_launch_speed, self.car_launch_random, 0);
+                save_cfg = true;
+            }
+            Action::AdjustWorldGravity => {
+                self.execute(Action::ResetWorldGravity, 0);
+            }
+            Action::AdjustPedDensity => {
+                self.ped_density = 1.0;
+                self.cfg.ped_density = 1.0;
+                self.decrease_peds = false;
+                self.disable_all_npcs = false;
+                self.cfg.disable_all_npcs = false;
+                let _ = hook::enqueue(MainThreadCmd::SetPedDensity(1.0));
+                self.sync_hook_loops();
+                save_cfg = true;
+            }
+            Action::AdjustVehDensity => {
+                self.veh_density = 1.0;
+                self.cfg.veh_density = 1.0;
+                self.decrease_vehs = false;
+                self.disable_all_traffic = false;
+                self.cfg.disable_all_traffic = false;
+                let _ = hook::enqueue(MainThreadCmd::SetVehDensity(1.0));
+                self.sync_hook_loops();
+                save_cfg = true;
+            }
+            Action::AdjustLodScale => {
+                self.lod_scale = 1.0;
+                let _ = hook::enqueue(MainThreadCmd::SetLodScale(1.0));
+            }
+            Action::AdjustWorldTimeScale => {
+                self.world_time_scale = 1.0;
+                let _ = hook::enqueue(MainThreadCmd::SetTimeScale(1.0));
+            }
+            Action::CycleDayCycleSpeed => {
+                self.clock_speed_idx = 0;
+                let _ = hook::enqueue(MainThreadCmd::SetClockMsPerMinute(2000));
+            }
+            Action::AdjustWeatherIntensity => {
+                self.weather_intensity = 0.5;
+                let _ = hook::enqueue(MainThreadCmd::SetWeatherIntensity(0.5));
+            }
+            Action::AdjustWaterPlaneZ => {
+                self.water_plane_z = 0.45;
+                self.sync_hook_loops();
+            }
+            Action::AdjustSeaLevelOffset => {
+                self.sea_level_offset = 0.0;
+                let _ = hook::enqueue(MainThreadCmd::SetSeaLevelOffset(0.0));
+            }
+            Action::CycleWaterSeaState => {
+                self.water_sea_state_idx = 0;
+                let _ = hook::enqueue(MainThreadCmd::SetWaterSeaState(0));
+            }
+            Action::AdjustCameraFov => {
+                self.execute(Action::ResetCameraFov, 0);
+            }
+            Action::AdjustCamRollDeg => {
+                self.execute(Action::ResetCamRollDeg, 0);
+            }
+            Action::AdjustDollySegSecs => {
+                self.dolly_seg_secs = 3.0;
+                if hook::wave9_status().dolly_playing {
+                    let _ = hook::enqueue(MainThreadCmd::DollySetPlaying {
+                        playing: true,
+                        looped: self.dolly_looped,
+                        seg_secs: self.dolly_seg_secs,
+                    });
+                }
+            }
+            Action::AdjustFpFov => {
+                self.fp_fov_deg = 82.0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustFpEyeZ => {
+                self.fp_eye_z = 0.66;
+                self.sync_hook_loops();
+            }
+            Action::AdjustFpFwdOff => {
+                self.fp_fwd_off = 0.14;
+                self.sync_hook_loops();
+            }
+            Action::CycleFpVehMode => {
+                self.fp_veh_mode = 0;
+                self.sync_hook_loops();
+            }
+            Action::AdjustFreeCamMouseSens => {
+                self.cfg.freecam_mouse_sens = 1.0;
+                hook::set_freecam_mouse_look(self.cfg.freecam_mouse_look, 1.0);
+                save_cfg = true;
+            }
+            Action::AdjustVisionStrength => {
+                self.cfg.vision_strength = def_cfg.vision_strength;
+                self.sync_bridge();
+                save_cfg = true;
+            }
+            Action::AdjustVisionExposure => {
+                self.cfg.vision_exposure = def_cfg.vision_exposure;
+                self.sync_bridge();
+                save_cfg = true;
+            }
+            Action::AdjustVisionContrast => {
+                self.cfg.vision_contrast = def_cfg.vision_contrast;
+                self.sync_bridge();
+                save_cfg = true;
+            }
+            Action::AdjustVisionSaturation => {
+                self.cfg.vision_saturation = def_cfg.vision_saturation;
+                self.sync_bridge();
+                save_cfg = true;
+            }
+            Action::AdjustBodyFat => {
+                self.body_fat = 0.0;
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: self.body_fat,
+                    muscle: self.body_muscle,
+                });
+            }
+            Action::AdjustBodyMuscle => {
+                self.body_muscle = 0.0;
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: self.body_fat,
+                    muscle: self.body_muscle,
+                });
+            }
+            Action::AdjustBodyPhysiqueScale => {
+                self.body_physique_scale = 1.0;
+                let _ = hook::enqueue(MainThreadCmd::SetPedPhysiqueScale(1.0));
+            }
+            Action::AdjustGymFatLevel => {
+                self.gym_fat_level = 3;
+                let (fat_w, _, _, _) =
+                    hook::map_gym_level_to_morph(self.gym_fat_level, self.strength_level);
+                self.body_fat = fat_w;
+                let _ = hook::enqueue(MainThreadCmd::SetGymFitnessLevels {
+                    fat_lvl: self.gym_fat_level,
+                    muscle_lvl: self.strength_level,
+                    cardio_lvl: self.cardio_level,
+                    focus_lvl: self.focus_level,
+                    sync_body: true,
+                });
+            }
+            Action::AdjustAppearanceVariant => {
+                self.appearance_variant_idx = 0;
+            }
+            Action::CycleMovementClipSet => {
+                self.movement_clipset_style = 0;
+                let _ = hook::enqueue(MainThreadCmd::SetMovementClipSetStyle(0));
+            }
+            Action::AdjustMenuPosX => {
+                self.cfg.menu_pos_x = def_cfg.menu_pos_x;
+                save_cfg = true;
+            }
+            Action::AdjustMenuPosY => {
+                self.cfg.menu_pos_y = def_cfg.menu_pos_y;
+                save_cfg = true;
+            }
+            Action::CycleOpenKey => {
+                self.cfg.open_key_vk = def_cfg.open_key_vk;
+                self.sync_bridge();
+                save_cfg = true;
+            }
+            Action::CycleFpsCap => {
+                self.cfg.fps_cap_idx = def_cfg.fps_cap_idx;
+                self.sync_bridge();
+                save_cfg = true;
+            }
+            Action::CycleCrosshair => {
+                self.cfg.crosshair_style = def_cfg.crosshair_style;
+                save_cfg = true;
+            }
+            Action::CycleControllerGlyphs => {
+                self.cfg.controller_glyphs = def_cfg.controller_glyphs;
+                save_cfg = true;
+            }
+            Action::CycleMenuLanguage => {
+                self.cfg.language = "en".to_owned();
+                let _ = crate::i18n::set_language("en");
+                save_cfg = true;
+            }
+            Action::RebindFreeCam(slot) => {
+                let def_vk = match slot {
+                    0 => def_cfg.freecam_fwd_vk,
+                    1 => def_cfg.freecam_back_vk,
+                    2 => def_cfg.freecam_left_vk,
+                    3 => def_cfg.freecam_right_vk,
+                    4 => def_cfg.freecam_up_vk,
+                    5 => def_cfg.freecam_down_vk,
+                    6 => def_cfg.freecam_turbo_vk,
+                    7 => def_cfg.freecam_toggle_vk,
+                    _ => return None,
+                };
+                self.set_freecam_vk(slot, def_vk);
+                self.sync_bridge();
+                save_cfg = true;
+            }
+            _ => return None,
+        }
+        if save_cfg && self.cfg.sync_with_config {
+            let _ = self.cfg.save(&self.stuff_dir);
+        }
+        Some(true)
+    }
+
+    /// Restores the currently hovered toggle, slider, cycler, or keybind back to default (`Square` / `X` / `R`).
+    pub fn nav_reset_default(&mut self, via_controller: bool) {
+        if self.text_prompt.is_some() || self.pending_rebind.is_some() {
+            return;
+        }
+        self.using_controller = via_controller;
+        let items = self.build_items();
+        let Some(item) = items.get(self.current_op) else {
+            return;
+        };
+        if item.is_break {
+            return;
+        }
+        let label = item.label.clone();
+        let action = item.action;
+        match item.right {
+            ItemRight::ToggleGlobe(on) => {
+                let default_on = Self::toggle_default_on(action);
+                if on != default_on {
+                    self.execute(action, 0);
+                    if self.cfg.sync_with_config {
+                        let _ = self.cfg.save(&self.stuff_dir);
+                    }
+                    self.push_toast(
+                        "Reset Default",
+                        &label,
+                        if default_on {
+                            "Restored back to default (ON)."
+                        } else {
+                            "Restored back to default (OFF)."
+                        },
+                        Duration::from_secs(2),
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "Reset Default",
+                        &label,
+                        "Already at default.",
+                        Duration::from_secs(2),
+                        false,
+                    );
+                }
+                self.dirty = true;
+            }
+            ItemRight::Slider { adjustable: true, .. } => {
+                if let Some(changed) = self.reset_slider_to_default(action) {
+                    self.push_toast(
+                        "Reset Default",
+                        &label,
+                        if changed {
+                            "Restored back to default."
+                        } else {
+                            "Already at default."
+                        },
+                        Duration::from_secs(2),
+                        changed,
+                    );
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn enter_sub(&mut self, next: SubmenuId) {
         if self.stack.len() < 100 {
             self.stack.push((self.current_sub, self.current_op));
@@ -5210,6 +6160,7 @@ impl MenyooState {
     pub fn current_title(&self) -> String {
         match self.current_sub {
             SubmenuId::MainMenu => "TIDE'S TRAINER".into(),
+            SubmenuId::Favorites => "Favorites".into(),
             SubmenuId::Players => "Players".into(),
             SubmenuId::PlayerOptions => "Player Options".into(),
             SubmenuId::InventoryItems => "Inventory & Consumables".into(),
@@ -5300,13 +6251,29 @@ impl MenyooState {
 
     /// Builds the full item list for the active submenu (1:1 MAFINS MenyooSP structure!).
     pub fn build_items(&self) -> Vec<MenuItem> {
+        self.build_items_for(self.current_sub)
+    }
+
+    /// Builds the live item list for any specific submenu (shared by `build_items` and `SubmenuId::Favorites`).
+    pub fn build_items_for(&self, sub: SubmenuId) -> Vec<MenuItem> {
         let mut items = Vec::with_capacity(24);
         let proxy = crate::is_proxy_mode();
         let has_trainer = !proxy || hook::is_installed();
-        match self.current_sub {
+        match sub {
             // Exact 1:1 original `MainMenu.cpp` order when game trainer hooks are active;
             // clean zero-dead-button Universal DX12 menu on any other DX12 game!
             SubmenuId::MainMenu => {
+                let fav_lbl = if self.favorites.is_empty() {
+                    "Favorites".to_owned()
+                } else {
+                    format!("Favorites ({})", self.favorites.len())
+                };
+                items.push(MenuItem::submenu(
+                    &fav_lbl,
+                    SubmenuId::Favorites,
+                    "Quick access to starred options — press Triangle / Y / F on any option to star or remove",
+                    true,
+                ));
                 if has_trainer {
                     items.push(MenuItem::submenu("Player", SubmenuId::PlayerOptions, "God mode, wanted level, model, wardrobe, camera", true));
                     items.push(MenuItem::submenu("Vehicles", SubmenuId::VehicleOptions, "Spawn, customise and repair vehicles", true));
@@ -5339,6 +6306,57 @@ impl MenyooState {
                     items.push(MenuItem::submenu(&p_lbl, SubmenuId::Plugins, "Load, reload & run native Rust DLL plugins from TidesTrainer/plugins/*.dll", true));
                     items.push(MenuItem::submenu("Settings & Themes", SubmenuId::Settings, "Themes, colours, fonts, position & INI config", true));
                     items.push(MenuItem::submenu("Session & Game Info", SubmenuId::Players, "Universal Mode — drop TidesTrainer/rvas.json next to your runner .exe to unlock Teleport, Waypoints & Trainer tabs", true));
+                }
+            }
+
+            SubmenuId::Favorites => {
+                if self.favorites.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Favorites Yet",
+                        "Empty".into(),
+                        "Hover any option in the menu and press Triangle / Y / F to star it here",
+                        true,
+                    ));
+                } else {
+                    let mut cache: Vec<(SubmenuId, Vec<MenuItem>)> = Vec::new();
+                    for entry in &self.favorites {
+                        let resolved = SubmenuId::from_key_name(&entry.sub_key)
+                            .filter(|&src_sub| src_sub != SubmenuId::Favorites)
+                            .and_then(|src_sub| {
+                                let pos = match cache.iter().position(|(s, _)| *s == src_sub) {
+                                    Some(p) => p,
+                                    None => {
+                                        cache.push((src_sub, self.build_items_for(src_sub)));
+                                        cache.len() - 1
+                                    }
+                                };
+                                let src_items = &cache[pos].1;
+                                src_items
+                                    .iter()
+                                    .find(|it| !it.is_break && Self::item_action_key(it.action) == entry.action_key)
+                                    .or_else(|| {
+                                        src_items
+                                            .iter()
+                                            .find(|it| !it.is_break && it.label == entry.label)
+                                    })
+                                    .cloned()
+                            });
+                        if let Some(live_item) = resolved {
+                            items.push(live_item);
+                        } else {
+                            let lbl = if entry.label.is_empty() {
+                                entry.action_key.as_str()
+                            } else {
+                                entry.label.as_str()
+                            };
+                            items.push(MenuItem::tag(
+                                lbl,
+                                "Unloaded".into(),
+                                "Catalog item not loaded yet — press Triangle / Y / F to remove from Favorites",
+                                true,
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -17892,6 +18910,69 @@ mod tests {
         assert_eq!(s.cfg.freecam_grapple_vk, 0x47);
         assert_eq!(BRIDGE.fc_grapple_vk.load(Ordering::Relaxed), 0x47);
 
+        // Favorites (Triangle/Y/F) & Reset-to-Default (Square/X/R) verification
+        // 1. MainMenu has Favorites at index 0 directly above Player!
+        s.current_sub = SubmenuId::MainMenu;
+        s.current_op = 0;
+        let main_items = s.build_items();
+        assert_eq!(main_items[0].label, "Favorites");
+        assert_eq!(main_items[1].label, "Player");
+
+        // 2. Star Invincibility (God Mode) and Fly Speed in PlayerOptions
+        s.enter_sub(SubmenuId::PlayerOptions);
+        let po = s.build_items();
+        let god_idx = po.iter().position(|it| it.label.contains("Invincibility")).unwrap();
+        s.current_op = god_idx;
+        assert!(s.item_is_favoritable(SubmenuId::PlayerOptions, &po[god_idx]));
+        assert!(!s.is_item_favorited(SubmenuId::PlayerOptions, &po[god_idx]));
+        s.nav_favorite(true);
+        assert!(s.is_item_favorited(SubmenuId::PlayerOptions, &po[god_idx]));
+        let spd_idx = po.iter().position(|it| it.label == "Fly Speed").unwrap();
+        s.current_op = spd_idx;
+        s.nav_favorite(false);
+        assert_eq!(s.favorites.len(), 2);
+
+        // 3. Favorites JSON persists & reloads cleanly, and MainMenu shows count
+        let reloaded = load_favorites(&s.stuff_dir);
+        assert_eq!(reloaded.len(), 2);
+        s.current_sub = SubmenuId::MainMenu;
+        assert_eq!(s.build_items()[0].label, "Favorites (2)");
+
+        // 4. Inside Favorites, items resolve live and respond to Select, Left/Right, and Reset Default!
+        s.enter_sub(SubmenuId::Favorites);
+        let fav_items = s.build_items();
+        assert_eq!(fav_items.len(), 2);
+        assert!(fav_items[0].label.contains("Invincibility"));
+        assert_eq!(fav_items[1].label, "Fly Speed");
+
+        // Toggle God Mode ON from inside Favorites -> marked modified -> Square/R resets back to OFF!
+        s.current_op = 0;
+        assert!(!s.item_is_modified(&s.build_items()[0]));
+        s.nav_select(true);
+        assert!(s.player_invincible);
+        assert!(s.item_is_modified(&s.build_items()[0]));
+        s.nav_reset_default(true);
+        assert!(!s.player_invincible);
+        assert!(!s.item_is_modified(&s.build_items()[0]));
+
+        // Adjust Fly Speed inside Favorites -> marked modified -> Square/R resets back to 1.0x!
+        s.current_op = 1;
+        s.nav_left_right(4, true);
+        assert!((s.noclip_speed - 2.0).abs() < 1e-4);
+        assert!(s.item_is_modified(&s.build_items()[1]));
+        s.nav_reset_default(true);
+        assert!((s.noclip_speed - 1.0).abs() < 1e-4);
+        assert!(!s.item_is_modified(&s.build_items()[1]));
+
+        // 5. Pressing Triangle/F inside Favorites removes the hovered favorite & updates disk
+        s.current_op = 0;
+        s.nav_favorite(true);
+        assert_eq!(s.favorites.len(), 1);
+        assert_eq!(s.build_items()[0].label, "Fly Speed");
+        s.nav_favorite(true);
+        assert!(s.favorites.is_empty());
+        assert_eq!(s.build_items()[0].label, "No Favorites Yet");
+        assert!(load_favorites(&s.stuff_dir).is_empty());
         // v3.1.0 Part 2: Wear Character Appearance Mode UI & Variant cycling
         s.enter_sub(SubmenuId::PlayerModelChanger);
         assert!(s.build_items().iter().any(|it| it.label.contains("Wear Appearance Mode")));

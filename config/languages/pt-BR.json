@@ -374,6 +374,11 @@
     "Zombie Apocalypse": "Apocalipse Zumbi",
     "Zombie Apocalypse Mode": "Modo Apocalipse Zumbi",
     "Player No-Clip": "No-Clip do Jogador",
-    "Fly / Grapple (hold)": "Voar / Gancho (segurar)"
+    "Fly / Grapple (hold)": "Voar / Gancho (segurar)",
+    "Favorites": "Favoritos",
+    "Favorite": "Favoritar",
+    "Unfavorite": "Remover Favorito",
+    "Reset": "Restaurar",
+    "No Favorites Yet": "Sem Favoritos"
   }
 }

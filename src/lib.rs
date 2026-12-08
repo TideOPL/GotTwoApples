@@ -121,6 +121,9 @@ pub const XINPUT_MENU_DPAD_MASK: u16 = 0x000F;
 /// XInput `wButtons` mask for shoulder bumpers (`LB | RB`), suppressed while Grapple FreeCam is ON
 /// so holding `LB + RB` to fly never opens the in-game weapon wheel.
 pub const XINPUT_SHOULDERS_MASK: u16 = 0x0300;
+/// XInput `wButtons` mask for menu action buttons (`X` = `0x4000` Reset, `Y` = `0x8000` Favorite),
+/// suppressed while Tide's Trainer is open so starring/resetting never jumps or enters/exits cars.
+pub const XINPUT_MENU_ACTIONS_MASK: u16 = 0xC000;
 /// XInput `wButtons` mask while `text_prompt` or `awaiting_rebind` (or its exit latch) is active:
 /// D-Pad (`0x000F`) + Start/Back (`0x0030`) + LB/RB (`0x0300`) + A/B/X/Y (`0xF000`).
 pub const XINPUT_CAPTURE_BUTTONS_MASK: u16 = 0xF33F;
@@ -582,6 +585,8 @@ struct PressTimer {
     prev_right: bool,
     prev_select: bool,
     prev_back: bool,
+    prev_fav: bool,
+    prev_reset: bool,
     held_dir: u8, // 0=none, 1=up, 2=down, 3=left, 4=right
     hold_started: Option<Instant>,
     last_repeat: Option<Instant>,
@@ -591,6 +596,7 @@ impl PressTimer {
     const INITIAL_DELAY: Duration = Duration::from_millis(630);
     const REPEAT_INTERVAL: Duration = Duration::from_millis(55);
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         open: bool,
@@ -600,6 +606,8 @@ impl PressTimer {
         right: bool,
         select: bool,
         back: bool,
+        fav: bool,
+        reset: bool,
         via_controller: bool,
         state: &mut MenyooState,
     ) {
@@ -617,6 +625,8 @@ impl PressTimer {
             self.prev_right = right;
             self.prev_select = select;
             self.prev_back = back;
+            self.prev_fav = fav;
+            self.prev_reset = reset;
             self.held_dir = 0;
             self.hold_started = None;
             return;
@@ -676,6 +686,12 @@ impl PressTimer {
         if back && !self.prev_back {
             state.nav_back(via_controller);
         }
+        if fav && !self.prev_fav {
+            state.nav_favorite(via_controller);
+        }
+        if reset && !self.prev_reset {
+            state.nav_reset_default(via_controller);
+        }
 
         self.prev_up = up;
         self.prev_down = down;
@@ -683,6 +699,8 @@ impl PressTimer {
         self.prev_right = right;
         self.prev_select = select;
         self.prev_back = back;
+        self.prev_fav = fav;
+        self.prev_reset = reset;
     }
 }
 
@@ -1489,7 +1507,7 @@ fn poll_keyboard_now() {
         }
         if open || was_open_key {
             let Runtime { state, timer, .. } = &mut *rt;
-            timer.step(open, false, false, false, false, false, false, false, state);
+            timer.step(open, false, false, false, false, false, false, false, false, false, state);
         }
         sync_capture_flags(&rt.state);
         return;
@@ -1505,6 +1523,8 @@ fn poll_keyboard_now() {
     let right = key_down(0x27) || key_down(0x66); // Right Arrow / Numpad 6
     let select = key_down(0x0D) || key_down(0x65); // Enter / Numpad 5
     let back = key_down(0x08) || key_down(0x60); // Backspace / Numpad 0
+    let fav = key_down(0x46); // F = Favorite / Unfavorite
+    let reset = key_down(0x52); // R = Reset to Default
 
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     if trigger_reload {
@@ -1622,7 +1642,7 @@ fn poll_keyboard_now() {
     }
 
     let Runtime { state, timer, .. } = &mut *rt;
-    timer.step(open, up, down, left, right, select, back, false, state);
+    timer.step(open, up, down, left, right, select, back, fav, reset, false, state);
 
     // Classic Tide's Trainer Mouse Support (`Menu::bit_mouse`) while menu is open.
     if state.is_open && state.cfg.mouse_support {
@@ -1780,6 +1800,8 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     ensure_input_thread();
     const A: u32 = 0x4;
     const B: u32 = 0x8;
+    const X: u32 = 0x10; // Square (PS) / X (Xbox) -> Reset to Default
+    const Y: u32 = 0x20; // Triangle (PS) / Y (Xbox) -> Favorite / Unfavorite
     const UP: u32 = 0x40;
     const DOWN: u32 = 0x80;
     const LEFT: u32 = 0x100;
@@ -1795,6 +1817,8 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
         prev_right: false,
         prev_select: false,
         prev_back: false,
+        prev_fav: false,
+        prev_reset: false,
         held_dir: 0,
         hold_started: None,
         last_repeat: None,
@@ -1815,6 +1839,8 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
         pt.prev_right = (raw & RIGHT) != 0;
         pt.prev_select = (raw & A) != 0;
         pt.prev_back = (raw & B) != 0;
+        pt.prev_fav = (raw & Y) != 0;
+        pt.prev_reset = (raw & X) != 0;
         pt.held_dir = 0;
         pt.hold_started = None;
         pt.last_repeat = None;
@@ -1842,6 +1868,8 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     let right = effective & RIGHT != 0;
     let select = effective & A != 0;
     let back = effective & B != 0;
+    let fav = effective & Y != 0;
+    let reset = effective & X != 0;
 
     let was_open_chord = PAD_PREV_OPEN.swap(open, Ordering::Relaxed);
     if open || was_open_chord || BRIDGE.menu_open.load(Ordering::Relaxed) {
@@ -1860,7 +1888,7 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
             sync_timer_to_raw(&mut pt, buttons);
             return true;
         }
-        pt.step(open, up, down, left, right, select, back, true, &mut rt.state);
+        pt.step(open, up, down, left, right, select, back, fav, reset, true, &mut rt.state);
         // Keep `prev_*` latched for any button still held from capture exit so it cannot fire
         // a phantom edge even if held past the safety timeout.
         if nav_suppress != 0 {
@@ -1870,6 +1898,8 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
             if (nav_suppress & RIGHT) != 0 { pt.prev_right = true; }
             if (nav_suppress & A) != 0 { pt.prev_select = true; }
             if (nav_suppress & B) != 0 { pt.prev_back = true; }
+            if (nav_suppress & Y) != 0 { pt.prev_fav = true; }
+            if (nav_suppress & X) != 0 { pt.prev_reset = true; }
             if (nav_suppress & (RB | LEFT)) != 0 {
                 pt.prev_open = (buttons & RB != 0) && (buttons & LEFT != 0);
                 PAD_PREV_OPEN.store(pt.prev_open, Ordering::Relaxed);
@@ -1953,7 +1983,7 @@ pub fn blocks_game_vk(vk: u32) -> bool {
     if !BRIDGE.menu_open.load(Ordering::Relaxed) {
         return freecam_blocks_vk(vk);
     }
-    matches!(vk, 0x25..=0x28)
+    matches!(vk, 0x25..=0x28 | 0x46 | 0x52)
 }
 
 /// While FreeCam is active, block its trigger/flight keys from leaking to the game.
@@ -2074,9 +2104,9 @@ pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> 
             let still_held = prev_held & held_now;
             PAD_CAPTURE_XINPUT_HELD[slot].store(still_held, Ordering::Relaxed);
             if still_held != 0 {
-                let mut normal = if BRIDGE.menu_open.load(Ordering::Relaxed)
-                    || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
-                {
+                let mut normal = if BRIDGE.menu_open.load(Ordering::Relaxed) {
+                    XINPUT_MENU_DPAD_MASK | XINPUT_MENU_ACTIONS_MASK
+                } else if PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed) {
                     XINPUT_MENU_DPAD_MASK
                 } else {
                     0
@@ -2089,9 +2119,9 @@ pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> 
             maybe_clear_pad_capture_close_latch();
         }
     }
-    let mut mask = if BRIDGE.menu_open.load(Ordering::Relaxed)
-        || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
-    {
+    let mut mask = if BRIDGE.menu_open.load(Ordering::Relaxed) {
+        XINPUT_MENU_DPAD_MASK | XINPUT_MENU_ACTIONS_MASK
+    } else if PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed) {
         XINPUT_MENU_DPAD_MASK
     } else {
         0
@@ -2817,8 +2847,9 @@ mod tests {
         });
         assert!(!blocks_game_pad_capture());
         assert!(blocks_game_dpad());
-        // Normal open-menu mode masks ONLY D-Pad (0x000F), leaving A/B/X/Y/LB/RB/Start/Back untouched!
-        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_MENU_DPAD_MASK);
+        // Normal open-menu mode masks D-Pad (0x000F) + X/Y menu actions (0xC000).
+        const OPEN_MASK: u16 = XINPUT_MENU_DPAD_MASK | XINPUT_MENU_ACTIONS_MASK;
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), OPEN_MASK);
 
         // Normal controller navigation advances selection cleanly.
         assert!(feed_gamepad_buttons_inner(0, true));
@@ -2870,12 +2901,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(65));
 
         // Slot 1 idle must NOT clear Slot 0's held A button!
-        assert_eq!(xinput_suppressed_buttons_mask_for(1, 0x4000), XINPUT_MENU_DPAD_MASK);
-        // Slot 0 holding A (0x1000) + freshly pressed X (0x4000) + D-Pad Up (0x0001):
-        // A stays latched + D-Pad masked (open menu), while fresh X is NOT masked!
+        assert_eq!(xinput_suppressed_buttons_mask_for(1, 0x2000), OPEN_MASK);
+        // Slot 0 holding A (0x1000) + freshly pressed B (0x2000) + D-Pad Up (0x0001):
+        // A stays latched + open-menu mask, while fresh B is NOT masked!
         assert_eq!(
-            xinput_suppressed_buttons_mask_for(0, 0x1000 | 0x4000 | 0x0001),
-            0x1000 | XINPUT_MENU_DPAD_MASK
+            xinput_suppressed_buttons_mask_for(0, 0x1000 | 0x2000 | 0x0001),
+            0x1000 | OPEN_MASK
         );
         // Host pad still holding A stays stripped and does NOT trigger nav_select!
         let sub_before = with_state_mut(|s| s.current_sub);
@@ -2883,11 +2914,11 @@ mod tests {
         assert_eq!(BRIDGE.pad_buttons.load(Ordering::Relaxed) & PAD_A, 0);
         assert_eq!(with_state_mut(|s| s.current_sub), sub_before);
 
-        // Releasing A clears the release latch immediately -> back to D-Pad-only open mode!
-        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x0000), XINPUT_MENU_DPAD_MASK);
+        // Releasing A clears the release latch immediately -> back to open-menu mode!
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x0000), OPEN_MASK);
         assert!(feed_gamepad_buttons_inner(0, true));
         assert!(!blocks_game_pad_capture());
-        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_MENU_DPAD_MASK);
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), OPEN_MASK);
 
         // Controller navigation resumes normally after release.
         assert!(feed_gamepad_buttons_inner(PAD_DOWN, true));
@@ -2911,7 +2942,7 @@ mod tests {
         assert!(feed_gamepad_buttons_inner(0, true));
         assert_eq!(xinput_suppressed_buttons_mask(0x0000), XINPUT_CAPTURE_BUTTONS_MASK);
         std::thread::sleep(Duration::from_millis(65));
-        assert_eq!(xinput_suppressed_buttons_mask(0x0000), XINPUT_MENU_DPAD_MASK);
+        assert_eq!(xinput_suppressed_buttons_mask(0x0000), OPEN_MASK);
         assert!(feed_gamepad_buttons_inner(0, true));
         assert!(!blocks_game_pad_capture());
 
@@ -3131,5 +3162,50 @@ mod tests {
         // Restore previous state cleanly.
         BRIDGE.fc_grapple_vk.store(prev_vk, Ordering::Relaxed);
         hook::set_loop_mask_ex(prev_ex);
+    }
+
+    #[test]
+    fn gamepad_triangle_favorites_and_square_resets_while_open() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        PREVIEW_FORCED.store(true, Ordering::Release);
+        clear_capture_close_latch();
+        const PAD_X: u32 = 0x10;
+        const PAD_Y: u32 = 0x20;
+        const PAD_A: u32 = 0x04;
+
+        let god_idx = with_state_mut(|s| {
+            s.open_menu();
+            s.favorites.clear();
+            s.player_invincible = false;
+            s.current_sub = menu::SubmenuId::PlayerOptions;
+            let items = s.build_items();
+            let idx = items.iter().position(|it| it.label.contains("Invincibility")).unwrap();
+            s.current_op = idx;
+            idx
+        });
+        assert!(blocks_game_vk(0x46)); // F blocked while menu open
+        assert!(blocks_game_vk(0x52)); // R blocked while menu open
+        assert!(!blocks_game_vk(0x57)); // W stays free
+
+        // Press Triangle (Y) -> stars Invincibility
+        assert!(feed_gamepad_buttons_inner(PAD_Y, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert_eq!(with_state_mut(|s| s.favorites.len()), 1);
+
+        // Press A to turn God Mode ON, then Square (X) to restore back to default OFF!
+        assert!(feed_gamepad_buttons_inner(PAD_A, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(with_state_mut(|s| s.player_invincible));
+        assert!(feed_gamepad_buttons_inner(PAD_X, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(!with_state_mut(|s| s.player_invincible));
+
+        // Press Triangle (Y) again on same row -> unstars Invincibility
+        with_state_mut(|s| s.current_op = god_idx);
+        assert!(feed_gamepad_buttons_inner(PAD_Y, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(with_state_mut(|s| s.favorites.is_empty()));
+
+        with_state_mut(|s| s.close_menu());
     }
 }
