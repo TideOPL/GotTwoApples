@@ -1,0 +1,14 @@
+==== preset_def_flag @ 0x5970
+0x00005970: mov      eax, ecx
+0x00005972: and      al, 1
+0x00005974: ret
+
+==== model_is_law_enforcement @ 0x56aaba0
+0x056aaba0: sub      rsp, 0x28
+0x056aaba4: call     0x4e929d0
+0x056aaba9: mov      al, byte ptr [rax + 0x407]
+0x056aabaf: and      al, 4
+0x056aabb1: shr      al, 2
+0x056aabb4: add      rsp, 0x28
+0x056aabb8: ret
+

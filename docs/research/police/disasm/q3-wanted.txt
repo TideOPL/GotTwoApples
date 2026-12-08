@@ -1,0 +1,396 @@
+==== GET_PLAYER_WANTED_LEVEL_impl @ 0x53c100
+0x0053c100: push     rsi
+0x0053c101: push     rdi
+0x0053c102: sub      rsp, 0x28
+0x0053c106: call     0x53c150
+0x0053c10b: xor      esi, esi
+0x0053c10d: test     rax, rax
+0x0053c110: je       0x53c12d
+0x0053c112: mov      ecx, dword ptr [rax + 0x56f0]
+0x0053c118: mov      dl, 1
+0x0053c11a: mov      rdi, rax
+0x0053c11d: call     0x52fb8a0
+0x0053c122: test     rax, rax
+0x0053c125: jne      0x53c136
+0x0053c127: mov      esi, dword ptr [rdi + 0x5f2c]
+0x0053c12d: mov      eax, esi
+0x0053c12f: add      rsp, 0x28
+0x0053c133: pop      rdi
+0x0053c134: pop      rsi
+0x0053c135: ret
+0x0053c136: mov      rdx, qword ptr [rax]
+0x0053c139: mov      rcx, rax
+0x0053c13c: call     qword ptr [rdx + 0x88]
+0x0053c142: test     al, al
+0x0053c144: je       0x53c127
+0x0053c146: jmp      0x53c12d
+
+==== ped_wanted_comp @ 0x53c150
+0x0053c150: test     rcx, rcx
+0x0053c153: je       0x53c160
+0x0053c155: mov      ecx, dword ptr [rcx + 0x9c]
+0x0053c15b: jmp      0x4f68b80
+0x0053c160: xor      eax, eax
+0x0053c162: ret
+
+==== get_wanted_comp_ex @ 0xd01e10
+0x00d01e10: mov      eax, ecx
+0x00d01e12: and      eax, 0x3e0000
+0x00d01e17: cmp      eax, 0x60000
+0x00d01e1c: jne      0xd01e41
+0x00d01e1e: and      ecx, 0x1ffff
+0x00d01e24: imul     ecx, dword ptr [rip + 0x9ebd0a1]   ; -> rva 0xabbeecc
+0x00d01e2b: mov      rax, qword ptr [rip + 0x9ebd0a6]   ; -> rva 0xabbeed8
+0x00d01e32: add      ecx, 0x4a
+0x00d01e35: movzx    eax, word ptr [rax + rcx*2]
+0x00d01e39: cmp      rax, 0xffff
+0x00d01e3f: jne      0xd01e44
+0x00d01e41: xor      eax, eax
+0x00d01e43: ret
+0x00d01e44: mov      rcx, qword ptr [rip + 0x9ebd09d]   ; -> rva 0xabbeee8
+0x00d01e4b: imul     rax, qword ptr [rcx + 0x4a8]
+0x00d01e53: add      rax, qword ptr [rcx + 0x4a0]
+0x00d01e5a: ret
+
+==== SET_PLAYER_WANTED_LEVEL_impl @ 0x3e952c0
+0x03e952c0: sub      rsp, 0x28
+0x03e952c4: mov      r8b, 1
+0x03e952c7: mov      r9b, 1
+0x03e952ca: mov      byte ptr [rsp + 0x20], 1
+0x03e952cf: call     0x2367480
+0x03e952d4: nop
+0x03e952d5: add      rsp, 0x28
+0x03e952d9: ret
+
+==== set_wanted_level_head @ 0x2367480..0x2367513
+0x02367480: push     r15
+0x02367482: push     r14
+0x02367484: push     r13
+0x02367486: push     r12
+0x02367488: push     rsi
+0x02367489: push     rdi
+0x0236748a: push     rbp
+0x0236748b: push     rbx
+0x0236748c: sub      rsp, 0x1d8
+0x02367493: mov      rsi, rcx
+0x02367496: test     edx, edx
+0x02367498: je       0x2367597
+0x0236749e: test     rsi, rsi
+0x023674a1: je       0x2367717
+0x023674a7: mov      ebx, dword ptr [rsi + 0x9c]
+0x023674ad: mov      bpl, byte ptr [rsp + 0x240]
+0x023674b5: mov      edi, edx
+0x023674b7: mov      r15d, r8d
+0x023674ba: mov      r13d, r9d
+0x023674bd: mov      ecx, ebx
+0x023674bf: call     0xd01e10
+0x023674c4: test     rax, rax
+0x023674c7: je       0x2367717
+0x023674cd: mov      r12d, dword ptr [rax + 0x5f2c]
+0x023674d4: mov      ecx, ebx
+0x023674d6: xor      edx, edx
+0x023674d8: xor      r8d, r8d
+0x023674db: mov      r14, rax
+0x023674de: call     0xe4f330
+0x023674e3: mov      rbx, rax
+0x023674e6: test     rax, rax
+0x023674e9: je       0x23674f7
+0x023674eb: mov      eax, dword ptr [rbx + 0xb224]
+0x023674f1: cmp      eax, edi
+0x023674f3: cmovg    r12d, eax
+0x023674f7: call     0xe6b1b0
+0x023674fc: cmp      eax, edi
+0x023674fe: jl       0x23675b2
+0x02367504: cmp      r12d, edi
+0x02367507: jl       0x23675be
+0x0236750d: jle      0x2367717
+
+==== CLEAR_PLAYER_WANTED_LEVEL_impl @ 0x3eb8530
+0x03eb8530: push     rsi
+0x03eb8531: push     rdi
+0x03eb8532: sub      rsp, 0x28
+0x03eb8536: test     rcx, rcx
+0x03eb8539: je       0x3eb857d
+0x03eb853b: mov      edi, dword ptr [rcx + 0x9c]
+0x03eb8541: mov      rsi, rcx
+0x03eb8544: mov      ecx, edi
+0x03eb8546: call     0x4fd55e0
+0x03eb854b: test     al, al
+0x03eb854d: je       0x3eb8572
+0x03eb854f: mov      rcx, rsi
+0x03eb8552: call     0x20a0320
+0x03eb8557: test     rax, rax
+0x03eb855a: je       0x3eb8572
+0x03eb855c: mov      rcx, rax
+0x03eb855f: mov      edx, 5
+0x03eb8564: xor      r8d, r8d
+0x03eb8567: call     0x5828b60
+0x03eb856c: mov      edi, dword ptr [rsi + 0x9c]
+0x03eb8572: mov      ecx, edi
+0x03eb8574: call     0x4da28f0
+0x03eb8579: test     al, al
+0x03eb857b: jne      0x3eb8584
+0x03eb857d: add      rsp, 0x28
+0x03eb8581: pop      rdi
+0x03eb8582: pop      rsi
+0x03eb8583: ret
+0x03eb8584: add      rsp, 0x28
+0x03eb8588: pop      rdi
+0x03eb8589: pop      rsi
+0x03eb858a: jmp      0x57bd590
+
+==== SET_MAX_WANTED_LEVEL_impl @ 0x3e960c0
+0x03e960c0: cmp      ecx, 6
+0x03e960c3: mov      eax, 6
+0x03e960c8: cmovge   ecx, eax
+0x03e960cb: jmp      0x582f070
+0x03e960d0: jmp      0x2b0ea40
+
+==== max_wanted_tail @ 0x582f070
+0x0582f070: jmp      0x582f080
+
+==== SET_WANTED_ALERT_SUPPRESSION_BLOCKED_impl @ 0x3e95590
+0x03e95590: push     rbx
+0x03e95591: sub      rsp, 0x20
+0x03e95595: mov      ebx, edx
+0x03e95597: call     0x1397390
+0x03e9559c: test     rax, rax
+0x03e9559f: je       0x3e955b9
+0x03e955a1: cmp      dword ptr [rax + 0x2b58], 1
+0x03e955a8: jne      0x3e955b9
+0x03e955aa: mov      rcx, rax
+0x03e955ad: mov      edx, ebx
+0x03e955af: add      rsp, 0x20
+0x03e955b3: pop      rbx
+0x03e955b4: jmp      0x2f522c0
+0x03e955b9: nop
+0x03e955ba: add      rsp, 0x20
+0x03e955be: pop      rbx
+0x03e955bf: ret
+0x03e955c0: push     rsi
+0x03e955c1: push     rbx
+0x03e955c2: sub      rsp, 0x28
+0x03e955c6: test     edx, edx
+0x03e955c8: je       0x3e95640
+0x03e955ca: mov      r9d, dword ptr [rip + 0x5fab1d7]   ; -> rva 0x9e407a8
+0x03e955d1: test     r9d, r9d
+0x03e955d4: je       0x3e95665
+0x03e955da: dec      r9d
+0x03e955dd: mov      rax, qword ptr [rip + 0x5fab1cc]   ; -> rva 0x9e407b0
+0x03e955e4: mov      r8d, r9d
+0x03e955e7: and      r8d, edx
+0x03e955ea: imul     r10, r8, 0x38
+0x03e955ee: mov      r10d, dword ptr [rax + r10]
+0x03e955f2: test     r10d, r10d
+0x03e955f5: setne    r11b
+0x03e955f9: sete     bl
+0x03e955fc: cmp      r10d, edx
+0x03e955ff: sete     r10b
+0x03e95603: or       r10b, bl
+0x03e95606: jne      0x3e9563b
+0x03e95608: mov      r9d, r9d
+0x03e9560b: lea      r10, [rax + 0x38]
+0x03e9560f: imul     r8, r8, 0x38
+0x03e95613: add      r8, r10
+0x03e95616: sub      r8, rax
+0x03e95619: shr      r8, 3
+0x03e9561d: imul     r8d, r8d, 0xb6db6db7
+0x03e95624: and      r8d, r9d
+0x03e95627: imul     r11, r8, 0x38
+0x03e9562b: mov      esi, dword ptr [rax + r11]
+0x03e9562f: test     esi, esi
+0x03e95631: setne    r11b
+0x03e95635: je       0x3e9563b
+0x03e95637: cmp      esi, edx
+0x03e95639: jne      0x3e9560f
+0x03e9563b: test     r11b, r11b
+0x03e9563e: je       0x3e95665
+0x03e95640: mov      esi, edx
+0x03e95642: call     0x1397390
+0x03e95647: test     rax, rax
+0x03e9564a: je       0x3e95665
+0x03e9564c: cmp      dword ptr [rax + 0x2b58], 1
+0x03e95653: jne      0x3e95665
+0x03e95655: mov      edx, esi
+0x03e95657: mov      rcx, rax
+0x03e9565a: add      rsp, 0x28
+0x03e9565e: pop      rbx
+0x03e9565f: pop      rsi
+0x03e95660: jmp      0x2f51b70
+0x03e95665: nop
+0x03e95666: add      rsp, 0x28
+0x03e9566a: pop      rbx
+0x03e9566b: pop      rsi
+0x03e9566c: ret
+
+==== player_wanted_alert_block @ 0x2f522c0
+0x02f522c0: push     rsi
+0x02f522c1: push     rdi
+0x02f522c2: sub      rsp, 0x28
+0x02f522c6: test     dl, dl
+0x02f522c8: je       0x2f522f5
+0x02f522ca: test     byte ptr [rcx + 0xb242], 0x20
+0x02f522d1: movabs   rdi, 0x100000000
+0x02f522db: je       0x2f522f7
+0x02f522dd: cmp      dword ptr [rcx + 0xb268], 2
+0x02f522e4: jg       0x2f522f7
+0x02f522e6: xor      edx, edx
+0x02f522e8: mov      rsi, rcx
+0x02f522eb: call     0x595d420
+0x02f522f0: mov      rcx, rsi
+0x02f522f3: jmp      0x2f522f7
+0x02f522f5: xor      edi, edi
+0x02f522f7: movabs   rax, 0xfffffffeffffffff
+0x02f52301: and      rax, qword ptr [rcx + 0xb240]
+0x02f52308: or       rax, rdi
+0x02f5230b: mov      qword ptr [rcx + 0xb240], rax
+0x02f52312: add      rsp, 0x28
+0x02f52316: pop      rdi
+0x02f52317: pop      rsi
+0x02f52318: ret
+
+==== SET_POLICE_IGNORE_PLAYER_impl @ 0x3e95c70
+0x03e95c70: push     rsi
+0x03e95c71: push     rbx
+0x03e95c72: sub      rsp, 0x28
+0x03e95c76: test     rcx, rcx
+0x03e95c79: je       0x3e95cc7
+0x03e95c7b: mov      ebx, edx
+0x03e95c7d: mov      rsi, rcx
+0x03e95c80: call     0x51ccaf0
+0x03e95c85: test     rax, rax
+0x03e95c88: je       0x3e95cab
+0x03e95c8a: add      rax, 0x10
+0x03e95c8e: mov      edx, 6
+0x03e95c93: mov      r8d, 0x48391b87
+0x03e95c99: mov      rcx, rax
+0x03e95c9c: test     bl, bl
+0x03e95c9e: je       0x3e95cbb
+0x03e95ca0: add      rsp, 0x28
+0x03e95ca4: pop      rbx
+0x03e95ca5: pop      rsi
+0x03e95ca6: jmp      0x1a33b30
+0x03e95cab: mov      rcx, rsi
+0x03e95cae: mov      edx, ebx
+0x03e95cb0: add      rsp, 0x28
+0x03e95cb4: pop      rbx
+0x03e95cb5: pop      rsi
+0x03e95cb6: jmp      0x3e95cd0
+0x03e95cbb: nop
+0x03e95cbc: add      rsp, 0x28
+0x03e95cc0: pop      rbx
+0x03e95cc1: pop      rsi
+0x03e95cc2: jmp      0x1171240
+0x03e95cc7: nop
+0x03e95cc8: add      rsp, 0x28
+0x03e95ccc: pop      rbx
+0x03e95ccd: pop      rsi
+0x03e95cce: ret
+
+==== police_ignore_fallback @ 0x3e95cd0
+0x03e95cd0: push     rsi
+0x03e95cd1: push     rbx
+0x03e95cd2: sub      rsp, 0x28
+0x03e95cd6: mov      ebx, edx
+0x03e95cd8: mov      rsi, rcx
+0x03e95cdb: call     0x20a0320
+0x03e95ce0: test     rax, rax
+0x03e95ce3: je       0x3e95d25
+0x03e95ce5: mov      ecx, dword ptr [rax + 0x10]
+0x03e95ce8: mov      edx, 0x10b
+0x03e95ced: bextr    edx, ecx, edx
+0x03e95cf2: cmp      dl, bl
+0x03e95cf4: je       0x3e95d07
+0x03e95cf6: movzx    edx, bl
+0x03e95cf9: and      ecx, 0xfffff7ff
+0x03e95cff: shl      edx, 0xb
+0x03e95d02: or       ecx, edx
+0x03e95d04: mov      dword ptr [rax + 0x10], ecx
+0x03e95d07: test     bl, bl
+0x03e95d09: je       0x3e95d25
+0x03e95d0b: mov      ecx, dword ptr [rsi + 0x9c]
+0x03e95d11: call     0x4e52850
+0x03e95d16: test     al, al
+0x03e95d18: je       0x3e95d25
+0x03e95d1a: add      rsp, 0x28
+0x03e95d1e: pop      rbx
+0x03e95d1f: pop      rsi
+0x03e95d20: jmp      0x10a2b50
+0x03e95d25: nop
+0x03e95d26: add      rsp, 0x28
+0x03e95d2a: pop      rbx
+0x03e95d2b: pop      rsi
+0x03e95d2c: ret
+
+==== SET_EVERYONE_IGNORE_PLAYER_impl @ 0x3e96610
+0x03e96610: push     rsi
+0x03e96611: push     rbx
+0x03e96612: sub      rsp, 0x28
+0x03e96616: test     rcx, rcx
+0x03e96619: je       0x3e96667
+0x03e9661b: mov      ebx, edx
+0x03e9661d: mov      rsi, rcx
+0x03e96620: call     0x51ccaf0
+0x03e96625: test     rax, rax
+0x03e96628: je       0x3e9664b
+0x03e9662a: add      rax, 0x10
+0x03e9662e: mov      edx, 7
+0x03e96633: mov      r8d, 0x48391b87
+0x03e96639: mov      rcx, rax
+0x03e9663c: test     bl, bl
+0x03e9663e: je       0x3e9665b
+0x03e96640: add      rsp, 0x28
+0x03e96644: pop      rbx
+0x03e96645: pop      rsi
+0x03e96646: jmp      0x1a33b30
+0x03e9664b: mov      rcx, rsi
+0x03e9664e: mov      edx, ebx
+0x03e96650: add      rsp, 0x28
+0x03e96654: pop      rbx
+0x03e96655: pop      rsi
+0x03e96656: jmp      0x3e96670
+0x03e9665b: nop
+0x03e9665c: add      rsp, 0x28
+0x03e96660: pop      rbx
+0x03e96661: pop      rsi
+0x03e96662: jmp      0x1171240
+0x03e96667: nop
+0x03e96668: add      rsp, 0x28
+0x03e9666c: pop      rbx
+0x03e9666d: pop      rsi
+0x03e9666e: ret
+
+==== player_obj_by_index @ 0x1397390
+0x01397390: push     rsi
+0x01397391: push     rdi
+0x01397392: mov      rdx, qword ptr [rip + 0x8c95b1f]   ; -> rva 0xa02ceb8
+0x01397399: mov      r8d, dword ptr [rdx + 0xc]
+0x0139739d: test     r8d, r8d
+0x013973a0: jle      0x13973de
+0x013973a2: mov      r9, qword ptr [rdx]
+0x013973a5: xor      r10d, r10d
+0x013973a8: test     r9, r9
+0x013973ab: je       0x13973de
+0x013973ad: mov      r11, qword ptr [rdx + 0x28]
+0x013973b1: mov      esi, dword ptr [rdx + 0x30]
+0x013973b4: mov      eax, r10d
+0x013973b7: and      eax, 0x1ffff
+0x013973bc: mov      edi, dword ptr [r11 + rax*4]
+0x013973c0: andn     edi, edi, esi
+0x013973c5: jne      0x13973e2
+0x013973c7: imul     eax, dword ptr [rdx + 8]
+0x013973cb: cmp      dword ptr [r9 + rax + 0x2c2c], ecx
+0x013973d3: jne      0x13973e2
+0x013973d5: add      r9, rax
+0x013973d8: mov      rax, r9
+0x013973db: pop      rdi
+0x013973dc: pop      rsi
+0x013973dd: ret
+0x013973de: xor      eax, eax
+0x013973e0: jmp      0x13973db
+0x013973e2: inc      r10d
+0x013973e5: xor      eax, eax
+0x013973e7: cmp      r8d, r10d
+0x013973ea: jne      0x13973b4
+0x013973ec: jmp      0x13973db
+
