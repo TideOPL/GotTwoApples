@@ -1337,9 +1337,24 @@ fn ensure_input_thread() {
         let _ = std::thread::Builder::new()
             .name("menyoo-dx12-input".into())
             .spawn(|| {
+                let mut last_wp_poll = std::time::Instant::now()
+                    .checked_sub(Duration::from_millis(500))
+                    .unwrap_or_else(std::time::Instant::now);
                 loop {
                     poll_keyboard_now();
                     tick_larp_hold();
+                    // Lightweight 2 Hz read-only waypoint tracker poll when menu is closed
+                    // so pins placed/moved while paused in the Pause Map are captured immediately.
+                    if !cfg!(test)
+                        && enabled()
+                        && !BRIDGE.menu_open.load(Ordering::Relaxed)
+                        && last_wp_poll.elapsed() >= Duration::from_millis(500)
+                    {
+                        last_wp_poll = std::time::Instant::now();
+                        if let Some((base, rvas)) = hook::active_base_and_rvas() {
+                            let _ = trainer::read_active_waypoint_detailed(base, &rvas);
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(8));
                 }
             });
