@@ -289,6 +289,49 @@ impl HornRelay {
     }
 }
 
+/// Police: the emergency light and siren state set on a player's car copy (from its driver's
+/// [`VehStatus::siren_state`]). The game refuses a state the car has no part for (its look may
+/// not be fitted yet): it is tried again every [`SirenApply::RETRY_MS`], [`SirenApply::TRIES`]
+/// times per change.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SirenApply {
+    want: Option<u8>,
+    set: Option<u8>,
+    tries: u8,
+    at_ms: f64,
+}
+
+impl SirenApply {
+    pub const TRIES: u8 = 5;
+    pub const RETRY_MS: f64 = 1000.0;
+
+    /// The state to set now, if any: only from a sender that reads it, when it differs from what
+    /// the copy has (a fresh copy has it off).
+    pub fn due(&mut self, status: Option<&VehStatus>, now_ms: f64) -> Option<u8> {
+        let st = status.filter(|s| s.has(vstat::SIREN_STATE))?;
+        let want = st.siren_state.min(5);
+        if self.want != Some(want) {
+            (self.want, self.tries) = (Some(want), 0);
+        }
+        if self.set.unwrap_or(0) == want {
+            return None;
+        }
+        if self.tries >= Self::TRIES || (self.tries > 0 && now_ms - self.at_ms < Self::RETRY_MS) {
+            return None;
+        }
+        self.tries += 1;
+        self.at_ms = now_ms;
+        Some(want)
+    }
+
+    /// What the game reads back after `state` was set (`read` == `state`: it took).
+    pub fn result(&mut self, state: u8, read: u8) {
+        if read == state {
+            self.set = Some(state);
+        }
+    }
+}
+
 /// What has been set on a car copy.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CarApplied {
@@ -384,6 +427,8 @@ pub struct CarReading {
     /// and the game's 3-bit headlight state (`get_veh_door_lock_comp + 0x60`), raw.
     pub lights: Option<(u8, u8, u8)>,
     pub siren: Option<bool>,
+    /// Police: the emergency light and siren state (0-5), door-lock component +0x60 bits 3-5.
+    pub siren_state: Option<u8>,
     /// The local player at the wheel is pressing the horn (None: not at its wheel, or not read).
     pub horn: Option<bool>,
     pub steer: Option<f32>,
@@ -417,6 +462,10 @@ impl CarReading {
             if on {
                 flags |= vflag::SIREN;
             }
+        }
+        if let Some(s) = self.siren_state {
+            st.have |= vstat::SIREN_STATE;
+            st.siren_state = s.min(5);
         }
         if let Some(on) = self.horn {
             st.have |= vstat::HORN;
@@ -478,6 +527,8 @@ pub fn test_player_car(t: f32, steer: f32) -> CarReading {
         engine_on: Some(!on(15.0, 17.0)),
         lights: Some((u8::from(on(2.0, 12.0)), u8::from(on(6.0, 9.0)), 0)),
         siren: Some(on(12.0, 15.0)),
+        // The siren state a police car's light bar shows with it (the test car has none: 0 or 1).
+        siren_state: Some(u8::from(on(12.0, 15.0))),
         horn: Some(on(0.0, 0.6) || on(17.0, 18.0)),
         steer: Some(steer),
         damage: Some([1.0 - 0.6 * p / 20.0, 1.0 - 0.3 * p / 20.0, 1.0]),
@@ -506,6 +557,56 @@ pub fn describe_car_switches(flags: u8, st: &VehStatus) -> String {
         parts.push(format!("horn {}", onoff(flags & vflag::HORN != 0)));
     }
     if parts.is_empty() { "nothing read".to_owned() } else { parts.join(", ") }
+}
+
+#[cfg(test)]
+mod siren_tests {
+    use super::*;
+
+    fn st(state: u8) -> VehStatus {
+        VehStatus { have: vstat::SIREN_STATE | vstat::SIREN, siren_state: state, ..VehStatus::default() }
+    }
+
+    #[test]
+    fn siren_state_travels_with_the_car_status() {
+        let r = CarReading { siren: Some(true), siren_state: Some(4), ..CarReading::default() };
+        let (flags, _, _, status) = r.encode();
+        assert!(flags & vflag::SIREN != 0);
+        assert!(status.has(vstat::SIREN_STATE));
+        assert_eq!(VehStatus::from_bytes(&status.to_bytes()).map(|s| s.siren_state), Some(4));
+        let (_, _, _, none) = CarReading { siren: Some(false), ..CarReading::default() }.encode();
+        assert!(!none.has(vstat::SIREN_STATE), "not read: not sent as a state");
+    }
+
+    #[test]
+    fn siren_state_is_set_on_change_and_tried_again_when_refused() {
+        let mut a = SirenApply::default();
+        // A fresh copy of a car with it off: nothing to do; an older sender: nothing either.
+        assert_eq!(a.due(Some(&st(0)), 0.0), None);
+        assert_eq!(a.due(Some(&VehStatus { siren_state: 3, ..VehStatus::default() }), 0.0), None);
+        assert_eq!(a.due(None, 0.0), None);
+        // Turned on: set once; refused (no part yet): again a second later, five times at most.
+        assert_eq!(a.due(Some(&st(3)), 100.0), Some(3));
+        a.result(3, 1);
+        assert_eq!(a.due(Some(&st(3)), 500.0), None, "not before the retry time");
+        assert_eq!(a.due(Some(&st(3)), 1100.0), Some(3));
+        a.result(3, 3);
+        assert_eq!(a.due(Some(&st(3)), 5000.0), None, "it took");
+        // Off again: set at once.
+        assert_eq!(a.due(Some(&st(0)), 5100.0), Some(0));
+        a.result(0, 0);
+        assert_eq!(a.due(Some(&st(0)), 9000.0), None);
+        // A state the game never takes: given up after the tries.
+        let mut b = SirenApply::default();
+        let mut n = 0;
+        for i in 0..20 {
+            if b.due(Some(&st(5)), f64::from(i) * 1000.0).is_some() {
+                n += 1;
+                b.result(5, 0);
+            }
+        }
+        assert_eq!(n, SirenApply::TRIES);
+    }
 }
 
 #[cfg(test)]
@@ -736,6 +837,7 @@ mod tests {
             engine_on: Some(true),
             lights: Some((1, 0, 5)),
             siren: Some(true),
+            siren_state: None,
             horn: Some(false),
             steer: Some(0.3),
             damage: Some([0.5, 0.25, 1.0]),
@@ -790,8 +892,10 @@ mod tests {
         assert_eq!(flags, vflag::ENGINE_ON | vflag::LIGHTS | vflag::HIGH_BEAMS);
         assert_eq!(steering, 38);
         assert!(health < 1000 && health > 700);
-        assert_eq!(st.have, vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE);
+        assert_eq!(st.have, vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE | vstat::SIREN_STATE);
+        assert_eq!(st.siren_state, 0);
         assert_eq!(test_player_car(13.0, 0.0).encode().0, vflag::ENGINE_ON | vflag::SIREN);
+        assert_eq!(test_player_car(13.0, 0.0).encode().3.siren_state, 1, "the siren state goes with the siren");
         assert_eq!(test_player_car(16.0, 0.0).encode().0, 0, "engine off");
         assert_eq!(test_player_car(17.5, 0.0).encode().0, vflag::ENGINE_ON | vflag::HORN);
     }

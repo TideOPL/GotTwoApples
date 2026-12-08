@@ -15,6 +15,7 @@ use tides_coop_proto::{
 
 use super::mover::{self, Drive, Walker};
 use super::net::{Impairment, Link, Rng};
+use super::police::BotPolice;
 use super::traffic::BotTraffic;
 use super::{BotsConfig, Parked, Samples, SentState, Shared};
 
@@ -243,6 +244,8 @@ pub struct Bot {
     /// Shares traffic (the `--traffic` scenario).
     pub traffic_on: bool,
     pub traffic: BotTraffic,
+    /// The police scenario (`--police`).
+    pub police: BotPolice,
 }
 
 impl Bot {
@@ -292,6 +295,8 @@ impl Bot {
             traffic_on: cfg.traffic,
             // Each fourth bot plays a build before round 2.
             traffic: BotTraffic::new(idx % 4 == 3),
+            // The second bot to join is wanted: it follows the first one's traffic.
+            police: BotPolice::new(cfg.police && idx == 1, idx % 4 == 3),
         }
     }
 
@@ -416,6 +421,9 @@ impl Bot {
                     Ok(n) => self.traffic.checked += n,
                     Err(e) => sh.problem("traffic-changed", e),
                 }
+                if let Err(e) = sh.police.check_traffic(&m) {
+                    sh.problem("dispatch-in-traffic", e);
+                }
                 let ids: Vec<u16> = m.cars.iter().map(|c| c.id).chain(m.peds.iter().flatten().map(|p| p.id)).collect();
                 if let Some(clash) = ids.iter().find(|id| self.cars.contains_key(id)) {
                     sh.problem("traffic-id-clash", format!("{} was sent traffic id {clash}, which is also a player's car", self.name));
@@ -442,8 +450,28 @@ impl Bot {
                 }
             }
             ClientEvent::TrafficHits(h) => {
-                for p in self.traffic.on_hits(&h, self.me(), now) {
-                    sh.problem("traffic-hit", p);
+                let (traffic, police) = super::police::split_hits(&h);
+                if !traffic.hits.is_empty() {
+                    for p in self.traffic.on_hits(&traffic, self.me(), now) {
+                        sh.problem("traffic-hit", p);
+                    }
+                }
+                if !police.is_empty() {
+                    for p in self.police.on_hits(&police, self.me()) {
+                        sh.problem("police-hit", p);
+                    }
+                }
+            }
+            ClientEvent::Dispatch(m) => {
+                if !self.traffic_on {
+                    sh.problem("traffic-unasked", format!("{} was sent police units without saying it shares traffic", self.name));
+                }
+                match sh.police.check(&m) {
+                    Ok(n) => self.police.checked += n,
+                    Err(e) => sh.problem("dispatch-changed", e),
+                }
+                for p in self.police.on_dispatch(&m, self.me()) {
+                    sh.problem("dispatch", p);
                 }
             }
         }
@@ -752,6 +780,17 @@ impl Bot {
                 }
             }
             if let Some(bytes) = self.traffic.hit_due(now, state.pos, &mut self.client) {
+                self.link.send(bytes, now);
+            }
+            // Police: the wanted bot's units, whatever its traffic role; the others shoot.
+            let role = self.traffic.role.role;
+            if let Some((packets, cars, peds)) = self.police.report(self.idx, now, state.pos, role, &mut self.client) {
+                sh.police.log_report(self.me(), cars, peds);
+                for bytes in packets {
+                    self.link.send(bytes, now);
+                }
+            }
+            if let Some(bytes) = self.police.hit_due(now, state.pos, &mut self.client) {
                 self.link.send(bytes, now);
             }
         }

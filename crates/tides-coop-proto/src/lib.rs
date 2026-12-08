@@ -29,6 +29,8 @@
 //! | [`PKT_TRAFFIC`] 10 | server → client | server time u32, owner (player id) u16, seq u16 (the owner's report seq), then the traffic lists |
 //! | [`PKT_TRAFFIC_ROLE`] 11 | server → client | role u8 (0 solo, 1 owner, 2 follower), owner u16, u8 count + other members' player ids u16, u8 count + (key u16, vehicle id u16) of the owner's traffic cars a player took |
 //! | [`PKT_TRAFFIC_HIT`] 12 | both (round 2 only) | session u32 (0 from the server), u8 count of [`TrafficHit`]s (length u8, id u16, flags u8 (1 = car), kind u8, seq u16, value u8, part health 3×u8, attacker u16: 12 bytes) |
+//! | [`PKT_DISPATCH_REPORT`] 13 | client → server (police only) | session u32, seq u16, then the traffic lists of the player's own dispatched units (sets in parts) |
+//! | [`PKT_DISPATCH`] 14 | server → client (police only) | server time u32, the player the units were sent for u16, seq u16, then their traffic lists (sets in parts) |
 //!
 //! Records:
 //!
@@ -126,6 +128,15 @@
 //!   (10 a second) and every update (up to 20 a second), within a byte budget per follower
 //!   (updates are dropped first). Hits from a follower on its owner's traffic go to that owner
 //!   with the owner's own key and the attacker's id, at most 30 a second per follower.
+//! - Police (clients whose capability has [`traffic::cap::POLICE`], and a server that says so in
+//!   [`TrafficRole::police`]): car records may end with a siren state u8 and a look (kit u32,
+//!   preset u32, count u8 with bit 7 = cut, count × (slot u32, item u32)); see the [`traffic`]
+//!   module. Every sharing player reports the units its own wanted level brought in
+//!   `DISPATCH_REPORT` sets (flagged [`traffic::tflag::DISPATCHED`], never in its traffic
+//!   reports), whatever its role; the server gives them ids from the same id space and passes
+//!   each player's sets in `DISPATCH` to the other sharing police clients within
+//!   [`traffic::DISPATCH_RANGE_M`] of that player. Hits on these copies (from anyone) go to the
+//!   player they were sent for, like hits on traffic go to its owner.
 //!
 //! # Client rules
 //!
@@ -166,8 +177,8 @@ pub mod traffic;
 pub mod v1;
 
 pub use traffic::{
-    ListKind, RoleKind, TrafficCar, TrafficCarStatus, TrafficHit, TrafficHits, TrafficLink, TrafficMsg, TrafficPed, TrafficPedStatus,
-    TrafficReport, TrafficRole,
+    ListKind, RoleKind, TrafficCar, TrafficCarStatus, TrafficHit, TrafficHits, TrafficLink, TrafficLook, TrafficMsg, TrafficPed,
+    TrafficPedStatus, TrafficReport, TrafficRole,
 };
 
 /// Packet magic (`MYCP`), the same in every protocol version.
@@ -213,6 +224,11 @@ pub const PKT_TRAFFIC: u8 = 10;
 pub const PKT_TRAFFIC_ROLE: u8 = 11;
 /// Both ways, round 2 only: hits on shared traffic ([`TrafficHits`]).
 pub const PKT_TRAFFIC_HIT: u8 = 12;
+/// client → server, police only: the player's own dispatched units ([`TrafficReport`], sets).
+pub const PKT_DISPATCH_REPORT: u8 = 13;
+/// server → client, police only: a player's dispatched units ([`TrafficMsg`], sets; `owner` is the
+/// player they were sent for).
+pub const PKT_DISPATCH: u8 = 14;
 
 /// [`PlayerState::flags`] bits.
 pub mod pflag {
@@ -676,6 +692,10 @@ pub enum Packet {
     Traffic(TrafficMsg),
     TrafficRole(TrafficRole),
     TrafficHits(TrafficHits),
+    /// Police: the sender's dispatched units (same layout as a traffic report).
+    DispatchReport(TrafficReport),
+    /// Police: a player's dispatched units (same layout as traffic; `owner` = that player).
+    Dispatch(TrafficMsg),
 }
 
 /// The version byte of a `MYCP` packet of any version.
@@ -698,6 +718,8 @@ impl Packet {
             Self::Traffic(_) => PKT_TRAFFIC,
             Self::TrafficRole(_) => PKT_TRAFFIC_ROLE,
             Self::TrafficHits(_) => PKT_TRAFFIC_HIT,
+            Self::DispatchReport(_) => PKT_DISPATCH_REPORT,
+            Self::Dispatch(_) => PKT_DISPATCH,
         }
     }
 
@@ -747,14 +769,14 @@ impl Packet {
             Self::VehicleAssign { local_id, vehicle_id } => {
                 w.u16(*local_id).u16(*vehicle_id);
             }
-            Self::TrafficReport(t) => {
+            Self::TrafficReport(t) | Self::DispatchReport(t) => {
                 w.u32(t.session).u16(t.seq);
                 match t.kind {
                     ListKind::Whole => traffic::write_lists(&mut w, &t.cars, t.peds.as_deref(), COOP_MAX_PACKET - traffic::REPORT_HEAD),
                     k => traffic::write_lists_v2(&mut w, k, &t.cars, t.peds.as_deref(), COOP_MAX_PACKET - traffic::REPORT_HEAD),
                 }
             }
-            Self::Traffic(t) => {
+            Self::Traffic(t) | Self::Dispatch(t) => {
                 w.u32(t.server_time).u16(t.owner).u16(t.seq);
                 match t.kind {
                     ListKind::Whole => traffic::write_lists(&mut w, &t.cars, t.peds.as_deref(), COOP_MAX_PACKET - traffic::MSG_HEAD),
@@ -816,6 +838,16 @@ impl Packet {
                     let (server_time, owner, seq) = (r.u32()?, r.u16()?, r.u16()?);
                     let (kind, cars, peds) = traffic::read_lists(&mut r)?;
                     Self::Traffic(TrafficMsg { server_time, owner, seq, kind, cars, peds })
+                }
+                PKT_DISPATCH_REPORT => {
+                    let (session, seq) = (r.u32()?, r.u16()?);
+                    let (kind, cars, peds) = traffic::read_lists(&mut r)?;
+                    Self::DispatchReport(TrafficReport { session, seq, kind, cars, peds })
+                }
+                PKT_DISPATCH => {
+                    let (server_time, owner, seq) = (r.u32()?, r.u16()?, r.u16()?);
+                    let (kind, cars, peds) = traffic::read_lists(&mut r)?;
+                    Self::Dispatch(TrafficMsg { server_time, owner, seq, kind, cars, peds })
                 }
                 PKT_TRAFFIC_ROLE => Self::TrafficRole(TrafficRole::read(&mut r)?),
                 PKT_TRAFFIC_HIT => Self::TrafficHits(TrafficHits::read(&mut r)?),
@@ -1239,6 +1271,8 @@ pub mod vstat {
     pub const STEER: u8 = 1 << 4;
     /// Engine, body and petrol tank health were read.
     pub const DAMAGE: u8 = 1 << 5;
+    /// [`crate::VehStatus::siren_state`] was read (police: the emergency light and siren state).
+    pub const SIREN_STATE: u8 = 1 << 6;
 }
 
 /// What a car's sender read from the game (sent with every `VEHICLE_STATE`): which parts of the
@@ -1246,7 +1280,9 @@ pub mod vstat {
 ///
 /// Layout: have u8 ([`vstat`] bits), steering angle f32 (as the game gives it, not clamped),
 /// engine, body and petrol tank health u8 each (0..=255 for 0..=1), raw headlight state u8 (the
-/// game's 3-bit value). Bytes after them are ignored, so fields can be added at the end.
+/// game's 3-bit value), then the siren state u8 (0-5; police builds, [`vstat::SIREN_STATE`]; a
+/// 9-byte record from an older build reads as 0). Bytes after them are ignored, so fields can be
+/// added at the end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VehStatus {
     pub have: u8,
@@ -1255,16 +1291,18 @@ pub struct VehStatus {
     pub body: u8,
     pub petrol: u8,
     pub light_state: u8,
+    /// The emergency light and siren state (0 = off, up to 5), as the game has it.
+    pub siren_state: u8,
 }
 
 impl Default for VehStatus {
     fn default() -> Self {
-        Self { have: 0, steer: 0.0, engine: 255, body: 255, petrol: 255, light_state: 0 }
+        Self { have: 0, steer: 0.0, engine: 255, body: 255, petrol: 255, light_state: 0, siren_state: 0 }
     }
 }
 
 impl VehStatus {
-    pub const SIZE: usize = 9;
+    pub const SIZE: usize = 10;
 
     pub fn has(&self, bit: u8) -> bool {
         self.have & bit != 0
@@ -1272,13 +1310,15 @@ impl VehStatus {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = W(Vec::with_capacity(Self::SIZE));
-        w.u8(self.have).f32(self.steer).u8(self.engine).u8(self.body).u8(self.petrol).u8(self.light_state);
+        w.u8(self.have).f32(self.steer).u8(self.engine).u8(self.body).u8(self.petrol).u8(self.light_state).u8(self.siren_state);
         w.0
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = R(b, 0);
-        Some(Self { have: r.u8()?, steer: r.f32()?, engine: r.u8()?, body: r.u8()?, petrol: r.u8()?, light_state: r.u8()? })
+        let mut st = Self { have: r.u8()?, steer: r.f32()?, engine: r.u8()?, body: r.u8()?, petrol: r.u8()?, light_state: r.u8()?, siren_state: 0 };
+        st.siren_state = r.u8().unwrap_or(0);
+        Some(st)
     }
 
     /// Engine, body and petrol tank health (0..=1).

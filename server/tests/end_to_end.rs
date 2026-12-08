@@ -128,7 +128,9 @@ fn two_players_meet_on_a_real_server_then_one_is_kicked() {
                 }
                 ClientEvent::Closed(c) => panic!("tester closed early: {}", c.message()),
                 ClientEvent::Assigned { .. } => panic!("tester registered nothing"),
-                ClientEvent::Traffic(_) | ClientEvent::TrafficRole(_) | ClientEvent::TrafficHits(_) => panic!("traffic sent to a client that does not share it"),
+                ClientEvent::Traffic(_) | ClientEvent::TrafficRole(_) | ClientEvent::TrafficHits(_) | ClientEvent::Dispatch(_) => {
+                    panic!("traffic sent to a client that does not share it")
+                }
             }
         }
         for ev in buddy.pump() {

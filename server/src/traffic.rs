@@ -1,12 +1,16 @@
 //! Shared traffic on the server: who owns the traffic where ([`regroup`]), the owners' cars and
-//! pedestrians with server ids ([`TrafficEnt`]), and what each follower is sent.
+//! pedestrians with server ids ([`TrafficEnt`]), and what each follower is sent. Police: each
+//! player's dispatched units live in the same store (flagged [`TrafficEnt::dispatched`]), and
+//! [`LookLedger`] keeps car looks from being sent to a player more often than needed.
 //!
-//! The rules are in the protocol crate's docs (`tides_coop_proto`, "Traffic").
+//! The rules are in the protocol crate's docs (`tides_coop_proto`, "Traffic" and "Police").
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tides_coop_proto::traffic::{
-    DEFAULT_CARS, DEFAULT_PEDS, ENTER_M, LEAVE_M, MAX_CARS_SET, MAX_PEDS_SET, SetAssembler, nearest_first, tflag,
+    DEFAULT_CARS, DEFAULT_PEDS, ENTER_M, LEAVE_M, LOOK_EVERY_MS, MAX_CARS_SET, MAX_DISPATCH_CARS, MAX_DISPATCH_PEDS, MAX_PEDS_SET,
+    SetAssembler, nearest_first, tflag,
 };
 use tides_coop_proto::{RoleKind, TrafficCar, TrafficLink, TrafficPed, TrafficRole};
 
@@ -245,6 +249,62 @@ pub struct PlayerTraffic {
     /// Follower: hits it sent that went to the owner, and that were dropped.
     pub hits_passed: u64,
     pub hits_dropped: u64,
+    /// Their client knows police (looks, sirens, dispatch).
+    pub police: bool,
+    /// The looks they were sent lately.
+    pub looks: LookLedger,
+    /// Their dispatch reports: the last seq, the parts of sets as they come, a complete set that
+    /// others have not been sent yet, when it last went out, and the seq of what went out.
+    pub dispatch_seq: Option<u16>,
+    pub dispatch_asm: SetAssembler,
+    pub dispatch_fresh: bool,
+    pub last_dispatch: Option<Instant>,
+    pub dispatch_out_seq: u16,
+    /// Dispatch sets they were sent, and left out for want of budget.
+    pub dispatch_sent: u64,
+    pub dispatch_dropped: u64,
+}
+
+/// The car looks one player was sent lately: a look goes again only when its version changed or
+/// [`LOOK_EVERY_MS`] passed (so a lost one comes again).
+#[derive(Clone, Debug, Default)]
+pub struct LookLedger {
+    sent: HashMap<u16, (u32, Instant)>,
+}
+
+impl LookLedger {
+    /// Takes off `cars` the looks this player had lately (the cars keep [`tflag::HAS_LOOK`]).
+    /// Returns the (id, version) of the looks left on, to [`LookLedger::note`] once they are sent.
+    pub fn gate(&self, cars: &mut [TrafficCar], now: Instant) -> Vec<(u16, u32)> {
+        let every = Duration::from_millis(LOOK_EVERY_MS);
+        let mut out = Vec::new();
+        for c in cars {
+            let Some(l) = c.look else { continue };
+            let v = l.version();
+            match self.sent.get(&c.id) {
+                Some(&(had, at)) if had == v && now.saturating_duration_since(at) < every => c.look = None,
+                _ => out.push((c.id, v)),
+            }
+        }
+        out
+    }
+
+    /// These looks went out.
+    pub fn note(&mut self, sent: &[(u16, u32)], now: Instant) {
+        for &(id, v) in sent {
+            self.sent.insert(id, (v, now));
+        }
+        if self.sent.len() > 512 {
+            self.sent.retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(10));
+        }
+    }
+}
+
+/// Looks off every car (for builds that do not know them).
+pub fn strip_looks(cars: &mut [TrafficCar]) {
+    for c in cars {
+        c.look = None;
+    }
 }
 
 /// A car or pedestrian of an owner's game.
@@ -282,6 +342,8 @@ pub struct TrafficEnt {
     pub seen: Instant,
     /// [`Traffic::rev`] when a report last had it.
     pub rev: u64,
+    /// Police: one of its owner's dispatched units (sent to everyone near, not traffic).
+    pub dispatched: bool,
 }
 
 /// A traffic car a player took (got into and registered).
@@ -324,7 +386,15 @@ impl Traffic {
     ) {
         let kept = self.upsert(owner, cars, peds, now, alloc);
         let has_peds = peds.is_some();
-        self.ents.retain(|e| e.owner != owner || kept.contains(&e.id) || (!e.body.is_car() && !has_peds));
+        self.ents.retain(|e| e.owner != owner || e.dispatched || kept.contains(&e.id) || (!e.body.is_car() && !has_peds));
+    }
+
+    /// Police: takes in a whole set of a player's dispatched units: like [`Traffic::take_report`]
+    /// (ids kept from set to set, a unit that was the player's traffic keeps its id), at most
+    /// [`MAX_DISPATCH_CARS`] cars and [`MAX_DISPATCH_PEDS`] people; what the set lacks is gone.
+    pub fn take_dispatch(&mut self, owner: u16, cars: &[TrafficCar], peds: &[TrafficPed], now: Instant, alloc: impl FnMut(&Self) -> u16) {
+        let kept = self.upsert_in(owner, true, cars, Some(peds), now, alloc);
+        self.ents.retain(|e| e.owner != owner || !e.dispatched || kept.contains(&e.id));
     }
 
     /// Takes in entries of an owner's (an update, or a part of a set): entries keep their server
@@ -338,13 +408,30 @@ impl Traffic {
         cars: &[TrafficCar],
         peds: Option<&[TrafficPed]>,
         now: Instant,
+        alloc: impl FnMut(&Self) -> u16,
+    ) -> Vec<u16> {
+        self.upsert_in(owner, false, cars, peds, now, alloc)
+    }
+
+    /// [`Traffic::upsert`] into the owner's traffic, or into its dispatched units. An entry moves
+    /// between the two with its id. A car's look stays from report to report (reports carry it
+    /// only now and then) while the car says it has one.
+    fn upsert_in(
+        &mut self,
+        owner: u16,
+        dispatched: bool,
+        cars: &[TrafficCar],
+        peds: Option<&[TrafficPed]>,
+        now: Instant,
         mut alloc: impl FnMut(&Self) -> u16,
     ) -> Vec<u16> {
-        let mut incoming: Vec<(u16, u8, Body)> = cars.iter().take(MAX_CARS_SET).map(|c| (c.id, c.flags, Body::Car(*c))).collect();
+        let (max_cars, max_peds) = if dispatched { (MAX_DISPATCH_CARS, MAX_DISPATCH_PEDS) } else { (MAX_CARS_SET, MAX_PEDS_SET) };
+        let caps = if dispatched { (MAX_DISPATCH_CARS, MAX_DISPATCH_PEDS) } else { self.caps };
+        let mut incoming: Vec<(u16, u8, Body)> = cars.iter().take(max_cars).map(|c| (c.id, c.flags, Body::Car(*c))).collect();
         if let Some(peds) = peds {
-            incoming.extend(peds.iter().take(MAX_PEDS_SET).map(|p| (p.id, p.flags, Body::Ped(*p))));
+            incoming.extend(peds.iter().take(max_peds).map(|p| (p.id, p.flags, Body::Ped(*p))));
         }
-        let count = |car: bool| self.ents.iter().filter(|e| e.owner == owner && e.body.is_car() == car).count();
+        let count = |car: bool| self.ents.iter().filter(|e| e.owner == owner && e.body.is_car() == car && e.dispatched == dispatched).count();
         let mut have = [count(false), count(true)];
         self.rev += 1;
         let rev = self.rev;
@@ -356,20 +443,20 @@ impl Traffic {
             }
             let at = self.ents.iter().position(|e| e.owner == owner && e.key == key && e.body.is_car() == body.is_car());
             let at = at.or_else(|| {
-                (flags & tflag::ADOPTED != 0)
-                    .then(|| self.ents.iter().position(|e| e.id == key && e.owner != owner && e.body.is_car() == body.is_car()))
+                (flags & tflag::ADOPTED != 0 && !dispatched)
+                    .then(|| self.ents.iter().position(|e| e.id == key && e.owner != owner && e.body.is_car() == body.is_car() && !e.dispatched))
                     .flatten()
             });
             let i = match at {
                 Some(i) => i,
                 None => {
                     let car = body.is_car();
-                    if have[usize::from(car)] >= if car { self.caps.0 } else { self.caps.1 } {
+                    if have[usize::from(car)] >= if car { caps.0 } else { caps.1 } {
                         continue;
                     }
                     have[usize::from(car)] += 1;
                     let id = alloc(self);
-                    self.ents.push(TrafficEnt { id, owner, key, body, seen: now, rev });
+                    self.ents.push(TrafficEnt { id, owner, key, body, seen: now, rev, dispatched });
                     self.ents.len() - 1
                 }
             };
@@ -381,8 +468,18 @@ impl Traffic {
             e.key = key;
             e.seen = now;
             e.rev = rev;
+            e.dispatched = dispatched;
+            let old_look = match e.body {
+                Body::Car(c) => c.look,
+                Body::Ped(_) => None,
+            };
             e.body = match body {
-                Body::Car(c) => Body::Car(TrafficCar { id: e.id, flags: c.flags & !tflag::ADOPTED, ..c }),
+                Body::Car(c) => Body::Car(TrafficCar {
+                    id: e.id,
+                    flags: c.flags & !tflag::ADOPTED,
+                    look: if c.flags & tflag::HAS_LOOK != 0 { c.look.or(old_look) } else { None },
+                    ..c
+                }),
                 Body::Ped(p) => Body::Ped(TrafficPed { id: e.id, flags: p.flags & !tflag::ADOPTED, ..p }),
             };
             kept.push(e.id);
@@ -408,8 +505,9 @@ impl Traffic {
 
     /// Drops what has outlived [`TRAFFIC_GRACE`] since its owner stopped owning (`owning(id)`)
     /// or last reported it, and old taken cars.
+    /// Dispatched units go [`TRAFFIC_GRACE`] after their last report, whatever the role.
     pub fn expire(&mut self, now: Instant, owning: impl Fn(u16) -> bool) {
-        self.ents.retain(|e| owning(e.owner) || now.saturating_duration_since(e.seen) <= TRAFFIC_GRACE);
+        self.ents.retain(|e| (owning(e.owner) && !e.dispatched) || now.saturating_duration_since(e.seen) <= TRAFFIC_GRACE);
         self.taken.retain(|t| now.saturating_duration_since(t.at) <= TAKEN_KEEP);
     }
 
@@ -424,7 +522,7 @@ impl Traffic {
         let mut cars: Vec<TrafficCar> = self
             .ents
             .iter()
-            .filter(|e| e.owner == owner)
+            .filter(|e| e.owner == owner && !e.dispatched)
             .filter_map(|e| match e.body {
                 Body::Car(c) => Some(c),
                 Body::Ped(_) => None,
@@ -435,7 +533,7 @@ impl Traffic {
             let mut peds: Vec<TrafficPed> = self
                 .ents
                 .iter()
-                .filter(|e| e.owner == owner)
+                .filter(|e| e.owner == owner && !e.dispatched)
                 .filter_map(|e| match e.body {
                     Body::Ped(p) => Some(p),
                     Body::Car(_) => None,
@@ -454,7 +552,7 @@ impl Traffic {
         let mut cars: Vec<TrafficCar> = self
             .ents
             .iter()
-            .filter(|e| e.owner == owner && since.is_none_or(|r| e.rev > r))
+            .filter(|e| e.owner == owner && !e.dispatched && since.is_none_or(|r| e.rev > r))
             .filter_map(|e| match e.body {
                 Body::Car(c) if dist(c.pos, at).powi(2) <= r2 => Some(c),
                 _ => None,
@@ -466,7 +564,41 @@ impl Traffic {
 
     /// The owner's key of shared entity `id` (a car when `car`) of `owner`, and where it is.
     pub fn target(&self, owner: u16, id: u16, car: bool) -> Option<(u16, [f32; 3])> {
-        self.ents.iter().find(|e| e.id == id && e.owner == owner && e.body.is_car() == car).map(|e| (e.key, e.body.pos()))
+        self.ents
+            .iter()
+            .find(|e| e.id == id && e.owner == owner && e.body.is_car() == car && !e.dispatched)
+            .map(|e| (e.key, e.body.pos()))
+    }
+
+    /// Police: the player a dispatched unit `id` (a car when `car`) belongs to, their key for it,
+    /// and where it is.
+    pub fn dispatch_target(&self, id: u16, car: bool) -> Option<(u16, u16, [f32; 3])> {
+        self.ents.iter().find(|e| e.id == id && e.dispatched && e.body.is_car() == car).map(|e| (e.owner, e.key, e.body.pos()))
+    }
+
+    /// Police: a player's dispatched units, nearest to `at` first.
+    pub fn dispatch_for(&self, owner: u16, at: [f32; 3]) -> (Vec<TrafficCar>, Vec<TrafficPed>) {
+        let mine = || self.ents.iter().filter(move |e| e.owner == owner && e.dispatched);
+        let mut cars: Vec<TrafficCar> = mine()
+            .filter_map(|e| match e.body {
+                Body::Car(c) => Some(c),
+                Body::Ped(_) => None,
+            })
+            .collect();
+        nearest_first(&mut cars, |c| c.pos, &[at], MAX_DISPATCH_CARS);
+        let mut peds: Vec<TrafficPed> = mine()
+            .filter_map(|e| match e.body {
+                Body::Ped(p) => Some(p),
+                Body::Car(_) => None,
+            })
+            .collect();
+        nearest_first(&mut peds, |p| p.pos, &[at], MAX_DISPATCH_PEDS);
+        (cars, peds)
+    }
+
+    /// How many dispatched units a player has here.
+    pub fn dispatch_count(&self, owner: u16) -> usize {
+        self.ents.iter().filter(|e| e.owner == owner && e.dispatched).count()
     }
 
     /// The (key, vehicle id) of an owner's cars that players took lately.
@@ -743,5 +875,80 @@ mod tests {
         assert_eq!((l.cars, l.peds, l.bytes_per_sec), (MAX_CARS_SET, 10, 48_000));
         assert_eq!((l.set_every, l.update_every), (Duration::from_millis(95), Duration::from_micros(47_500)));
         assert_eq!(Limits::new(32, 24, 0, 99, 0).set_every, Duration::from_millis(950));
+    }
+
+    fn look(n: u32) -> tides_coop_proto::TrafficLook {
+        let parts: Vec<(u32, u32)> = (0..n).map(|i| (i, 0x100 + i)).collect();
+        tides_coop_proto::TrafficLook::new(0xB0B, 0xC0C, &parts)
+    }
+
+    #[test]
+    fn dispatched_units_are_their_own_list_and_never_traffic() {
+        let t0 = Instant::now();
+        let mut t = Traffic::default();
+        let mut alloc = counter();
+        // 1 owns the traffic; its patrol car 5 is traffic, then joins its dispatch (same key).
+        t.take_report(1, &[tc(5, 0.0, 0), tc(6, 10.0, 0)], Some(&[]), t0, &mut alloc);
+        let id5 = t.ents.iter().find(|e| e.key == 5).unwrap().id;
+        let cop = TrafficCar { flags: tflag::DISPATCHED | tflag::LAW, ..tc(5, 1.0, 0) };
+        t.take_dispatch(1, &[cop], &[TrafficPed { flags: tflag::DISPATCHED, ..tp(40, 1.0) }], t0, &mut alloc);
+        let e = t.ents.iter().find(|e| e.key == 5).unwrap();
+        assert!(e.dispatched && e.id == id5, "the car keeps its id as it moves to the dispatch list");
+        assert_eq!(t.lists_for(1, [0.0; 3], true, 32, 24).0.len(), 1, "traffic lists leave dispatched units out");
+        assert_eq!(t.near_for(1, [0.0; 3], 500.0, None, 32).len(), 1);
+        assert_eq!(t.target(1, id5, true), None, "a traffic hit cannot reach a dispatched unit");
+        assert_eq!(t.dispatch_target(id5, true), Some((1, 5, [1.0, 0.0, 0.0])));
+        // The next traffic set (without car 5) does not take the dispatched unit away.
+        t.take_report(1, &[tc(6, 10.0, 0)], Some(&[]), t0, &mut alloc);
+        let (cars, peds) = t.dispatch_for(1, [0.0; 3]);
+        assert_eq!((cars.len(), peds.len()), (1, 1));
+        // Another player's dispatch: its own list, any role, ids from the same space.
+        t.take_dispatch(2, &[TrafficCar { flags: tflag::DISPATCHED, ..tc(5, 300.0, 0) }], &[], t0, &mut alloc);
+        assert_eq!(t.dispatch_count(2), 1);
+        assert_ne!(t.dispatch_for(2, [0.0; 3]).0[0].id, id5);
+        // An empty set clears a player's units; caps hold.
+        t.take_dispatch(2, &[], &[], t0, &mut alloc);
+        assert_eq!(t.dispatch_count(2), 0);
+        let many: Vec<TrafficCar> = (1..=30).map(|i| TrafficCar { flags: tflag::DISPATCHED, ..tc(100 + i, f32::from(i), 0) }).collect();
+        t.take_dispatch(3, &many, &[], t0, &mut alloc);
+        assert_eq!(t.dispatch_count(3), MAX_DISPATCH_CARS);
+        // Dispatched units go after the grace time, even when their player owns the traffic.
+        t.expire(t0 + TRAFFIC_GRACE + Duration::from_millis(1), |_| true);
+        assert!(t.ents.iter().all(|e| !e.dispatched));
+        assert!(!t.ents.is_empty(), "traffic stays while its owner owns");
+    }
+
+    #[test]
+    fn looks_stay_with_the_car_and_go_to_each_player_now_and_then() {
+        let t0 = Instant::now();
+        let mut t = Traffic::default();
+        let mut alloc = counter();
+        let with_look = TrafficCar { flags: tflag::HAS_LOOK, look: Some(look(3)), ..tc(5, 0.0, 0) };
+        t.take_report(1, &[with_look], None, t0, &mut alloc);
+        // Later reports carry no look: the one kept stays.
+        t.take_report(1, &[TrafficCar { flags: tflag::HAS_LOOK, ..tc(5, 1.0, 0) }], None, t0, &mut alloc);
+        let (mut cars, _) = t.lists_for(1, [0.0; 3], false, 32, 24);
+        assert_eq!(cars[0].look, Some(look(3)));
+        // A player gets it once, then not again within 2 s, then again.
+        let mut ledger = LookLedger::default();
+        let noted = ledger.gate(&mut cars, t0);
+        assert_eq!(noted.len(), 1);
+        assert!(cars[0].look.is_some());
+        ledger.note(&noted, t0);
+        let (mut again, _) = t.lists_for(1, [0.0; 3], false, 32, 24);
+        assert!(ledger.gate(&mut again, t0 + Duration::from_millis(500)).is_empty());
+        assert!(again[0].look.is_none() && again[0].flags & tflag::HAS_LOOK != 0);
+        let (mut later, _) = t.lists_for(1, [0.0; 3], false, 32, 24);
+        assert_eq!(ledger.gate(&mut later, t0 + Duration::from_millis(LOOK_EVERY_MS)).len(), 1);
+        // A new look goes at once; a car without the flag loses its look.
+        t.take_report(1, &[TrafficCar { flags: tflag::HAS_LOOK, look: Some(look(4)), ..tc(5, 1.0, 0) }], None, t0, &mut alloc);
+        let (mut changed, _) = t.lists_for(1, [0.0; 3], false, 32, 24);
+        assert_eq!(ledger.gate(&mut changed, t0 + Duration::from_millis(600)).len(), 1);
+        t.take_report(1, &[tc(5, 1.0, 0)], None, t0, &mut alloc);
+        assert_eq!(t.lists_for(1, [0.0; 3], false, 32, 24).0[0].look, None);
+        // Builds that do not know looks get none.
+        let mut old = vec![with_look];
+        strip_looks(&mut old);
+        assert!(old[0].look.is_none());
     }
 }

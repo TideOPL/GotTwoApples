@@ -530,6 +530,37 @@ colours on ordinary cars too.
 | 0 in that flag means "no cops" | medium | native name; T5 |
 | POPTYPE value 5 = RANDOM_WANDER | high | joaat 0xF52FE1BF |
 
+## What was built from this (police task)
+
+The design of Q4, as the trainer, the server and the protocol now do it (code: `src/coop/police.rs`,
+`src/coop/traffic.rs`, the police section of `src/hook.rs`, `crates/tides-coop-proto/src/traffic.rs`,
+`server/src/traffic.rs`):
+
+* **Looks on every traffic car.** Car records end with the siren state and, with a car's first three sets and every
+  2 s after, its look (kit, preset, up to 24 parts, colours first; a longer list is marked cut and only adds parts).
+  The server sends each player a car's look when it changed or 2 s passed; copies hold the last look. A copy is
+  fitted like a player's car (preset, then the parts), then gets the siren state with
+  `veh_set_emergency_siren_state_h` and `veh_set_siren_no_driver_h`; both are tried again a few times when the game
+  does not take them. A car flagged with a look waits up to 1.5 s for it before it is spawned as the bare model.
+* **Players' own police cars**: the car status record carries the siren state (a tenth byte, `vstat::SIREN_STATE`);
+  copies set it after their look.
+* **Dispatched units.** Each sharing game walks the dispatch table (at most every 100 ms, only when the count byte is
+  not 0) and resolves the ped handles as `dispatch_collect_for_ped` does. Units, cars with a unit in a seat, and
+  cars a unit left less than 90 s ago are left out of the owner's traffic scan and never swept by a follower. Every
+  player sends its units in dispatch sets (packet kinds 13/14, at most 16 cars and 24 people, 10 a second, empty
+  sets for 1 s after the last unit) whatever its role; the server passes them to police-capable players within
+  400 m, with looks gated like traffic. Copies of another player's units are shown in any role, never adopted or
+  removed with the traffic, go 2 s after that player's sets stop, and can be hurt (hits go to that player, who
+  applies them in any role).
+* **Keys**: `set_police_ignore_player` and `set_everyone_ignore_player` are read as
+  `set_wanted_alert_suppression_blocked` and `set_dispatch_cops_for_player` (old names still load). "Ignored by
+  all" now uses `set_police_ignore_player_h` / `set_everyone_ignore_player_h` on the player's ped; turning it off
+  and *Fix world prompts* set the dispatch-cops flag to 1 (never 0). Zombie mode uses the real police-ignore native.
+* **Open questions answered by the log** (lines start with `Co-op: police:`, each said a few times at most):
+  T2 (`T2: copy police car #.. police tag before its look .., after ..`), T3 (`T3: following and wanted ..` every
+  10 s, and a guard note when no unit came in 20 s with the caps at 0), T4 (`T4: dispatched unit .. population ..;
+  their car .. population ..`), T6 (`T6: copy car #.. siren state .. set, the game reads ..`).
+
 ## How to re-check
 
 From `menyoo-dx12-src`:

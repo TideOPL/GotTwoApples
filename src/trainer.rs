@@ -1116,8 +1116,14 @@ pub struct RvaTable {
     pub fn_get_ped_config_flags_comp: u64,
     pub fn_get_ped_damage_comp: u64,
     pub fn_get_net_player: u64,
-    pub fn_set_police_ignore_player: u64,
-    pub fn_set_everyone_ignore_player: u64,
+    /// Inner of `LAW::_SET_WANTED_ALERT_SUPPRESSION_BLOCKED` (0x02F522C0): `(player object, bool)`,
+    /// bit 32 of qword obj+0xB240. Key `set_wanted_alert_suppression_blocked`; older rvas.json
+    /// files call it `set_police_ignore_player`, which it is not (docs/research/police Q3).
+    pub fn_set_wanted_alert_suppression_blocked: u64,
+    /// Inner of `PLAYER::SET_DISPATCH_COPS_FOR_PLAYER` (0x02F52320): `(player object, bool)`; 0 stops
+    /// the wanted system sending cops for the player. Key `set_dispatch_cops_for_player`; older
+    /// rvas.json files call it `set_everyone_ignore_player`, which it is not.
+    pub fn_set_dispatch_cops_for_player: u64,
     pub fn_create_object: u64,
     pub fn_object_params_init: u64,
     pub fn_create_object_direct: u64,
@@ -1810,6 +1816,25 @@ pub struct RvaTable {
     pub fn_veh_set_body_health_h: u64,
     /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, f32 0..1).
     pub fn_veh_set_petrol_tank_health_h: u64,
+    /// Police in co-op (docs/research/police/NOTES.md, rvas-proposed.json): `(CPed*, bool)` inners of
+    /// `PLAYER::SET_POLICE_IGNORE_PLAYER` and `PLAYER::SET_EVERYONE_IGNORE_PLAYER`.
+    pub fn_set_police_ignore_player_h: u64,
+    pub fn_set_everyone_ignore_player_h: u64,
+    /// Police: `(&ScriptHandle, u32 state 0..5, u32 mode 0..2, u32 p3)`, the inner of
+    /// `_SET_EMERGENCY_VEHICLE_SIREN_STATE`; refuses a state the car has no part for (set it after the preset).
+    pub fn_veh_set_emergency_siren_state_h: u64,
+    /// Police: `(&ScriptHandle, bool)`, inner of `AUDIO::SET_SIREN_WITH_NO_DRIVER`.
+    pub fn_veh_set_siren_no_driver_h: u64,
+    /// Police: `(&ScriptHandle) -> bool`, inner of `_IS_LAW_ENFORCEMENT_VEHICLE` (the "police" tag).
+    pub fn_veh_is_law_enforcement_h: u64,
+    /// Police: `(CPed*) -> bool`, inner of `_IS_PED_A_COP`.
+    pub fn_ped_is_cop_h: u64,
+    /// Police: the dispatched-unit table (110 record pointers), its live-record count byte, and the
+    /// record offsets of the unit's ped-pool handle and of the player it was sent for.
+    pub dispatch_unit_table: u64,
+    pub dispatch_unit_count: u64,
+    pub dispatch_rec_ped_off: u64,
+    pub dispatch_rec_player_off: u64,
     // ---- Shared traffic and the real population switches (docs/research/traffic/NOTES.md).
     // Each is optional: a missing key (0) leaves out only what uses it.
     /// `(f32)`: this frame's random-vehicle density (the game keeps the lowest value set in a frame).
@@ -2087,10 +2112,9 @@ impl RvaTable {
             parse_json_hex(&text, "get_ped_config_flags_comp").unwrap_or(0);
         t.fn_get_ped_damage_comp = parse_json_hex(&text, "get_ped_damage_comp").unwrap_or(0);
         t.fn_get_net_player = parse_json_hex(&text, "get_net_player").unwrap_or(0);
-        t.fn_set_police_ignore_player =
-            parse_json_hex(&text, "set_police_ignore_player").unwrap_or(0);
-        t.fn_set_everyone_ignore_player =
-            parse_json_hex(&text, "set_everyone_ignore_player").unwrap_or(0);
+        // Renamed keys (docs/research/police Q3): the new name wins, the old one still loads.
+        t.fn_set_wanted_alert_suppression_blocked = parse_json_hex_alias(&text, "set_wanted_alert_suppression_blocked", "set_police_ignore_player");
+        t.fn_set_dispatch_cops_for_player = parse_json_hex_alias(&text, "set_dispatch_cops_for_player", "set_everyone_ignore_player");
         t.fn_create_object = parse_json_hex(&text, "create_object").unwrap_or(0);
         t.fn_object_params_init = parse_json_hex(&text, "object_params_init").unwrap_or(0);
         t.fn_create_object_direct = parse_json_hex(&text, "create_object_direct").unwrap_or(0);
@@ -2953,6 +2977,17 @@ impl RvaTable {
         t.fn_veh_set_engine_health_h = parse_json_hex(&text, "veh_set_engine_health_h").unwrap_or(0);
         t.fn_veh_set_body_health_h = parse_json_hex(&text, "veh_set_body_health_h").unwrap_or(0);
         t.fn_veh_set_petrol_tank_health_h = parse_json_hex(&text, "veh_set_petrol_tank_health_h").unwrap_or(0);
+        // Police in co-op (docs/research/police): each missing key turns off only its own part.
+        t.fn_set_police_ignore_player_h = parse_json_hex(&text, "set_police_ignore_player_h").unwrap_or(0);
+        t.fn_set_everyone_ignore_player_h = parse_json_hex(&text, "set_everyone_ignore_player_h").unwrap_or(0);
+        t.fn_veh_set_emergency_siren_state_h = parse_json_hex(&text, "veh_set_emergency_siren_state_h").unwrap_or(0);
+        t.fn_veh_set_siren_no_driver_h = parse_json_hex(&text, "veh_set_siren_no_driver_h").unwrap_or(0);
+        t.fn_veh_is_law_enforcement_h = parse_json_hex(&text, "veh_is_law_enforcement_h").unwrap_or(0);
+        t.fn_ped_is_cop_h = parse_json_hex(&text, "ped_is_cop_h").unwrap_or(0);
+        t.dispatch_unit_table = parse_json_hex(&text, "dispatch_unit_table").unwrap_or(0);
+        t.dispatch_unit_count = parse_json_hex(&text, "dispatch_unit_count").unwrap_or(0);
+        t.dispatch_rec_ped_off = parse_json_hex(&text, "dispatch_rec_ped_off").unwrap_or(0);
+        t.dispatch_rec_player_off = parse_json_hex(&text, "dispatch_rec_player_off").unwrap_or(0);
         // Shared traffic and population switches (docs/research/traffic/NOTES.md).
         t.fn_veh_density_set_random_this_frame = parse_json_hex(&text, "veh_density_set_random_this_frame").unwrap_or(0);
         t.fn_veh_density_set_parked_this_frame = parse_json_hex(&text, "veh_density_set_parked_this_frame").unwrap_or(0);
@@ -3121,8 +3156,8 @@ impl RvaTable {
             self.fn_get_ped_config_flags_comp,
             self.fn_get_ped_damage_comp,
             self.fn_get_net_player,
-            self.fn_set_police_ignore_player,
-            self.fn_set_everyone_ignore_player,
+            self.fn_set_wanted_alert_suppression_blocked,
+            self.fn_set_dispatch_cops_for_player,
             self.fn_create_object,
             self.fn_object_params_init,
             self.fn_create_object_direct,
@@ -3860,6 +3895,16 @@ impl RvaTable {
             self.fn_veh_set_engine_health_h,
             self.fn_veh_set_body_health_h,
             self.fn_veh_set_petrol_tank_health_h,
+            self.fn_set_police_ignore_player_h,
+            self.fn_set_everyone_ignore_player_h,
+            self.fn_veh_set_emergency_siren_state_h,
+            self.fn_veh_set_siren_no_driver_h,
+            self.fn_veh_is_law_enforcement_h,
+            self.fn_ped_is_cop_h,
+            self.dispatch_unit_table,
+            self.dispatch_unit_count,
+            self.dispatch_rec_ped_off,
+            self.dispatch_rec_player_off,
             self.fn_veh_density_set_random_this_frame,
             self.fn_veh_density_set_parked_this_frame,
             self.fn_veh_density_cap_random_set,
@@ -3989,6 +4034,11 @@ fn parse_json_hex(text: &str, key: &str) -> Option<u64> {
     } else {
         tok.parse::<u64>().ok()
     }
+}
+
+/// A renamed key: `key` when it is there and not 0, else the old name it had (`old`), else 0.
+fn parse_json_hex_alias(text: &str, key: &str, old: &str) -> u64 {
+    parse_json_hex(text, key).filter(|&v| v != 0).or_else(|| parse_json_hex(text, old)).unwrap_or(0)
 }
 
 fn parse_veh_mod_categories(text: &str) -> Vec<(String, u32)> {
@@ -10098,6 +10148,54 @@ mod tests {
         let label = b"~y~Sports Coupe~s~\0";
         let cleaned = read_clean_cstr_name_fast(&mut reader, label.as_ptr() as u64);
         assert_eq!(cleaned.as_deref(), Some("Sports Coupe"));
+    }
+
+    #[test]
+    fn misnamed_police_keys_load_under_their_real_names() {
+        // Older rvas.json files call the dispatch and alert-suppression inners by the names of
+        // natives they are not (docs/research/police Q3): they still load, into the right fields,
+        // and the new names win when both are there.
+        let old = r#"{ "set_police_ignore_player": "0x2f522c0", "set_everyone_ignore_player": "0x2f52320" }"#;
+        assert_eq!(parse_json_hex_alias(old, "set_wanted_alert_suppression_blocked", "set_police_ignore_player"), 0x2f5_22c0);
+        assert_eq!(parse_json_hex_alias(old, "set_dispatch_cops_for_player", "set_everyone_ignore_player"), 0x2f5_2320);
+        let both = r#"{ "set_dispatch_cops_for_player": "0x1234", "set_everyone_ignore_player": "0x2f52320", "set_police_ignore_player_h": "0x3e95c70" }"#;
+        assert_eq!(parse_json_hex_alias(both, "set_dispatch_cops_for_player", "set_everyone_ignore_player"), 0x1234);
+        // A zero new key (the example file) falls back to the old one; neither: 0.
+        let zero = r#"{ "set_dispatch_cops_for_player": "0x0", "set_everyone_ignore_player": "0x2f52320" }"#;
+        assert_eq!(parse_json_hex_alias(zero, "set_dispatch_cops_for_player", "set_everyone_ignore_player"), 0x2f5_2320);
+        assert_eq!(parse_json_hex_alias("{}", "set_dispatch_cops_for_player", "set_everyone_ignore_player"), 0);
+        // The real natives' keys are not mistaken for the old names.
+        assert_eq!(parse_json_hex(both, "set_police_ignore_player"), None);
+        // Through the loader, with the shipped files: every police key is there.
+        let dir = std::env::temp_dir().join(format!("menyoo_rva_police_keys_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config/rvas.json")).expect("config/rvas.json");
+        std::fs::write(dir.join("rvas.json"), &shipped).expect("write rvas");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((t.fn_set_wanted_alert_suppression_blocked, t.fn_set_dispatch_cops_for_player), (0x2f5_22c0, 0x2f5_2320));
+        assert_eq!((t.fn_set_police_ignore_player_h, t.fn_set_everyone_ignore_player_h), (0x3e9_5c70, 0x3e9_6610));
+        assert_eq!((t.fn_veh_set_emergency_siren_state_h, t.fn_veh_set_siren_no_driver_h), (0x4aa_26a0, 0x5e8_f9c0));
+        assert_eq!((t.fn_veh_is_law_enforcement_h, t.fn_ped_is_cop_h), (0x4aa_8490, 0x5dc_3680));
+        assert_eq!((t.dispatch_unit_table, t.dispatch_unit_count, t.dispatch_rec_ped_off, t.dispatch_rec_player_off), (0x999_9c80, 0x999_9ff8, 0x58, 0x88));
+        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config/rvas.example.json")).expect("config/rvas.example.json");
+        for key in [
+            "set_wanted_alert_suppression_blocked",
+            "set_dispatch_cops_for_player",
+            "set_police_ignore_player_h",
+            "set_everyone_ignore_player_h",
+            "veh_set_emergency_siren_state_h",
+            "veh_set_siren_no_driver_h",
+            "veh_is_law_enforcement_h",
+            "ped_is_cop_h",
+            "dispatch_unit_table",
+            "dispatch_unit_count",
+            "dispatch_rec_ped_off",
+            "dispatch_rec_player_off",
+        ] {
+            assert_eq!(parse_json_hex(&example, key), Some(0), "{key} in rvas.example.json");
+        }
     }
 
     #[test]

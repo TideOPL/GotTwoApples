@@ -282,8 +282,14 @@ def main():
     info = []
     try:
         config = open(CONFIG, encoding="utf-8").read()
+        # The trainer renamed the two misnamed keys (Q3); older rvas.json files keep the old names.
+        renamed = {"set_police_ignore_player": "set_wanted_alert_suppression_blocked", "set_everyone_ignore_player": "set_dispatch_cops_for_player"}
         for key, val in prop.get("trainer_keys_checked", {}).items():
             m = re.search(r'"' + re.escape(key) + r'"\s*:\s*"(0x[0-9a-fA-F]+)"', config)
+            if not m and key in renamed:
+                m = re.search(r'"' + re.escape(renamed[key]) + r'"\s*:\s*"(0x[0-9a-fA-F]+)"', config)
+                if m:
+                    info.append(f"config/rvas.json holds {key} under its real name {renamed[key]}")
             if not m:
                 info.append(f"config/rvas.json has no key {key}")
             elif int(m.group(1), 16) != int(val, 16):

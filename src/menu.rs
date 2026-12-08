@@ -6460,7 +6460,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("No Ragdoll", self.player_no_ragdoll, Action::ToggleNoRagdoll, "Disables ped ragdoll flag bit on CPed component", true));
                 items.push(MenuItem::toggle("Invisibility", self.player_invisible, Action::TogglePlayerInvisible, "Native SetEntityAlpha(0) / ResetEntityAlpha on local player ped", true));
                 items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "CPedScriptConfigFlags + in-vehicle anti-eject / anti-ragdoll", true));
-                items.push(MenuItem::toggle("Ignored By Everyone", self.player_ignored, Action::ToggleIgnored, "SetPoliceIgnorePlayer + SetEveryoneIgnorePlayer + ped AI flags", true));
+                items.push(MenuItem::toggle("Ignored By Everyone", self.player_ignored, Action::ToggleIgnored, "Police & everyone ignore you (SET_POLICE_IGNORE_PLAYER + SET_EVERYONE_IGNORE_PLAYER) + ped AI flags; off: cops are dispatched again", true));
                 items.push(MenuItem::toggle("Auto-Clean", self.player_auto_clean, Action::ToggleAutoClean, "Continuously cleans dirt and damage decals", true));
                 items.push(MenuItem::option("Randomize Wardrobe", Action::RandomizeWardrobe, "Native SetPedRandomVariation on local player ped", true));
                 items.push(MenuItem::option("Skyfall Launch (+26 m/s)", Action::ForcePlayerSkyfall, "Unfreezes & launches player skyward for instant skydiving", true));
@@ -6471,7 +6471,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Drunk Mode (Stagger Sway)", self.player_drunk_mode, Action::ToggleDrunkMode, "Classic Tide's Trainer staggered walking weave while on foot", true));
                 items.push(MenuItem::toggle("Super Swim + Inf Breath", self.player_super_swim, Action::ToggleSuperSwim, "Hold Shift + W in water for turbo torpedo swim & zero drowning", true));
                 items.push(MenuItem::option("Clear Player Tasks (Unstick)", Action::ClearPlayerTasks, "Immediately clears all active AI/animation tasks on local player ped", true));
-                items.push(MenuItem::option("Fix / Re-Enable World Prompts", Action::FixWorldPrompts, "Restores broken Greet/Taunt/Safe/Cashier prompts, clears stuck tasks & resets hidden Ignore/Freeze flags", true));
+                items.push(MenuItem::option("Fix / Re-Enable World Prompts", Action::FixWorldPrompts, "Restores broken Greet/Taunt/Safe/Cashier prompts, clears stuck tasks, resets hidden Ignore/Freeze flags & re-enables cop dispatch", true));
             }
 
             SubmenuId::InventoryItems => {

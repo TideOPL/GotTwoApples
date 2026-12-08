@@ -174,6 +174,7 @@ pub fn veh_status_for(car: &VehicleState) -> VehStatus {
         body: 255,
         petrol: 255,
         light_state: car.flags & 7,
+        siren_state: 0,
     }
 }
 

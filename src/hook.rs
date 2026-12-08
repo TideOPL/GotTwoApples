@@ -2493,6 +2493,8 @@ struct CoopCarSide {
     wheeled: Option<bool>,
     horn_logged: bool,
     damage_logged: Option<[f32; 3]>,
+    /// Police: the siren state set on it (after its look).
+    siren_state: crate::coop::sync::SirenApply,
 }
 
 impl CoopCarSide {
@@ -2507,6 +2509,7 @@ impl CoopCarSide {
             wheeled: None,
             horn_logged: false,
             damage_logged: None,
+            siren_state: crate::coop::sync::SirenApply::default(),
         }
     }
 }
@@ -2867,6 +2870,8 @@ fn read_coop_car_reading(base: u64, rvas: &RvaTable, veh: u64, horn_ped: Option<
         .and_then(|c| trainer::safe_read::<u8>((c + VEH_LIGHT_STATE_OFF) as usize));
     if let Some(b) = state {
         r.siren = Some(b & VEH_SIREN_BITS != 0);
+        // Police: the state itself (0-5), so a copy shows the same lights and siren pattern.
+        r.siren_state = Some(crate::coop::police::siren_state_of(b));
     }
     let request = coop_comp(base, rvas, rvas.fn_get_veh_engine_comp, veh)
         .and_then(|c| trainer::safe_read::<[u8; 2]>((c + VEH_LIGHT_REQUEST_OFF) as usize));
@@ -2990,6 +2995,24 @@ fn apply_coop_car_status(base: u64, rvas: &RvaTable, side: &mut CoopCarSide, car
         ));
         w
     });
+    // Police: the emergency light and siren state, as its driver's game has it (a police car's
+    // lights and pattern, not only on/off); refused until the car has the part, so tried again.
+    if let Some(state) = side.siren_state.due(Some(&status), coop_ms(now)) {
+        match set_siren_state(base, rvas, car.entity, state, false) {
+            Some(read) => {
+                side.siren_state.result(state, read);
+                crate::coop::coop_log(&format!(
+                    "car #{}: siren state {state} set (the game reads {read}{})",
+                    car.vehicle_id,
+                    if read == state { "" } else { ": refused for now, tried again" }
+                ));
+            }
+            None => {
+                side.siren_state.result(state, state);
+                police_missing_once(0, "veh_set_emergency_siren_state_h missing from rvas.json (or no script handle): copies show no siren lights");
+            }
+        }
+    }
     let before = side.applied;
     let plan = plan_car(&mut side.applied, car.flags, Some(&status), wheeled, coop_ms(now));
     if plan == CarPlan::NOTHING {
@@ -3549,7 +3572,8 @@ struct CarFitTry {
 /// One try at fitting a car shown for co-op with a look: the preset first (it sets the kit, so
 /// parts outside the copy's kit fit), then the parts it lacks, then off with the parts the car
 /// does not have. `Err` says why nothing can be done for this look.
-fn apply_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64, l: &crate::coop::VehLooks) -> Result<CarFitTry, &'static str> {
+/// `keep_extra`: the look's list was cut short (traffic looks): parts are only added.
+fn apply_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64, l: &crate::coop::VehLooks, keep_extra: bool) -> Result<CarFitTry, &'static str> {
     use crate::coop::cars::plan_fit;
     if rvas.fn_get_veh_mod_comp == 0 {
         // Without it the copy's component cannot be checked, and the mod natives crash on a car
@@ -3571,7 +3595,14 @@ fn apply_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64, l: &crate::coop::Ve
     };
     let mut have = read_veh_mod_comp(rvas, comp).ok_or("the copy's mod component could not be read")?;
     let mut out = CarFitTry { comp, kit_here: have.kit, preset_before: have.preset, preset_now: have.preset, ..CarFitTry::default() };
-    let mut plan = plan_fit(l, have.preset, &have.parts);
+    let fit = |have: &VehModComp| {
+        let mut p = plan_fit(l, have.preset, &have.parts);
+        if keep_extra {
+            p.remove.clear();
+        }
+        p
+    };
+    let mut plan = fit(&have);
     if plan.done() {
         out.done = true;
         return Ok(out);
@@ -3596,7 +3627,7 @@ fn apply_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64, l: &crate::coop::Ve
             out.comp = comp;
             out.kit_here = have.kit;
             out.preset_now = have.preset;
-            plan = plan_fit(l, have.preset, &have.parts);
+            plan = fit(&have);
         }
     }
     // SAFETY: verified 2-arg mod item natives `(&ScriptHandle16, item) -> u8`; component checked.
@@ -4168,7 +4199,7 @@ fn apply_coop_car_looks(base: u64, rvas: &RvaTable, st: &mut CoopCarSide, l: &cr
         "{kit}, parts {}, paint {p1:#x}/{p2:#x}/{p3:#x}, trim {trim:#x}, livery {livery:#x}",
         l.mods.len()
     );
-    match apply_vehicle_looks(base, rvas, st.entity, l) {
+    match apply_vehicle_looks(base, rvas, st.entity, l, false) {
         Err(why) => {
             st.looks_done = true;
             crate::coop::coop_log(&format!("could not fit a player's car ({what}): {why}"));
@@ -11650,24 +11681,53 @@ fn resolve_local_net_player(base: u64, rvas: &RvaTable) -> u64 {
     0
 }
 
+/// `PLAYER::SET_POLICE_IGNORE_PLAYER` or `SET_EVERYONE_IGNORE_PLAYER` (their inners take the
+/// player's ped, docs/research/police Q3). False without the key.
+fn set_player_ignored(base: u64, fn_rva: u64, ped: u64, on: bool) -> bool {
+    if fn_rva == 0 || ped <= 0x10000 {
+        return false;
+    }
+    // SAFETY: verified `(CPed*, bool)` inners 0x03E95C70 / 0x03E96610 (rvas-proposed.json).
+    let f: extern "system" fn(u64, u8) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+    f(ped, u8::from(on));
+    true
+}
+
+/// `PLAYER::SET_DISPATCH_COPS_FOR_PLAYER`'s inner on the local player object: whether the wanted
+/// system sends cops for them. Older builds wrote 0 here when "Ignored by all" was turned off (the
+/// key was misnamed `set_everyone_ignore_player`), so a player could get stars and no cops.
+fn set_dispatch_cops(base: u64, rvas: &RvaTable, np: u64, on: bool) -> bool {
+    if rvas.fn_set_dispatch_cops_for_player == 0 || np <= 0x10000 {
+        return false;
+    }
+    // SAFETY: verified `(player object, bool)` (0x02F52320, reached only from the native's inner
+    // 0x03E966D0 with the object of `get_net_player`).
+    let f: extern "system" fn(u64, u8) = unsafe { std::mem::transmute((base + rvas.fn_set_dispatch_cops_for_player) as usize) };
+    f(np, u8::from(on));
+    true
+}
+
+/// "Ignored by all": the police and everyone ignore the player (the real natives), the ped flags
+/// that keep crimes from being noticed, and no stars. Turning it off (and "Fix world prompts")
+/// undoes that and makes sure cops are dispatched again (never switches dispatch off).
 fn apply_ignored_by_all(base: u64, rvas: &RvaTable, ignore: bool) {
     let np = resolve_local_net_player(base, rvas);
     if np > 0x10000 {
         DIAG_NET_PLAYER.store(np, Ordering::Relaxed);
-        if rvas.fn_set_police_ignore_player != 0 {
-            let f: extern "system" fn(u64, u8) = unsafe {
-                std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
-            };
-            f(np, u8::from(ignore));
-        }
-        if rvas.fn_set_everyone_ignore_player != 0 {
-            let f: extern "system" fn(u64, u8) = unsafe {
-                std::mem::transmute((base + rvas.fn_set_everyone_ignore_player) as usize)
-            };
-            f(np, u8::from(ignore));
+        if !ignore {
+            let _ = set_dispatch_cops(base, rvas, np, true);
+            if rvas.fn_set_wanted_alert_suppression_blocked != 0 {
+                // SAFETY: verified `(player object, bool)` (0x02F522C0, `_SET_WANTED_ALERT_SUPPRESSION_BLOCKED`);
+                // 0 as older builds wrote on every reset.
+                let f: extern "system" fn(u64, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_set_wanted_alert_suppression_blocked) as usize) };
+                f(np, 0);
+            }
         }
     }
     if let Some(ped) = read_local_ped(base, rvas) {
+        let _ = set_player_ignored(base, rvas.fn_set_police_ignore_player_h, ped, ignore);
+        let _ = set_player_ignored(base, rvas.fn_set_everyone_ignore_player_h, ped, ignore);
         // Verified `ePedScriptConfigFlags` (Story Mode equivalent of MP CNetGamePlayer ignore flags):
         // 7=DontInfluenceWantedLevel, 57=Avoidance_Ignored_by_All, 96=DontBehaveLikeLaw,
         // 97=DisablePoliceInvestigatingBody, 113=CantWitnessCrimes,
@@ -22119,14 +22179,8 @@ fn step_zombie_apocalypse(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
             // Restore normal police/wanted behavior cleanly unless user's own toggles are ON!
             let loops = LOOP_MASK.load(Ordering::Relaxed);
             if (loops & (LOOP_NEVER_WANTED | LOOP_IGNORED_BY_ALL)) == 0 {
-                let np = resolve_local_net_player(base, rvas);
-                if np > 0x10000 && rvas.fn_set_police_ignore_player != 0 {
-                    let f: extern "system" fn(u64, u8) = unsafe {
-                        std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
-                    };
-                    f(np, 0);
-                }
                 if let Some(ped) = read_local_ped(base, rvas) {
+                    let _ = set_player_ignored(base, rvas.fn_set_police_ignore_player_h, ped, false);
                     set_ped_config_flag(base, rvas, ped, 7, false);
                     set_ped_config_flag(base, rvas, ped, 96, false);
                     set_ped_config_flag(base, rvas, ped, 97, false);
@@ -22154,13 +22208,7 @@ fn step_zombie_apocalypse(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
             }
             let _ = trainer::safe_write(max_addr, 0i32);
         }
-        let np = resolve_local_net_player(base, rvas);
-        if np > 0x10000 && rvas.fn_set_police_ignore_player != 0 {
-            let f: extern "system" fn(u64, u8) = unsafe {
-                std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
-            };
-            f(np, 1);
-        }
+        let _ = set_player_ignored(base, rvas.fn_set_police_ignore_player_h, player, true);
         set_ped_config_flag(base, rvas, player, 7, true); // DontInfluenceWantedLevel
         set_ped_config_flag(base, rvas, player, 96, true); // DontBehaveLikeLaw
         set_ped_config_flag(base, rvas, player, 97, true); // DisablePoliceInvestigatingBody
@@ -31270,6 +31318,395 @@ fn log_traffic_pop(kind: &str, ent: u64, model: u64, pop: Option<(u32, u32)>, ex
     crate::coop::coop_log(&format!("traffic: {kind} {ent:#x} model {model:#x} population {pop}{extra}"));
 }
 
+// ---- Police in co-op (docs/research/police/NOTES.md) ----
+// Every game keeps its own wanted level and dispatch. The units the game dispatched (its
+// 110-slot table) are never this game's traffic: the owner's scan leaves them out, a follower's
+// sweep never removes them, and they are read on their own for the players near
+// (`scan_own_dispatch`). Police cars, theirs and the traffic's, travel with their look and siren
+// state; copies get the look first, then the siren state.
+
+/// The dispatched units (people) as last read, and when.
+static DISPATCH_READ: Mutex<Option<(Instant, Vec<u64>)>> = Mutex::new(None);
+const DISPATCH_READ_EVERY: Duration = Duration::from_millis(100);
+/// Cars dispatched units sat in, and when they last did: still theirs (never traffic, never
+/// swept) for a while after the units got out to chase on foot.
+static DISPATCH_CARS: Mutex<crate::coop::police::UnitCars> = Mutex::new(crate::coop::police::UnitCars::new());
+const DISPATCH_CAR_KEEP_MS: u64 = 90_000;
+/// A server that takes police sets, with sharing on: dispatched units go on their own path
+/// (otherwise they stay in the traffic, as before).
+static POLICE_SHARING: AtomicBool = AtomicBool::new(false);
+/// Look, police tag and siren-capability of this game's cars as read lately (re-read every few s).
+static CAR_POLICE_READ: Mutex<Vec<CarPoliceRead>> = Mutex::new(Vec::new());
+const CAR_POLICE_EVERY: Duration = Duration::from_secs(3);
+/// Police log lines answering the in-game tests (T2 police tag, T3 dispatch while following, T4
+/// population of dispatched units, T6 sirens on copies, own police cars): (said, last) per topic.
+static POLICE_SAID: Mutex<[(u32, Option<Instant>); 8]> = Mutex::new([(0, None); 8]);
+/// Police: missing keys said once each (bit 0: siren state, 1: looks on traffic, 2: dispatch table).
+static POLICE_MISSING_SAID: AtomicU8 = AtomicU8::new(0);
+/// T3: when the player was first seen wanted while following (and with how many units since).
+static POLICE_WANTED_SINCE: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+/// When the T3 watch last looked (once a second).
+static POLICE_WATCH_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+const POLICE_T2: usize = 0;
+const POLICE_T3: usize = 1;
+const POLICE_T4: usize = 2;
+const POLICE_T6: usize = 3;
+const POLICE_OWN: usize = 4;
+const POLICE_SWEEP: usize = 5;
+const POLICE_T3_GUARD: usize = 6;
+
+#[derive(Clone, Copy, Debug)]
+struct CarPoliceRead {
+    entity: u64,
+    model: u64,
+    look: Option<tides_coop_proto::TrafficLook>,
+    law: Option<bool>,
+    /// A car whose siren state is read every time (law cars, and any car seen with one on).
+    siren_capable: bool,
+    at: Instant,
+}
+
+/// A police log line on `topic`, at most `max` times and 10 s apart.
+fn police_log(topic: usize, max: u32, msg: &str) -> bool {
+    let mut said = POLICE_SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, last) = &mut said[topic];
+    if *n >= max || last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+        return false;
+    }
+    *n += 1;
+    *last = Some(Instant::now());
+    drop(said);
+    crate::coop::coop_log(&format!("police: {msg}"));
+    true
+}
+
+fn police_missing_once(bit: u8, what: &str) {
+    if POLICE_MISSING_SAID.fetch_or(1 << bit, Ordering::Relaxed) & (1 << bit) == 0 {
+        crate::coop::coop_log(&format!("police: {what}"));
+    }
+}
+
+/// A car's siren state (0-5): the door-lock component byte +0x60, bits 3-5 (NOTES Q1).
+fn read_siren_state(base: u64, rvas: &RvaTable, veh: u64) -> Option<u8> {
+    coop_comp(base, rvas, rvas.fn_get_veh_door_lock_comp, veh)
+        .and_then(|c| trainer::safe_read::<u8>((c + VEH_LIGHT_STATE_OFF) as usize))
+        .map(crate::coop::police::siren_state_of)
+}
+
+/// `_IS_LAW_ENFORCEMENT_VEHICLE` (the "police" tag the kit gives), None without the key.
+fn veh_is_law(base: u64, rvas: &RvaTable, veh: u64) -> Option<bool> {
+    if rvas.fn_veh_is_law_enforcement_h == 0 {
+        return None;
+    }
+    let h = get_entity_script_handle(base, rvas, veh)?;
+    // SAFETY: verified `(const ScriptHandle*) -> bool` inner 0x04AA8490 (resolves the handle itself).
+    let f: extern "system" fn(*const trainer::ScriptHandle) -> u8 = unsafe { std::mem::transmute((base + rvas.fn_veh_is_law_enforcement_h) as usize) };
+    Some(f(&h) != 0)
+}
+
+/// `_IS_PED_A_COP`, None without the key.
+fn ped_is_cop(base: u64, rvas: &RvaTable, ped: u64) -> Option<bool> {
+    coop_ped_bool(base, rvas.fn_ped_is_cop_h, ped)
+}
+
+/// Sets a car's siren state with `_SET_EMERGENCY_VEHICLE_SIREN_STATE` (after its look: the game
+/// refuses a state the car has no part for), and with `no_driver` lets it sound without a driver
+/// that drives. Some(what the game reads back) or None without the key.
+fn set_siren_state(base: u64, rvas: &RvaTable, veh: u64, state: u8, no_driver: bool) -> Option<u8> {
+    if rvas.fn_veh_set_emergency_siren_state_h == 0 {
+        return None;
+    }
+    let h = get_entity_script_handle(base, rvas, veh)?;
+    // SAFETY: verified `(const ScriptHandle*, u32 state 0..5, u32 mode 0..2, u32 p3)` inner
+    // 0x04AA26A0; it resolves the handle and the door-lock component itself.
+    let f: extern "system" fn(*const trainer::ScriptHandle, u32, u32, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_emergency_siren_state_h) as usize) };
+    f(&h, u32::from(state.min(5)), 0, 0);
+    if no_driver && rvas.fn_veh_set_siren_no_driver_h != 0 {
+        // SAFETY: verified `(const ScriptHandle*, bool)` inner of SET_SIREN_WITH_NO_DRIVER (0x05E8F9C0).
+        let g: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe { std::mem::transmute((base + rvas.fn_veh_set_siren_no_driver_h) as usize) };
+        g(&h, u8::from(state != 0));
+    }
+    Some(read_siren_state(base, rvas, veh).unwrap_or(state))
+}
+
+/// A ped from its ped-pool handle, as the dispatch collector resolves it (0x003F1544): index in
+/// the low 17 bits, the slot's flags must hold the pool's live mask and the handle's generation.
+fn ped_from_pool_handle(base: u64, rvas: &RvaTable, h: u32) -> Option<u64> {
+    if (h & 0x1_FFFF) == 0x1_FFFF || rvas.ped_pool == 0 {
+        return None;
+    }
+    let pool = trainer::safe_read::<u64>((base + rvas.ped_pool) as usize).filter(|&p| p > 0x10000)?;
+    let storage = trainer::safe_read::<u64>((pool + rvas.pool_storage) as usize).filter(|&p| p > 0x10000)?;
+    let stride = trainer::safe_read::<u32>((pool + rvas.pool_elem_size) as usize).filter(|s| (64..=32_768).contains(s))?;
+    let max = trainer::safe_read::<u32>((pool + rvas.pool_max_count) as usize)?;
+    let flags = trainer::safe_read::<u64>((pool + rvas.pool_flags) as usize).filter(|&p| p > 0x10000)?;
+    let mask = trainer::safe_read::<u32>((pool + 0x30) as usize)?;
+    let idx = crate::coop::police::pool_handle_index(h, max, mask, |i| trainer::safe_read::<u32>((flags + u64::from(i) * 4) as usize))?;
+    Some(storage + u64::from(idx) * u64::from(stride))
+}
+
+/// The people in the game's dispatched-unit table (sorted), read at most every 100 ms: a walk of
+/// the 110 record pointers when the count byte says there are any (NOTES Q2). Empty without the
+/// keys (said once).
+fn dispatched_peds(base: u64, rvas: &RvaTable, now: Instant) -> Vec<u64> {
+    const SLOTS: usize = 110;
+    if rvas.dispatch_unit_table == 0 || rvas.dispatch_rec_ped_off == 0 {
+        police_missing_once(2, "dispatch_unit_table / dispatch_rec_ped_off missing from rvas.json: the units your wanted level brings are neither shared nor kept from the sweep");
+        return Vec::new();
+    }
+    let mut cache = DISPATCH_READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, v)) = cache.as_ref()
+        && now.saturating_duration_since(*at) < DISPATCH_READ_EVERY
+    {
+        return v.clone();
+    }
+    let mut out = Vec::new();
+    let count = if rvas.dispatch_unit_count != 0 { trainer::safe_read::<u8>((base + rvas.dispatch_unit_count) as usize).unwrap_or(1) } else { 1 };
+    if count > 0
+        && let Some(slots) = trainer::safe_read::<[u64; SLOTS]>((base + rvas.dispatch_unit_table) as usize)
+    {
+        for rec in slots.into_iter().filter(|&r| r > 0x10000) {
+            if let Some(ped) = trainer::safe_read::<u32>((rec + rvas.dispatch_rec_ped_off) as usize).and_then(|h| ped_from_pool_handle(base, rvas, h)) {
+                out.push(ped);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    *cache = Some((now, out.clone()));
+    out
+}
+
+/// The cars dispatched units sat in lately and still in the game (see [`DISPATCH_CARS`]).
+fn dispatch_cars(base: u64, rvas: &RvaTable, now: Instant) -> Vec<u64> {
+    let mut cars = DISPATCH_CARS.lock().unwrap_or_else(|e| e.into_inner());
+    cars.current(coop_ms(now) as u64, DISPATCH_CAR_KEEP_MS, |c| trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, c))
+}
+
+fn note_dispatch_car(car: u64, now: Instant) {
+    DISPATCH_CARS.lock().unwrap_or_else(|e| e.into_inner()).note(car, coop_ms(now) as u64);
+}
+
+/// A car of this game's as police travel needs it: siren state, look (re-read every few s),
+/// [`tflag::LAW`] for police cars. Looks are read for every car (they fix wrong variants of any
+/// model); without `get_veh_mod_comp` none are sent (said once).
+fn car_police_fields(base: u64, rvas: &RvaTable, veh: u64, model: u64, now: Instant) -> (u8, Option<tides_coop_proto::TrafficLook>, u8) {
+    use tides_coop_proto::traffic::tflag;
+    let mut reads = CAR_POLICE_READ.lock().unwrap_or_else(|e| e.into_inner());
+    let i = match reads.iter().position(|r| r.entity == veh && r.model == model) {
+        Some(i) if now.saturating_duration_since(reads[i].at) < CAR_POLICE_EVERY => i,
+        found => {
+            let look = if rvas.fn_get_veh_mod_comp == 0 {
+                police_missing_once(1, "get_veh_mod_comp missing from rvas.json: traffic cars travel without their look (copies show the model's default)");
+                None
+            } else {
+                let comp = veh_mod_comp_ptr(base, rvas, veh);
+                (comp != 0)
+                    .then(|| read_veh_mod_comp(rvas, comp))
+                    .flatten()
+                    .map(|m| tides_coop_proto::TrafficLook::new(m.kit, m.preset, &crate::coop::cars::order_parts(m.parts)))
+            };
+            let law = veh_is_law(base, rvas, veh);
+            let siren_now = read_siren_state(base, rvas, veh).unwrap_or(0);
+            let r = CarPoliceRead { entity: veh, model, look, law, siren_capable: law == Some(true) || siren_now != 0, at: now };
+            match found {
+                Some(i) => {
+                    reads[i] = r;
+                    i
+                }
+                None => {
+                    reads.push(r);
+                    reads.len() - 1
+                }
+            }
+        }
+    };
+    let r = reads[i];
+    drop(reads);
+    let siren = if r.siren_capable { read_siren_state(base, rvas, veh).unwrap_or(0) } else { 0 };
+    if r.law == Some(true)
+        && let Some(l) = r.look
+    {
+        police_log(
+            POLICE_OWN,
+            4,
+            &format!(
+                "your police car {veh:#x} model {model:#x}: kit {:#x}, preset {:#x}, {} parts{}, siren state {siren}: sent with it",
+                l.kit,
+                l.preset,
+                l.parts().len(),
+                if l.cut { " (more not sent)" } else { "" }
+            ),
+        );
+    }
+    (siren, r.look, if r.law == Some(true) { tflag::LAW } else { 0 })
+}
+
+/// Forgets the reads of cars no longer around.
+fn trim_car_police_reads(now: Instant) {
+    CAR_POLICE_READ.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| now.saturating_duration_since(r.at) < CAR_POLICE_EVERY * 4);
+}
+
+/// A car of this game's as it is sent (traffic or a dispatched unit's).
+fn seen_car_of(
+    base: u64,
+    rvas: &RvaTable,
+    v: u64,
+    driver: Option<u64>,
+    motion: &mut Vec<(u64, [f32; 3], Instant, [f32; 3])>,
+    now: Instant,
+) -> Option<crate::coop::traffic::SeenCar> {
+    use tides_coop_proto::traffic::tflag;
+    let (r, f, u, p) = trainer::read_entity_basis_and_pos(v, rvas)?;
+    let model = read_entity_model_hash64(v);
+    if model == 0 {
+        return None;
+    }
+    let parked = read_vehicle_parked(base, rvas, v);
+    let driver_model = driver.map_or(0, read_entity_model_hash64);
+    let mut flags = 0u8;
+    if parked {
+        flags |= tflag::PARKED;
+    }
+    if driver.is_some() {
+        flags |= tflag::HAS_DRIVER;
+    }
+    let (siren, look, law) = car_police_fields(base, rvas, v, model, now);
+    Some(crate::coop::traffic::SeenCar {
+        entity: v,
+        model,
+        pos: p,
+        rot: crate::coop::interp::quat_from_basis(r, f, u),
+        vel: traffic_measured_vel(motion, v, p, now),
+        steering: read_vehicle_steering_i8(base, rvas, v),
+        flags: flags | law,
+        driver_model,
+        parts: read_car_parts(base, rvas, v),
+        siren,
+        look,
+    })
+}
+
+/// A person of this game's as they are sent (traffic or a dispatched unit), and whether dead.
+fn seen_ped_of(base: u64, rvas: &RvaTable, q: u64, motion: &mut Vec<(u64, [f32; 3], Instant, [f32; 3])>, now: Instant) -> Option<(crate::coop::traffic::SeenPed, bool)> {
+    use tides_coop_proto::traffic::{pstat, tflag};
+    let (_, f, _, p) = trainer::read_entity_basis_and_pos(q, rvas)?;
+    let model = read_entity_model_hash64(q);
+    if model == 0 {
+        return None;
+    }
+    let vel = traffic_measured_vel(motion, q, p, now);
+    // Health as a share of their maximum (read without creating the component), dead,
+    // knocked over: what the followers' copies are put through.
+    let health = read_ped_health(base, rvas, q).filter(|&(_, max)| max > 0.0).map(|(cur, max)| (cur / max).clamp(0.0, 1.0));
+    let dead = is_ped_dead_safe(base, rvas, q) || health.is_some_and(|h| h <= 0.0);
+    let ragdoll = !dead && read_ped_ragdolling(base, rvas, q).unwrap_or(false);
+    let status = if dead || ragdoll || health.is_some_and(|h| h < 0.995) {
+        let mut bits = if health.is_some() { pstat::HAVE } else { 0 };
+        if dead {
+            bits |= pstat::DEAD;
+        }
+        if ragdoll {
+            bits |= pstat::RAGDOLL;
+        }
+        tides_coop_proto::TrafficPedStatus { bits, health: tides_coop_proto::health_to_u8(health.unwrap_or(1.0)) }
+    } else {
+        tides_coop_proto::TrafficPedStatus::default()
+    };
+    let ped = crate::coop::traffic::SeenPed {
+        entity: q,
+        model,
+        pos: p,
+        heading: (-f[0]).atan2(f[1]).to_degrees(),
+        vel: [vel[0], vel[1]],
+        flags: if dead { tflag::DEAD } else { 0 },
+        status,
+    };
+    Some((ped, dead))
+}
+
+/// What is ours and dispatched: the units (people) and the cars they are in or were in lately.
+/// Cars seen with a unit in them now are remembered.
+fn own_dispatch(base: u64, rvas: &RvaTable, now: Instant) -> crate::coop::police::DispatchView {
+    crate::coop::police::DispatchView::new(dispatched_peds(base, rvas, now), dispatch_cars(base, rvas, now))
+}
+
+/// The units this game's wanted level brought, for the players near: cars with a unit in them
+/// (or with one lately) and units on foot, within the traffic radius. Never other players'
+/// copies, never the player's own car.
+fn scan_own_dispatch(
+    base: u64,
+    rvas: &RvaTable,
+    local_ped: u64,
+    cur_veh: Option<u64>,
+    pos: [f32; 3],
+    now: Instant,
+) -> (Vec<crate::coop::traffic::SeenCar>, Vec<crate::coop::traffic::SeenPed>) {
+    use tides_coop_proto::traffic::{MAX_DISPATCH_CARS, MAX_DISPATCH_PEDS, tflag};
+    let view = own_dispatch(base, rvas, now);
+    if view.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let radius = crate::coop::traffic_tuning().radius_m;
+    let mut exclude = traffic_exclusions(base, rvas, local_ped, cur_veh);
+    exclude.extend(crate::coop::traffic_entities());
+    exclude.sort_unstable();
+    exclude.dedup();
+    let mut motion = TRAFFIC_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cars = Vec::new();
+    let mut seated: Vec<u64> = Vec::new();
+    for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, radius, &exclude, 64) {
+        let (driver, occupants) = read_vehicle_seats(base, rvas, v);
+        let manned = view.manned(&occupants);
+        if !view.is_unit_car(v, &occupants) {
+            continue;
+        }
+        if occupants.iter().any(|&o| o == local_ped || is_player_ped(base, rvas, o)) {
+            continue;
+        }
+        if manned {
+            note_dispatch_car(v, now);
+        }
+        seated.extend(&occupants);
+        if cars.len() < MAX_DISPATCH_CARS
+            && let Some(c) = seen_car_of(base, rvas, v, driver, &mut motion, now)
+        {
+            if let Some(&unit) = occupants.iter().find(|&&o| view.is_unit(o)) {
+                let pop = |e: u64| read_entity_pop(rvas, e).map_or_else(|| "unknown".to_owned(), |(now, before)| format!("{now} (before {before})"));
+                let _ = police_log(
+                    POLICE_T4,
+                    4,
+                    &format!(
+                        "T4: dispatched unit {unit:#x} (model {:#x}, a cop: {}) population {}; their car {v:#x} (model {:#x}, police tag {}) population {}",
+                        read_entity_model_hash64(unit),
+                        ped_is_cop(base, rvas, unit).map_or_else(|| "unknown".to_owned(), |b| b.to_string()),
+                        pop(unit),
+                        c.model,
+                        c.flags & tflag::LAW != 0,
+                        pop(v)
+                    ),
+                );
+            }
+            cars.push(c);
+        }
+    }
+    let mut peds = Vec::new();
+    for &q in view.units() {
+        if peds.len() >= MAX_DISPATCH_PEDS || seated.contains(&q) || exclude.binary_search(&q).is_ok() || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, q) {
+            continue;
+        }
+        if let Some((mut sp, _)) = seen_ped_of(base, rvas, q, &mut motion, now)
+            && crate::coop::interp::dist(sp.pos, pos) <= radius
+        {
+            sp.flags |= tflag::LAW;
+            peds.push(sp);
+        }
+    }
+    (cars, peds)
+}
+
 /// For an owner: its own traffic near it, as the followers will see it. `with_peds`: also the
 /// people (every other read).
 fn scan_own_traffic(
@@ -31281,12 +31718,15 @@ fn scan_own_traffic(
     with_peds: bool,
     now: Instant,
 ) -> (Vec<crate::coop::traffic::SeenCar>, Option<Vec<crate::coop::traffic::SeenPed>>) {
-    use crate::coop::traffic::{SeenCar, SeenPed};
-    use tides_coop_proto::traffic::{MAX_CARS_SET, MAX_PEDS_SET, pstat, tflag};
+    use tides_coop_proto::traffic::{MAX_CARS_SET, MAX_PEDS_SET};
     let radius = crate::coop::traffic_tuning().radius_m;
     let skip = crate::coop::traffic_skip_pop();
     let exclude = traffic_exclusions(base, rvas, local_ped, cur_veh);
     let peers = coop_peer_peds();
+    // Police: the units your wanted level brought go on their own path (`scan_own_dispatch`)
+    // with a server that takes them; with an older one they stay in the traffic, as before.
+    let view = if POLICE_SHARING.load(Ordering::Relaxed) { own_dispatch(base, rvas, now) } else { crate::coop::police::DispatchView::default() };
+    let mut dispatched = 0u32;
     let mut motion = TRAFFIC_MOTION.lock().unwrap_or_else(|e| e.into_inner());
     let mut census = ([0u16; 16], [0u16; 16], 0u32);
     let mut in_cars: Vec<u64> = Vec::new();
@@ -31294,6 +31734,13 @@ fn scan_own_traffic(
     for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, radius, &exclude, MAX_CARS_SET) {
         let (driver, occupants) = read_vehicle_seats(base, rvas, v);
         in_cars.extend(&occupants);
+        if view.scan_skips_car(v, &occupants) {
+            if view.manned(&occupants) {
+                note_dispatch_car(v, now);
+            }
+            dispatched += 1;
+            continue;
+        }
         let pop = read_entity_pop(rvas, v);
         if let Some((p, _)) = pop {
             census.0[p as usize] += 1;
@@ -31307,44 +31754,26 @@ fn scan_own_traffic(
             census.2 += 1;
             continue;
         }
-        let Some((r, f, u, p)) = trainer::read_entity_basis_and_pos(v, rvas) else {
+        let Some(c) = seen_car_of(base, rvas, v, driver, &mut motion, now) else {
             continue;
         };
-        let model = read_entity_model_hash64(v);
-        if model == 0 {
-            continue;
-        }
-        let parked = read_vehicle_parked(base, rvas, v);
-        let driver_model = driver.map_or(0, read_entity_model_hash64);
-        let mut flags = 0u8;
-        if parked {
-            flags |= tflag::PARKED;
-        }
-        if driver.is_some() {
-            flags |= tflag::HAS_DRIVER;
-        }
-        let vel = traffic_measured_vel(&mut motion, v, p, now);
         if TRAFFIC_POP_LOGGED.load(Ordering::Relaxed) < 12 {
-            let what = format!("{}{}", if parked { ", parked" } else { "" }, driver.map_or_else(String::new, |_| format!(", driver model {driver_model:#x}")));
-            log_traffic_pop("car", v, model, pop, &what);
+            let parked = c.flags & tides_coop_proto::traffic::tflag::PARKED != 0;
+            let what = format!("{}{}", if parked { ", parked" } else { "" }, driver.map_or_else(String::new, |_| format!(", driver model {:#x}", c.driver_model)));
+            log_traffic_pop("car", v, c.model, pop, &what);
         }
-        cars.push(SeenCar {
-            entity: v,
-            model,
-            pos: p,
-            rot: crate::coop::interp::quat_from_basis(r, f, u),
-            vel,
-            steering: read_vehicle_steering_i8(base, rvas, v),
-            flags,
-            driver_model,
-            parts: read_car_parts(base, rvas, v),
-        });
+        cars.push(c);
     }
+    trim_car_police_reads(now);
     let peds = with_peds.then(|| {
         let mut out = Vec::new();
         for (_, q) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, radius, &exclude, MAX_PEDS_SET) {
-            // People in cars travel with them.
+            // People in cars travel with them; dispatched units on their own path.
             if in_cars.contains(&q) {
+                continue;
+            }
+            if view.scan_skips_ped(q) {
+                dispatched += 1;
                 continue;
             }
             let pop = read_entity_pop(rvas, q);
@@ -31359,46 +31788,19 @@ fn scan_own_traffic(
                 census.2 += 1;
                 continue;
             }
-            let Some((_, f, _, p)) = trainer::read_entity_basis_and_pos(q, rvas) else {
+            let Some((sp, dead)) = seen_ped_of(base, rvas, q, &mut motion, now) else {
                 continue;
-            };
-            let model = read_entity_model_hash64(q);
-            if model == 0 {
-                continue;
-            }
-            let vel = traffic_measured_vel(&mut motion, q, p, now);
-            // Health as a share of their maximum (read without creating the component), dead,
-            // knocked over: what the followers' copies are put through.
-            let health = read_ped_health(base, rvas, q).filter(|&(_, max)| max > 0.0).map(|(cur, max)| (cur / max).clamp(0.0, 1.0));
-            let dead = is_ped_dead_safe(base, rvas, q) || health.is_some_and(|h| h <= 0.0);
-            let ragdoll = !dead && read_ped_ragdolling(base, rvas, q).unwrap_or(false);
-            let status = if dead || ragdoll || health.is_some_and(|h| h < 0.995) {
-                let mut bits = if health.is_some() { pstat::HAVE } else { 0 };
-                if dead {
-                    bits |= pstat::DEAD;
-                }
-                if ragdoll {
-                    bits |= pstat::RAGDOLL;
-                }
-                tides_coop_proto::TrafficPedStatus { bits, health: tides_coop_proto::health_to_u8(health.unwrap_or(1.0)) }
-            } else {
-                tides_coop_proto::TrafficPedStatus::default()
             };
             if TRAFFIC_POP_LOGGED.load(Ordering::Relaxed) < 12 {
-                log_traffic_pop("person", q, model, pop, if dead { ", dead" } else { "" });
+                log_traffic_pop("person", q, sp.model, pop, if dead { ", dead" } else { "" });
             }
-            out.push(SeenPed {
-                entity: q,
-                model,
-                pos: p,
-                heading: (-f[0]).atan2(f[1]).to_degrees(),
-                vel: [vel[0], vel[1]],
-                flags: if dead { tflag::DEAD } else { 0 },
-                status,
-            });
+            out.push(sp);
         }
         out
     });
+    if dispatched > 0 {
+        let _ = police_log(POLICE_SWEEP, 3, &format!("{dispatched} cars and people your wanted level brought are left out of your traffic: they are shared as your police units"));
+    }
     motion.retain(|m| now.duration_since(m.2) < Duration::from_secs(2));
     if with_peds && !TRAFFIC_CENSUS_LOGGED.swap(true, Ordering::Relaxed) {
         let list = |c: &[u16; 16]| {
@@ -31464,8 +31866,19 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
     let mut exclude = traffic_exclusions(base, rvas, local_ped, cur_veh);
     exclude.extend(copies);
     exclude.extend(&peers);
+    // Police: the units your own wanted level brought, and the cars they came in, are never
+    // swept (a car with one in any seat is left alone below, as with every excluded occupant).
+    let view = own_dispatch(base, rvas, Instant::now());
+    exclude.extend(view.sweep_exclusions());
     exclude.sort_unstable();
     exclude.dedup();
+    if !view.is_empty() {
+        let _ = police_log(
+            POLICE_SWEEP,
+            3,
+            &format!("following: {} police units and {} of their cars your wanted level brought are kept (never swept)", view.units().len(), view.cars().len()),
+        );
+    }
     let skip = crate::coop::traffic_skip_pop();
     let skipped = |e: u64| read_entity_pop(rvas, e).is_some_and(|(p, _)| skip & (1 << p) != 0);
     let mut done = 0usize;
@@ -31478,6 +31891,9 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
             continue;
         }
         if occupants.iter().any(|&o| o == local_ped || peers.contains(&o) || exclude.binary_search(&o).is_ok() || is_player_ped(base, rvas, o)) {
+            if view.manned(&occupants) {
+                note_dispatch_car(v, Instant::now());
+            }
             continue;
         }
         if done + occupants.len() + 1 > SWEEP_PER_TICK {
@@ -31831,6 +32247,118 @@ fn check_adopted_traffic(base: u64, rvas: &RvaTable, pos: [f32; 3], adopted: &[c
 /// Shared traffic in this frame of the co-op tick: the follower's sweep, copies moved and
 /// spawned, taken-over copies set free.
 #[allow(clippy::too_many_arguments)]
+/// Police: a copy's look (preset, then parts) and then its siren state, as the owner's game has
+/// them; what took is told back to the traffic book (tried again a few times when not).
+fn apply_copy_police(base: u64, rvas: &RvaTable, c: &crate::coop::traffic::CarDraw) {
+    use tides_coop_proto::traffic::tflag;
+    let law_car = c.flags & tflag::LAW != 0;
+    if let Some(look) = &c.look {
+        let before = if law_car { veh_is_law(base, rvas, c.entity) } else { None };
+        let vl = crate::coop::traffic::veh_looks_of(look);
+        match apply_vehicle_looks(base, rvas, c.entity, &vl, look.cut) {
+            Ok(fit) => {
+                crate::coop::traffic_look_result(c.entity, fit.done);
+                if law_car && fit.comp != 0 {
+                    let after = veh_is_law(base, rvas, c.entity);
+                    let tag = |t: Option<bool>| t.map_or_else(|| "unknown".to_owned(), |b| if b { "yes".to_owned() } else { "no".to_owned() });
+                    let _ = police_log(
+                        POLICE_T2,
+                        6,
+                        &format!(
+                            "T2: copy police car #{} (model {:#x}): police tag before its look {}, after {} (preset {:#x} -> {:#x}, {} parts fitted{})",
+                            c.id,
+                            c.sampled.state.model,
+                            tag(before),
+                            tag(after),
+                            fit.preset_before,
+                            fit.preset_now,
+                            fit.missing,
+                            if fit.done { ", it had the look already" } else { "" }
+                        ),
+                    );
+                }
+            }
+            Err(why) => {
+                // Nothing can be done for this look: no more tries.
+                crate::coop::traffic_look_result(c.entity, true);
+                police_missing_once(1, &format!("traffic looks are not fitted on copies: {why}"));
+            }
+        }
+    }
+    if let Some(state) = c.siren {
+        let inert_driver = c.driver != 0;
+        match set_siren_state(base, rvas, c.entity, state, true) {
+            Some(read) => {
+                crate::coop::traffic_siren_result(c.entity, read == state);
+                if state != 0 {
+                    let _ = police_log(
+                        POLICE_T6,
+                        6,
+                        &format!(
+                            "T6: copy car #{} siren state {state} set, the game reads {read}{}; driver: {}; siren with no driver: {} (do lights and sound show?)",
+                            c.id,
+                            if read == state { "" } else { " (refused: no part for it yet, tried again)" },
+                            if inert_driver { "a copy that does not drive" } else { "none" },
+                            if rvas.fn_veh_set_siren_no_driver_h != 0 { "on" } else { "key missing" }
+                        ),
+                    );
+                }
+            }
+            None => {
+                crate::coop::traffic_siren_result(c.entity, true);
+                police_missing_once(0, "veh_set_emergency_siren_state_h missing from rvas.json (or no script handle): copies show no siren lights");
+            }
+        }
+    }
+}
+
+/// T3: a follower that is wanted: whether its own game dispatched units (the zero population
+/// caps might block them). Says what it sees every 10 s (a few times), and what a guard would
+/// need when no unit came in 20 s.
+fn police_watch(base: u64, rvas: &RvaTable, local_ped: u64, follower: bool, now: Instant) {
+    {
+        let mut at = POLICE_WATCH_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        *at = Some(now);
+    }
+    let mut since = POLICE_WANTED_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if !follower || local_ped <= 0x10000 {
+        *since = None;
+        return;
+    }
+    let wanted = read_live_wanted_level(base, rvas, local_ped);
+    if wanted <= 0 {
+        *since = None;
+        return;
+    }
+    let units = dispatched_peds(base, rvas, now);
+    let (at, most) = since.get_or_insert((now, 0));
+    *most = (*most).max(units.len());
+    let (at, most) = (*at, *most);
+    drop(since);
+    let count = if rvas.dispatch_unit_count != 0 { trainer::safe_read::<u8>((base + rvas.dispatch_unit_count) as usize).map_or_else(|| "?".to_owned(), |n| n.to_string()) } else { "?".to_owned() };
+    let held = POP_HOLD_ACTIVE.load(Ordering::Relaxed);
+    let _ = police_log(
+        POLICE_T3,
+        6,
+        &format!(
+            "T3: following and wanted ({wanted} stars) for {:.0} s: the dispatch table holds {} units (count byte {count}, at most {most} so far); your population is {}",
+            now.saturating_duration_since(at).as_secs_f32(),
+            units.len(),
+            if held { "held at 0 (caps 0)" } else { "not held" }
+        ),
+    );
+    if most == 0 && held && now.saturating_duration_since(at) >= Duration::from_secs(20) {
+        let _ = police_log(
+            POLICE_T3_GUARD,
+            2,
+            "T3: wanted for 20 s while following and your game dispatched no units: the zero population caps seem to block dispatch. A guard would lift the caps (veh_density_cap_random_set, max_ambient_ped_density_set back to the saved values) while you are wanted, and sweep only what is not police",
+        );
+    }
+}
+
 fn step_coop_traffic(
     base: u64,
     rvas: &RvaTable,
@@ -31844,6 +32372,8 @@ fn step_coop_traffic(
     now: Instant,
 ) {
     TRAFFIC_FOLLOWER.store(t.follower, Ordering::Relaxed);
+    POLICE_SHARING.store(t.police, Ordering::Relaxed);
+    police_watch(base, rvas, local_ped, t.follower, now);
     if TRAFFIC_DAMAGEABLE.swap(t.damageable, Ordering::Relaxed) != t.damageable && t.follower {
         crate::coop::coop_log(if t.damageable {
             "traffic: the copies can be shot, run over and blown up here: what you do to them is sent to their owner's game"
@@ -31894,6 +32424,9 @@ fn step_coop_traffic(
             && !set_car_parts(base, rvas, c.entity, parts)
         {
             traffic_missing_once(0, "the car part health setters are missing from rvas.json: car damage is not passed on");
+        }
+        if c.look.is_some() || c.siren.is_some() {
+            apply_copy_police(base, rvas, c);
         }
         if c.explode {
             if rvas.fn_add_explosion_native == 0 && rvas.fn_add_explosion == 0 {
@@ -31968,8 +32501,9 @@ fn step_coop_traffic(
             walk_traffic_ped(base, rvas, &mut sides[i], p, now);
         }
     }
-    // Followers with hits on: the copies near the player, read for what was done to them here.
-    if t.follower && t.damageable {
+    // Followers with hits on (and anyone showing another player's police units): the copies near
+    // the player, read for what was done to them here.
+    if t.damageable {
         let due = {
             let mut at = TRAFFIC_WATCH_AT.lock().unwrap_or_else(|e| e.into_inner());
             let due = at.is_none_or(|w| now.saturating_duration_since(w) >= crate::coop::traffic::WATCH_EVERY);
@@ -32260,6 +32794,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Your own traffic, read for the players who show it (only while you own it: sets 10 times a
     // second, near-car updates in between).
     let traffic_seen = crate::coop::traffic_scan_request().map(|with_peds| scan_own_traffic(base, rvas, ped, cur_veh, pos, with_peds, now));
+    // Police: the units your wanted level brought, for the players near (whoever owns the traffic).
+    let dispatch_seen = crate::coop::dispatch_scan_request().then(|| scan_own_dispatch(base, rvas, ped, cur_veh, pos, now));
     let local_frame = crate::coop::LocalCoopFrame {
         ped_model,
         pos,
@@ -32279,6 +32815,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         veh_looks: my_car_looks,
         car_states,
         traffic_seen,
+        dispatch_seen,
     };
     coop_try_enter_peer_car(base, rvas, pos, cur_veh.is_some());
     let actions = {

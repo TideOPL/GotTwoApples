@@ -20,6 +20,7 @@
 
 pub mod cars;
 pub mod interp;
+pub mod police;
 pub mod removal;
 pub mod sync;
 pub mod traffic;
@@ -90,6 +91,9 @@ pub struct LocalCoopFrame {
     pub car_states: Vec<(u64, VehicleState, VehStatus)>,
     /// The traffic [`traffic_scan_request`] asked for (owners): cars, and pedestrians when asked.
     pub traffic_seen: Option<(Vec<traffic::SeenCar>, Option<Vec<traffic::SeenPed>>)>,
+    /// Police: the units this game's wanted level brought, when [`dispatch_scan_request`] asked
+    /// (cars with a unit in them, units on foot).
+    pub dispatch_seen: Option<(Vec<traffic::SeenCar>, Vec<traffic::SeenPed>)>,
 }
 
 /// Another player as `hook.rs` should show them this frame.
@@ -187,6 +191,9 @@ pub struct TrafficActions {
     /// Every copy entity and taken-over entity: never swept, never reported as own traffic.
     pub copies: Vec<u64>,
     pub adopted: Vec<traffic::Adopted>,
+    /// Police: the server takes police sets and sharing is on, so this game's dispatched units
+    /// go on their own path (left out of its traffic).
+    pub police: bool,
 }
 
 /// A name tag to draw above another player.
@@ -864,6 +871,15 @@ impl Session {
                 }
             }
         }
+        if let Some((cars, peds)) = &local.dispatch_seen
+            && let Some((cars, peds)) = self.traffic.build_dispatch(cars, peds, local.pos, now)
+        {
+            // Police: your units, in as many packets as it takes (empty sets for a moment after
+            // the last one went, so the others' copies go at once).
+            for b in self.client.dispatch_report_set(&cars, &peds) {
+                self.send(&b);
+            }
+        }
         if self.traffic.hits_on() {
             let hits = self.traffic.take_hits(now);
             if !hits.is_empty()
@@ -933,6 +949,12 @@ impl Session {
             }
             ClientEvent::TrafficHits(h) => {
                 out.traffic.hit_orders.extend(self.traffic.on_hits(&h));
+                None
+            }
+            ClientEvent::Dispatch(m) => {
+                let server_ms = self.client.clock.unwrap(m.server_time) as f64;
+                let clock_now = self.client.clock.now(at).map(|v| v as f64);
+                traffic_destroy_later(self.traffic.on_dispatch(&m, server_ms, clock_now, at));
                 None
             }
         }
@@ -1277,9 +1299,12 @@ impl Session {
         t.sweep = self.traffic.sweep_due(now);
         let w = self.traffic.spawn_wants(local.pos);
         (t.spawn_cars, t.spawn_peds, t.spawn_drivers, t.preload) = (w.cars, w.peds, w.drivers, w.preload);
+        traffic_destroy_later(self.traffic.expire_dispatch(now));
         t.copies = self.traffic.copy_entities();
         t.adopted = self.traffic.adopted.clone();
-        t.damageable = t.follower && self.traffic.hits_on();
+        // Other players' police units can be hurt whatever the role (hits go to their player).
+        t.damageable = (t.follower || self.traffic.has_dispatch_copies()) && self.traffic.hits_on();
+        t.police = self.traffic.role.police && share_traffic();
         if let Some(line) = self.traffic.stats_due(now) {
             coop_log(&line);
         }
@@ -1722,6 +1747,31 @@ pub fn traffic_scan_request() -> Option<bool> {
     let mut rt = COOP_RUNTIME.try_lock().ok()?;
     let s = rt.session.as_mut().filter(|s| s.client.is_joined())?;
     s.traffic.scan_due(Instant::now())
+}
+
+/// Police: whether to read this game's dispatched units now ([`LocalCoopFrame::dispatch_seen`]):
+/// a sharing player with a server that takes police sets, ten times a second.
+pub fn dispatch_scan_request() -> bool {
+    if !is_active() {
+        return false;
+    }
+    let Ok(mut rt) = COOP_RUNTIME.try_lock() else { return false };
+    let Some(s) = rt.session.as_mut().filter(|s| s.client.is_joined()) else { return false };
+    s.traffic.dispatch_scan_due(share_traffic(), Instant::now())
+}
+
+/// Police: what fitting a look on traffic copy `entity` did (`done`: it has the look).
+pub fn traffic_look_result(entity: u64, done: bool) {
+    if let Some(s) = runtime().session.as_mut() {
+        s.traffic.look_result(entity, done);
+    }
+}
+
+/// Police: whether the game took the siren state set on traffic copy `entity`.
+pub fn traffic_siren_result(entity: u64, took: bool) {
+    if let Some(s) = runtime().session.as_mut() {
+        s.traffic.siren_result(entity, took);
+    }
 }
 
 /// A traffic car copy spawned: where to put it, or None to remove it (no longer wanted).
@@ -2242,7 +2292,7 @@ mod tests {
         assert!(ok, "the test player's car is drawn with them at the wheel");
         // What their game says comes along through the server: the car's status (which parts
         // are real, the exact steering angle, damage) and the player's health.
-        let all = vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE;
+        let all = vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE | vstat::SIREN_STATE;
         let ok = tick_until(&mut local, 3, |a, _| {
             let car_ok = a.cars.iter().any(|c| {
                 c.entity == spawned && c.steering == 38 && c.status.is_some_and(|st| st.have == all && st.steer == 0.3 && st.engine < 255)

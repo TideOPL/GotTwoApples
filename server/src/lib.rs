@@ -368,6 +368,12 @@ impl Server {
                 }
                 Vec::new()
             }
+            Packet::DispatchReport(t) => {
+                if let Some(i) = self.session(src, t.session, now) {
+                    self.on_dispatch_report(i, t, now);
+                }
+                Vec::new()
+            }
             Packet::Bye { session } => {
                 if let Some(i) = self.session(src, session, now) {
                     self.remove_player(i, "quit");
@@ -498,6 +504,7 @@ impl Server {
             p.traffic.capable = true;
             p.traffic.sharing = tides_coop_proto::traffic::read_capability(cap);
             p.traffic.round2 = tides_coop_proto::traffic::read_round2(cap);
+            p.traffic.police = p.traffic.round2 && tides_coop_proto::traffic::read_police(cap);
         }
         let relayed = ext::without(ext::fit(&s.ext, MAX_EXT), ext::TAG_TRAFFIC);
         ext::merge(&mut p.ext, &relayed);
@@ -723,35 +730,78 @@ impl Server {
 
     /// A follower's hits on copies of its owner's traffic: passed on to the owner (with the
     /// owner's keys and the follower as the attacker) when that owner knows round 2, the copy is
-    /// its owner's and near the follower.
+    /// its owner's and near the follower. Police: anyone's hits on copies of another player's
+    /// dispatched units go to that player the same way.
     fn on_traffic_hits(&mut self, i: usize, h: TrafficHits, now: Instant) -> Vec<Datagram> {
         let second = self.second(now);
         let p = &mut self.players[i];
         let (me, owner, at) = (p.id, p.traffic.owner, p.pos());
         let follower = p.traffic.role == RoleKind::Follower;
         let mut out = Vec::new();
-        let mut passed = Vec::new();
+        // (player to tell, whether it is a dispatch hit, the hit with their key)
+        let mut passed: Vec<(u16, bool, tides_coop_proto::TrafficHit)> = Vec::new();
         let mut dropped = 0u64;
+        let near = |pos: [f32; 3]| at.is_some_and(|at| dist2(pos, at).sqrt() <= traffic::HIT_RANGE_M);
         for hit in h.hits {
-            if !p.hit_budget.take(second, traffic::HITS_PER_SECOND) || !follower {
+            if !p.hit_budget.take(second, traffic::HITS_PER_SECOND) {
                 dropped += 1;
                 continue;
             }
-            match (self.traffic.target(owner, hit.id, hit.car), at) {
-                (Some((key, pos)), Some(at)) if dist2(pos, at).sqrt() <= traffic::HIT_RANGE_M => {
-                    passed.push(tides_coop_proto::TrafficHit { id: key, attacker: me, ..hit });
+            if let Some((key, pos)) = self.traffic.target(owner, hit.id, hit.car).filter(|_| follower) {
+                if near(pos) {
+                    passed.push((owner, false, tides_coop_proto::TrafficHit { id: key, attacker: me, ..hit }));
+                    continue;
                 }
-                _ => dropped += 1,
+            } else if let Some((to, key, pos)) = self.traffic.dispatch_target(hit.id, hit.car) {
+                if to != me && near(pos) {
+                    passed.push((to, true, tides_coop_proto::TrafficHit { id: key, attacker: me, ..hit }));
+                    continue;
+                }
+            }
+            dropped += 1;
+        }
+        let mut sent = 0u64;
+        let mut tos: Vec<u16> = passed.iter().map(|(to, _, _)| *to).collect();
+        tos.sort_unstable();
+        tos.dedup();
+        for to in tos {
+            let hits: Vec<_> = passed.iter().filter(|(t, _, _)| *t == to).map(|(_, _, h)| *h).collect();
+            let dispatch = passed.iter().any(|(t, d, _)| *t == to && *d);
+            let ok = |o: &Player| o.id == to && if dispatch { o.traffic.police } else { o.traffic.round2 && o.traffic.role == RoleKind::Owner };
+            if let Some(o) = self.players.iter().find(|o| ok(o)) {
+                sent += hits.len() as u64;
+                out.push((o.addr, Packet::TrafficHits(TrafficHits { session: 0, hits }).encode()));
+            } else {
+                dropped += hits.len() as u64;
             }
         }
+        let p = &mut self.players[i];
         p.traffic.hits_dropped += dropped;
-        p.traffic.hits_passed += passed.len() as u64;
-        if !passed.is_empty()
-            && let Some(o) = self.players.iter().find(|o| o.id == owner && o.traffic.round2 && o.traffic.role == RoleKind::Owner)
-        {
-            out.push((o.addr, Packet::TrafficHits(TrafficHits { session: 0, hits: passed }).encode()));
-        }
+        p.traffic.hits_passed += sent;
         out
+    }
+
+    /// Police: a player's own dispatched units, in sets of parts: kept, and passed on to the
+    /// sharing police clients near that player by [`Server::tick`]. Any role may report them.
+    fn on_dispatch_report(&mut self, i: usize, t: TrafficReport, now: Instant) {
+        let second = self.second(now);
+        let me = self.players[i].id;
+        let p = &mut self.players[i];
+        let pt = &p.traffic;
+        if !(pt.capable && pt.sharing && pt.police) || !p.report_budget.take(second, traffic::REPORTS_PER_SECOND) {
+            return;
+        }
+        let ListKind::Part { part, parts } = t.kind else { return };
+        let pt = &mut p.traffic;
+        if pt.dispatch_seq.is_some_and(|last| last != t.seq && !seq_newer(t.seq, last)) {
+            return;
+        }
+        pt.dispatch_seq = Some(t.seq);
+        let Some((cars, peds)) = pt.dispatch_asm.add(t.seq, part, parts, t.cars, t.peds) else { return };
+        pt.dispatch_fresh = true;
+        let (vehicles, next) = (&self.vehicles, &mut self.next_vehicle_id);
+        let mut alloc = |tr: &traffic::Traffic| next_id(next, |id| vehicles.iter().any(|v| v.id == id) || tr.has(id));
+        self.traffic.take_dispatch(me, &cars, &peds.unwrap_or_default(), now, &mut alloc);
     }
 
     /// Regroups the sharing players, sends roles that changed (and all of them twice a second),
@@ -830,6 +880,7 @@ impl Server {
                 members: p.traffic.members.clone(),
                 taken: if p.traffic.role == RoleKind::Owner { self.traffic.taken_from(p.id) } else { Vec::new() },
                 round2: true,
+                police: true,
             };
             let due = match &p.traffic.sent {
                 Some((last, at)) => *last != role || now.saturating_duration_since(*at) >= traffic::ROLE_EVERY,
@@ -840,8 +891,9 @@ impl Server {
                 p.traffic.sent = Some((role, now));
             }
         }
-        // Owners' traffic to their followers.
+        // Owners' traffic to their followers, and everyone's dispatched units to those near.
         out.extend(self.pass_traffic_on(now));
+        out.extend(self.pass_dispatch_on(now));
         let owning: HashSet<u16> = self.players.iter().filter(|p| p.traffic.role == RoleKind::Owner).map(|p| p.id).collect();
         self.traffic.expire(now, |o| owning.contains(&o));
         out
@@ -881,22 +933,26 @@ impl Server {
                 let Some(at) = f.pos() else { continue };
                 if !f.traffic.round2 {
                     if cars1 {
-                        let (cars, peds) = self.traffic.lists_for(owner, at, peds1, tides_coop_proto::traffic::MAX_CARS, tides_coop_proto::traffic::MAX_PEDS);
+                        let (mut cars, peds) = self.traffic.lists_for(owner, at, peds1, tides_coop_proto::traffic::MAX_CARS, tides_coop_proto::traffic::MAX_PEDS);
+                        traffic::strip_looks(&mut cars);
                         let msg = TrafficMsg { server_time, owner, seq: seq1, kind: ListKind::Whole, cars, peds };
                         out.push((f.addr, Packet::Traffic(msg).encode()));
                     }
                     continue;
                 }
-                let packets = if set {
-                    let (cars, peds) = self.traffic.lists_for(owner, at, true, limits.cars, limits.peds);
-                    TrafficMsg::encode_set(server_time, owner, out_seq, &cars, peds.as_deref())
+                let (packets, looks) = if set {
+                    let (mut cars, peds) = self.traffic.lists_for(owner, at, true, limits.cars, limits.peds);
+                    let looks = Self::looks_for(&f.traffic, &mut cars, now);
+                    (TrafficMsg::encode_set(server_time, owner, out_seq, &cars, peds.as_deref()), looks)
                 } else if update {
-                    let cars = self.traffic.near_for(owner, at, limits.near_m, pass_rev, limits.cars);
+                    let mut cars = self.traffic.near_for(owner, at, limits.near_m, pass_rev, limits.cars);
                     if cars.is_empty() {
                         continue;
                     }
+                    let looks = Self::looks_for(&f.traffic, &mut cars, now);
                     let (cars, _) = tides_coop_proto::traffic::split_set(&cars, None, tides_coop_proto::traffic::MSG_HEAD).swap_remove(0);
-                    vec![Packet::Traffic(TrafficMsg { server_time, owner, seq: out_seq, kind: ListKind::Partial, cars, peds: None }).encode()]
+                    let looks: Vec<(u16, u32)> = looks.into_iter().filter(|(id, _)| cars.iter().any(|c| c.id == *id)).collect();
+                    (vec![Packet::Traffic(TrafficMsg { server_time, owner, seq: out_seq, kind: ListKind::Partial, cars, peds: None }).encode()], looks)
                 } else {
                     continue;
                 };
@@ -911,6 +967,7 @@ impl Server {
                 };
                 if ft.bytes.take(now, limits.bytes_per_sec, bytes, reserve) {
                     ft.sent_bytes += bytes as u64;
+                    ft.looks.note(&looks, now);
                     out.extend(packets.into_iter().map(|b| (self.players[fi].addr, b)));
                     sent2 = true;
                 } else if set {
@@ -940,6 +997,61 @@ impl Server {
             if sent2 {
                 t.out_seq = out_seq;
             }
+        }
+        out
+    }
+
+    /// The car looks a player is sent in this list (none for builds that do not know them; else
+    /// those it has not had lately): see [`traffic::LookLedger`].
+    fn looks_for(t: &traffic::PlayerTraffic, cars: &mut [tides_coop_proto::TrafficCar], now: Instant) -> Vec<(u16, u32)> {
+        if t.police {
+            t.looks.gate(cars, now)
+        } else {
+            traffic::strip_looks(cars);
+            Vec::new()
+        }
+    }
+
+    /// Police: each player's dispatched units, as sets 10 times a second at most while they
+    /// change, to every other sharing police client within [`DISPATCH_RANGE_M`] of that player
+    /// (nearest units first), within that client's byte budget.
+    ///
+    /// [`DISPATCH_RANGE_M`]: tides_coop_proto::traffic::DISPATCH_RANGE_M
+    fn pass_dispatch_on(&mut self, now: Instant) -> Vec<Datagram> {
+        let mut out = Vec::new();
+        let server_time = self.server_time(now);
+        let limits = Self::traffic_limits_of(&self.cfg);
+        let range = tides_coop_proto::traffic::DISPATCH_RANGE_M;
+        for di in 0..self.players.len() {
+            let d = &self.players[di];
+            let fresh = d.traffic.dispatch_fresh && d.traffic.last_dispatch.is_none_or(|t| now.saturating_duration_since(t) >= traffic::CARS_EVERY);
+            let Some(dpos) = d.pos().filter(|_| fresh) else { continue };
+            let (owner, seq) = (d.id, d.traffic.dispatch_out_seq.wrapping_add(1));
+            for fi in 0..self.players.len() {
+                let f = &self.players[fi];
+                let ft = &f.traffic;
+                if fi == di || !(ft.capable && ft.sharing && ft.police) {
+                    continue;
+                }
+                let Some(at) = f.pos().filter(|at| dist2(*at, dpos).sqrt() <= range) else { continue };
+                let (mut cars, peds) = self.traffic.dispatch_for(owner, at);
+                let looks = Self::looks_for(ft, &mut cars, now);
+                let packets = TrafficMsg::encode_dispatch_set(server_time, owner, seq, &cars, &peds);
+                let bytes: usize = packets.iter().map(Vec::len).sum();
+                let ft = &mut self.players[fi].traffic;
+                if ft.bytes.take(now, limits.bytes_per_sec, bytes, 0) {
+                    ft.sent_bytes += bytes as u64;
+                    ft.dispatch_sent += 1;
+                    ft.looks.note(&looks, now);
+                    out.extend(packets.into_iter().map(|b| (self.players[fi].addr, b)));
+                } else {
+                    ft.dispatch_dropped += 1;
+                }
+            }
+            let t = &mut self.players[di].traffic;
+            t.dispatch_fresh = false;
+            t.last_dispatch = Some(now);
+            t.dispatch_out_seq = seq;
         }
         out
     }
@@ -1134,7 +1246,7 @@ impl Server {
                     let role = match p.traffic.role {
                         RoleKind::Solo => "own traffic, nobody near".to_owned(),
                         RoleKind::Owner => {
-                            let n = self.traffic.ents.iter().filter(|e| e.owner == p.id).count();
+                            let n = self.traffic.ents.iter().filter(|e| e.owner == p.id && !e.dispatched).count();
                             format!("owns the traffic of {} ({n} shared)", p.traffic.members.iter().map(|m| self.name_of(*m)).collect::<Vec<_>>().join(", "))
                         }
                         RoleKind::Follower => {
@@ -1151,7 +1263,15 @@ impl Server {
                             )
                         }
                     };
-                    say(&mut r, format!("{:<12} {role}", p.name));
+                    let t = &p.traffic;
+                    let police = if !t.police {
+                        "; older build: no police looks, sirens or dispatch".to_owned()
+                    } else {
+                        let units = self.traffic.dispatch_count(p.id);
+                        let theirs = if units > 0 { format!("; {units} police units of theirs shared") } else { String::new() };
+                        format!("{theirs}; got {} dispatch sets ({} left out for budget)", t.dispatch_sent, t.dispatch_dropped)
+                    };
+                    say(&mut r, format!("{:<12} {role}{police}", p.name));
                 }
             }
             "cars" | "vehicles" => {
@@ -2052,7 +2172,7 @@ mod tests {
         ext::push(&mut e, ext::TAG_PED_LOOKS, &PedLooks { version: 2, outfit: 0x55, items: vec![1, 2] }.to_bytes());
         ann.send(&mut s, on_foot(1.0), NOON, &e, t);
         let id = ann.register(&mut s, 1, car(1.0, 0xAA), t);
-        let st = VehStatus { have: vstat::LIGHTS | vstat::STEER | vstat::DAMAGE, steer: -0.42, engine: 100, body: 200, petrol: 255, light_state: 3 };
+        let st = VehStatus { have: vstat::LIGHTS | vstat::STEER | vstat::DAMAGE, steer: -0.42, engine: 100, body: 200, petrol: 255, light_state: 3, siren_state: 0 };
         let mut ce = Vec::new();
         ext::push(&mut ce, ext::TAG_VEH_STATUS, &st.to_bytes());
         ext::push(&mut ce, ext::TAG_VEH_LOOKS, &VehLooks { version: 4, livery: 2, mods: vec![(1, 2)], kit: None }.to_bytes());
@@ -2258,8 +2378,8 @@ mod tests {
         cat.send(&mut s, on_foot(50.0), NOON, &sharing(), t1);
         ann.send(&mut s, on_foot(0.0), NOON, &sharing(), t1);
         let out = s.tick(t1);
-        assert_eq!(roles_to(&out, ann.addr), vec![TrafficRole { role: RoleKind::Owner, owner: ann.id, members: vec![cat.id], taken: vec![], round2: true }]);
-        assert_eq!(roles_to(&out, cat.addr), vec![TrafficRole { role: RoleKind::Follower, owner: ann.id, members: vec![ann.id], taken: vec![], round2: true }]);
+        assert_eq!(roles_to(&out, ann.addr), vec![TrafficRole { role: RoleKind::Owner, owner: ann.id, members: vec![cat.id], taken: vec![], round2: true, police: true }]);
+        assert_eq!(roles_to(&out, cat.addr), vec![TrafficRole { role: RoleKind::Follower, owner: ann.id, members: vec![ann.id], taken: vec![], round2: true, police: true }]);
         assert!(roles_to(&out, bob.addr).is_empty(), "an older build is never sent a traffic packet");
         // Bob's snapshot does not carry Ann's capability record.
         let ann_entry = snapshot(&out, bob.addr).players.into_iter().find(|p| p.id == ann.id).unwrap();
@@ -2373,7 +2493,7 @@ mod tests {
         dan.send(&mut s, on_foot(70.0), NOON, &sharing(), t2);
         let out = s.tick(t2);
         assert_eq!(roles_to(&out, cat.addr)[0].role, RoleKind::Owner);
-        assert_eq!(roles_to(&out, dan.addr)[0], TrafficRole { role: RoleKind::Follower, owner: cat.id, members: vec![cat.id], taken: vec![], round2: true });
+        assert_eq!(roles_to(&out, dan.addr)[0], TrafficRole { role: RoleKind::Follower, owner: cat.id, members: vec![cat.id], taken: vec![], round2: true, police: true });
         // Cat reports the copies it showed, by their ids: Dan's copies keep theirs.
         let adopted: Vec<_> = shown.cars.iter().map(|c| tides_coop_proto::TrafficCar { flags: tides_coop_proto::traffic::tflag::ADOPTED, ..*c }).collect();
         report(&mut s, &cat, 1, adopted, t2);
@@ -2519,6 +2639,85 @@ mod tests {
         // A whole-list owner (a build before round 2) is never sent hits.
         s.players[0].traffic.round2 = false;
         assert!(hits_to(&send(&mut s, &cat, vec![h(ped, false, hit::KILLED, 11)], t2 + Duration::from_secs(1)), ann.addr).is_empty());
+    }
+
+    fn dispatch_to(out: &[Datagram], to: SocketAddr) -> Vec<TrafficMsg> {
+        decode_to(out, to).into_iter().filter_map(|p| if let Packet::Dispatch(m) = p { Some(m) } else { None }).collect()
+    }
+
+    fn send_dispatch(s: &mut Server, p: &Tc, seq: u16, cars: &[tides_coop_proto::TrafficCar], peds: &[tides_coop_proto::TrafficPed], t: Instant) {
+        for raw in TrafficReport::encode_dispatch_set(p.session, seq, cars, peds) {
+            assert!(s.on_datagram(p.addr, &raw, t).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_followers_police_go_to_the_others_near_with_looks_and_hits_come_back() {
+        use tides_coop_proto::traffic::{hit, tflag};
+        let mut s = Server::new(Config::default(), Instant::now());
+        let (ann, cat, bob, t) = round2_group(&mut s);
+        // Ann owns the traffic: a plain car and a patrol car with a look.
+        let look = tides_coop_proto::TrafficLook::new(0xB1, 0xC2, &[(1, 2), (3, 4)]);
+        let patrol = tides_coop_proto::TrafficCar { flags: tflag::LAW | tflag::HAS_LOOK, siren: 1, look: Some(look), ..tcar(8, 30.0, 0) };
+        send_set(&mut s, &ann, 1, &[tcar(7, 20.0, 0), patrol], &[], None, t);
+        // Cat (a follower) is wanted: two units and an officer, the look on one car.
+        let unit = |k: u16, x: f32| tides_coop_proto::TrafficCar {
+            flags: tflag::LAW | tflag::DISPATCHED | tflag::HAS_LOOK | tflag::HAS_DRIVER,
+            siren: 2,
+            ..tcar(k, x, 0)
+        };
+        let officer = tides_coop_proto::TrafficPed { flags: tflag::LAW | tflag::DISPATCHED, ..tped(40, 52.0) };
+        send_dispatch(&mut s, &cat, 1, &[tides_coop_proto::TrafficCar { look: Some(look), ..unit(30, 60.0) }, unit(31, 70.0)], &[officer], t);
+        assert_eq!(s.traffic.dispatch_count(cat.id), 3);
+        let t1 = t + TICK;
+        let out = s.tick(t1);
+        let got = dispatch_to(&out, ann.addr);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].owner, got[0].cars.len(), got[0].peds.as_ref().map(Vec::len)), (cat.id, 2, Some(1)));
+        let with_look = got[0].cars.iter().find(|c| c.look.is_some()).expect("the look goes with the first set");
+        assert_eq!((with_look.siren, with_look.look), (2, Some(look)));
+        assert!(dispatch_to(&out, cat.addr).is_empty(), "nobody gets their own units back");
+        assert!(dispatch_to(&out, bob.addr).is_empty(), "an older build never gets dispatch packets");
+        // Traffic never carries them; Cat gets the patrol's look and siren, Bob neither look.
+        let cat_traffic: Vec<_> = traffic_to(&out, cat.addr).into_iter().flat_map(|m| m.cars).collect();
+        assert!(cat_traffic.iter().all(|c| c.flags & tflag::DISPATCHED == 0) && cat_traffic.len() == 2);
+        assert!(cat_traffic.iter().any(|c| c.look == Some(look) && c.siren == 1));
+        assert!(traffic_to(&out, bob.addr).iter().flat_map(|m| m.cars.iter()).all(|c| c.look.is_none()));
+        // Nothing new: nothing sent. The next set (no look in it) goes without the look, which
+        // Ann had a moment ago; the flag stays.
+        assert!(dispatch_to(&s.tick(t1 + TICK), ann.addr).is_empty());
+        send_dispatch(&mut s, &cat, 2, &[unit(30, 61.0), unit(31, 71.0)], &[officer], t1);
+        let t2 = t1 + Duration::from_millis(100);
+        let got = dispatch_to(&s.tick(t2), ann.addr);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].cars.iter().all(|c| c.look.is_none() && c.flags & tflag::HAS_LOOK != 0));
+        // Ann (the traffic owner) shoots the officer: the hit goes to Cat with Cat's key.
+        let id = got[0].peds.as_ref().unwrap()[0].id;
+        let hit_pkt = Packet::TrafficHits(TrafficHits {
+            session: ann.session,
+            hits: vec![tides_coop_proto::TrafficHit { id, car: false, kind: hit::KILLED, seq: 1, ..Default::default() }],
+        });
+        let out = s.on_datagram(ann.addr, &hit_pkt.encode(), t2);
+        let hits: Vec<_> = decode_to(&out, cat.addr).into_iter().filter_map(|p| if let Packet::TrafficHits(h) = p { Some(h.hits) } else { None }).flatten().collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].id, hits[0].attacker, hits[0].kind), (40, ann.id, hit::KILLED));
+        // Cat cannot hit its own units.
+        let own = Packet::TrafficHits(TrafficHits {
+            session: cat.session,
+            hits: vec![tides_coop_proto::TrafficHit { id, car: false, kind: hit::KILLED, seq: 2, ..Default::default() }],
+        });
+        assert!(s.on_datagram(cat.addr, &own.encode(), t2).is_empty());
+        // A player 400 m away gets none; Bob (no police) may not report any.
+        s.players[0].state.as_mut().unwrap().pos = [500.0, 0.0, 0.0];
+        send_dispatch(&mut s, &cat, 3, &[unit(30, 62.0)], &[], t2);
+        assert!(dispatch_to(&s.tick(t2 + Duration::from_millis(100)), ann.addr).is_empty());
+        send_dispatch(&mut s, &bob, 1, &[unit(30, 62.0)], &[], t2);
+        assert_eq!(s.traffic.dispatch_count(bob.id), 0);
+        // An empty set clears them; they also go after the grace time.
+        send_dispatch(&mut s, &cat, 4, &[], &[], t2);
+        assert_eq!(s.traffic.dispatch_count(cat.id), 0);
+        let r = s.command("traffic", t2);
+        assert!(r.output.iter().any(|l| l.contains("dispatch sets")), "{:?}", r.output);
     }
 
     #[test]

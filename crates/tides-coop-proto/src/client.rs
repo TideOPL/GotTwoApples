@@ -81,6 +81,8 @@ pub enum ClientEvent {
     TrafficRole(TrafficRole),
     /// Hits other players made on our traffic (round 2: only sent to builds that know it).
     TrafficHits(TrafficHits),
+    /// Police: another player's dispatched units (`owner` is that player).
+    Dispatch(TrafficMsg),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +109,7 @@ pub struct Client {
     welcome: Option<Welcome>,
     seq: u16,
     traffic_seq: u16,
+    dispatch_seq: u16,
     vehicle_seq: HashMap<u32, u16>,
     assigned: HashMap<u16, u16>,
     probed_v1: bool,
@@ -129,6 +132,7 @@ impl Client {
             welcome: None,
             seq: 0,
             traffic_seq: 0,
+            dispatch_seq: 0,
             vehicle_seq: HashMap::new(),
             assigned: HashMap::new(),
             probed_v1: false,
@@ -265,6 +269,10 @@ impl Client {
                 self.last_rx = Some(now);
                 Some(ClientEvent::TrafficHits(h))
             }
+            Packet::Dispatch(d) if self.phase == Phase::Joined => {
+                self.last_rx = Some(now);
+                Some(ClientEvent::Dispatch(d))
+            }
             _ => None,
         }
     }
@@ -325,6 +333,15 @@ impl Client {
         self.traffic_seq = self.traffic_seq.wrapping_add(1);
         let (cars, peds) = crate::traffic::split_set(cars, peds, crate::traffic::REPORT_HEAD).swap_remove(0);
         Some(Packet::TrafficReport(TrafficReport { session, seq: self.traffic_seq, kind: crate::ListKind::Partial, cars, peds }).encode())
+    }
+
+    /// Police: the units our own wanted level brought, as a set in parts (empty until joined).
+    pub fn dispatch_report_set(&mut self, cars: &[TrafficCar], peds: &[TrafficPed]) -> Vec<Vec<u8>> {
+        let Some(session) = self.welcome.as_ref().filter(|_| self.phase == Phase::Joined).map(|w| w.session) else {
+            return Vec::new();
+        };
+        self.dispatch_seq = self.dispatch_seq.wrapping_add(1);
+        TrafficReport::encode_dispatch_set(session, self.dispatch_seq, cars, peds)
     }
 
     /// Round 2: our hits on copies of our owner's traffic (None until joined, or with none).

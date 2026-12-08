@@ -72,6 +72,8 @@ pub struct BotTraffic {
     hits_seen: HashSet<(u16, u16)>,
     /// Was an owner until then, with these followers: their hits still on their way are late.
     owned_until: Option<(Instant, Vec<u16>)>,
+    /// Follower: patrol cars whose look arrived (by model).
+    pub looks_got: HashSet<u64>,
     /// Follower: whose copies it shows, the newest seq used, and the copies.
     shown_owner: u16,
     last_seq: Option<u16>,
@@ -110,6 +112,9 @@ fn own_car(idx: usize, key: u16, centre: [f32; 3], t: f32) -> TrafficCar {
     let model = 0x7AF0_0000_0000 | ((idx as u64) << 16) | u64::from(key);
     let r = 15.0 + k * 4.5;
     let c = [centre[0] + (k * 1.7).sin() * 20.0, centre[1] + (k * 2.3).cos() * 20.0, centre[2]];
+    // Each seventh car is a police patrol of the traffic: its siren on, a look of its own.
+    let law = if key % 7 == 0 { tflag::LAW | tflag::HAS_LOOK } else { 0 };
+    let siren = if key % 7 == 0 { 1 } else { 0 };
     if key % 5 == 0 {
         let heading = k * 40.0;
         return TrafficCar { id: OWN_KEY_BASE + key, model, pos: [c[0] + r, c[1], c[2]], rot: quat_from_heading(heading), flags: tflag::PARKED, ..TrafficCar::default() };
@@ -126,10 +131,17 @@ fn own_car(idx: usize, key: u16, centre: [f32; 3], t: f32) -> TrafficCar {
         rot: quat_from_heading(heading),
         vel,
         steering: 20,
-        flags: tflag::HAS_DRIVER | if key % 2 == 0 { tflag::LIGHTS } else { 0 },
+        flags: tflag::HAS_DRIVER | law | if key % 2 == 0 { tflag::LIGHTS } else { 0 },
         driver_model: 0xD7_0000 | u64::from(key),
+        siren,
         ..TrafficCar::default()
     }
+}
+
+/// The look of a patrol car of the traffic (model `model`).
+pub fn patrol_look(model: u64) -> tides_coop_proto::TrafficLook {
+    let parts: Vec<(u32, u32)> = (0..4u32).map(|i| (0x7A00 + i, (model as u32) ^ (0x1000 + i))).collect();
+    tides_coop_proto::TrafficLook::new(0x0BAD_0001, model as u32 | 1, &parts)
 }
 
 /// A made-up pedestrian of owner bot `idx`: walks a small circle.
@@ -233,6 +245,9 @@ impl BotTraffic {
 
     fn take_cars(&mut self, cars: &[TrafficCar]) {
         for c in cars {
+            if c.look.is_some() {
+                self.looks_got.insert(c.model);
+            }
             self.cars.insert(c.id, *c);
         }
     }
@@ -412,6 +427,20 @@ impl BotTraffic {
         }
         self.next_report = Some(now + REPORT_EVERY);
         self.next_update = Some(now + REPORT_EVERY / 2);
+        // Looks of own patrol cars: with the first sets and every 2 s, as the trainer sends them
+        // (copies taken over carry none: the server keeps theirs).
+        if round2 && (self.reports < 3 || self.reports % 20 == 0) {
+            for c in &mut cars {
+                if c.flags & tflag::HAS_LOOK != 0 && c.flags & tflag::ADOPTED == 0 {
+                    c.look = Some(patrol_look(c.model));
+                }
+            }
+        }
+        if !round2 {
+            for c in &mut cars {
+                c.look = None;
+            }
+        }
         self.reports += 1;
         let peds = (round2 || self.reports % 2 == 1).then(|| {
             let dead = &self.dead;
@@ -477,6 +506,11 @@ pub struct SharedTraffic {
     pub round1: HashSet<u16>,
 }
 
+/// Whether `l` is the look patrol car `model` was sent with.
+fn look_ok(model: u64, l: &tides_coop_proto::TrafficLook) -> bool {
+    patrol_look(model) == *l
+}
+
 fn close(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
     (0..3).all(|i| (a[i] - b[i]).abs() <= tol)
 }
@@ -504,6 +538,11 @@ impl SharedTraffic {
         let Some(q) = self.sent.get(&m.owner) else { return Ok(0) };
         let mut n = 0;
         for c in &m.cars {
+            if let Some(l) = &c.look
+                && (round1 || !look_ok(c.model, l))
+            {
+                return Err(format!("car {} of player {} came with a look it was never sent with (round 1 build: {round1})", c.id, m.owner));
+            }
             if !q.iter().any(|(cars, _)| cars.iter().any(|s| s.model == c.model)) {
                 return Err(format!("car {} (model {:#x}) came with player {}'s traffic but was never in it", c.id, c.model, m.owner));
             }
@@ -515,6 +554,7 @@ impl SharedTraffic {
                 || s.steering != c.steering
                 || s.driver_model != c.driver_model
                 || s.status != c.status
+                || s.siren != c.siren
             {
                 return Err(format!("car {} of player {} arrived changed: sent {s:?}, got {c:?}", c.id, m.owner));
             }

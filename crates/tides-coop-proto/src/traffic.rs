@@ -30,6 +30,25 @@
 //!
 //! Older builds in the same session keep getting single whole lists of at most [`MAX_CARS`] cars
 //! and [`MAX_PEDS`] pedestrians, as before.
+//!
+//! # Police (still protocol v2)
+//!
+//! Clients whose capability record has [`cap::POLICE`] know more again (docs/research/police):
+//!
+//! - **Looks** ([`TrafficLook`]): a car record can end with the car's mod kit, factory preset and
+//!   fitted parts, so a copy gets the owner's variant (a police car's agency livery, light bar...)
+//!   instead of its model's default preset. Owners send a car's look when it is new or changed and
+//!   every [`LOOK_EVERY_MS`] after; the server keeps the last one and passes it to each player when
+//!   that player has not had this version of it in the last [`LOOK_EVERY_MS`]. Builds that do not
+//!   know police never get looks. [`tflag::HAS_LOOK`] on every record of a car with a look tells a
+//!   follower to wait a moment for it before spawning the copy.
+//! - **Sirens** ([`TrafficCar::siren`]): the emergency light and siren state 0..=5 (door-lock
+//!   component byte +0x60, bits 3-5), in every record where it is not 0.
+//! - **Dispatched units** ([`crate::PKT_DISPATCH_REPORT`], [`crate::PKT_DISPATCH`]): the cops each
+//!   player's own wanted level brought are that player's, never traffic. Every player reports
+//!   them (sets in parts, flagged [`tflag::DISPATCHED`]), whoever owns the traffic, and the server
+//!   passes them to the sharing players within [`DISPATCH_RANGE_M`]. Hits on their copies go to
+//!   the player they belong to.
 
 use super::{MAX_COORD, R, W, finite3};
 
@@ -52,6 +71,17 @@ pub const DEFAULT_CARS: usize = 32;
 pub const DEFAULT_PEDS: usize = 24;
 /// Hits in one [`TrafficHits`] packet at most.
 pub const MAX_HITS: usize = 32;
+/// Parts in one [`TrafficLook`] at most (a record holds 255 bytes: 46 + 4 + 1 + 9 + 24 × 8).
+pub const MAX_LOOK_PARTS: usize = 24;
+/// Owners send a car's look again this often (ms), besides when it is new or changes.
+pub const LOOK_EVERY_MS: u64 = 2000;
+/// The highest siren state ([`TrafficCar::siren`]).
+pub const MAX_SIREN: u8 = 5;
+/// Dispatched units one player may report: cars and people.
+pub const MAX_DISPATCH_CARS: usize = 16;
+pub const MAX_DISPATCH_PEDS: usize = 24;
+/// A player's dispatched units are passed to the sharing players this near that player (m).
+pub const DISPATCH_RANGE_M: f32 = 400.0;
 
 /// Flags of a shared car or pedestrian.
 pub mod tflag {
@@ -66,6 +96,12 @@ pub mod tflag {
     pub const DEAD: u8 = 1 << 3;
     /// Headlights on.
     pub const LIGHTS: u8 = 1 << 4;
+    /// Police: the owner's game says it is a law enforcement car, or a cop.
+    pub const LAW: u8 = 1 << 5;
+    /// Sent by the wanted system of the player it belongs to (a dispatch list).
+    pub const DISPATCHED: u8 = 1 << 6;
+    /// A car with a [`crate::TrafficLook`]: the look rides on this record or comes soon.
+    pub const HAS_LOOK: u8 = 1 << 7;
 }
 
 /// Capability bits of the [`crate::ext::TAG_TRAFFIC`] record.
@@ -74,6 +110,78 @@ pub mod cap {
     pub const SHARING: u8 = 1 << 0;
     /// Knows round 2: sets in parts, updates, status tails and hits.
     pub const ROUND2: u8 = 1 << 1;
+    /// Knows police: looks and sirens on car records, dispatch reports and lists.
+    pub const POLICE: u8 = 1 << 2;
+}
+
+/// A car's look ([`TrafficCar::look`]): its mod kit, factory preset and fitted parts as
+/// `(slot, item)` pairs, paint and livery first. A copy gets the preset first, then the parts it
+/// lacks, then loses the others (the looks of players' cars work the same way).
+///
+/// Wire: kit u32, preset u32, count u8 (low 7 bits: the parts that follow, at most
+/// [`MAX_LOOK_PARTS`]; bit 7: the car had more and the list was cut), then the parts (slot u32,
+/// item u32 each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficLook {
+    pub kit: u32,
+    /// 0 = no preset.
+    pub preset: u32,
+    parts: [(u32, u32); MAX_LOOK_PARTS],
+    n: u8,
+    /// The car had more parts than fit: the list is not every part (nothing is taken off a copy).
+    pub cut: bool,
+}
+
+impl TrafficLook {
+    const HEAD: usize = 9;
+
+    /// A look from what was read: the first [`MAX_LOOK_PARTS`] parts are kept (callers put the
+    /// colours first), `cut` set when there were more.
+    pub fn new(kit: u32, preset: u32, parts: &[(u32, u32)]) -> Self {
+        let mut l = Self { kit, preset, parts: [(0, 0); MAX_LOOK_PARTS], n: 0, cut: parts.len() > MAX_LOOK_PARTS };
+        for (dst, src) in l.parts.iter_mut().zip(parts) {
+            *dst = *src;
+        }
+        l.n = parts.len().min(MAX_LOOK_PARTS) as u8;
+        l
+    }
+
+    pub fn parts(&self) -> &[(u32, u32)] {
+        &self.parts[..usize::from(self.n)]
+    }
+
+    /// Changes whenever anything in the look changes (never 0).
+    pub fn version(&self) -> u32 {
+        crate::looks_version(
+            [(u64::from(self.kit) << 32) | u64::from(self.preset), u64::from(self.cut)]
+                .into_iter()
+                .chain(self.parts().iter().map(|&(s, i)| (u64::from(s) << 32) | u64::from(i))),
+        )
+    }
+
+    fn wire_len(&self) -> usize {
+        Self::HEAD + 8 * usize::from(self.n)
+    }
+
+    fn write(&self, w: &mut W) {
+        w.u32(self.kit).u32(self.preset).u8(self.n | if self.cut { 0x80 } else { 0 });
+        for &(s, i) in self.parts() {
+            w.u32(s).u32(i);
+        }
+    }
+
+    fn read(r: &mut R) -> Option<Self> {
+        let (kit, preset, count) = (r.u32()?, r.u32()?, r.u8()?);
+        let n = usize::from(count & 0x7F);
+        if n > MAX_LOOK_PARTS {
+            return None;
+        }
+        let mut parts = [(0u32, 0u32); MAX_LOOK_PARTS];
+        for p in parts.iter_mut().take(n) {
+            *p = (r.u32()?, r.u32()?);
+        }
+        Some(Self { kit, preset, parts, n: n as u8, cut: count & 0x80 != 0 })
+    }
 }
 
 /// [`TrafficCarStatus::bits`].
@@ -148,7 +256,8 @@ impl TrafficPedStatus {
     }
 }
 
-/// A shared car (46 bytes after its length byte, 50 with a status).
+/// A shared car (46 bytes after its length byte, 50 with a status; with police, 51 with a siren
+/// state and 60 + 8 per part with a look).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrafficCar {
     /// In a report, the owner's own key for it; from the server, the server's id.
@@ -168,6 +277,10 @@ pub struct TrafficCar {
     pub driver_model: u64,
     /// Round 2: what its game says about its state (default: nothing read).
     pub status: TrafficCarStatus,
+    /// Police: the emergency light and siren state, 0 (off) ..= [`MAX_SIREN`].
+    pub siren: u8,
+    /// Police: how it looks (only on some records: see the module docs).
+    pub look: Option<TrafficLook>,
 }
 
 impl Default for TrafficCar {
@@ -182,6 +295,8 @@ impl Default for TrafficCar {
             flags: 0,
             driver_model: 0,
             status: TrafficCarStatus::default(),
+            siren: 0,
+            look: None,
         }
     }
 }
@@ -224,14 +339,34 @@ pub fn wrap_heading(deg: f32) -> f32 {
 }
 
 impl TrafficCar {
+    /// The tails this record carries: 0 none, 1 the status, 2 and the siren, 3 and the look.
+    fn tails(&self) -> u8 {
+        if self.look.is_some() {
+            3
+        } else if self.siren != 0 {
+            2
+        } else {
+            u8::from(self.status.bits != 0)
+        }
+    }
+
+    /// Bytes after the length byte.
+    fn body_len(&self) -> usize {
+        let t = self.tails();
+        usize::from(CAR_LEN)
+            + if t >= 1 { usize::from(CAR_STATUS_LEN) } else { 0 }
+            + if t >= 2 { 1 } else { 0 }
+            + self.look.as_ref().map_or(0, TrafficLook::wire_len)
+    }
+
     /// Bytes this record takes in a list (its length byte included).
     pub fn wire_len(&self) -> usize {
-        1 + usize::from(CAR_LEN) + if self.status.bits != 0 { usize::from(CAR_STATUS_LEN) } else { 0 }
+        1 + self.body_len()
     }
 
     pub(crate) fn write(&self, w: &mut W) {
-        let with_status = self.status.bits != 0;
-        w.u8(CAR_LEN + if with_status { CAR_STATUS_LEN } else { 0 }).u16(self.id).u64(self.model).f32s(&self.pos);
+        let t = self.tails();
+        w.u8(self.body_len() as u8).u16(self.id).u64(self.model).f32s(&self.pos);
         for v in self.rot {
             w.u16(q16(v, 32767.0));
         }
@@ -239,9 +374,15 @@ impl TrafficCar {
             w.u16(q16(v, 100.0));
         }
         w.u8(self.steering as u8).u8(self.flags).u64(self.driver_model);
-        if with_status {
+        if t >= 1 {
             let s = self.status;
             w.u8(s.bits).u8(s.engine).u8(s.body).u8(s.petrol);
+        }
+        if t >= 2 {
+            w.u8(self.siren.min(MAX_SIREN));
+        }
+        if let Some(l) = &self.look {
+            l.write(w);
         }
     }
 
@@ -265,7 +406,19 @@ impl TrafficCar {
         if len >= usize::from(CAR_LEN + CAR_STATUS_LEN) {
             c.status = TrafficCarStatus { bits: r.u8()?, engine: r.u8()?, body: r.u8()?, petrol: r.u8()? };
         }
-        r.slice(start + len - r.1)?;
+        let at_siren = usize::from(CAR_LEN + CAR_STATUS_LEN);
+        if len > at_siren {
+            let s = r.u8()?;
+            c.siren = if s <= MAX_SIREN { s } else { 0 };
+        }
+        if len >= at_siren + 1 + TrafficLook::HEAD {
+            let l = TrafficLook::read(r)?;
+            if r.1 > start + len {
+                return None;
+            }
+            c.look = Some(l);
+        }
+        r.slice((start + len).checked_sub(r.1)?)?;
         let n = rot.iter().map(|v| v * v).sum::<f32>().sqrt();
         if !finite3(&c.pos, MAX_COORD) || !(0.5..1.5).contains(&n) {
             return None;
@@ -389,6 +542,9 @@ pub struct TrafficRole {
     /// The server knows round 2 (a trailing byte older builds skip): only then may this client
     /// report sets in parts and updates, and send hits.
     pub round2: bool,
+    /// The server knows police (bit 1 of that byte): only then may this client send dispatch
+    /// reports and looks.
+    pub police: bool,
 }
 
 /// Bytes of the lists header: flags, part and parts, car count, pedestrian count.
@@ -530,14 +686,25 @@ pub const MSG_HEAD: usize = crate::HEADER_SIZE + 8;
 impl TrafficReport {
     /// A whole set as report packets (round 2): one per part, all with `seq`.
     pub fn encode_set(session: u32, seq: u16, cars: &[TrafficCar], peds: Option<&[TrafficPed]>) -> Vec<Vec<u8>> {
+        Self::set_parts(session, seq, cars, peds).into_iter().map(|t| crate::Packet::TrafficReport(t).encode()).collect()
+    }
+
+    /// Police: the player's own dispatched units as [`crate::PKT_DISPATCH_REPORT`] packets, one
+    /// per part (at most [`MAX_DISPATCH_CARS`] cars and [`MAX_DISPATCH_PEDS`] people: callers
+    /// put the nearest first).
+    pub fn encode_dispatch_set(session: u32, seq: u16, cars: &[TrafficCar], peds: &[TrafficPed]) -> Vec<Vec<u8>> {
+        let cars = &cars[..cars.len().min(MAX_DISPATCH_CARS)];
+        let peds = &peds[..peds.len().min(MAX_DISPATCH_PEDS)];
+        Self::set_parts(session, seq, cars, Some(peds)).into_iter().map(|t| crate::Packet::DispatchReport(t).encode()).collect()
+    }
+
+    fn set_parts(session: u32, seq: u16, cars: &[TrafficCar], peds: Option<&[TrafficPed]>) -> Vec<Self> {
         let parts = split_set(cars, peds, REPORT_HEAD);
         let n = parts.len() as u8;
         parts
             .into_iter()
             .enumerate()
-            .map(|(i, (cars, peds))| {
-                crate::Packet::TrafficReport(Self { session, seq, kind: ListKind::Part { part: i as u8, parts: n }, cars, peds }).encode()
-            })
+            .map(|(i, (cars, peds))| Self { session, seq, kind: ListKind::Part { part: i as u8, parts: n }, cars, peds })
             .collect()
     }
 }
@@ -545,14 +712,21 @@ impl TrafficReport {
 impl TrafficMsg {
     /// A whole set as message packets (round 2): one per part, all with `seq`.
     pub fn encode_set(server_time: u32, owner: u16, seq: u16, cars: &[TrafficCar], peds: Option<&[TrafficPed]>) -> Vec<Vec<u8>> {
+        Self::set_parts(server_time, owner, seq, cars, peds).into_iter().map(|m| crate::Packet::Traffic(m).encode()).collect()
+    }
+
+    /// Police: a player's dispatched units as [`crate::PKT_DISPATCH`] packets, one per part.
+    pub fn encode_dispatch_set(server_time: u32, owner: u16, seq: u16, cars: &[TrafficCar], peds: &[TrafficPed]) -> Vec<Vec<u8>> {
+        Self::set_parts(server_time, owner, seq, cars, Some(peds)).into_iter().map(|m| crate::Packet::Dispatch(m).encode()).collect()
+    }
+
+    fn set_parts(server_time: u32, owner: u16, seq: u16, cars: &[TrafficCar], peds: Option<&[TrafficPed]>) -> Vec<Self> {
         let parts = split_set(cars, peds, MSG_HEAD);
         let n = parts.len() as u8;
         parts
             .into_iter()
             .enumerate()
-            .map(|(i, (cars, peds))| {
-                crate::Packet::Traffic(Self { server_time, owner, seq, kind: ListKind::Part { part: i as u8, parts: n }, cars, peds }).encode()
-            })
+            .map(|(i, (cars, peds))| Self { server_time, owner, seq, kind: ListKind::Part { part: i as u8, parts: n }, cars, peds })
             .collect()
     }
 }
@@ -568,7 +742,7 @@ impl TrafficRole {
         for (k, v) in self.taken.iter().take(64) {
             w.u16(*k).u16(*v);
         }
-        w.u8(u8::from(self.round2));
+        w.u8(u8::from(self.round2) | (u8::from(self.police) << 1));
     }
 
     pub(crate) fn read(r: &mut R) -> Option<Self> {
@@ -588,15 +762,25 @@ impl TrafficRole {
             taken.push((r.u16()?, r.u16()?));
         }
         // A server before round 2 ends here.
-        let round2 = r.u8().is_some_and(|b| b & 1 != 0);
-        Some(Self { role, owner, members, taken, round2 })
+        let tail = r.u8().unwrap_or(0);
+        Some(Self { role, owner, members, taken, round2: tail & 1 != 0, police: tail & 2 != 0 })
     }
 }
 
 /// The capability record a client puts in its `STATE` ([`crate::ext::TAG_TRAFFIC`]): `sharing`
-/// is the player's "Share Traffic" setting. This build always says it knows round 2.
+/// is the player's "Share Traffic" setting. This build always says it knows round 2 and police.
 pub fn capability(sharing: bool) -> [u8; 1] {
+    [if sharing { cap::SHARING } else { 0 } | cap::ROUND2 | cap::POLICE]
+}
+
+/// The capability record of a round 2 build before police (for tests and bots).
+pub fn capability_round2(sharing: bool) -> [u8; 1] {
     [if sharing { cap::SHARING } else { 0 } | cap::ROUND2]
+}
+
+/// Reads a [`crate::ext::TAG_TRAFFIC`] record: whether the player's build knows police.
+pub fn read_police(body: &[u8]) -> bool {
+    body.first().is_some_and(|b| b & cap::POLICE != 0)
 }
 
 /// The capability record of a build before round 2 (for tests and bots).

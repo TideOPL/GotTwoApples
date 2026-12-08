@@ -30,10 +30,12 @@
 //! and that a passenger never claims, nor is shown in, the driver's seat of the car it rides in.
 //!
 //! With `traffic`, every bot also shares traffic: see [`traffic`] for that scenario and its checks.
+//! With `police` too, the second bot is wanted and its cops are shared: see [`police`].
 
 mod bot;
 pub mod mover;
 pub mod net;
+pub mod police;
 pub mod traffic;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -88,6 +90,8 @@ pub struct BotsConfig {
     pub status_every: Option<Duration>,
     /// Every bot shares traffic, and the owner walks away and comes back ([`traffic`]).
     pub traffic: bool,
+    /// With `traffic`: the second bot is wanted and reports its police units ([`police`]).
+    pub police: bool,
 }
 
 impl Default for BotsConfig {
@@ -112,6 +116,7 @@ impl Default for BotsConfig {
             passengers: 0,
             naive_passengers: false,
             traffic: false,
+            police: false,
         }
     }
 }
@@ -206,6 +211,8 @@ pub struct Shared {
     empty_changes: HashMap<u16, VecDeque<u32>>,
     /// The traffic scenario's shared bookkeeping.
     pub traffic: traffic::SharedTraffic,
+    /// The police scenario's.
+    pub police: police::SharedPolice,
 }
 
 impl Shared {
@@ -362,6 +369,16 @@ pub struct Report {
     pub traffic_hits_sent: u64,
     pub traffic_hits_got: u64,
     pub traffic_kills_seen: u64,
+    /// Police: dispatch sets the wanted bot sent (and while it followed someone's traffic),
+    /// complete dispatch sets others got, units checked against what it sent, kills of its
+    /// officers sent, got by it, and come back dead.
+    pub police_reports: u64,
+    pub police_reports_as_follower: u64,
+    pub police_sets: u64,
+    pub police_checked: u64,
+    pub police_hits_sent: u64,
+    pub police_hits_got: u64,
+    pub police_kills_seen: u64,
 }
 
 impl Report {
@@ -438,6 +455,19 @@ impl Report {
                 self.traffic_hits_sent,
                 self.traffic_hits_got,
                 self.traffic_kills_seen
+            );
+        }
+        if self.police_reports > 0 {
+            let _ = writeln!(
+                s,
+                "Police: the wanted bot sent {} dispatch sets ({} while following someone's traffic); others got {} whole sets, {} units checked; kills of officers: {} sent, {} reached the wanted bot, {} came back dead",
+                self.police_reports,
+                self.police_reports_as_follower,
+                self.police_sets,
+                self.police_checked,
+                self.police_hits_sent,
+                self.police_hits_got,
+                self.police_kills_seen
             );
         }
         for w in &self.warnings {
@@ -622,6 +652,15 @@ fn step_traffic_scenario(cfg: &BotsConfig, bots: &mut [Bot], sh: &mut Shared, no
     {
         sh.traffic.new_owner = Some(b.me());
     }
+    if cfg.police
+        && let Some(w) = bots.iter().position(|b| b.police.wanted)
+    {
+        let at = bots[w].pos();
+        for b in bots.iter_mut().filter(|b| !b.police.wanted) {
+            let near = b.is_live() && b.me() != 0 && police::in_range(b.pos(), at);
+            b.police.track_near(near, now);
+        }
+    }
     let roles: Vec<(u16, tides_coop_proto::TrafficRole, [f32; 3])> =
         bots.iter().filter(|b| b.is_live() && b.me() != 0).map(|b| (b.me(), b.traffic.role.clone(), b.pos())).collect();
     for (key, msg) in sh.traffic.check_roles(&roles, now) {
@@ -690,6 +729,9 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
     if cfg.traffic {
         traffic_problems(&bots, &sh, end, &mut problems);
     }
+    if cfg.traffic && cfg.police {
+        police_problems(&bots, end, &mut problems);
+    }
     for (_, count, msg) in &sh.problems {
         problems.push(if *count > 1 { format!("{msg} (and {} more like it)", count - 1) } else { msg.clone() });
     }
@@ -738,6 +780,52 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
         traffic_hits_sent: bots.iter().map(|b| b.traffic.hits_sent).sum(),
         traffic_hits_got: bots.iter().map(|b| b.traffic.hits_got).sum(),
         traffic_kills_seen: bots.iter().map(|b| b.traffic.kills_seen).sum(),
+        police_reports: bots.iter().map(|b| b.police.reports).sum(),
+        police_reports_as_follower: bots.iter().map(|b| b.police.reports_as_follower).sum(),
+        police_sets: bots.iter().map(|b| b.police.sets).sum(),
+        police_checked: bots.iter().map(|b| b.police.checked).sum(),
+        police_hits_sent: bots.iter().map(|b| b.police.hits_sent).sum(),
+        police_hits_got: bots.iter().map(|b| b.police.hits_got).sum(),
+        police_kills_seen: bots.iter().map(|b| b.police.kills_seen).sum(),
+    }
+}
+
+/// The police scenario's checks at the end of a run.
+fn police_problems(bots: &[Bot], end: Instant, problems: &mut Vec<String>) {
+    let Some(w) = bots.iter().find(|b| b.police.wanted) else {
+        problems.push("police: no bot was wanted".into());
+        return;
+    };
+    if w.police.reports < 20 {
+        problems.push(format!("police: the wanted bot {} sent only {} dispatch sets", w.name, w.police.reports));
+    }
+    if w.police.reports_as_follower == 0 {
+        problems.push(format!("police: the wanted bot {} never reported its units while following someone's traffic", w.name));
+    }
+    for b in bots.iter().filter(|b| !b.police.wanted) {
+        let near = b.police.near_total(end);
+        if b.police.old_build {
+            continue;
+        }
+        if near >= 3.0 && (b.police.sets == 0 || b.police.checked == 0) {
+            problems.push(format!("police: {} was near the wanted bot for {near:.1} s but got {} dispatch sets ({} units checked)", b.name, b.police.sets, b.police.checked));
+        }
+        if near >= 3.0 && b.police.looks_got.len() < 3 {
+            problems.push(format!("police: {} got the looks of only {} of the wanted bot's 3 cars", b.name, b.police.looks_got.len()));
+        }
+        if b.police.sets as f64 > near * 10.6 + 5.0 {
+            problems.push(format!("police: {} got {} dispatch sets in {near:.1} s: more than 10 a second", b.name, b.police.sets));
+        }
+        let follower = b.traffic.follower_secs + b.traffic.follower_since.map_or(0.0, |t| end.duration_since(t).as_secs_f64());
+        if !b.traffic.round1 && follower >= 4.0 && b.traffic.looks_got.is_empty() {
+            problems.push(format!("police: {} followed for {follower:.1} s but never got the look of a patrol car of the traffic", b.name));
+        }
+    }
+    let sent: u64 = bots.iter().map(|b| b.police.hits_sent).sum();
+    let got: u64 = bots.iter().map(|b| b.police.hits_got).sum();
+    let back: u64 = bots.iter().map(|b| b.police.kills_seen).sum();
+    if sent == 0 || got == 0 || back == 0 {
+        problems.push(format!("police: officers shot {sent}, kills that reached the wanted bot {got}, came back dead {back}: a kill must make the round trip"));
     }
 }
 

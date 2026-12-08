@@ -191,3 +191,50 @@ fn four_bots_share_traffic_and_hand_it_over_when_the_owner_leaves() {
     let lost: u64 = report.bots.iter().map(|b| b.lost.0 + b.lost.1).sum();
     assert!(lost > 50, "only {lost} packets lost\n{summary}");
 }
+
+/// Four bots sharing traffic over the same bad network, and the second one is wanted: it follows
+/// the first one's traffic, and reports its own police units (three patrol cars with their sirens
+/// and looks, four officers) as the trainer does. The others must get them as copies with the
+/// right look and siren (never as anyone's traffic, never back to the wanted bot, never to the
+/// older build), get the look of the traffic's own patrol cars, and their kills of officers must
+/// reach the wanted bot and come back dead, under 10% loss and 30 ms jitter.
+#[test]
+fn a_wanted_bots_police_are_shared_with_the_others() {
+    let server = start(Config { port: port(15).unwrap_or(0), name: "Police test".into(), ..Config::default() }).expect("start a server");
+    let cfg = BotsConfig {
+        server: SocketAddr::from(([127, 0, 0, 1], server.port())),
+        count: 4,
+        loss_percent: 10.0,
+        jitter_ms: 30,
+        seconds: 12.0,
+        drive_percent: 0.0,
+        seed: 20_261_210,
+        local_port: port(16),
+        spread: 30.0,
+        traffic: true,
+        police: true,
+        ..BotsConfig::default()
+    };
+    let mut lines = Vec::new();
+    let report = run(&cfg, &mut |l| lines.push(l.to_owned())).expect("open the bots' sockets");
+    let summary = report.summary();
+    println!("{}
+{summary}", lines.join("
+"));
+    drop(server);
+
+    assert!(report.ok(), "the bots found problems:
+{summary}");
+    assert!(report.police_reports > 60, "{summary}");
+    assert!(report.police_reports_as_follower > 20, "the wanted bot must keep its cops while following
+{summary}");
+    // Two bots of this build near it most of the run, ~10 sets a second each, despite the loss.
+    assert!(report.police_sets > 80, "only {} dispatch sets
+{summary}", report.police_sets);
+    assert!(report.police_checked > 500, "only {} units checked
+{summary}", report.police_checked);
+    assert!(report.police_kills_seen >= 2 && report.police_hits_got <= report.police_hits_sent, "{summary}");
+    let lost: u64 = report.bots.iter().map(|b| b.lost.0 + b.lost.1).sum();
+    assert!(lost > 50, "only {lost} packets lost
+{summary}");
+}
