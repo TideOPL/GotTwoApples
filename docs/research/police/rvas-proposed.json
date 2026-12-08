@@ -50,7 +50,25 @@
     "set_wanted_alert_suppression_blocked_h": "0x03E95590",
     "set_police_ignore_player_h": "0x03E95C70",
     "police_ignore_fallback": "0x03E95CD0",
-    "set_everyone_ignore_player_h": "0x03E96610"
+    "set_everyone_ignore_player_h": "0x03E96610",
+    "set_wanted_level": "0x02367480",
+    "report_crime_h": "0x03E99BC0",
+    "immediately_report_incident_h": "0x03EB9680",
+    "crime_to_wanted": "0x01DD72B0",
+    "wanted_add_crime": "0x02DC30C0",
+    "crime_record_update": "0x01E835B0",
+    "player_incident_reported": "0x05BB9D70",
+    "wanted_set_points_reason": "0x05828EB0",
+    "veh_random_density": "0x0513F300",
+    "veh_random_density_is_zero": "0x00274720",
+    "ambient_car_spawn_gate": "0x0310A850",
+    "ambient_vehicle_update": "0x00A2ECF0",
+    "ambient_car_spawner": "0x0310A8E0",
+    "veh_parked_density": "0x04F566A0",
+    "max_ped_density": "0x00040580",
+    "create_random_cops_read": "0x055C4C10",
+    "dispatch_spawn_point_ok": "0x009A68D0",
+    "dispatch_blocking_check": "0x02F2DC00"
   },
   "function_signatures": {
     "veh_is_law_enforcement_h": "bool (const ScriptHandle* veh) -- inner of VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE",
@@ -97,7 +115,25 @@
     "set_wanted_alert_suppression_blocked_h": "void (u32 player_index, bool on) -- jmp 0x2F522C0 (bit 32 of qword obj+0xB240)",
     "set_police_ignore_player_h": "void (CPed* ped, bool on) -- entry 6 with hash 0x48391B87 on component 0x51CCAF0 +0x10, else police_ignore_fallback",
     "police_ignore_fallback": "void (CPed* ped, bool on) -- bit 11 of [0x20A0320(ped)+0x10]",
-    "set_everyone_ignore_player_h": "void (CPed* ped, bool on) -- as set_police_ignore_player_h with entry 7"
+    "set_everyone_ignore_player_h": "void (CPed* ped, bool on) -- as set_police_ignore_player_h with entry 7",
+    "set_wanted_level": "void (CPed* ped, i32 level, bool r8, bool reported, bool respond) -- raising: builds crime 0x1E (0x05834D60), reported flags 0x48 with arg 4, response with arg 5 (0x04FD5630, 0x05BB3250), then crime_to_wanted; SET_PLAYER_WANTED_LEVEL's inner calls it (ped, level, 1, 1, 1)",
+    "report_crime_h": "inner of LAW::REPORT_CRIME: builds a crime (0x05834D60, 0x05BB2D70) and calls crime_to_wanted",
+    "immediately_report_incident_h": "inner of LAW::_IMMEDIATELY_REPORT_INCIDENT: player object by index (0x01397390), then jmp player_incident_reported",
+    "crime_to_wanted": "void (Crime* crime, ...) -- criminal ped handle at +0x100 (0x1FFFF = none) and filters, then jmp wanted_add_crime(wanted comp, crime, ped); 16 callers",
+    "wanted_add_crime": "void (WantedComp* w, Crime* crime, CPed* ped) -- merges the crime into the record list +0x1460; adds points (wanted_set_points_reason) only for a record with +0xE2 bit 2 (reported), else crime_record_update",
+    "crime_record_update": "void (WantedComp* w, CrimeRecord* rec, bool level_changed) -- sets rec +0xE2 |= 4 (reported) at 0x01E83690 and tells the player object (player_incident_reported) at 0x01E83883",
+    "player_incident_reported": "void (CPlayerObj* p, ...) -- incident reported for the player (flags +0xB240/+0xB26E, +0xACA8); reaches the points setter through 0x01DBF270 -> 0x05828EB0",
+    "wanted_set_points_reason": "void (WantedComp* w, i32 points, i32 reason) -- set points (0x01ABE650, clamped) then jmp wanted_update_level 0x009B1440",
+    "veh_random_density": "f32 () -- per-frame random density 0x0A4A7D14 times factors, min with the cap 0x0A4A7D1C",
+    "veh_random_density_is_zero": "bool () -- 0 >= veh_random_density(): gates the ambient car generators (callers 0x0310A850, 0x0092D9F0, 0x0068DAB0, 0x00966230)",
+    "ambient_car_spawn_gate": "bool () -- false when veh_random_density_is_zero (0x0310A8A1)",
+    "ambient_vehicle_update": "void () -- calls ambient_car_spawn_gate, then ambient_car_spawner in a loop",
+    "ambient_car_spawner": "void (u8* stop, i32* made, i32* left) -- the only caller of ambient_police_helper (0x0310B637)",
+    "veh_parked_density": "f32 () -- per-frame parked density 0x0A4A7D20 times factors, min with the cap 0x0A4A7D24",
+    "max_ped_density": "f32 () -- ambient people density: min with the cap 0x06D31B58; the random-cops floor only when both create-random-cops bytes are set (0x055C4C10)",
+    "create_random_cops_read": "bool () -- byte 0x06DD58A9 AND byte 0x06DD58A8",
+    "dispatch_spawn_point_ok": "bool (...) -- dispatch spawn-point validator (13 callers in the dispatch code); checks the blocking areas (dispatch_blocking_check at 0x009A6D93)",
+    "dispatch_blocking_check": "bool (const Vec4* pos) -- the dispatch blocking areas: 0x20-byte entries from 0x098F8290, in-use flag at +0x18"
   },
   "trainer_keys_checked": {
     "veh_set_siren_h": "0x04A9C510",
@@ -138,7 +174,11 @@
     "dispatch_rec_flags_off": "0xA6",
     "dispatch_table_slots": "0x6E",
     "veh_params_model_off": "0x630",
-    "veh_params_pop_qword_off": "0x634"
+    "veh_params_pop_qword_off": "0x634",
+    "wanted_points_off": "0x5F28",
+    "wanted_crime_list_off": "0x1460",
+    "crime_record_flags_e2_off": "0xE2",
+    "crime_criminal_handle_off": "0x100"
   },
   "offset_evidence": {
     "veh_tags_off": ["0x0506C684", "0x03D45403", "0x00D35E7C"],
@@ -165,7 +205,11 @@
     "dispatch_rec_flags_off": ["0x04FB5897"],
     "dispatch_table_slots": ["0x02F42C85", "0x04FB5862"],
     "veh_params_model_off": ["0x02D2EAB7"],
-    "veh_params_pop_qword_off": ["0x02D2EABD"]
+    "veh_params_pop_qword_off": ["0x02D2EABD"],
+    "wanted_points_off": ["0x02367566", "0x02DC3282"],
+    "wanted_crime_list_off": ["0x02DC31E1"],
+    "crime_record_flags_e2_off": ["0x02DC31FA", "0x01E83690"],
+    "crime_criminal_handle_off": ["0x01DD72B7"]
   },
   "globals": {
     "dispatch_unit_table": "0x09999C80",
@@ -183,7 +227,13 @@
     "create_random_cops_b": "0x06DD58AA",
     "wanted_suppressed_byte": "0x0A1E8940",
     "law_manager": "0x0A9515F0",
-    "siren_state_items": "0x065462B0"
+    "siren_state_items": "0x065462B0",
+    "veh_density_random_frame": "0x0A4A7D14",
+    "veh_density_cap_random": "0x0A4A7D1C",
+    "veh_density_parked_frame": "0x0A4A7D20",
+    "veh_density_cap_parked": "0x0A4A7D24",
+    "max_ambient_ped_density": "0x06D31B58",
+    "dispatch_blocking_area0_flag": "0x098F82A8"
   },
   "global_refs": {
     "dispatch_unit_table": ["0x02F43250", "0x003F1440"],
@@ -201,19 +251,29 @@
     "create_random_cops_b": ["0x04BE37F0"],
     "wanted_suppressed_byte": ["0x03E952A0"],
     "law_manager": ["0x03E974A0"],
-    "siren_state_items": ["0x019B8100"]
+    "siren_state_items": ["0x019B8100"],
+    "veh_density_random_frame": ["0x0513F300"],
+    "veh_density_cap_random": ["0x0513F300"],
+    "veh_density_parked_frame": ["0x04F566A0"],
+    "veh_density_cap_parked": ["0x04F566A0"],
+    "max_ambient_ped_density": ["0x00040580"],
+    "dispatch_blocking_area0_flag": ["0x02F2DC00"]
   },
   "constants": {
     "tag_police": "0x79FBB0C5",
     "siren_item_state1": "0x4033CB99",
     "ignore_entry_hash": "0x48391B87",
-    "veh_params_pop_wander": "0x500000004"
+    "veh_params_pop_wander": "0x500000004",
+    "set_wanted_crime_type": "0x1E",
+    "set_wanted_reported_flags": "0x48"
   },
   "constant_evidence": {
     "tag_police": ["0x0506C68A", "0x02D2E9DE", "0x0310D004"],
     "siren_item_state1": ["0x019B8174"],
     "ignore_entry_hash": ["0x03E95C93", "0x03E96633"],
-    "veh_params_pop_wander": ["0x02D2EAA4"]
+    "veh_params_pop_wander": ["0x02D2EAA4"],
+    "set_wanted_crime_type": ["0x02367606"],
+    "set_wanted_reported_flags": ["0x023676BF"]
   },
   "joaat": {
     "police": "0x79FBB0C5",
@@ -256,7 +316,12 @@
     "set_emergency_vehicle_siren_state": {"native": "VEHICLE::_SET_EMERGENCY_VEHICLE_SIREN_STATE", "hash": "0x23E82748BCEE97B8", "handler": "0x04A8F360", "impl": "0x04AA26A0"},
     "set_vehicle_ai_can_use_siren": {"native": "VEHICLE::_SET_VEHICLE_AI_CAN_USE_SIREN", "hash": "0x313396396BBC68B5", "handler": "0x04A91A20", "impl": "0x04A9F730"},
     "set_siren_with_no_driver": {"native": "AUDIO::SET_SIREN_WITH_NO_DRIVER", "hash": "0x4691430DE010F97C", "handler": "0x04BF9430", "impl": "0x05E8F9C0"},
-    "is_vehicle_extra_turned_on": {"native": "VEHICLE::IS_VEHICLE_EXTRA_TURNED_ON", "hash": "0xDAE82BAE3137EEBD", "handler": "0x04A8A040", "impl": "0x04AA7860"}
+    "is_vehicle_extra_turned_on": {"native": "VEHICLE::IS_VEHICLE_EXTRA_TURNED_ON", "hash": "0xDAE82BAE3137EEBD", "handler": "0x04A8A040", "impl": "0x04AA7860"},
+    "report_crime": {"native": "LAW::REPORT_CRIME", "hash": "0xF787567009FC7988", "handler": "0x03E8F370", "impl": "0x03E99BC0"},
+    "immediately_report_incident": {"native": "LAW::_IMMEDIATELY_REPORT_INCIDENT", "hash": "0x075570F6E288FDC5", "handler": "0x03E825E0", "impl": "0x03EB9680"},
+    "are_witnesses_active": {"native": "LAW::ARE_WITNESSES_ACTIVE", "hash": "0xD7790B74961E7E88", "handler": "0x03E82BD0", "impl": "0x00FC5FB0"},
+    "suppress_witness_reports_for_ped": {"native": "LAW::_SUPPRESS_WITNESS_REPORTS_FOR_PED", "hash": "0x69669A8B7D0EE1ED", "handler": "0x03E92830", "impl": "0x03E94E20"},
+    "make_ped_report_crime": {"native": "LAW::_MAKE_PED_REPORT_CRIME", "hash": "0x9D19D207FE70CF28", "handler": "0x03E8E5D0", "impl": "0x03E9A600"}
   },
   "data_u32": {
     "0x065462B0": [0, 1077136281, 3554685879, 815874802, 1259642529, 667508870]

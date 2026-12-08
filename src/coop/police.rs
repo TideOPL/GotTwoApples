@@ -7,6 +7,13 @@
 //! - [`DispatchView`] says what is a dispatched unit's: a unit (a person in the table), a car with
 //!   a unit in any seat, or a car a unit sat in lately. Those are never this game's traffic (the
 //!   owner's scan leaves them out) and never swept (a follower keeps its own cops).
+//! - A follower's game has no people of its own near the player (held at 0 and swept), and the
+//!   owner's copies are inert: nobody reports a crime, and the game adds wanted points only for
+//!   reported crimes (NOTES "Followers and wanted levels"). [`StandIn`] reports for them: a crime
+//!   the player did to a copy ([`CopyCrime`], [`by_player`]) gives the stars the game would give
+//!   once reported, unless the game's own wanted level already got there.
+//! - [`Guard`]: if the follower is wanted and the game still sends no unit, the population hold
+//!   is lifted until the stars are gone (and at once on later wanted levels if that helped).
 //!
 //! Nothing here touches the game.
 
@@ -126,6 +133,254 @@ impl UnitCars {
     }
 }
 
+/// What the player did to one of the copies (the owner's traffic, or another player's police).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyCrime {
+    /// A person hurt (a health drop the owner's game did not do).
+    Hurt,
+    /// A person killed.
+    Killed,
+    /// The driver of a car killed.
+    DriverKilled,
+    /// A car blown up.
+    CarBlownUp,
+}
+
+/// A crime on a copy, as `TrafficBook::observe` saw it (copy id, where, police or not).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrimeSeen {
+    pub what: CopyCrime,
+    pub law: bool,
+    pub id: u16,
+    pub pos: [f32; 3],
+}
+
+impl CrimeSeen {
+    /// The stars the game gives for it once reported (before a spree adds to it).
+    pub fn stars(&self) -> i32 {
+        match (self.what, self.law) {
+            (CopyCrime::Hurt, _) => 1,
+            (_, true) => 2,
+            (_, false) => 1,
+        }
+    }
+
+    /// For the log.
+    pub fn describe(&self) -> String {
+        let who = if self.law { "police officer" } else { "person" };
+        match self.what {
+            CopyCrime::Hurt => format!("you hurt {who} #{}", self.id),
+            CopyCrime::Killed => format!("you killed {who} #{}", self.id),
+            CopyCrime::DriverKilled => format!("you killed the driver of {} #{}", if self.law { "police car" } else { "car" }, self.id),
+            CopyCrime::CarBlownUp => format!("you blew up {} #{}", if self.law { "police car" } else { "car" }, self.id),
+        }
+    }
+}
+
+/// The player when a crime on a copy was seen.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlayerNow {
+    pub pos: [f32; 3],
+    /// How long ago the player last shot (None: not lately, or unknown).
+    pub shot_ms_ago: Option<u64>,
+    pub in_car: bool,
+}
+
+/// The player fired within this long of the crime: theirs (at any range the copies are read at).
+pub const SHOT_WINDOW_MS: u64 = 3_000;
+/// Otherwise the player must be this close: on foot (hands, melee), in a car (run over), and to a
+/// car that blew up (thrown explosives, fire).
+pub const NEAR_ON_FOOT_M: f32 = 8.0;
+pub const NEAR_IN_CAR_M: f32 = 15.0;
+pub const NEAR_BLAST_M: f32 = 30.0;
+
+/// Whether a crime on a copy is the player's: other players' copies (their cars, their shots)
+/// can hurt copies too, so the player must have fired lately or be right there. A person hurt
+/// by a car (a bump) is not a crime; killed by one is.
+pub fn by_player(c: &CrimeSeen, p: &PlayerNow) -> bool {
+    let d = crate::coop::interp::dist(c.pos, p.pos);
+    let shot = p.shot_ms_ago.is_some_and(|ms| ms <= SHOT_WINDOW_MS);
+    if shot {
+        return d <= crate::coop::traffic::WATCH_M;
+    }
+    match c.what {
+        CopyCrime::CarBlownUp => d <= NEAR_BLAST_M,
+        CopyCrime::Hurt => !p.in_car && d <= NEAR_ON_FOOT_M,
+        CopyCrime::Killed | CopyCrime::DriverKilled => d <= if p.in_car { NEAR_IN_CAR_M } else { NEAR_ON_FOOT_M },
+    }
+}
+
+/// The game's own wanted level gets this long to come first (it may have seen the crime itself:
+/// a dispatched unit, a person of its own).
+pub const GRACE_MS: u64 = 1_500;
+/// Crimes counted for a spree, and how many make one more star.
+pub const SPREE_MS: u64 = 60_000;
+pub const SPREE_STEP: usize = 5;
+/// The most stars a stand-in report gives: more is the game's to give (its units see the rest).
+pub const MAX_STAND_IN_STARS: i32 = 3;
+/// At most one report this often.
+pub const REPORT_GAP_MS: u64 = 2_000;
+
+/// Stars to give, and the crime that brought them (for the log).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub stars: i32,
+    pub why: String,
+    /// Crimes in the report.
+    pub crimes: usize,
+}
+
+/// Reports a follower's crimes on copies, which no one in its own game can (see the module notes).
+#[derive(Clone, Debug, Default)]
+pub struct StandIn {
+    pending: Vec<(CrimeSeen, u64)>,
+    /// Kills and blasts lately (ms), for a spree.
+    recent: Vec<u64>,
+    last_report: Option<u64>,
+}
+
+impl StandIn {
+    pub const fn new() -> Self {
+        Self { pending: Vec::new(), recent: Vec::new(), last_report: None }
+    }
+
+    /// A crime the player did ([`by_player`]) at `now_ms`.
+    pub fn note(&mut self, c: CrimeSeen, now_ms: u64) {
+        if c.what != CopyCrime::Hurt {
+            self.recent.push(now_ms);
+        }
+        if self.pending.len() < 32 {
+            self.pending.push((c, now_ms));
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Called once in a while: stars to give now, if the crimes waited [`GRACE_MS`] and the game's
+    /// own wanted level (`wanted`) is still below what they bring. `allowed`: no "never wanted" or
+    /// "ignored by all" option is on (crimes are then dropped).
+    pub fn due(&mut self, wanted: i32, allowed: bool, now_ms: u64) -> Option<Report> {
+        self.recent.retain(|&t| now_ms.saturating_sub(t) < SPREE_MS);
+        if !allowed {
+            self.pending.clear();
+            return None;
+        }
+        // The oldest crime waited long enough (a spree goes on being reported, not put off).
+        let oldest = self.pending.iter().map(|&(_, at)| at).min()?;
+        if now_ms.saturating_sub(oldest) < GRACE_MS || self.last_report.is_some_and(|t| now_ms.saturating_sub(t) < REPORT_GAP_MS) {
+            return None;
+        }
+        let worst = self.pending.iter().max_by_key(|(c, _)| (c.stars(), c.what != CopyCrime::Hurt)).map(|(c, _)| *c)?;
+        let crimes = self.pending.len();
+        self.pending.clear();
+        let spree = if self.recent.is_empty() { 0 } else { 1 + (self.recent.len() / SPREE_STEP) as i32 };
+        let stars = worst.stars().max(spree).min(MAX_STAND_IN_STARS);
+        if stars <= wanted {
+            return None;
+        }
+        self.last_report = Some(now_ms);
+        Some(Report { stars, why: worst.describe(), crimes })
+    }
+}
+
+/// No unit came this long after the follower got stars: the hold is lifted.
+pub const LIFT_AFTER_MS: u64 = 8_000;
+/// Held at 0 again this long after the stars are gone.
+pub const REHOLD_AFTER_MS: u64 = 5_000;
+/// Still no unit this long after a lift: it did not help (said once).
+pub const LIFT_JUDGED_MS: u64 = 20_000;
+
+/// What the guard saw and did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardEvent {
+    /// Lift the hold now: no unit after `waited_ms` of stars, or at once (`learned`: a lift
+    /// brought units before).
+    Lift { waited_ms: u64, learned: bool },
+    /// Hold at 0 again (stars gone for [`REHOLD_AFTER_MS`]).
+    Rehold,
+    /// More units in the dispatch table than so far in these stars (`since_lift_ms`: how long
+    /// after a lift).
+    Units { n: usize, since_lift_ms: Option<u64> },
+    /// No unit [`LIFT_JUDGED_MS`] after the lift.
+    LiftDidNotHelp,
+}
+
+/// Lifts a follower's population hold while it is wanted and its game sends no police (the
+/// reversing found no dispatch path that reads the caps, so this is the fallback if it does).
+#[derive(Clone, Debug, Default)]
+pub struct Guard {
+    wanted_since: Option<u64>,
+    units_most: usize,
+    lifted_at: Option<u64>,
+    calm_since: Option<u64>,
+    judged: bool,
+    learned: bool,
+}
+
+impl Guard {
+    pub const fn new() -> Self {
+        Self { wanted_since: None, units_most: 0, lifted_at: None, calm_since: None, judged: false, learned: false }
+    }
+
+    /// The hold is lifted for the police now.
+    pub fn lifted(&self) -> bool {
+        self.lifted_at.is_some()
+    }
+
+    /// A step (about once a second): `held`: the follower's hold is on; `wanted`: stars now;
+    /// `units`: people in the dispatch table now.
+    pub fn step(&mut self, held: bool, wanted: i32, units: usize, now_ms: u64) -> Vec<GuardEvent> {
+        let mut out = Vec::new();
+        if !held {
+            // Not following (any more): the hold's own end puts the caps back.
+            let learned = self.learned;
+            *self = Self { learned, ..Self::new() };
+            return out;
+        }
+        if wanted <= 0 {
+            self.wanted_since = None;
+            self.units_most = 0;
+            self.judged = false;
+            if self.lifted_at.is_some() {
+                let calm = *self.calm_since.get_or_insert(now_ms);
+                if now_ms.saturating_sub(calm) >= REHOLD_AFTER_MS {
+                    self.lifted_at = None;
+                    self.calm_since = None;
+                    out.push(GuardEvent::Rehold);
+                }
+            }
+            return out;
+        }
+        self.calm_since = None;
+        let since = *self.wanted_since.get_or_insert(now_ms);
+        if units > self.units_most {
+            self.units_most = units;
+            let since_lift_ms = self.lifted_at.map(|t| now_ms.saturating_sub(t));
+            if since_lift_ms.is_some() {
+                self.learned = true;
+            }
+            out.push(GuardEvent::Units { n: units, since_lift_ms });
+        }
+        if self.lifted_at.is_none() && self.units_most == 0 {
+            let waited_ms = now_ms.saturating_sub(since);
+            if self.learned || waited_ms >= LIFT_AFTER_MS {
+                self.lifted_at = Some(now_ms);
+                out.push(GuardEvent::Lift { waited_ms, learned: self.learned });
+            }
+        } else if let Some(at) = self.lifted_at
+            && self.units_most == 0
+            && !self.judged
+            && now_ms.saturating_sub(at) >= LIFT_JUDGED_MS
+        {
+            self.judged = true;
+            out.push(GuardEvent::LiftDidNotHelp);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +449,136 @@ mod tests {
         assert!(swept(taxi, &[driver]), "traffic is still swept");
         assert!(DispatchView::default().is_empty());
         assert!(!DispatchView::default().scan_skips_car(taxi, &[cop]), "no table read: nothing is police");
+    }
+
+    fn crime(what: CopyCrime, law: bool, x: f32) -> CrimeSeen {
+        CrimeSeen { what, law, id: 7, pos: [x, 0.0, 0.0] }
+    }
+
+    #[test]
+    fn crimes_on_copies_are_the_players_when_they_fired_or_were_right_there() {
+        let on_foot = PlayerNow { pos: [0.0; 3], shot_ms_ago: None, in_car: false };
+        let driving = PlayerNow { in_car: true, ..on_foot };
+        let shooting = PlayerNow { shot_ms_ago: Some(500), ..on_foot };
+        // Shot lately: anyone hit within the watched range.
+        assert!(by_player(&crime(CopyCrime::Killed, false, 120.0), &shooting));
+        assert!(!by_player(&crime(CopyCrime::Killed, false, 160.0), &shooting), "beyond the copies read");
+        assert!(!by_player(&crime(CopyCrime::Killed, false, 120.0), &PlayerNow { shot_ms_ago: Some(SHOT_WINDOW_MS + 1), ..on_foot }));
+        // Not shooting: only right there (another player's car or shot elsewhere is not yours).
+        assert!(by_player(&crime(CopyCrime::Killed, false, 5.0), &on_foot), "melee");
+        assert!(!by_player(&crime(CopyCrime::Killed, false, 12.0), &on_foot));
+        assert!(by_player(&crime(CopyCrime::Killed, false, 12.0), &driving), "run over");
+        assert!(by_player(&crime(CopyCrime::DriverKilled, false, 12.0), &driving));
+        assert!(!by_player(&crime(CopyCrime::Killed, false, 40.0), &driving));
+        assert!(by_player(&crime(CopyCrime::CarBlownUp, false, 25.0), &on_foot), "thrown explosive");
+        assert!(!by_player(&crime(CopyCrime::CarBlownUp, false, 40.0), &on_foot));
+        // A bump with a car hurts but is no crime; a punch is.
+        assert!(!by_player(&crime(CopyCrime::Hurt, false, 3.0), &driving));
+        assert!(by_player(&crime(CopyCrime::Hurt, false, 3.0), &on_foot));
+        assert!(by_player(&crime(CopyCrime::Hurt, false, 60.0), &shooting));
+    }
+
+    #[test]
+    fn the_stand_in_reports_what_the_game_would_once_it_had_a_witness() {
+        let mut s = StandIn::new();
+        // Nothing to report.
+        assert_eq!(s.due(0, true, 10_000), None);
+        // A kill: the game's own wanted level gets the grace first.
+        s.note(crime(CopyCrime::Killed, false, 3.0), 10_000);
+        assert_eq!(s.due(0, true, 10_000 + GRACE_MS - 1), None);
+        let r = s.due(0, true, 10_000 + GRACE_MS).expect("a report");
+        assert_eq!((r.stars, r.crimes, r.why.as_str()), (1, 1, "you killed person #7"));
+        assert!(!s.has_pending());
+        // The game already gave as many stars: nothing to add.
+        s.note(crime(CopyCrime::Killed, false, 3.0), 20_000);
+        assert_eq!(s.due(1, true, 22_000), None);
+        assert!(!s.has_pending());
+        // Police: two stars, and never below what the game gave already.
+        s.note(crime(CopyCrime::Killed, true, 3.0), 30_000);
+        s.note(crime(CopyCrime::Hurt, false, 3.0), 30_100);
+        let r = s.due(1, true, 32_000).expect("police killed");
+        assert_eq!((r.stars, r.crimes, r.why.as_str()), (2, 2, "you killed police officer #7"));
+        // "Never wanted" / "Ignored by all": crimes are dropped, nothing is given.
+        s.note(crime(CopyCrime::CarBlownUp, true, 3.0), 40_000);
+        assert_eq!(s.due(0, false, 45_000), None);
+        assert!(!s.has_pending());
+        assert_eq!(s.due(0, true, 46_000), None);
+    }
+
+    #[test]
+    fn a_spree_adds_stars_up_to_three_and_reports_are_spaced() {
+        let mut s = StandIn::new();
+        // A hurt alone gives one star and does not count for a spree.
+        s.note(crime(CopyCrime::Hurt, false, 1.0), 0);
+        assert_eq!(s.due(0, true, 2_000).map(|r| r.stars), Some(1));
+        // Reports are spaced: a kill right after waits for REPORT_GAP_MS (its grace is over).
+        s.note(crime(CopyCrime::Killed, false, 1.0), 2_100);
+        assert_eq!(s.due(0, true, 3_700), None);
+        assert_eq!(s.due(0, true, 4_000).map(|r| r.stars), Some(1));
+        // Ten more kills within the minute (eleven): 1 + 11 / 5 = 3 stars.
+        for i in 0..10 {
+            s.note(crime(CopyCrime::Killed, false, 1.0), 6_000 + i * 100);
+        }
+        assert_eq!(s.due(1, true, 6_900), None, "grace");
+        let r = s.due(1, true, 8_000).expect("spree");
+        assert_eq!((r.stars, r.crimes), (3, 10));
+        // Never more than MAX_STAND_IN_STARS: the rest is the game's to give.
+        for i in 0..20 {
+            s.note(crime(CopyCrime::CarBlownUp, true, 1.0), 9_000 + i);
+        }
+        assert_eq!(s.due(0, true, 11_000).map(|r| r.stars), Some(MAX_STAND_IN_STARS));
+        // A minute later the spree is over: one kill is one star again.
+        s.note(crime(CopyCrime::Killed, false, 1.0), 100_000);
+        assert_eq!(s.due(0, true, 102_000).map(|r| r.stars), Some(1));
+        // A crime that keeps coming does not put the report off.
+        let mut s = StandIn::new();
+        for t in (0..3_000).step_by(200) {
+            s.note(crime(CopyCrime::Hurt, false, 1.0), t);
+        }
+        assert!(s.due(0, true, 3_000).is_some());
+    }
+
+    #[test]
+    fn the_guard_lifts_the_hold_only_when_no_unit_comes_and_holds_again_after() {
+        let mut g = Guard::new();
+        // Wanted, units come in time: nothing is lifted.
+        assert!(g.step(true, 1, 0, 0).is_empty());
+        assert_eq!(g.step(true, 1, 2, 3_000), vec![GuardEvent::Units { n: 2, since_lift_ms: None }]);
+        assert!(g.step(true, 1, 0, 20_000).is_empty(), "units left: still not lifted");
+        assert!(!g.lifted());
+        assert!(g.step(true, 0, 0, 21_000).is_empty());
+        // Wanted again, no unit for LIFT_AFTER_MS: lifted.
+        assert!(g.step(true, 2, 0, 30_000).is_empty());
+        assert!(g.step(true, 2, 0, 30_000 + LIFT_AFTER_MS - 1).is_empty());
+        assert_eq!(g.step(true, 2, 0, 30_000 + LIFT_AFTER_MS), vec![GuardEvent::Lift { waited_ms: LIFT_AFTER_MS, learned: false }]);
+        assert!(g.lifted());
+        // Units come 4 s later: learned.
+        assert_eq!(g.step(true, 2, 1, 42_000), vec![GuardEvent::Units { n: 1, since_lift_ms: Some(4_000) }]);
+        // Stars gone: held again after REHOLD_AFTER_MS, not before (stars back in between keep it).
+        assert!(g.step(true, 0, 0, 50_000).is_empty());
+        assert!(g.step(true, 1, 0, 52_000).is_empty());
+        assert!(g.step(true, 0, 0, 53_000).is_empty());
+        assert!(g.step(true, 0, 0, 53_000 + REHOLD_AFTER_MS - 1).is_empty());
+        assert_eq!(g.step(true, 0, 0, 53_000 + REHOLD_AFTER_MS), vec![GuardEvent::Rehold]);
+        assert!(!g.lifted());
+        // Next stars: lifted at once (a lift brought units before), and that stays known after
+        // following ends and starts again.
+        assert!(g.step(false, 0, 0, 60_000).is_empty());
+        assert_eq!(g.step(true, 1, 0, 70_000), vec![GuardEvent::Lift { waited_ms: 0, learned: true }]);
+    }
+
+    #[test]
+    fn a_lift_that_brings_no_unit_is_said_once_and_not_learned() {
+        let mut g = Guard::new();
+        g.step(true, 1, 0, 0);
+        assert!(matches!(g.step(true, 1, 0, LIFT_AFTER_MS)[..], [GuardEvent::Lift { learned: false, .. }]));
+        assert!(g.step(true, 1, 0, LIFT_AFTER_MS + LIFT_JUDGED_MS - 1).is_empty());
+        assert_eq!(g.step(true, 1, 0, LIFT_AFTER_MS + LIFT_JUDGED_MS), vec![GuardEvent::LiftDidNotHelp]);
+        assert!(g.step(true, 1, 0, LIFT_AFTER_MS + LIFT_JUDGED_MS + 5_000).is_empty());
+        // Following ends while lifted: reset (the hold's end restores the caps), nothing learned.
+        assert!(g.step(false, 1, 0, 40_000).is_empty());
+        assert!(!g.lifted());
+        assert!(g.step(true, 1, 0, 41_000).is_empty(), "waits again, not at once");
     }
 
     #[test]

@@ -322,7 +322,8 @@ confidence **high** for peds, cars are reached through their occupants.
   are different globals. `PED::SET_CREATE_RANDOM_COPS` (0x04BD5F60 → 0x04BE37F0) writes the bytes `0x06DD58A8` and
   `0x06DD58AA` in the ped-population block. The trainer never writes them, so random cops are not switched off
   by the caps; they are just held down by the density caps like other ambient peds. **Open:** whether the
-  follower's zero caps stop the *actual* creation of dispatched peds and cars (test T3).
+  follower's zero caps stop the *actual* creation of dispatched peds and cars (test T3). Answered as "probably not"
+  (medium) in "Followers and wanted levels" below; the trainer lifts the caps when no unit comes.
 
   ```asm
   0x04be37f0: mov      byte ptr [rip + 0x21f20b2], cl
@@ -508,7 +509,7 @@ colours on ordinary cars too.
 | T5 | Trainer fresh; toggle "ignored by all" on/off; run *Fix world prompts* | Bit 7 of [player obj + 0xB271] each time; then get stars | If cops stop coming after the flag goes to 0, Q3's reading holds |
 | T6 | Owner's police car with lights on | Owner: (door-lock +0x60 >> 3) & 7. Copy: apply it, then `IS_VEHICLE_SIREN_ON`, lights, sound; try with `SET_SIREN_WITH_NO_DRIVER` | Lights and siren on the copy match |
 | T7 | Owner wanted, follower watching | Follower sees the owner's cops with the right livery and sirens; nothing flickers or churns | |
-| T8 | Follower rams or shoots a copied cop car/driver | Follower's wanted level | Decide whether mitigation is needed |
+| T8 | Follower rams or shoots a copied cop car/driver | Follower's wanted level | Answered by the code: no witness, no stars; the stand-in reports it (T9) |
 
 ## Confidence summary
 
@@ -524,7 +525,9 @@ colours on ordinary cars too.
 | Police cars from the tag spawner get pop 5 | high | 0x02D2EAA4..0x02D2EABD |
 | Dispatched units' pop type | medium (likely 5) | T4 |
 | Our caps do not cover dispatch's own limits | high | separate globals |
-| Our caps do not block dispatch creation | open | T3 |
+| Our caps do not block dispatch creation | medium | no direct call path from the dispatch spawners to a density gate ("Followers and wanted levels"); the guard lifts them if no unit comes |
+| A follower's crimes give no stars (no witness: own people held at 0, copies inert) | high (mechanism) | `wanted_add_crime` adds points only for reported records; T9 |
+| `set_wanted_level(ped, n, 1, 1, 1)` reports a crime like the script command | high | 0x023675BE..0x02367712 |
 | Sweep deletes follower's cops; owner shares cops as plain traffic | high | trainer code |
 | Trainer "ignored by all" writes the dispatch-cops flag | high | 0x03E966F4, 0x02F52320 |
 | 0 in that flag means "no cops" | medium | native name; T5 |
@@ -558,8 +561,199 @@ The design of Q4, as the trainer, the server and the protocol now do it (code: `
   and *Fix world prompts* set the dispatch-cops flag to 1 (never 0). Zombie mode uses the real police-ignore native.
 * **Open questions answered by the log** (lines start with `Co-op: police:`, each said a few times at most):
   T2 (`T2: copy police car #.. police tag before its look .., after ..`), T3 (`T3: following and wanted ..` every
-  10 s, and a guard note when no unit came in 20 s with the caps at 0), T4 (`T4: dispatched unit .. population ..;
+  10 s; the guard that replaced the note is in "Followers and wanted levels"), T4 (`T4: dispatched unit .. population ..;
   their car .. population ..`), T6 (`T6: copy car #.. siren state .. set, the game reads ..`).
+
+## Followers and wanted levels
+
+The report: a follower (a player shown another player's traffic) "literally cannot get a wanted level; the cops
+don't shoot you or anything". The follower log of that session (`TidesTrainer.prev.log`, pid 164908, the build
+before the police task) shows "your own cars held at 0", "your own people held at 0" and sweeps of 112 cars and 96
+people, its own cops included. There are three causes. The first is the main one.
+
+### 1. Stars come only from reported crimes, and a follower has no one to report them
+
+A crime reaches the wanted level through `crime_to_wanted` (0x01DD72B0, 16 callers). `LAW::REPORT_CRIME`'s inner
+(handler 0x03E8F370, inner 0x03E99BC0) is one of them: it builds the crime with 0x05834D60 and hands it over.
+`crime_to_wanted` checks the criminal's ped handle at +0x100 and then jumps to `wanted_add_crime` (0x02DC30C0) with the
+wanted component:
+
+```asm
+0x03e99bd5: call     0x5834d60
+0x03e99c6c: call     0x1dd72b0
+0x01dd72b7: mov      r8d, dword ptr [rcx + 0x100]
+0x01dd73f2: jmp      0x2dc30c0
+```
+
+`wanted_add_crime` merges the crime into the component's record list (+0x1460). It adds points straight away only
+when the record carries the *reported* bit (+0xE2 bit 2), through `wanted_set_points_reason` (0x05828EB0, set points
+and then `wanted_update_level` 0x009B1440). Otherwise it goes to `crime_record_update` (0x01E835B0). That is where a
+report sets the bit and tells the player object (`player_incident_reported` 0x05BB9D70, which reaches the same
+points setter through 0x01DBF270):
+
+```asm
+0x02dc31e1: lea      rcx, [rdi + 0x1460]
+0x02dc31ee: call     0x5a855b0
+0x02dc31fa: test     byte ptr [rbx + 0xe2], 4
+0x02dc3201: je       0x2dc323c
+0x02dc3282: add      ebp, dword ptr [rdi + 0x5f28]
+0x02dc3290: call     0x5828eb0
+0x02dc3237: call     0x1e835b0
+0x01e83690: or       byte ptr [r15 + 0xe2], 4
+0x01e83883: call     0x5bb9d70
+```
+
+Scripts can skip the witness with `LAW::_IMMEDIATELY_REPORT_INCIDENT` (handler 0x03E825E0). Its inner 0x03EB9680
+finds the player object and jumps to the same handler:
+
+```asm
+0x03eb96a0: jmp      0x5bb9d70
+```
+
+The game has a witness system: `ARE_WITNESSES_ACTIVE` (0x03E82BD0), `_SUPPRESS_WITNESS_REPORTS_FOR_PED`
+(0x03E92830), `_MAKE_PED_REPORT_CRIME` (0x03E8E5D0). An unreported crime gives no stars.
+
+A follower has no witnesses near it:
+
+* Its own population is held at 0, and the sweep removes what is left within 150 m.
+* The people around it are the owner's copies. Each is made by `spawn_traffic_person` as a mission ped (owner 6),
+  with `set_blocking_of_non_temporary_events` on and its task kept (`set_traffic_person_inert`). They never react, so
+  they never report.
+
+So whatever the follower does to them gives no stars. Whether a copy could be a witness at all was not traced; the
+fix does not depend on it.
+
+### 2. Ambient patrols are blocked by the caps; dispatch is not, as far as direct calls go
+
+The random car density is the per-frame value (0x0A4A7D14) times its factors, limited by the cap
+`veh_density_cap_random` (0x0A4A7D1C). `veh_random_density_is_zero` (0x00274720) is `0 >= density`. With the caps at
+0 the ambient car gate (0x0310A850) says no to `ambient_vehicle_update` (0x00A2ECF0). The ambient car spawner
+(0x0310A8E0) then never runs, and it is the only caller of the ambient police helper (0x0310CBF0, Q1):
+
+```asm
+0x0513f300: vmovss   xmm0, dword ptr [rip + 0x5368a0c]   ; -> rva 0xa4a7d14
+0x0513f348: vminss   xmm0, xmm0, dword ptr [rip + 0x53689cc]   ; -> rva 0xa4a7d1c
+0x00274724: call     0x513f300
+0x0027472d: vucomiss xmm1, xmm0
+0x00274731: setae    al
+0x0310a8a1: call     0x274720
+0x0310a8a8: jne      0x310a8cf
+0x00a2ed1b: call     0x310a850
+0x00a2ed75: call     0x310a8e0
+0x0310b637: call     0x310cbf0
+```
+
+Parked cars (0x04F566A0: per-frame 0x0A4A7D20, cap 0x0A4A7D24) and people (0x00040580: cap 0x06D31B58) are limited the
+same way. `max_ped_density` raises the people density to the random-cops floor only when both create-random-cops
+bytes are set (0x055C4C10). The trainer never writes those bytes.
+
+```asm
+0x04f566a0: vmovss   xmm0, dword ptr [rip + 0x5551678]   ; -> rva 0xa4a7d20
+0x04f566b8: vminss   xmm0, xmm0, dword ptr [rip + 0x5551664]   ; -> rva 0xa4a7d24
+0x000405c3: vmovss   xmm0, dword ptr [rip + 0x6cf158d]   ; -> rva 0x6d31b58
+0x000405d3: vminss   xmm0, xmm0, xmm7
+```
+
+Dispatch spawns through its own code. Its spawn-point validator `dispatch_spawn_point_ok` (0x009A68D0) is called from
+the dispatch code: 0x02F2D740, 0x02F2DA30, 0x02F2FB90, 0x02F30110, 0x02F303D0, 0x02F30F00, 0x02F31560, 0x02F32A60,
+0x02F36100, 0x05830810 and 0x01AE3F20. It checks the dispatch blocking areas (0x02F2DC00: 0x20-byte entries from
+0x098F8290, in-use flag at +0x18, first at 0x098F82A8):
+
+```asm
+0x009a6d93: call     0x2f2dc00
+0x02f2dc05: test     byte ptr [rip + 0x69ca69c], 1   ; -> rva 0x98f82a8
+```
+
+`police_vehicle_spawn` (0x02D2E830) queues its car through the generic async spawn queue (0x007920B0 → 0x00792100 →
+0x00792150), which has no density check. A search of every direct call from these functions, 5 levels deep (504
+functions), found none that reaches a density getter or gate (0x00274720, 0x0513F300, 0x04F566A0, 0x00040580,
+0x00040610, 0x04ED4F00, 0x0310A850, 0x00A2ECF0) or a cap setter (0x03109200, 0x03109210, 0x03B6E490). Calls
+through vtables are not covered, so this is **medium** confidence. It answers the open point of Q2 / T3 as "probably not".
+The trainer's guard below covers the other case.
+
+### 3. The old build swept its own cops, and nothing in co-op makes police ignore the player
+
+The sweep of the build the person ran removed dispatched units and their cars. The police task fixed that: units and
+their cars are never swept. The trainer writes the police-ignore natives, ped flags 7/57/96/97/113/193 and the
+dispatch-cops flag only from "Ignored by all", "Never wanted", "No open-carry panic", the CCTV shield and zombie mode,
+never from co-op. The follower path only touches the copies (inert, as above).
+
+### `set_wanted_level` is a reported crime
+
+`set_wanted_level` (0x02367480, the trainer's key) is what `SET_PLAYER_WANTED_LEVEL`'s inner 0x03E952C0 calls, as
+`(ped, level, 1, 1, 1)`. When it raises the level it does the following:
+
+* builds a crime with the same constructor as `REPORT_CRIME` (type 0x1e);
+* with the fourth argument, marks it reported (flags | 0x48);
+* with the fifth, starts the response (0x04FD5630, 0x05BB3250);
+* hands the crime to `crime_to_wanted`;
+* when the points are below the new level's threshold, sets them with reason 4.
+
+```asm
+0x023675be: mov      eax, dword ptr [rip + 0x4aa1568]   ; -> rva 0x6e08b2c
+0x02367606: mov      dword ptr [rsp + 0x40], 0x1e
+0x02367623: call     0x5834d60
+0x023676ba: test     r13b, r13b
+0x023676bf: or       rcx, 0x48
+0x023676cd: test     bpl, bpl
+0x023676e8: call     0x4fd5630
+0x023676fb: call     0x5bb3250
+0x02367712: call     0x1dd72b0
+0x02367566: cmp      eax, dword ptr [r14 + 0x5f28]
+0x02367739: call     0x5828eb0
+```
+
+Calling it with `(ped, level, 1, 1, 1)` therefore reports a crime the way the game's own script command does, and
+the game answers it like any reported crime. In solo play, the trainer's own wanted-level option brings cops this way.
+
+### What was built (follower police, `src/coop/police.rs`, `src/coop/traffic.rs`, `src/hook.rs`)
+
+* **Stand-in witness.**
+  * `TrafficBook::observe` records the crimes the player does to copies (`police::CopyCrime`, `CrimeSeen`): a person
+    hurt or killed, a driver killed, a car blown up, police or not. Only a follower records them.
+  * `police::by_player` keeps a crime when the player fired in the last 3 s (any copy within the 150 m that is
+    read), or was right there: 8 m on foot, 15 m in a car for a kill, 30 m for a car blown up. A bump with a car is
+    not a crime. Other players' cars and shots can hurt copies too, which is why this check exists.
+  * `police::StandIn` waits 1.5 s for the game's own stars, so a dispatched unit or one of its own people may see
+    the crime first. If the game's level is still below what the crimes bring, it calls `set_wanted_level(ped, n,
+    1, 1, 1)`. A civilian is 1 star; police killed, or a police car or its driver, is 2. Each 5 kills or blasts within
+    a minute add 1 star, up to 3; more is left to the game's own units. At most one report every 2 s.
+  * Nothing is reported while "Never wanted", "Ignored by all" or "No open-carry panic" is on.
+* **Cops are kept.** While the follower is wanted, or the hold is lifted, the sweep also keeps every cop
+  (`_IS_PED_A_COP`) and police car (`_IS_LAW_ENFORCEMENT_VEHICLE`, or a car with a cop in it). A unit the game has
+  just made may not be in the dispatch table yet, and a lift lets the game's own patrols out.
+* **Guard** (`police::Guard`, once a second). If the follower has stars and no unit is in the dispatch table after
+  8 s, the hold is lifted:
+  * the car caps and most-people cap go back to their saved values, and the per-frame zeros stop;
+  * the hold itself stays, so ordinary traffic is still swept and police is kept;
+  * kinds the player holds with "Disable Traffic" / "Disable NPCs" are never lifted.
+
+  The hold comes back 5 s after the stars are gone. If units came after a lift, the next stars lift it at once. If
+  none came 20 s after a lift, the log says the caps are not the cause.
+* **Log lines** (`Co-op: police: ...`):
+
+  | Event | Log line |
+  |---|---|
+  | Stars change | `you are wanted: N stars (your game's own wanted level) while following ...`, `your wanted level went from A to B stars`, `your stars are gone` |
+  | Stand-in report | `you got N stars: you killed person #.. (1 crime on the owner's copies). No one in your game can report it ... wanted now N` |
+  | A copy's death not counted | `copy #.. (Killed) .. m from you was not counted as your crime ...` |
+  | Units come | `dispatch sent police for you: N units in the dispatch table (S stars), with your own population held at 0 (the caps do not stop dispatch)`, or `.. s after the hold was lifted for them ..` |
+  | Guard | `guard: no unit came in 8 s ...: lifting the hold until your stars are gone ...`, `police: lifted for the police: car caps back at ..`, `.. most ambient people back at ..`, `guard: no stars for 5 s: your own population is held at 0 again`, `guard: still no unit 20 s after the lift ...` |
+  | Sweep | `following: N police units and N of their cars ... kept (never swept); N other cops / police cars kept too ...` |
+  | T3 | the line now says whether the population is held, or lifted for the police |
+* No new rvas.json key. It uses `set_wanted_level`, `ped_is_shooting`, `ped_is_cop_h`, `veh_is_law_enforcement_h`, the
+  dispatch table keys and the population keys. A missing key leaves out only its part, and is said once.
+
+### In-game test (T9)
+
+| Step | Expect in the follower's `TidesTrainer.log` |
+|---|---|
+| Follow a player; shoot one of the owner's people dead | `you got 1 stars: you killed person #..`, then `dispatch sent police for you: N units ..` within a few seconds; cops arrive and shoot |
+| Kill one of the cops | the game's own stars go up (its unit saw it); no stand-in line unless the game did not |
+| Kill 5 people quickly | the stand-in raises to 2 stars, then 3 at 10 |
+| No unit in 8 s (if the caps do block dispatch) | `guard: no unit came in 8 s ..` and `lifted for the police ..`; units then come (`.. s after the hold was lifted ..`). Own traffic appears and is swept; cops stay |
+| Lose the stars | `your stars are gone`; after a lift, `held at 0 again` 5 s later |
+| Watch another player kill a copy far away | `copy #.. was not counted as your crime`, no stars |
 
 ## How to re-check
 
@@ -585,3 +779,4 @@ python -I docs/research/police/tools/disfn.py "E:/Gta 6 xbox/re-tools/pylib" "G:
 | `disasm/q1-sirens-extras.txt` | siren natives, door-lock component, siren state writer, extras |
 | `disasm/q2-dispatch.txt` | dispatch table register/insert/recount/collect, pop write of the police spawner, dispatch toggles |
 | `disasm/q3-wanted.txt` | wanted get/set/clear/max, alert suppression, ignore natives, player lookup |
+| `disasm/q5-follower-wanted.txt` | the raise path of `set_wanted_level`, `REPORT_CRIME` / `_IMMEDIATELY_REPORT_INCIDENT` inners, crime → wanted, record update, points setter, density getters and gates, the ambient car spawner, dispatch spawn-point validator and blocking areas |

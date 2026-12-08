@@ -1816,12 +1816,14 @@ pub fn traffic_entities() -> Vec<u64> {
 
 /// A follower: what `hook.rs` read from the copies near the player (hits for the owner; copies a
 /// kill or wreck here was never confirmed for are removed, to come back as the owner has them).
-pub fn traffic_observe(readings: &[traffic::CopyReading]) {
-    let destroy = match runtime().session.as_mut() {
-        Some(s) => s.traffic.observe(readings, Instant::now()),
-        None => return,
+/// Returns the crimes done to copies, which no one in this game reports (`police::StandIn`).
+pub fn traffic_observe(readings: &[traffic::CopyReading]) -> Vec<police::CrimeSeen> {
+    let (destroy, crimes) = match runtime().session.as_mut() {
+        Some(s) => (s.traffic.observe(readings, Instant::now()), s.traffic.take_crimes()),
+        None => return Vec::new(),
     };
     traffic_destroy_later(destroy);
+    crimes
 }
 
 /// Taken-over entities an ended session left behind (removed by `hook.rs` once far).

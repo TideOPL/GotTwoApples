@@ -30920,6 +30920,10 @@ static POP_HOLD_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The caps as they were before the hold: random and parked cars; most ambient people.
 static VEH_HOLD: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 static PED_HOLD: Mutex<Option<f32>> = Mutex::new(None);
+/// A follower's hold lifted for the police (`police::Guard`): the caps are back at the saved
+/// values and the per-frame zeros are left out, while the hold itself (and the sweep) stays.
+static VEH_LIFTED: AtomicBool = AtomicBool::new(false);
+static PED_LIFTED: AtomicBool = AtomicBool::new(false);
 /// A hold was wanted while its rvas.json keys are missing (said once).
 static POP_HOLD_MISSING_SAID: AtomicBool = AtomicBool::new(false);
 /// Traffic car copies asked for lately (id, when): one that will not spawn does not hold up the others.
@@ -31339,8 +31343,20 @@ static POLICE_SHARING: AtomicBool = AtomicBool::new(false);
 static CAR_POLICE_READ: Mutex<Vec<CarPoliceRead>> = Mutex::new(Vec::new());
 const CAR_POLICE_EVERY: Duration = Duration::from_secs(3);
 /// Police log lines answering the in-game tests (T2 police tag, T3 dispatch while following, T4
-/// population of dispatched units, T6 sirens on copies, own police cars): (said, last) per topic.
-static POLICE_SAID: Mutex<[(u32, Option<Instant>); 8]> = Mutex::new([(0, None); 8]);
+/// population of dispatched units, T6 sirens on copies, own police cars), and a follower's stars,
+/// units, guard and stand-in reports: (said, last) per topic.
+static POLICE_SAID: Mutex<[(u32, Option<Instant>); 11]> = Mutex::new([(0, None); 11]);
+/// Followers: crimes on copies reported for them (no one in their game can), and the guard that
+/// lifts the hold while they are wanted and no unit comes (NOTES "Followers and wanted levels").
+static POLICE_STAND_IN: Mutex<crate::coop::police::StandIn> = Mutex::new(crate::coop::police::StandIn::new());
+static POLICE_GUARD: Mutex<crate::coop::police::Guard> = Mutex::new(crate::coop::police::Guard::new());
+/// The guard wants the follower's hold lifted (`step_population_hold` does it).
+static POLICE_LIFT: AtomicBool = AtomicBool::new(false);
+/// Followers: the stars as last read (once a second): while wanted, cops and police cars are never
+/// swept (a unit the game just made may not be in the dispatch table yet).
+static POLICE_STARS: AtomicI32 = AtomicI32::new(0);
+/// Followers: when the player last fired (for whose crime a copy's death is).
+static POLICE_SHOT_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// Police: missing keys said once each (bit 0: siren state, 1: looks on traffic, 2: dispatch table).
 static POLICE_MISSING_SAID: AtomicU8 = AtomicU8::new(0);
 /// T3: when the player was first seen wanted while following (and with how many units since).
@@ -31355,6 +31371,10 @@ const POLICE_T6: usize = 3;
 const POLICE_OWN: usize = 4;
 const POLICE_SWEEP: usize = 5;
 const POLICE_T3_GUARD: usize = 6;
+const POLICE_STARS_T: usize = 7;
+const POLICE_UNITS: usize = 8;
+const POLICE_STAND_IN_T: usize = 9;
+const POLICE_NOT_YOURS: usize = 10;
 
 #[derive(Clone, Copy, Debug)]
 struct CarPoliceRead {
@@ -31369,9 +31389,14 @@ struct CarPoliceRead {
 
 /// A police log line on `topic`, at most `max` times and 10 s apart.
 fn police_log(topic: usize, max: u32, msg: &str) -> bool {
+    police_log_gap(topic, max, Duration::from_secs(10), msg)
+}
+
+/// A police log line on `topic`, at most `max` times and `gap` apart.
+fn police_log_gap(topic: usize, max: u32, gap: Duration, msg: &str) -> bool {
     let mut said = POLICE_SAID.lock().unwrap_or_else(|e| e.into_inner());
     let (n, last) = &mut said[topic];
-    if *n >= max || last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+    if *n >= max || last.is_some_and(|t| t.elapsed() < gap) {
         return false;
     }
     *n += 1;
@@ -31872,13 +31897,12 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
     exclude.extend(view.sweep_exclusions());
     exclude.sort_unstable();
     exclude.dedup();
-    if !view.is_empty() {
-        let _ = police_log(
-            POLICE_SWEEP,
-            3,
-            &format!("following: {} police units and {} of their cars your wanted level brought are kept (never swept)", view.units().len(), view.cars().len()),
-        );
-    }
+    // While wanted, or while the hold is lifted for the police, every cop and police car is kept
+    // too: a unit the game has just made may not be in the dispatch table yet, and a lift lets the
+    // game's own patrols out (they come for you as well).
+    let keep_law = POLICE_STARS.load(Ordering::Relaxed) > 0 || VEH_LIFTED.load(Ordering::Relaxed) || PED_LIFTED.load(Ordering::Relaxed);
+    let is_cop = |q: u64| keep_law && ped_is_cop(base, rvas, q) == Some(true);
+    let mut law_kept = 0usize;
     let skip = crate::coop::traffic_skip_pop();
     let skipped = |e: u64| read_entity_pop(rvas, e).is_some_and(|(p, _)| skip & (1 << p) != 0);
     let mut done = 0usize;
@@ -31888,6 +31912,10 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
         let occupants = read_vehicle_seats(base, rvas, v).1;
         in_cars.extend(&occupants);
         if !do_cars || done >= SWEEP_PER_TICK || skipped(v) {
+            continue;
+        }
+        if keep_law && (veh_is_law(base, rvas, v) == Some(true) || occupants.iter().any(|&o| is_cop(o))) {
+            law_kept += 1;
             continue;
         }
         if occupants.iter().any(|&o| o == local_ped || peers.contains(&o) || exclude.binary_search(&o).is_ok() || is_player_ped(base, rvas, o)) {
@@ -31918,10 +31946,26 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
             if in_cars.contains(&q) || skipped(q) || is_player_ped(base, rvas, q) {
                 continue;
             }
+            if is_cop(q) {
+                law_kept += 1;
+                continue;
+            }
             if destroy_entity_checked(base, rvas, q, true, "sweep") == Verdict::Remove {
                 done += 1;
             }
         }
+    }
+    if !view.is_empty() || law_kept > 0 {
+        let _ = police_log(
+            POLICE_SWEEP,
+            4,
+            &format!(
+                "following: {} police units and {} of their cars your wanted level brought are kept (never swept){}",
+                view.units().len(),
+                view.cars().len(),
+                if law_kept > 0 { format!("; {law_kept} other cops / police cars kept too while you are wanted or the hold is lifted") } else { String::new() }
+            ),
+        );
     }
     done
 }
@@ -32312,10 +32356,12 @@ fn apply_copy_police(base: u64, rvas: &RvaTable, c: &crate::coop::traffic::CarDr
     }
 }
 
-/// T3: a follower that is wanted: whether its own game dispatched units (the zero population
-/// caps might block them). Says what it sees every 10 s (a few times), and what a guard would
-/// need when no unit came in 20 s.
+/// A follower and the police, once a second (NOTES "Followers and wanted levels"): its stars (said
+/// when they change); crimes on copies its game did not see, reported for it (`police::StandIn`);
+/// the units dispatched (said when more come); the guard that lifts the hold while it is wanted
+/// and no unit comes (`police::Guard`); and the T3 watch (what the dispatch table holds).
 fn police_watch(base: u64, rvas: &RvaTable, local_ped: u64, follower: bool, now: Instant) {
+    use crate::coop::police::GuardEvent;
     {
         let mut at = POLICE_WATCH_AT.lock().unwrap_or_else(|e| e.into_inner());
         if at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
@@ -32323,23 +32369,106 @@ fn police_watch(base: u64, rvas: &RvaTable, local_ped: u64, follower: bool, now:
         }
         *at = Some(now);
     }
-    let mut since = POLICE_WANTED_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now_ms = coop_ms(now) as u64;
     if !follower || local_ped <= 0x10000 {
-        *since = None;
+        *POLICE_WANTED_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        POLICE_STARS.store(0, Ordering::Relaxed);
+        let _ = POLICE_GUARD.lock().unwrap_or_else(|e| e.into_inner()).step(false, 0, 0, now_ms);
+        POLICE_LIFT.store(false, Ordering::Relaxed);
+        *POLICE_STAND_IN.lock().unwrap_or_else(|e| e.into_inner()) = crate::coop::police::StandIn::new();
         return;
     }
-    let wanted = read_live_wanted_level(base, rvas, local_ped);
+    let mut wanted = read_live_wanted_level(base, rvas, local_ped);
+    let held = POP_HOLD_ACTIVE.load(Ordering::Relaxed);
+    let before = POLICE_STARS.swap(wanted, Ordering::Relaxed);
+    if wanted != before {
+        let msg = if before <= 0 {
+            format!("you are wanted: {wanted} stars (your game's own wanted level) while following{}", if held { ", your own population held at 0" } else { "" })
+        } else if wanted <= 0 {
+            "your stars are gone".to_owned()
+        } else {
+            format!("your wanted level went from {before} to {wanted} stars")
+        };
+        let _ = police_log_gap(POLICE_STARS_T, 60, Duration::ZERO, &msg);
+    }
+    // Crimes on the owner's copies that the game did not turn into stars itself.
+    let allowed = LOOP_MASK.load(Ordering::Relaxed) & (LOOP_NEVER_WANTED | LOOP_IGNORED_BY_ALL) == 0
+        && LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_NO_OPEN_CARRY_PANIC == 0;
+    let report = POLICE_STAND_IN.lock().unwrap_or_else(|e| e.into_inner()).due(wanted, allowed, now_ms);
+    if let Some(r) = report {
+        if rvas.fn_set_wanted_level == 0 {
+            police_missing_once(3, "set_wanted_level missing from rvas.json: crimes on the owner's copies give no stars while following");
+        } else {
+            // SAFETY: verified `(CPed*, i32 level, u8, u8, u8)`; called with 1, 1, 1 as the inner of
+            // `SET_PLAYER_WANTED_LEVEL` (0x03E952C0) does: raising goes through the game's crime
+            // path, reported, and starts its response (NOTES "Followers and wanted levels").
+            let f: extern "system" fn(u64, i32, u8, u8, u8) = unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
+            f(local_ped, r.stars, 1, 1, 1);
+            let got = read_live_wanted_level(base, rvas, local_ped);
+            POLICE_STARS.store(got, Ordering::Relaxed);
+            let crimes = format!("{} ({} crime{} on the owner's copies)", r.why, r.crimes, if r.crimes == 1 { "" } else { "s" });
+            let _ = police_log_gap(
+                POLICE_STAND_IN_T,
+                40,
+                Duration::ZERO,
+                &if got >= r.stars {
+                    format!(
+                        "you got {} stars: {crimes}. No one in your game can report it (your own people are held at 0, the copies are not witnesses), so the trainer reported it the way SET_PLAYER_WANTED_LEVEL does; wanted now {got}",
+                        r.stars
+                    )
+                } else {
+                    format!("tried to give you {} stars for {crimes}, but the game keeps your wanted level at {got} (wanted levels off or capped here)", r.stars)
+                },
+            );
+            wanted = got;
+        }
+    }
+    let units = dispatched_peds(base, rvas, now);
+    let events = POLICE_GUARD.lock().unwrap_or_else(|e| e.into_inner()).step(held, wanted, units.len(), now_ms);
+    for e in events {
+        match e {
+            GuardEvent::Units { n, since_lift_ms } => {
+                let how = match since_lift_ms {
+                    Some(ms) => format!(", {:.0} s after the hold was lifted for them: it will be lifted at once on your next stars", ms as f32 / 1000.0),
+                    None if !POLICE_LIFT.load(Ordering::Relaxed) => ", with your own population held at 0 (the caps do not stop dispatch)".to_owned(),
+                    None => String::new(),
+                };
+                let _ = police_log_gap(POLICE_UNITS, 30, Duration::from_secs(3), &format!("dispatch sent police for you: {n} units in the dispatch table ({wanted} stars){how}"));
+            }
+            GuardEvent::Lift { waited_ms, learned } => {
+                POLICE_LIFT.store(true, Ordering::Relaxed);
+                let why = if learned {
+                    "a lift brought them last time".to_owned()
+                } else {
+                    format!("no unit came in {:.0} s of {wanted} stars with your own population held at 0", waited_ms as f32 / 1000.0)
+                };
+                let _ = police_log_gap(POLICE_T3_GUARD, 30, Duration::ZERO, &format!("guard: {why}: lifting the hold until your stars are gone (your own traffic is still swept, cops and police cars are kept)"));
+            }
+            GuardEvent::Rehold => {
+                POLICE_LIFT.store(false, Ordering::Relaxed);
+                let _ = police_log_gap(POLICE_T3_GUARD, 30, Duration::ZERO, "guard: no stars for 5 s: your own population is held at 0 again");
+            }
+            GuardEvent::LiftDidNotHelp => {
+                let _ = police_log_gap(
+                    POLICE_T3_GUARD,
+                    30,
+                    Duration::ZERO,
+                    "guard: still no unit 20 s after the lift: the population caps are not what keeps dispatch away (stays lifted until the stars are gone)",
+                );
+            }
+        }
+    }
+    let mut since = POLICE_WANTED_SINCE.lock().unwrap_or_else(|e| e.into_inner());
     if wanted <= 0 {
         *since = None;
         return;
     }
-    let units = dispatched_peds(base, rvas, now);
     let (at, most) = since.get_or_insert((now, 0));
     *most = (*most).max(units.len());
     let (at, most) = (*at, *most);
     drop(since);
     let count = if rvas.dispatch_unit_count != 0 { trainer::safe_read::<u8>((base + rvas.dispatch_unit_count) as usize).map_or_else(|| "?".to_owned(), |n| n.to_string()) } else { "?".to_owned() };
-    let held = POP_HOLD_ACTIVE.load(Ordering::Relaxed);
+    let lifted = VEH_LIFTED.load(Ordering::Relaxed) || PED_LIFTED.load(Ordering::Relaxed);
     let _ = police_log(
         POLICE_T3,
         6,
@@ -32347,14 +32476,44 @@ fn police_watch(base: u64, rvas: &RvaTable, local_ped: u64, follower: bool, now:
             "T3: following and wanted ({wanted} stars) for {:.0} s: the dispatch table holds {} units (count byte {count}, at most {most} so far); your population is {}",
             now.saturating_duration_since(at).as_secs_f32(),
             units.len(),
-            if held { "held at 0 (caps 0)" } else { "not held" }
+            match (held, lifted) {
+                (true, false) => "held at 0 (caps 0)",
+                (true, true) => "lifted for the police (caps back, still swept)",
+                _ => "not held",
+            }
         ),
     );
-    if most == 0 && held && now.saturating_duration_since(at) >= Duration::from_secs(20) {
+}
+
+/// Followers: crimes seen on copies; the player's own (`police::by_player`) wait for the stand-in
+/// report in [`police_watch`].
+fn note_copy_crimes(crimes: &[crate::coop::police::CrimeSeen], pos: [f32; 3], in_car: bool, now: Instant) {
+    use crate::coop::police::{PlayerNow, by_player};
+    let shot_ms_ago = POLICE_SHOT_AT.lock().unwrap_or_else(|e| e.into_inner()).map(|t| now.saturating_duration_since(t).as_millis() as u64);
+    let me = PlayerNow { pos, shot_ms_ago, in_car };
+    let now_ms = coop_ms(now) as u64;
+    let mut not_yours = Vec::new();
+    {
+        let mut s = POLICE_STAND_IN.lock().unwrap_or_else(|e| e.into_inner());
+        for c in crimes {
+            if by_player(c, &me) {
+                s.note(*c, now_ms);
+            } else {
+                not_yours.push(*c);
+            }
+        }
+    }
+    if let Some(c) = not_yours.iter().find(|c| c.what != crate::coop::police::CopyCrime::Hurt) {
         let _ = police_log(
-            POLICE_T3_GUARD,
-            2,
-            "T3: wanted for 20 s while following and your game dispatched no units: the zero population caps seem to block dispatch. A guard would lift the caps (veh_density_cap_random_set, max_ambient_ped_density_set back to the saved values) while you are wanted, and sweep only what is not police",
+            POLICE_NOT_YOURS,
+            20,
+            &format!(
+                "copy #{} ({:?}{}) {:.0} m from you was not counted as your crime (you did not fire in the last 3 s and were not right there): no stars for it",
+                c.id,
+                c.what,
+                if c.law { ", police" } else { "" },
+                crate::coop::interp::dist(c.pos, pos)
+            ),
         );
     }
 }
@@ -32373,6 +32532,10 @@ fn step_coop_traffic(
 ) {
     TRAFFIC_FOLLOWER.store(t.follower, Ordering::Relaxed);
     POLICE_SHARING.store(t.police, Ordering::Relaxed);
+    // Followers: when the player fires (whose a copy's death is, for the police stand-in).
+    if t.follower && coop_ped_bool(base, rvas.fn_ped_is_shooting, local_ped) == Some(true) {
+        *POLICE_SHOT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
     police_watch(base, rvas, local_ped, t.follower, now);
     if TRAFFIC_DAMAGEABLE.swap(t.damageable, Ordering::Relaxed) != t.damageable && t.follower {
         crate::coop::coop_log(if t.damageable {
@@ -32514,7 +32677,10 @@ fn step_coop_traffic(
         };
         if due {
             let readings = read_traffic_copies(base, rvas, &live_cars, &live_peds, pos);
-            crate::coop::traffic_observe(&readings);
+            let crimes = crate::coop::traffic_observe(&readings);
+            if t.follower && !crimes.is_empty() {
+                note_copy_crimes(&crimes, pos, cur_veh.is_some(), now);
+            }
         }
     }
     // Models of copies to come (further out, drivers), asked for early so they appear at once.
@@ -32558,10 +32724,20 @@ fn step_coop_traffic(
 /// Holds this game's population at 0 while it follows another player's traffic, or while
 /// "Disable Traffic" / "Disable NPCs" is on: the persistent caps go to 0 once (saved first) and
 /// are restored when the hold ends; the per-frame values are set to 0 every tick (NOTES 2.6).
+/// While the police guard lifts a follower's hold (wanted, no unit came), the caps are put back
+/// at the saved values and the per-frame zeros left out; the hold stays (and so does the sweep).
 fn step_population_hold(base: u64, rvas: &RvaTable, loops_ex: u64, has_coop: bool) {
     let follower = has_coop && TRAFFIC_FOLLOWER.load(Ordering::Relaxed);
     let want_veh = follower || (loops_ex & LOOP_EX_DISABLE_TRAFFIC) != 0;
     let want_ped = follower || (loops_ex & LOOP_EX_DISABLE_NPCS) != 0;
+    // Never a kind the player holds with "Disable Traffic" / "Disable NPCs". Following ended: no
+    // lift is left over for the next time (the guard starts again, keeping what it learned).
+    if !follower && POLICE_LIFT.swap(false, Ordering::Relaxed) {
+        let _ = POLICE_GUARD.lock().unwrap_or_else(|e| e.into_inner()).step(false, 0, 0, 0);
+    }
+    let lift = follower && POLICE_LIFT.load(Ordering::Relaxed);
+    let lift_veh = lift && (loops_ex & LOOP_EX_DISABLE_TRAFFIC) == 0;
+    let lift_ped = lift && (loops_ex & LOOP_EX_DISABLE_NPCS) == 0;
     let say = |msg: String| {
         if follower {
             crate::coop::coop_log(&format!("traffic: {msg}"));
@@ -32598,7 +32774,19 @@ fn step_population_hold(base: u64, rvas: &RvaTable, loops_ex: u64, has_coop: boo
                 call_f32(rvas.fn_veh_density_cap_random_set, r);
                 call_f32(rvas.fn_veh_density_cap_parked_set, p);
                 *hold = None;
+                VEH_LIFTED.store(false, Ordering::Relaxed);
                 say(format!("your own cars back (caps {r:.2} moving, {p:.2} parked)"));
+            }
+            Some((r, p)) if lift_veh != VEH_LIFTED.load(Ordering::Relaxed) => {
+                let (to_r, to_p) = if lift_veh { (r, p) } else { (0.0, 0.0) };
+                call_f32(rvas.fn_veh_density_cap_random_set, to_r);
+                call_f32(rvas.fn_veh_density_cap_parked_set, to_p);
+                VEH_LIFTED.store(lift_veh, Ordering::Relaxed);
+                crate::coop::coop_log(&if lift_veh {
+                    format!("police: lifted for the police: car caps back at {r:.2} moving, {p:.2} parked, and the per-frame car density no longer set to 0 (veh_density_cap_random/parked_set, veh_density_set_random/parked_this_frame)")
+                } else {
+                    "police: car caps at 0 again, per-frame car density 0 again".to_owned()
+                });
             }
             _ => {}
         }
@@ -32615,7 +32803,17 @@ fn step_population_hold(base: u64, rvas: &RvaTable, loops_ex: u64, has_coop: boo
             Some(m) if !want_ped => {
                 call_f32(rvas.fn_max_ambient_ped_density_set, m);
                 *hold = None;
+                PED_LIFTED.store(false, Ordering::Relaxed);
                 say(format!("your own people back (most {m:.2})"));
+            }
+            Some(m) if lift_ped != PED_LIFTED.load(Ordering::Relaxed) => {
+                call_f32(rvas.fn_max_ambient_ped_density_set, if lift_ped { m } else { 0.0 });
+                PED_LIFTED.store(lift_ped, Ordering::Relaxed);
+                crate::coop::coop_log(&if lift_ped {
+                    format!("police: lifted for the police: most ambient people back at {m:.2}, and the per-frame people density no longer set to 0 (max_ambient_ped_density_set, ped_density_set_this_frame)")
+                } else {
+                    "police: most ambient people 0 again, per-frame people density 0 again".to_owned()
+                });
             }
             _ => {}
         }
@@ -32625,11 +32823,11 @@ fn step_population_hold(base: u64, rvas: &RvaTable, loops_ex: u64, has_coop: boo
     if missing && !POP_HOLD_MISSING_SAID.swap(true, Ordering::Relaxed) {
         say("some population keys are missing from rvas.json (veh_density_*, ped_density_set_this_frame, max_ambient_ped_density_set): the parts without them are left out".to_owned());
     }
-    if want_veh {
+    if want_veh && !VEH_LIFTED.load(Ordering::Relaxed) {
         call_f32(rvas.fn_veh_density_set_random_this_frame, 0.0);
         call_f32(rvas.fn_veh_density_set_parked_this_frame, 0.0);
     }
-    if want_ped {
+    if want_ped && !PED_LIFTED.load(Ordering::Relaxed) {
         call_f32(rvas.fn_ped_density_set_this_frame, 0.0);
     }
     let held = VEH_HOLD.lock().unwrap_or_else(|e| e.into_inner()).is_some() || PED_HOLD.lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -32652,6 +32850,9 @@ fn release_population_hold_direct(base: u64, rvas: &RvaTable) {
     }
     POP_HOLD_ACTIVE.store(false, Ordering::Relaxed);
     TRAFFIC_FOLLOWER.store(false, Ordering::Relaxed);
+    VEH_LIFTED.store(false, Ordering::Relaxed);
+    PED_LIFTED.store(false, Ordering::Relaxed);
+    POLICE_LIFT.store(false, Ordering::Relaxed);
 }
 
 /// Every tick while co-op is on, a hold is in place or traffic entities wait for removal: the

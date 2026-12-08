@@ -55,6 +55,7 @@ use tides_coop_proto::{
 };
 
 use super::interp::{Sampled, Track};
+use super::police::{CopyCrime, CrimeSeen};
 
 /// How often an owner reads and reports its traffic to an older server (pedestrians every
 /// other time).
@@ -649,6 +650,9 @@ pub struct TrafficBook {
     pub dispatch_out: u64,
     pub dispatch_sets_in: u64,
     pub looks_fitted: u64,
+    /// Followers: crimes on copies seen by [`Self::observe`] (no one in this game reports them:
+    /// `police::StandIn` does), taken by [`Self::take_crimes`].
+    crimes: Vec<CrimeSeen>,
 }
 
 impl TrafficBook {
@@ -1759,11 +1763,13 @@ impl TrafficBook {
         self.echoes.retain(|(_, t)| now.saturating_duration_since(*t) < ECHO_FOR);
         let mut hits: Vec<(u16, bool, u8, u8, [u8; 3])> = Vec::new();
         let mut said: Vec<String> = Vec::new();
+        let mut crimes: Vec<CrimeSeen> = Vec::new();
         for r in readings {
             let echo = self.echoes.iter().any(|(p, _)| dist2(*p, r.pos) <= ECHO_M * ECHO_M);
             if let Some(c) = self.cars.iter_mut().find(|c| c.entity == r.entity) {
                 let (id, status) = (c.id, c.status);
                 let owner = if c.src != 0 { c.src } else { shown };
+                let law = c.flags & tflag::LAW != 0 || c.src != 0;
                 let l = &mut c.life;
                 let quiet = echo || since(l.applied_at, now).is_some_and(|d| d < SETTLE);
                 let mut made = false;
@@ -1780,6 +1786,7 @@ impl TrafficBook {
                             l.exploded = true;
                             l.wrecked_here = Some(now);
                             hits.push((id, true, hit::EXPLODED, 0, [0; 3]));
+                            crimes.push(CrimeSeen { what: CopyCrime::CarBlownUp, law, id, pos: r.pos });
                             said.push(format!("traffic: you blew up car #{id}: told player #{owner}"));
                             made = true;
                         } else if wrecked && !was_wrecked && !status.has(cstat::WRECKED) {
@@ -1800,6 +1807,7 @@ impl TrafficBook {
                 if r.driver_dead && c.driver != 0 && !l.driver_killed && !quiet {
                     l.driver_killed = true;
                     hits.push((id, true, hit::DRIVER_KILLED, 0, [0; 3]));
+                    crimes.push(CrimeSeen { what: CopyCrime::DriverKilled, law, id, pos: r.pos });
                     said.push(format!("traffic: you killed the driver of car #{id}: told player #{owner}"));
                     made = true;
                 }
@@ -1811,6 +1819,7 @@ impl TrafficBook {
             let Some(p) = self.peds.iter_mut().find(|p| p.entity == r.entity) else { continue };
             let (id, dead_owner, owner_rag) = (p.id, p.owner_dead(), p.status.has(pstat::RAGDOLL));
             let owner = if p.src != 0 { p.src } else { shown };
+            let law = p.flags & tflag::LAW != 0 || p.src != 0;
             let l = &mut p.life;
             let quiet = echo || since(l.applied_at, now).is_some_and(|d| d < SETTLE);
             if r.dead {
@@ -1819,6 +1828,7 @@ impl TrafficBook {
                     if !quiet {
                         l.last_hit = Some(now);
                         hits.push((id, false, hit::KILLED, 0, [0; 3]));
+                        crimes.push(CrimeSeen { what: CopyCrime::Killed, law, id, pos: r.pos });
                         said.push(format!("traffic: you killed person #{id}: told player #{owner}"));
                     }
                 }
@@ -1831,6 +1841,7 @@ impl TrafficBook {
                 l.seen_health = Some(h);
                 if !quiet && prev - h >= HEALTH_STEP {
                     l.damage += prev - h;
+                    crimes.push(CrimeSeen { what: CopyCrime::Hurt, law, id, pos: r.pos });
                 }
             }
             if l.damage > 0.0 && l.damage_due.is_none_or(|t| now >= t) {
@@ -1858,7 +1869,17 @@ impl TrafficBook {
         for s in said {
             self.note(s);
         }
+        // Only a follower's: its own people (the witnesses) are held at 0.
+        if self.is_follower() {
+            let room = 64usize.saturating_sub(self.crimes.len());
+            self.crimes.extend(crimes.into_iter().take(room));
+        }
         self.expire_unconfirmed(now)
+    }
+
+    /// Crimes on copies seen since the last call (followers).
+    pub fn take_crimes(&mut self) -> Vec<CrimeSeen> {
+        std::mem::take(&mut self.crimes)
     }
 
     /// Copies killed or wrecked here that the owner's game still has alive and well after
@@ -2616,6 +2637,46 @@ mod tests {
         old.bind_ped(20, 0xC000);
         old.observe(&[ped(0xC000, 0.0, true, false)], t0);
         assert!(old.take_hits(t0).is_empty());
+    }
+
+    #[test]
+    fn crimes_on_copies_are_kept_for_the_police_stand_in() {
+        let mut b = TrafficBook::default();
+        b.on_role(role2(RoleKind::Follower, 2));
+        let cop = TrafficPed { flags: tflag::LAW, ..tp(22, 70.0) };
+        b.on_msg(&msg(2, 1, vec![tc(10, 0.0, tflag::HAS_DRIVER)], Some(vec![tp(20, 50.0), cop])), 0.0, None);
+        b.bind_car(10, 0x10A, 0xA000);
+        b.bind_driver(10, 0xD000);
+        b.bind_ped(20, 0xC000);
+        b.bind_ped(22, 0xC200);
+        let t0 = Instant::now();
+        b.draws(0.0, t0);
+        let ped = |e: u64, x: f32, health: f32, dead: bool| CopyReading { entity: e, pos: [x, 1.0, 0.0], health: Some(health), dead, ..CopyReading::default() };
+        b.observe(&[ped(0xC000, 50.0, 1.0, false), ped(0xC200, 70.0, 1.0, false)], t0);
+        assert!(b.take_crimes().is_empty(), "nothing done to them");
+        // Shot, then killed; the officer killed; the car blown up with its driver.
+        b.observe(&[ped(0xC000, 50.0, 0.6, false)], t0 + ms(100));
+        b.observe(&[ped(0xC000, 50.0, 0.0, true), ped(0xC200, 70.0, 0.0, true)], t0 + ms(200));
+        b.observe(&[CopyReading { entity: 0xA000, pos: [3.0, 0.0, 0.0], parts: Some([0.0, 0.1, 0.0]), driver_dead: true, ..CopyReading::default() }], t0 + ms(300));
+        let c = b.take_crimes();
+        let seen: Vec<(CopyCrime, bool, u16)> = c.iter().map(|c| (c.what, c.law, c.id)).collect();
+        assert_eq!(
+            seen,
+            vec![
+                (CopyCrime::Hurt, false, 20),
+                (CopyCrime::Killed, false, 20),
+                (CopyCrime::Killed, true, 22),
+                (CopyCrime::CarBlownUp, false, 10),
+                (CopyCrime::DriverKilled, false, 10),
+            ]
+        );
+        assert_eq!(c[2].pos, [70.0, 1.0, 0.0]);
+        assert!(b.take_crimes().is_empty(), "taken once");
+        // An owner's people are its own game's witnesses: nothing kept.
+        let mut o = TrafficBook::default();
+        o.on_role(role2(RoleKind::Owner, 2));
+        o.observe(&[ped(0xC000, 50.0, 0.0, true)], t0);
+        assert!(o.take_crimes().is_empty());
     }
 
     #[test]
