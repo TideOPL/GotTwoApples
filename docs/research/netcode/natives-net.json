@@ -1,0 +1,645 @@
+{
+ "source": "VISE profiles/natives.1.0.2.1.json (github letilav0/VISE), filtered to network-flavoured names; each rva is re-checked by tools/classify_natives.py (the handler embeds its own 64-bit hash)",
+ "natives": [
+  {
+   "hash": "0x873F10C9063A3585",
+   "name": "ANIMSCENE::TAKE_OWNERSHIP_OF_ANIM_SCENE",
+   "rva": "0x04BF9C50"
+  },
+  {
+   "hash": "0x54476B887203F3CE",
+   "name": "AUDIO::_SET_CONVERSATION_PARTICIPANT_VEHICLE",
+   "rva": "0x04BF8780"
+  },
+  {
+   "hash": "0xC7E1919B2766AE15",
+   "name": "DECORATOR::DECOR_SET_PLAYER_INDEX",
+   "rva": "0x03CDA290"
+  },
+  {
+   "hash": "0x6B9D823F6721FBB8",
+   "name": "DECORATOR::_DECOR_GET_PLAYER_INDEX",
+   "rva": "0x03CDA490"
+  },
+  {
+   "hash": "0x7748093DBA78C8B0",
+   "name": "DECORATOR::_DECOR_REGISTER_NETWORKED",
+   "rva": "0x03CDA630"
+  },
+  {
+   "hash": "0xBEA94C66007C50AC",
+   "name": "ENTITY::SET_ENTITY_CAN_ONLY_BE_DAMAGED_BY_SCRIPT_PARTICIPANTS",
+   "rva": "0x03C133D0"
+  },
+  {
+   "hash": "0x2C729AAE36200A80",
+   "name": "ENTITY::_GET_ENTITY_MOST_RECENT_OWNER_DATA",
+   "rva": "0x03C0A530"
+  },
+  {
+   "hash": "0x2A7A3A72438480BB",
+   "name": "ENTITY::_REMOVE_PARTICLE_FX_FROM_OWNERS",
+   "rva": "0x03C113B0"
+  },
+  {
+   "hash": "0x0E710EB3F36CCAC4",
+   "name": "ENTITY::_SET_ENTITY_OWNER",
+   "rva": "0x03C14A40"
+  },
+  {
+   "hash": "0xB26AD661DC03CFB8",
+   "name": "LAW::_GET_WANTED_LAW_INCIDENT_OWNER_THREAD",
+   "rva": "0x03E88410"
+  },
+  {
+   "hash": "0x7A229EFFC2F1539C",
+   "name": "MISC::NETWORK_SET_SCRIPT_IS_SAFE_FOR_NETWORK_GAME",
+   "rva": "0x03E92930"
+  },
+  {
+   "hash": "0x62D6FDFEA82F839E",
+   "name": "MISC::SET_CLOUD_SETTINGS_OVERRIDE",
+   "rva": "0x03E90240"
+  },
+  {
+   "hash": "0x53C4A60D683DA651",
+   "name": "MISC::_GET_ESTATE_OWNER_CHARACTERS",
+   "rva": "0x0445DF70"
+  },
+  {
+   "hash": "0xE6730FDAA0BDEE03",
+   "name": "MISC::_GET_TEXT_MESSAGE_THREAD_PARTICIPANTS",
+   "rva": "0x03CD35A0"
+  },
+  {
+   "hash": "0x16EB5DC7B31C08F6",
+   "name": "MISC::_IS_FIRST_GAME_SESSION",
+   "rva": "0x03C0EB60"
+  },
+  {
+   "hash": "0x0067EE82A39D21CF",
+   "name": "NETWORK::GET_CLOUD_TIME_AS_INT",
+   "rva": "0x04C13370"
+  },
+  {
+   "hash": "0x605594B785AB7801",
+   "name": "NETWORK::GET_NETWORK_TIME",
+   "rva": "0x04C13730"
+  },
+  {
+   "hash": "0x06DFF16076FDC044",
+   "name": "NETWORK::GET_NETWORK_TIME_ACCURATE",
+   "rva": "0x04C136E0"
+  },
+  {
+   "hash": "0xE2B9000F5D3903FC",
+   "name": "NETWORK::GET_TIME_DIFFERENCE",
+   "rva": "0x04C13D70"
+  },
+  {
+   "hash": "0x6AA98A5ECE88B9C7",
+   "name": "NETWORK::IS_COMMERCE_DATA_FETCH_IN_PROGRESS",
+   "rva": "0x04C14190"
+  },
+  {
+   "hash": "0x62A9BE8131B3751D",
+   "name": "NETWORK::IS_COMMERCE_DATA_VALID",
+   "rva": "0x04C141E0"
+  },
+  {
+   "hash": "0x1EEF0DE8A8245FB6",
+   "name": "NETWORK::NETWORK_ARE_HANDLES_THE_SAME",
+   "rva": "0x04C147A0"
+  },
+  {
+   "hash": "0x12B59CE98E74147F",
+   "name": "NETWORK::NETWORK_BAIL",
+   "rva": "0x04C14800"
+  },
+  {
+   "hash": "0x7B86339EA7F31BBC",
+   "name": "NETWORK::NETWORK_CAN_BAIL",
+   "rva": "0x04C148A0"
+  },
+  {
+   "hash": "0x8B21E109D57EED56",
+   "name": "NETWORK::NETWORK_CHECK_ACCESS_AND_ALERT_IF_FAIL",
+   "rva": "0x04C14960"
+  },
+  {
+   "hash": "0xB8623387387D86A6",
+   "name": "NETWORK::NETWORK_GET_ENTITY_IS_NETWORKED",
+   "rva": "0x04C14A70"
+  },
+  {
+   "hash": "0x94993271179FAE87",
+   "name": "NETWORK::NETWORK_GET_LOCAL_HANDLE",
+   "rva": "0x04C14B60"
+  },
+  {
+   "hash": "0x0A5F5B6231A09763",
+   "name": "NETWORK::NETWORK_GET_PLAYER_FROM_GAMER_HANDLE",
+   "rva": "0x04C14BB0"
+  },
+  {
+   "hash": "0xDA9EFD8793F1D1FE",
+   "name": "NETWORK::NETWORK_GET_PLAYER_INDEX_FROM_PED",
+   "rva": "0x04C14C00"
+  },
+  {
+   "hash": "0x9616ACA1D6EF9966",
+   "name": "NETWORK::NETWORK_GET_THIS_SCRIPT_IS_NETWORK_SCRIPT",
+   "rva": "0x04C14CB0"
+  },
+  {
+   "hash": "0x281E882D2BA347E8",
+   "name": "NETWORK::NETWORK_HANDLE_FROM_FRIEND",
+   "rva": "0x04C14D00"
+  },
+  {
+   "hash": "0x29E1A3B35F02DE41",
+   "name": "NETWORK::NETWORK_HANDLE_FROM_MEMBER_ID",
+   "rva": "0x04C14D40"
+  },
+  {
+   "hash": "0x938C494CC7714D47",
+   "name": "NETWORK::NETWORK_HANDLE_FROM_PLAYER",
+   "rva": "0x04C14DB0"
+  },
+  {
+   "hash": "0x16F673F7EF8D8444",
+   "name": "NETWORK::NETWORK_HANDLE_FROM_STRING",
+   "rva": "0x04C14E00"
+  },
+  {
+   "hash": "0x078513A3232AE227",
+   "name": "NETWORK::NETWORK_HANDLE_FROM_USER_ID",
+   "rva": "0x04C14E70"
+  },
+  {
+   "hash": "0x30D35713A7A8A53C",
+   "name": "NETWORK::NETWORK_HASH_FROM_GAMER_HANDLE",
+   "rva": "0x04C14F30"
+  },
+  {
+   "hash": "0x766B9DF8ECAC0781",
+   "name": "NETWORK::NETWORK_HAS_AGE_RESTRICTIONS",
+   "rva": "0x04C13E40"
+  },
+  {
+   "hash": "0x1FDEAE79B2C9F8F0",
+   "name": "NETWORK::NETWORK_HAS_CONTROL_OF_NETWORK_ID",
+   "rva": "0x04C14EE0"
+  },
+  {
+   "hash": "0x9F27FDEB59666A81",
+   "name": "NETWORK::NETWORK_HAS_ROS_PRIVILEGE",
+   "rva": "0x04C14010"
+  },
+  {
+   "hash": "0x1BBE0783347BF462",
+   "name": "NETWORK::NETWORK_HAVE_ONLINE_PRIVILEGES",
+   "rva": "0x04C14F90"
+  },
+  {
+   "hash": "0xF571BECC908646C4",
+   "name": "NETWORK::NETWORK_IS_HANDLE_VALID",
+   "rva": "0x04C14FE0"
+  },
+  {
+   "hash": "0x19F9E54A7C32665E",
+   "name": "NETWORK::NETWORK_IS_HOST_OF_THIS_SCRIPT",
+   "rva": "0x04C15040"
+  },
+  {
+   "hash": "0x3BCD389ECE902BE9",
+   "name": "NETWORK::NETWORK_IS_IN_TUTORIAL_SESSION",
+   "rva": "0x04C15090"
+  },
+  {
+   "hash": "0x968C1ECA47202CF2",
+   "name": "NETWORK::NETWORK_IS_PLAYER_ACTIVE",
+   "rva": "0x04C15140"
+  },
+  {
+   "hash": "0x4834287BC35A7093",
+   "name": "NETWORK::NETWORK_IS_PLAYER_A_PARTICIPANT",
+   "rva": "0x04C150E0"
+  },
+  {
+   "hash": "0xA1256E98DAA5A109",
+   "name": "NETWORK::NETWORK_IS_PLAYER_INDEX_VALID",
+   "rva": "0x04C151A0"
+  },
+  {
+   "hash": "0x68F3A3FA45CE9514",
+   "name": "NETWORK::NETWORK_IS_SIGNED_ONLINE",
+   "rva": "0x04C15260"
+  },
+  {
+   "hash": "0xD050042F598F4C99",
+   "name": "NETWORK::NETWORK_REQUEST_CONTROL_OF_NETWORK_ID",
+   "rva": "0x04C152B0"
+  },
+  {
+   "hash": "0x557C530415DC3B61",
+   "name": "NETWORK::NETWORK_RESURRECT_LOCAL_PLAYER",
+   "rva": "0x04C15360"
+  },
+  {
+   "hash": "0xB156FF787B8057AC",
+   "name": "NETWORK::NETWORK_SET_LOCAL_PLAYER_INVINCIBLE_TIME",
+   "rva": "0x04C153E0"
+  },
+  {
+   "hash": "0xC7A904DF8538ADEF",
+   "name": "NETWORK::NETWORK_SET_SCRIPT_READY_FOR_EVENTS",
+   "rva": "0x04C15470"
+  },
+  {
+   "hash": "0x07B414C1EA578383",
+   "name": "NETWORK::NETWORK_SET_VEHICLE_DRIVEN_LOCATION",
+   "rva": "0x04C154C0"
+  },
+  {
+   "hash": "0xDABC8A2006B5F2A4",
+   "name": "NETWORK::NETWORK_SPAWN_CONFIG_SET_FLAGS",
+   "rva": "0x04C15800"
+  },
+  {
+   "hash": "0x0951D0CBA6A88866",
+   "name": "NETWORK::NETWORK_SPAWN_CONFIG_SET_GROUND_TO_ROOT_OFFSET",
+   "rva": "0x04C15850"
+  },
+  {
+   "hash": "0x84673F72F9F7CD90",
+   "name": "NETWORK::NETWORK_SPAWN_CONFIG_SET_TUNING_FLOAT",
+   "rva": "0x04C15B50"
+  },
+  {
+   "hash": "0x5662B4D94D52A2D6",
+   "name": "NETWORK::NETWORK_TRY_ACCESS_TUNABLE_BOOL_HASH",
+   "rva": "0x04C17F00"
+  },
+  {
+   "hash": "0xC98E688B5DA1FF94",
+   "name": "NETWORK::NETWORK_TRY_ACCESS_TUNABLE_INT_HASH",
+   "rva": "0x04C18020"
+  },
+  {
+   "hash": "0x446FC7298C97197C",
+   "name": "NETWORK::NETWORK_UNREGISTER_NETWORKED_ENTITY",
+   "rva": "0x04C15EC0"
+  },
+  {
+   "hash": "0x47D536F28EAECA0B",
+   "name": "NETWORK::REMOVE_ALL_STICKY_BOMBS_FROM_ENTITY",
+   "rva": "0x04C16250"
+  },
+  {
+   "hash": "0x77059C371FA17E57",
+   "name": "NETWORK::SET_NETWORK_ID_EXISTS_ON_ALL_MACHINES",
+   "rva": "0x04C16F00"
+  },
+  {
+   "hash": "0x6DB0EED6AECC307E",
+   "name": "NETWORK::_CAN_ACCESS_MULTIPLAYER",
+   "rva": "0x04C12540"
+  },
+  {
+   "hash": "0x942DD628601D9452",
+   "name": "NETWORK::_DOWNLOAD_LIST_OF_ONLINE_ITEMS",
+   "rva": "0x04C12FE0"
+  },
+  {
+   "hash": "0xC3144654613674A9",
+   "name": "NETWORK::_ENABLE_ONLINE_SERVICE_UPDATES",
+   "rva": "0x04C13020"
+  },
+  {
+   "hash": "0x2721C52BC1154ECB",
+   "name": "NETWORK::_GET_LIST_OF_ONLINE_ITEMS",
+   "rva": "0x04C134F0"
+  },
+  {
+   "hash": "0xF4E94F908573B33D",
+   "name": "NETWORK::_GET_LOCAL_ID_OF_REPLICATED_OBJECT",
+   "rva": "0x04C13550"
+  },
+  {
+   "hash": "0x3DF2532E5ACD9A72",
+   "name": "NETWORK::_GET_PHYSICAL_ENTITY_OWNER_PLAYER",
+   "rva": "0x03C0BFE0"
+  },
+  {
+   "hash": "0x92024E199580110E",
+   "name": "NETWORK::_GET_POSIX_TIME_MS",
+   "rva": "0x04C13C10"
+  },
+  {
+   "hash": "0x30B2B1F2CA2DFA11",
+   "name": "NETWORK::_GET_STORE_ITEM_INFO",
+   "rva": "0x04C13C60"
+  },
+  {
+   "hash": "0x895D8AE7D61C50ED",
+   "name": "NETWORK::_GET_SUBSCRIPTION_STATUS",
+   "rva": "0x04C13D20"
+  },
+  {
+   "hash": "0x3B2296A3689A826F",
+   "name": "NETWORK::_HAS_CONTROL_OF_REPLICATED_OBJECT",
+   "rva": "0x04C13E90"
+  },
+  {
+   "hash": "0x92C37C7C312577E2",
+   "name": "NETWORK::_IS_REPLICATED_OBJECT_LOCAL",
+   "rva": "0x04C14390"
+  },
+  {
+   "hash": "0x217B4D9EE3A7E6BB",
+   "name": "NETWORK::_IS_REPLICATED_OBJECT_REGISTERED",
+   "rva": "0x04C143E0"
+  },
+  {
+   "hash": "0x58BECE7D02A750A7",
+   "name": "NETWORK::_NETWORK_ACTIVITY_REPORT_RESULT",
+   "rva": "0x04C14700"
+  },
+  {
+   "hash": "0x7C2BA845220BDA2D",
+   "name": "NETWORK::_NETWORK_ACTIVITY_SET_CURRENT",
+   "rva": "0x04C14750"
+  },
+  {
+   "hash": "0xF97551FBB528A0AE",
+   "name": "NETWORK::_NETWORK_CAN_ACCESS_AREA",
+   "rva": "0x04C14840"
+  },
+  {
+   "hash": "0x5FC24D5E36ADEC2C",
+   "name": "NETWORK::_NETWORK_CAN_USE_ONLINE_PRIVILEGE",
+   "rva": "0x04C148F0"
+  },
+  {
+   "hash": "0x7CA254F9DFD62ED1",
+   "name": "NETWORK::_NETWORK_CHECK_PRIVILEGE_FOR_GAMER_HANDLE",
+   "rva": "0x04C149B0"
+  },
+  {
+   "hash": "0xE469432E8083F500",
+   "name": "NETWORK::_NETWORK_GET_DISPLAY_NAME_FROM_HANDLE",
+   "rva": "0x04C14A10"
+  },
+  {
+   "hash": "0xBC36A7C1593F878B",
+   "name": "NETWORK::_NETWORK_GET_ENTITY_OWNER",
+   "rva": "0x04C14AC0"
+  },
+  {
+   "hash": "0xFABC43C22287F902",
+   "name": "NETWORK::_NETWORK_GET_FRIEND_COUNT",
+   "rva": "0x04C14B10"
+  },
+  {
+   "hash": "0x3F5312683BF8A426",
+   "name": "NETWORK::_NETWORK_GET_PROFILE_DATA_FROM_HANDLE",
+   "rva": "0x04C14C60"
+  },
+  {
+   "hash": "0xE3A87DD4FB9152ED",
+   "name": "NETWORK::_NETWORK_IS_SIGNED_IN_FOR_ACCESS_AREA",
+   "rva": "0x04C15200"
+  },
+  {
+   "hash": "0x38A1A230BEAB4827",
+   "name": "NETWORK::_NETWORK_RESURRECT_LOCAL_PLAYER_2",
+   "rva": "0x04C152F0"
+  },
+  {
+   "hash": "0xB84489C0821288C7",
+   "name": "NETWORK::_NETWORK_SET_REPLICATED_OBJECT_FLAGS",
+   "rva": "0x04C15430"
+  },
+  {
+   "hash": "0xEADE61AC0844F396",
+   "name": "NETWORK::_NETWORK_SHOW_STORE_UI",
+   "rva": "0x04C15500"
+  },
+  {
+   "hash": "0xF790D5CA9BC464E8",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_ADD_POINT",
+   "rva": "0x04C15560"
+  },
+  {
+   "hash": "0xC0451B94F722C6BE",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_ADD_PROPERTY",
+   "rva": "0x04C15610"
+  },
+  {
+   "hash": "0xB29ADB63B686DF13",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_ADD_PROPERTY_SCRIPTED",
+   "rva": "0x04C155C0"
+  },
+  {
+   "hash": "0xE0ACE4E7BFA22104",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_ADD_VOLUME",
+   "rva": "0x04C156D0"
+  },
+  {
+   "hash": "0xC40F157BEC0A6D03",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_ADD_VOLUME_WITH_WEIGHT",
+   "rva": "0x04C15660"
+  },
+  {
+   "hash": "0x075D4E7737AA2C14",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_CLEAR_LIMIT_VOLUME",
+   "rva": "0x04C15730"
+  },
+  {
+   "hash": "0x948D6884F406F344",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_RESET",
+   "rva": "0x04C15770"
+  },
+  {
+   "hash": "0x5A73D8FC1A9CBB6E",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_DISTANCE",
+   "rva": "0x04C157B0"
+  },
+  {
+   "hash": "0x110CC45544E1373D",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_HEADING_FACE_ENTITY",
+   "rva": "0x04C158A0"
+  },
+  {
+   "hash": "0x0434E92F06C192B2",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_HEADING_FIXED",
+   "rva": "0x04C15910"
+  },
+  {
+   "hash": "0x9949A125D979426A",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_HEADING_TOWARDS_COORDS",
+   "rva": "0x04C15960"
+  },
+  {
+   "hash": "0x6EEFBF06423398E4",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_LEVEL_WATER_DEPTH",
+   "rva": "0x04C159C0"
+  },
+  {
+   "hash": "0x80B8CBB6ACCA7A53",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_LIMIT_VOLUME",
+   "rva": "0x04C15A10"
+  },
+  {
+   "hash": "0x6C9D7ED984C00D2E",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_PLAYER",
+   "rva": "0x04C15A60"
+  },
+  {
+   "hash": "0xE7D5CA98441B87C8",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_SIZE_HEIGHT",
+   "rva": "0x04C15AB0"
+  },
+  {
+   "hash": "0x2C2F8EDD73C80E8F",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_SIZE_WIDTH",
+   "rva": "0x04C15B00"
+  },
+  {
+   "hash": "0x086F87AEE620131E",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_UNIT_SIZE_FROM_ITEM",
+   "rva": "0x04C15BA0"
+  },
+  {
+   "hash": "0x2B84C7B230DC54A4",
+   "name": "NETWORK::_NETWORK_SPAWN_CONFIG_SET_VEHICLE",
+   "rva": "0x04C15BF0"
+  },
+  {
+   "hash": "0xF0DFFDE059C1B0FA",
+   "name": "NETWORK::_NETWORK_SPAWN_POINTS_CLEAR",
+   "rva": "0x04C15C50"
+  },
+  {
+   "hash": "0x865ECCD833FB256E",
+   "name": "NETWORK::_NETWORK_SPAWN_SEARCH_CANCEL",
+   "rva": "0x04C15C90"
+  },
+  {
+   "hash": "0x8DA7CBB0391AC350",
+   "name": "NETWORK::_NETWORK_SPAWN_SEARCH_GET_NUM_RESULTS",
+   "rva": "0x04C15CE0"
+  },
+  {
+   "hash": "0xFCD1F30D09AB4611",
+   "name": "NETWORK::_NETWORK_SPAWN_SEARCH_GET_RESULT",
+   "rva": "0x04C15D40"
+  },
+  {
+   "hash": "0x98DD817C6CDB3EDC",
+   "name": "NETWORK::_NETWORK_SPAWN_SEARCH_GET_STATE",
+   "rva": "0x04C15D90"
+  },
+  {
+   "hash": "0x528F0329465B2DE0",
+   "name": "NETWORK::_NETWORK_SPAWN_SEARCH_IS_ACTIVE",
+   "rva": "0x04C15DF0"
+  },
+  {
+   "hash": "0x72C7F66A4407ABB9",
+   "name": "NETWORK::_NETWORK_SPAWN_SEARCH_START",
+   "rva": "0x04C15E50"
+  },
+  {
+   "hash": "0x455AEFACDC8EA909",
+   "name": "NETWORK::_NETWORK_TRY_ACCESS_TUNABLE_BOOL_DEFAULT_CONTEXT",
+   "rva": "0x04C17EA0"
+  },
+  {
+   "hash": "0x69C5F4C25BE3A6C6",
+   "name": "NETWORK::_NETWORK_TRY_ACCESS_TUNABLE_FLOAT_DEFAULT_CONTEXT",
+   "rva": "0x04C17F60"
+  },
+  {
+   "hash": "0x5CC58B425D05D95C",
+   "name": "NETWORK::_NETWORK_TRY_ACCESS_TUNABLE_INT_DEFAULT_CONTEXT",
+   "rva": "0x04C17FC0"
+  },
+  {
+   "hash": "0x9C14A58ACAFF1F22",
+   "name": "NETWORK::_REFRESH_SUBSCRIPTION_STATUS",
+   "rva": "0x04C16160"
+  },
+  {
+   "hash": "0xDD0A6164C4CC9BD9",
+   "name": "NETWORK::_REGISTER_REPLICATED_OBJECT_ASYNC",
+   "rva": "0x04C161B0"
+  },
+  {
+   "hash": "0x0A928622DD3031B6",
+   "name": "NETWORK::_SET_LOCAL_PED_NETWORK_VISIBLE",
+   "rva": "0x04C16E00"
+  },
+  {
+   "hash": "0xE62A9E552D9C4407",
+   "name": "NETWORK::_UNREGISTER_REPLICATED_OBJECT",
+   "rva": "0x04C180E0"
+  },
+  {
+   "hash": "0x0AA5AD4EC65D03A5",
+   "name": "PED::_SET_REMOVE_PED_NETWORKED",
+   "rva": "0x04BDB460"
+  },
+  {
+   "hash": "0xCFA7227120B4BF6D",
+   "name": "PERSCHAR::_CAN_PERSCHAR_OWNERSHIP_BE_CLAIMED",
+   "rva": "0x04BC7490"
+  },
+  {
+   "hash": "0x56F4844DF08DFD65",
+   "name": "PERSCHAR::_RELEASE_PERSCHAR_OWNERSHIP",
+   "rva": "0x04BD3D00"
+  },
+  {
+   "hash": "0x57C323B6CFB9608F",
+   "name": "PERSCHAR::_TRY_TO_CLAIM_PERSCHAR_OWNERSHIP",
+   "rva": "0x04BDC750"
+  },
+  {
+   "hash": "0x26A8372BB81C7A4F",
+   "name": "PLAYER::GET_PLAYER_INDEX",
+   "rva": "0x04501320"
+  },
+  {
+   "hash": "0x2DFE46C8D8A0DAA1",
+   "name": "PLAYER::GET_PLAYER_PED",
+   "rva": "0x045013E0"
+  },
+  {
+   "hash": "0x93551A734004CA67",
+   "name": "PLAYER::IS_PLAYER_PLAYING",
+   "rva": "0x04503310"
+  },
+  {
+   "hash": "0xBE0F39BFDF49C015",
+   "name": "PLAYER::PLAYER_ID",
+   "rva": "0x022D3120"
+  },
+  {
+   "hash": "0x6471F11FF69D8A77",
+   "name": "PLAYER::PLAYER_PED_ID",
+   "rva": "0x04504480"
+  },
+  {
+   "hash": "0x45E4187C92A06196",
+   "name": "VOLUME::_CLEAR_VOLUME_OWNER_PED",
+   "rva": "0x04A7FE00"
+  },
+  {
+   "hash": "0xAA1583712AD20CFC",
+   "name": "VOLUME::_SET_VOLUME_OWNER_PED",
+   "rva": "0x04A95180"
+  }
+ ]
+}

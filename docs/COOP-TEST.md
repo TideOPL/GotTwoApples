@@ -1,0 +1,51 @@
+# Co-op test checklist
+
+For two players on the same build. Both install the share zip (or the same `dxgi.dll` and
+`TidesTrainer\rvas.json`). After the session, send `TidesTrainer\TidesTrainer.log` from **both** PCs.
+Every co-op line in it starts with `Co-op:`.
+
+Tick each line, or note what you saw instead.
+
+## 0. Connect
+- [ ] The host uses **Testing > Online (P2P Co-Op) > Host in Your Game** (or Start Server On This PC). The log shows the address friends join, or why the router port could not be opened.
+- [ ] The friend joins. Both logs show `joined ... (co-op v2 ...)`.
+- [ ] The two players' time and weather match.
+
+## 1. Moving around
+- [ ] Your friend walks, runs and jumps. Their copy moves smoothly, with no rubber-banding.
+- [ ] Your friend comes into view. Their copy appears **once**: only one `showing a player` line per appearance.
+
+## 2. Cars
+- [ ] Your friend drives. Their car shows up once and follows smoothly.
+- [ ] Ride along: press F (pad Y) next to their car. You stay in the passenger seat, and their car does not flip between `you now simulate` and `simulated by player #2`.
+- [ ] Swap cars, park and walk away. Cars never show up twice.
+
+## 3. Looks
+- [ ] A car with custom paint or parts shows their paint on your side. Log: `fitting a player's car ... it looks like theirs`.
+- [ ] Your friend changes the paint. Your side updates.
+- [ ] Your friend's outfit and extra pieces show on their copy. Log: `the copy wears what they wear`.
+- [ ] Your friend takes off a hat. It comes off their copy too.
+
+## 4. What your friend does
+- [ ] Crouch with the game's button. The copy crouches.
+- [ ] Fall or get hit by a car. The copy ragdolls and gets up with them.
+- [ ] Swim, then dive. Log: `is swimming` / `under water`.
+- [ ] Get hurt, then die, then respawn. The copy dies too, then comes back.
+- [ ] Single shots, full auto, a shotgun. The copy fires for as long as they do.
+
+## 5. Your friend's car
+- [ ] Engine off and on.
+- [ ] Headlights and high beams, from the game button **and** from the trainer's toggle. Note the `game light state` value for each mode.
+- [ ] Siren (police car).
+- [ ] Horn: it sounds while held and stops on release.
+- [ ] Steering: the front wheels of the copy turn.
+- [ ] Crash it: the copy shows damage and smokes at low engine health.
+
+## 6. Trainer
+- [ ] FreeCam: hold G or LB+RB to fly. With FreeCam on and not flying, the D-pad, A and B still work in the game.
+- [ ] Favorites: press Triangle/Y/F on a row to star it. It appears under Favorites.
+- [ ] Reset to Default: press Square/X/R on a changed setting to put it back.
+- [ ] The menu still has everything you use; untried features are under **Testing**.
+
+## If the game crashes
+Send `logs\play.log.err` as well. A "device removed (0x887A0005)" crash is a GPU crash in larp, not the trainer.

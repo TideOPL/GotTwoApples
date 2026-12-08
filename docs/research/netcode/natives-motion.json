@@ -1,0 +1,120 @@
+{
+ "source": "VISE profiles/natives.1.0.2.1.json, movement/locomotion natives useful for scripted copies (option c); identity re-checked by classify_natives.py",
+ "natives": [
+  {
+   "hash": "0x91692E90E3664484",
+   "name": "ENTITY::SET_ENTITY_VELOCITY",
+   "rva": "0x03C14F10"
+  },
+  {
+   "hash": "0xB0A8F2350D769A2F",
+   "name": "PED::FORCE_PED_MOTION_STATE",
+   "rva": "0x04BCA100"
+  },
+  {
+   "hash": "0x2D3AC8F409FE9A1E",
+   "name": "PED::GET_PED_CURRENT_MOVE_BLEND_RATIO",
+   "rva": "0x04BCC240"
+  },
+  {
+   "hash": "0xD557018F55A58131",
+   "name": "PED::SET_PED_DESIRED_HEADING",
+   "rva": "0x04BD89B0"
+  },
+  {
+   "hash": "0xBD882D146BFE0D2D",
+   "name": "PED::SET_PED_MAX_MOVE_BLEND_RATIO",
+   "rva": "0x04BD9930"
+  },
+  {
+   "hash": "0x966C42A658E1B4E8",
+   "name": "PED::SET_PED_MIN_MOVE_BLEND_RATIO",
+   "rva": "0x04BDA030"
+  },
+  {
+   "hash": "0x5AF5C62EF7A407F0",
+   "name": "PED::SET_PED_MOVE_RATE_OVERRIDE",
+   "rva": "0x04BD6370"
+  },
+  {
+   "hash": "0x8028290CFD9E5C58",
+   "name": "PED::_CLONE_PED_ASYNC",
+   "rva": "0x04BC8A50"
+  },
+  {
+   "hash": "0xF9862919B940D57E",
+   "name": "PED::_PED_GET_MOVE_BLEND_RATIO_FOR_SPEED",
+   "rva": "0x04BD3050"
+  },
+  {
+   "hash": "0x357AEC127AE82B59",
+   "name": "TASK::GET_PED_DESIRED_MOVE_BLEND_RATIO",
+   "rva": "0x044BF300"
+  },
+  {
+   "hash": "0x8E96ED3AE167D537",
+   "name": "TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO",
+   "rva": "0x044C3900"
+  },
+  {
+   "hash": "0x6780E0C26C46C5C8",
+   "name": "TASK::TASK_ACHIEVE_HEADING",
+   "rva": "0x044C42E0"
+  },
+  {
+   "hash": "0xBCAEED0E7626033D",
+   "name": "TASK::TASK_CLIMB",
+   "rva": "0x044C4720"
+  },
+  {
+   "hash": "0xD7A5C7EB49367806",
+   "name": "TASK::TASK_CLIMB_LADDER",
+   "rva": "0x044C4690"
+  },
+  {
+   "hash": "0xCA847381CFB51BD1",
+   "name": "TASK::TASK_FOLLOW_TO_OFFSET_OF_ENTITY",
+   "rva": "0x044C58A0"
+  },
+  {
+   "hash": "0x0010E854B0FA91E5",
+   "name": "TASK::TASK_FORCE_MOTION_STATE",
+   "rva": "0x044C5950"
+  },
+  {
+   "hash": "0xB0E190742894A84B",
+   "name": "TASK::TASK_GO_STRAIGHT_TO_COORD",
+   "rva": "0x044C5BE0"
+  },
+  {
+   "hash": "0xC7A4753FEECEA54C",
+   "name": "TASK::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD",
+   "rva": "0x044C5F80"
+  },
+  {
+   "hash": "0xFB1F984EF51BF79E",
+   "name": "TASK::TASK_JUMP",
+   "rva": "0x044C6EF0"
+  },
+  {
+   "hash": "0x4CC61ED63BD62311",
+   "name": "TASK::TASK_VEHICLE_TEMP_ACTION",
+   "rva": "0x044CA420"
+  },
+  {
+   "hash": "0xF3B516B4BECDC0B1",
+   "name": "TASK::_TASK_FORCE_SHOOT_AT_COORD_WHILE_AIMING",
+   "rva": "0x044C59B0"
+  },
+  {
+   "hash": "0xEC828DAB6EF7CEFC",
+   "name": "TASK::_TASK_JUMP_TO_COORD",
+   "rva": "0x044C6E60"
+  },
+  {
+   "hash": "0x60ED09180606D50B",
+   "name": "VEHICLE::SET_VEHICLE_FORWARD_SPEED",
+   "rva": "0x04A933C0"
+  }
+ ]
+}
