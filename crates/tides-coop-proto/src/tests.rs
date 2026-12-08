@@ -1,0 +1,430 @@
+use std::time::{Duration, Instant};
+
+use super::client::{self, Client, ClientEvent, Closed, Interpolator, ServerClock};
+use super::*;
+
+fn player(i: u16) -> PlayerState {
+    PlayerState {
+        pos: [100.0 + f32::from(i), -200.5, 30.25],
+        vel: [1.5, -2.0, 0.25],
+        heading_deg: 270.0,
+        ped_model: 0xAABB_CCDD_0011_2233,
+        weapon_hash: 0x1234_5678,
+        flags: pflag::IN_VEHICLE,
+        vehicle_id: 7,
+        seat: 1,
+    }
+}
+
+fn car(i: u16) -> VehicleState {
+    VehicleState {
+        model: 0xC0FF_EE00_0000_0001 + u64::from(i),
+        pos: [10.0, 20.0 + f32::from(i), 5.0],
+        rot: client::quat_from_heading(90.0),
+        vel: [3.0, 0.0, -0.5],
+        health: -400,
+        steering: -127,
+        flags: vflag::ENGINE_ON | vflag::LIGHTS | vflag::SIREN | vflag::HORN | vflag::DESTROYED,
+    }
+}
+
+fn actions() -> ActionState {
+    ActionState {
+        flags: act::AIMING | act::IN_AIR,
+        aim_at: [1.0, 2.0, 3.0],
+        shots: 7,
+        jumps: 2,
+        ragdolls: 3,
+        melees: 4,
+        stance: 1,
+        anim_dict: 9,
+        anim_clip: 10,
+        anim_flags: anim::LOOP,
+        anim_seq: 5,
+        walk_style: 12,
+    }
+}
+
+fn ped_looks_ext() -> Vec<u8> {
+    let mut e = Vec::new();
+    ext::push(&mut e, ext::TAG_ACTIONS, &actions().to_bytes());
+    ext::push(&mut e, ext::TAG_PED_LOOKS, &PedLooks { version: 3, outfit: 0xABC, items: (1..=40).collect() }.to_bytes());
+    e
+}
+
+fn veh_looks_ext() -> Vec<u8> {
+    let mut e = Vec::new();
+    ext::push(&mut e, ext::TAG_VEH_LOOKS, &VehLooks { version: 5, livery: -1, mods: (0..40).map(|i| (i, i * 2)).collect() }.to_bytes());
+    e
+}
+
+fn roundtrip(p: Packet) -> Packet {
+    let raw = p.encode();
+    assert!(raw.len() <= COOP_MAX_PACKET, "{} bytes", raw.len());
+    assert_eq!(peek_version(&raw), Some(COOP_PROTO_VER));
+    let back = Packet::decode(&raw).unwrap_or_else(|e| panic!("{e:?} for {p:?}"));
+    assert_eq!(back, p);
+    back
+}
+
+#[test]
+fn every_packet_kind_roundtrips() {
+    roundtrip(Packet::Hello(Hello { nonce: 0xDEAD_BEEF, name: "Tester".into() }));
+    roundtrip(Packet::State(StateMsg {
+        session: 99,
+        seq: 65535,
+        world: World { hour: 21, minute: 30, weather: 4 },
+        state: player(1),
+        ext: ped_looks_ext(),
+    }));
+    roundtrip(Packet::Bye { session: 1234 });
+    roundtrip(Packet::VehicleState(VehicleMsg { session: 5, seq: 3, vehicle_id: 0, local_id: 77, state: car(1), ext: veh_looks_ext() }));
+    roundtrip(Packet::Welcome(Welcome {
+        nonce: 1,
+        session: 2,
+        player_id: 3,
+        tick_rate: TICK_RATE,
+        server_time: 123_456,
+        info: ServerInfo { players: 2, max_players: 8 },
+        stream_radius: 500,
+        server_name: "Tide's Server".into(),
+    }));
+    for r in [
+        DisconnectReason::ServerStopped,
+        DisconnectReason::Kicked,
+        DisconnectReason::ServerFull,
+        DisconnectReason::Banned,
+        DisconnectReason::VersionMismatch,
+        DisconnectReason::TimedOut,
+    ] {
+        roundtrip(Packet::Kick(r));
+    }
+    roundtrip(Packet::VehicleAssign { local_id: 77, vehicle_id: 4 });
+    roundtrip(Packet::Snapshot(Snapshot {
+        tick: 42,
+        server_time: 2_100,
+        part: 0,
+        parts: 1,
+        info: ServerInfo { players: 3, max_players: 8 },
+        world: Some(World { hour: 6, minute: 5, weather: -1 }),
+        players: vec![PlayerEntry { id: 2, seq: 10, name: "Ann".into(), state: player(2), ext: ped_looks_ext() }],
+        vehicles: vec![VehicleEntry { id: 7, controller: 2, seq: 9, state: car(7), ext: veh_looks_ext() }],
+    }));
+    // No world to apply, no entries: the heartbeat snapshot.
+    roundtrip(Packet::Snapshot(Snapshot { tick: 1, parts: 1, ..Snapshot::default() }));
+}
+
+#[test]
+fn records_keep_their_encoding_and_unknown_ones_are_skipped() {
+    let looks = PedLooks { version: 3, outfit: 0xABC, items: (1..=40).collect() };
+    let car_looks = VehLooks { version: 5, livery: -1, mods: (0..40).map(|i| (i, i * 2)).collect() };
+    let mut e = Vec::new();
+    ext::push(&mut e, ext::TAG_ACTIONS, &actions().to_bytes());
+    ext::push(&mut e, 99, b"from the future");
+    ext::push(&mut e, ext::TAG_PED_LOOKS, &looks.to_bytes());
+    ext::push(&mut e, ext::TAG_VEH_LOOKS, &car_looks.to_bytes());
+    // The byte layout of the records is the v1 one.
+    assert_eq!(actions().to_bytes().len(), 36);
+    assert_eq!(&actions().to_bytes()[..4], &(act::AIMING | act::IN_AIR).to_le_bytes());
+    let p = Packet::State(StateMsg { session: 1, seq: 1, world: World::default(), state: player(0), ext: e.clone() });
+    let Packet::State(d) = Packet::decode(&p.encode()).unwrap() else { panic!() };
+    assert_eq!(ActionState::from_bytes(ext::find(&d.ext, ext::TAG_ACTIONS).unwrap()), Some(actions()));
+    assert_eq!(ext::find(&d.ext, 99), Some(&b"from the future"[..]));
+    let got = PedLooks::from_bytes(ext::find(&d.ext, ext::TAG_PED_LOOKS).unwrap()).unwrap();
+    assert_eq!(got.items, looks.items[..PedLooks::MAX_ITEMS]);
+    let got = VehLooks::from_bytes(ext::find(&d.ext, ext::TAG_VEH_LOOKS).unwrap()).unwrap();
+    assert_eq!((got.livery, &got.mods[..]), (-1, &car_looks.mods[..VehLooks::MAX_MODS]));
+    assert_ne!(looks_version([1, 2]), looks_version([2, 1]));
+    // A cut-off record is ignored, not misread.
+    assert!(ext::records(&e[..e.len() - 1]).all(|(t, _)| t != ext::TAG_VEH_LOOKS));
+    // Too much is cut at a whole record.
+    // Actions 38 bytes, the unknown record 17, the ped looks 251: 306 bytes.
+    let fitted = ext::fit(&e, 310);
+    assert_eq!(fitted.len(), 306);
+    assert_eq!(ext::records(fitted).count(), 3);
+    assert_eq!(ext::records(ext::fit(&e, 305)).count(), 2);
+    // Merging keeps the newest of each tag, in tag order.
+    let mut acc = Vec::new();
+    ext::merge(&mut acc, &e);
+    let mut newer = Vec::new();
+    ext::push(&mut newer, ext::TAG_ACTIONS, &ActionState { jumps: 9, ..actions() }.to_bytes());
+    ext::merge(&mut acc, &newer);
+    let tags: Vec<u8> = ext::records(&acc).map(|(t, _)| t).collect();
+    assert_eq!(tags, [1, 2, 3, 99]);
+    assert_eq!(ActionState::from_bytes(ext::find(&acc, ext::TAG_ACTIONS).unwrap()).unwrap().jumps, 9);
+}
+
+#[test]
+fn big_snapshots_split_into_packets_that_each_stand_alone() {
+    let mut big_ext = ped_looks_ext();
+    ext::push(&mut big_ext, 50, &[7u8; 255]);
+    ext::push(&mut big_ext, 51, &[8u8; 255]);
+    let snap = Snapshot {
+        tick: 7,
+        server_time: 350,
+        info: ServerInfo { players: 8, max_players: 8 },
+        world: Some(World { hour: 1, minute: 2, weather: 3 }),
+        players: (1..=8).map(|i| PlayerEntry { id: i, seq: i * 3, name: format!("Player {i}"), state: player(i), ext: big_ext.clone() }).collect(),
+        vehicles: (1..=64).map(|i| VehicleEntry { id: i, controller: i % 9, seq: i, state: car(i), ext: veh_looks_ext() }).collect(),
+        ..Snapshot::default()
+    };
+    let parts = snap.encode_split();
+    assert!(parts.len() > 3, "{} parts", parts.len());
+    let (mut players, mut vehicles) = (Vec::new(), Vec::new());
+    for (i, raw) in parts.iter().enumerate() {
+        assert!(raw.len() <= COOP_MAX_PACKET, "part {i} is {} bytes", raw.len());
+        let Ok(Packet::Snapshot(s)) = Packet::decode(raw) else { panic!("part {i}") };
+        assert_eq!((s.tick, s.server_time, s.part, s.parts), (7, 350, i as u8, parts.len() as u8));
+        assert_eq!((s.info, s.world), (snap.info, snap.world));
+        players.extend(s.players);
+        vehicles.extend(s.vehicles);
+    }
+    // Every entry arrives once, as sent, apart from extension records cut to fit.
+    assert_eq!(players.len(), 8);
+    assert_eq!(vehicles, snap.vehicles);
+    for (got, sent) in players.iter().zip(&snap.players) {
+        assert_eq!((got.id, got.seq, &got.name, got.state), (sent.id, sent.seq, &sent.name, sent.state));
+        assert_eq!(got.ext, ext::fit(&sent.ext, MAX_EXT));
+        assert!(ext::find(&got.ext, ext::TAG_PED_LOOKS).is_some());
+    }
+    // A small snapshot is one packet; an empty one still goes out.
+    assert_eq!(Snapshot { players: snap.players[..1].to_vec(), ..Snapshot::default() }.encode_split().len(), 1);
+    let empty = Snapshot::default().encode_split();
+    assert_eq!(empty.len(), 1);
+    assert!(matches!(Packet::decode(&empty[0]), Ok(Packet::Snapshot(s)) if s.parts == 1 && s.players.is_empty()));
+}
+
+#[test]
+fn other_versions_and_bad_packets_are_told_apart() {
+    let v1_hello = v1::probe_hello(5, "Old").encode();
+    assert_eq!(Packet::decode(&v1_hello), Err(DecodeError::Version(1)));
+    let mut v3 = Packet::Hello(Hello { nonce: 1, name: "New".into() }).encode();
+    v3[4] = 3;
+    assert_eq!(Packet::decode(&v3), Err(DecodeError::Version(3)));
+    assert_eq!(Packet::decode(b"GET / HTTP/1.1"), Err(DecodeError::NotOurs));
+    assert_eq!(Packet::decode(b"MYC"), Err(DecodeError::NotOurs));
+    let state = Packet::State(StateMsg { session: 1, seq: 1, world: World::default(), state: player(0), ext: Vec::new() }).encode();
+    assert_eq!(Packet::decode(&state[..state.len() - 1]), Err(DecodeError::Malformed));
+    let mut unknown = state.clone();
+    unknown[5] = 200;
+    assert_eq!(Packet::decode(&unknown), Err(DecodeError::Malformed));
+    let nan = Packet::State(StateMsg { session: 1, seq: 1, world: World::default(), state: PlayerState { pos: [f32::NAN, 0.0, 0.0], ..player(0) }, ext: Vec::new() });
+    assert_eq!(Packet::decode(&nan.encode()), Err(DecodeError::Malformed));
+    let far = Packet::State(StateMsg { session: 1, seq: 1, world: World::default(), state: PlayerState { pos: [0.0, 2e5, 0.0], ..player(0) }, ext: Vec::new() });
+    assert_eq!(Packet::decode(&far.encode()), Err(DecodeError::Malformed));
+    // Rotations must be close to unit length, and are normalised.
+    let squashed = Packet::VehicleState(VehicleMsg { session: 1, seq: 1, vehicle_id: 1, local_id: 0, state: VehicleState { rot: [0.0, 0.0, 0.0, 0.2], ..car(0) }, ext: Vec::new() });
+    assert_eq!(Packet::decode(&squashed.encode()), Err(DecodeError::Malformed));
+    let long = Packet::VehicleState(VehicleMsg { session: 1, seq: 1, vehicle_id: 1, local_id: 0, state: VehicleState { rot: [0.0, 0.0, 0.0, 1.2], ..car(0) }, ext: Vec::new() });
+    let Ok(Packet::VehicleState(v)) = Packet::decode(&long.encode()) else { panic!() };
+    assert_eq!(v.state.rot, [0.0, 0.0, 0.0, 1.0]);
+    // A kick reason from a newer server is still a kick.
+    let mut kick = Packet::Kick(DisconnectReason::Kicked).encode();
+    kick[6] = 250;
+    assert_eq!(Packet::decode(&kick), Ok(Packet::Kick(DisconnectReason::Unknown)));
+    assert!(version_mismatch_message(2, 3).contains("newer"));
+    assert!(version_mismatch_message(2, 1).contains("older"));
+}
+
+#[test]
+fn v1_builds_read_the_refusal_and_ignore_v2_packets() {
+    let bye = v1::server_bye("Srv", DisconnectReason::VersionMismatch).encode();
+    assert_eq!(bye.len(), v1::PACKET_SIZE);
+    // Exactly what a v1 trainer checks: magic, version 1, kind BYE, the server flag, the reason.
+    assert_eq!((&bye[0..4], bye[4], bye[5]), (&b"MYCP"[..], 1, v1::PKT_BYE));
+    let d = v1::CoopPacket::decode(&bye).unwrap();
+    assert_ne!(d.flags & v1::FLAG_SERVER, 0);
+    assert_eq!(DisconnectReason::from_u32(d.weapon_hash), Some(DisconnectReason::VersionMismatch));
+    // v1 builds drop anything shorter than 96 bytes or of another version.
+    for p in [Packet::Kick(DisconnectReason::Kicked).encode(), Snapshot::default().encode_split().remove(0)] {
+        assert!(v1::CoopPacket::decode(&p).is_none());
+    }
+    let mut long = Packet::State(StateMsg { session: 1, seq: 1, world: World::default(), state: player(0), ext: vec![0; 60] }).encode();
+    long.resize(v1::PACKET_SIZE, 0);
+    assert!(v1::CoopPacket::decode(&long).is_none());
+    let info = v1::server_state("Old", ServerInfo { players: 1, max_players: 8 }, 9, 30, 2);
+    assert_eq!(v1::CoopPacket::decode(&info.encode()).unwrap(), info);
+    assert!(v1::is_player_join_or_state(&v1::probe_hello(9, "x")));
+    assert!(!v1::is_player_join_or_state(&info));
+}
+
+#[test]
+fn sequence_numbers_wrap() {
+    assert!(seq_newer(2, 1));
+    assert!(!seq_newer(1, 2));
+    assert!(!seq_newer(5, 5));
+    assert!(seq_newer(0, 65535));
+    assert!(seq_newer(10, 65530));
+    assert!(!seq_newer(65530, 10));
+    assert!(!seq_newer(0x8000, 0), "half way round counts as old");
+}
+
+#[test]
+fn clock_gap_wraps_midnight() {
+    assert_eq!(clock_gap_minutes((23, 59), (0, 1)), 2);
+    assert_eq!(clock_gap_minutes((12, 0), (12, 0)), 0);
+    assert_eq!(clock_gap_minutes((0, 0), (12, 0)), 720);
+}
+
+fn welcome_for(c: &mut Client, t: Instant) -> Welcome {
+    c.poll(t);
+    let hello = c.take_outgoing().remove(0);
+    let Ok(Packet::Hello(h)) = Packet::decode(&hello) else { panic!() };
+    Welcome {
+        nonce: h.nonce,
+        session: 77,
+        player_id: 3,
+        tick_rate: TICK_RATE,
+        server_time: 1000,
+        info: ServerInfo { players: 1, max_players: 8 },
+        stream_radius: 500,
+        server_name: "S".into(),
+    }
+}
+
+#[test]
+fn client_joins_numbers_its_states_and_uses_assigned_car_ids() {
+    let t = Instant::now();
+    let mut c = Client::new("Tester", t);
+    assert!(c.state(World::default(), &player(0), &[]).is_none(), "nothing before joining");
+    let w = welcome_for(&mut c, t);
+    // Someone else's welcome is not ours.
+    assert_eq!(c.receive(&Packet::Welcome(Welcome { nonce: w.nonce ^ 1, ..w.clone() }).encode(), t), None);
+    assert_eq!(c.receive(&Packet::Welcome(w.clone()).encode(), t), Some(ClientEvent::Joined(w.clone())));
+    assert_eq!(c.player_id(), Some(3));
+    let seqs: Vec<u16> = (0..3)
+        .map(|_| match Packet::decode(&c.state(World::default(), &player(0), &[]).unwrap()) {
+            Ok(Packet::State(s)) => {
+                assert_eq!(s.session, 77);
+                s.seq
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(seq_newer(seqs[1], seqs[0]) && seqs[2] == seqs[1].wrapping_add(1));
+    // Registering: vehicle id 0 until the server's answer, then the assigned id.
+    let reg = c.vehicle(0, 5, &car(1), &[]).unwrap();
+    assert!(matches!(Packet::decode(&reg), Ok(Packet::VehicleState(v)) if v.vehicle_id == 0 && v.local_id == 5 && v.seq == 1));
+    let assign = Packet::VehicleAssign { local_id: 5, vehicle_id: 40 }.encode();
+    assert_eq!(c.receive(&assign, t), Some(ClientEvent::Assigned { local_id: 5, vehicle_id: 40 }));
+    assert_eq!(c.receive(&assign, t), None, "a repeated answer is not news");
+    let next = c.vehicle(0, 5, &car(1), &[]).unwrap();
+    assert!(matches!(Packet::decode(&next), Ok(Packet::VehicleState(v)) if v.vehicle_id == 40 && v.seq == 2));
+    // Snapshots feed the clock.
+    let snap = Snapshot { server_time: 5000, parts: 1, ..Snapshot::default() };
+    assert!(matches!(c.receive(&snap.encode_split()[0], t), Some(ClientEvent::Snapshot(_))));
+    assert_eq!(c.clock.now(t), Some(5000));
+    // Kicked: closed with the reason.
+    let ev = c.receive(&Packet::Kick(DisconnectReason::Kicked).encode(), t);
+    assert_eq!(ev, Some(ClientEvent::Closed(Closed::Server(DisconnectReason::Kicked))));
+    assert!(c.closed().unwrap().message().contains("kicked"));
+    assert!(c.state(World::default(), &player(0), &[]).is_none());
+}
+
+#[test]
+fn client_finds_out_the_server_is_old_or_new() {
+    let t = Instant::now();
+    // An old (v1) server: silent to v2, but it answers the v1 probe sent after 3 tries.
+    let mut c = Client::new("Tester", t);
+    let mut probe = None;
+    for i in 0..5u32 {
+        c.poll(t + client::HELLO_EVERY * i);
+        for raw in c.take_outgoing() {
+            if let Some(p) = v1::CoopPacket::decode(&raw) {
+                assert_eq!(p.kind, v1::PKT_HELLO);
+                assert!(i >= client::V1_PROBE_AFTER, "probe only after {} tries", client::V1_PROBE_AFTER);
+                probe = Some(p);
+            }
+        }
+    }
+    let probe = probe.expect("a v1 probe was sent");
+    // A newer server turning the probe away is not an answer...
+    assert_eq!(c.receive(&v1::server_bye("New", DisconnectReason::VersionMismatch).encode(), t), None);
+    // ...an old server's info packet is.
+    let old = v1::server_state("Old", ServerInfo { players: 1, max_players: 8 }, 12, 0, -1).encode();
+    assert_eq!(c.receive(&old, t), Some(ClientEvent::Closed(Closed::Version { server: 1 })));
+    let out = c.take_outgoing();
+    let bye = out.iter().find_map(|b| v1::CoopPacket::decode(b)).expect("the probe leaves the old server");
+    assert_eq!((bye.kind, bye.peer_id), (v1::PKT_BYE, probe.peer_id));
+    assert!(c.closed().unwrap().message().contains("older"));
+
+    // A newer server answers in its own version.
+    let mut c = Client::new("Tester", t);
+    c.poll(t);
+    let mut kick = Packet::Kick(DisconnectReason::VersionMismatch).encode();
+    kick[4] = COOP_PROTO_VER + 1;
+    assert_eq!(c.receive(&kick, t), Some(ClientEvent::Closed(Closed::Version { server: COOP_PROTO_VER + 1 })));
+    assert!(c.closed().unwrap().message().contains("newer"));
+
+    // Nobody there at all.
+    let mut c = Client::new("Tester", t);
+    let mut last = None;
+    for i in 0..=client::HELLO_TRIES {
+        last = c.poll(t + client::HELLO_EVERY * i).or(last);
+    }
+    assert_eq!(last, Some(ClientEvent::Closed(Closed::NoReply)));
+
+    // Joined, then the server goes quiet.
+    let mut c = Client::new("Tester", t);
+    let w = welcome_for(&mut c, t);
+    c.receive(&Packet::Welcome(w).encode(), t);
+    assert_eq!(c.poll(t + Duration::from_secs(5)), None);
+    assert_eq!(c.poll(t + client::SERVER_SILENCE + Duration::from_secs(1)), Some(ClientEvent::Closed(Closed::Silent)));
+}
+
+#[test]
+fn server_clock_uses_the_snapshot_that_waited_least() {
+    let t = Instant::now();
+    let mut clock = ServerClock::new(t);
+    assert_eq!(clock.now(t), None);
+    // Sent every 50 ms; arrivals delayed by 80, 30, 60 ms.
+    clock.on_snapshot(10_000, t + Duration::from_millis(80));
+    clock.on_snapshot(10_050, t + Duration::from_millis(80));
+    clock.on_snapshot(10_100, t + Duration::from_millis(160));
+    assert_eq!(clock.now(t + Duration::from_millis(200)), Some(10_170));
+    // Old samples fall out after 40 snapshots.
+    for i in 0..client::CLOCK_SAMPLES as u32 {
+        clock.on_snapshot(20_000 + i * 50, t + Duration::from_millis(u64::from(10_200 + i * 50)));
+    }
+    assert_eq!(clock.now(t + Duration::from_millis(12_200)), Some(22_000));
+    // The 32-bit server time wrapping keeps counting up.
+    let mut c = ServerClock::new(t);
+    assert_eq!(c.unwrap(u32::MAX - 10), i64::from(u32::MAX - 10));
+    assert_eq!(c.unwrap(20), i64::from(u32::MAX) + 21);
+}
+
+#[test]
+fn interpolation_draws_in_the_past_and_turns_the_short_way() {
+    let mut it = Interpolator::<VehicleState>::default();
+    assert!(it.sample(0).is_none());
+    let a = VehicleState { pos: [0.0, 0.0, 0.0], rot: client::quat_from_heading(350.0), vel: [10.0, 0.0, 0.0], ..VehicleState::default() };
+    let b = VehicleState { pos: [1.0, 0.0, 0.0], rot: client::quat_from_heading(10.0), vel: [10.0, 0.0, 0.0], ..VehicleState::default() };
+    it.push(1000, a);
+    it.push(1100, b);
+    it.push(1050, a); // late: ignored
+    // Drawn RENDER_DELAY_MS behind: at server time 1150 we see 1050, half way.
+    let mid = it.sample(1050 + client::RENDER_DELAY_MS).unwrap();
+    assert!((mid.pos[0] - 0.5).abs() < 1e-4);
+    let h = client::heading_from_quat(mid.rot);
+    assert!(h < 0.5 || h > 359.5, "the short way through north, not round by south: {h}");
+    // q and -q: still the short way.
+    let flipped = client::nlerp(a.rot, b.rot.map(|v| -v), 0.5);
+    let hf = client::heading_from_quat(flipped);
+    assert!(hf < 0.5 || hf > 359.5, "{hf}");
+    // Past the newest: carry on along the velocity for a while, rotation held.
+    let ahead = it.sample(1100 + client::RENDER_DELAY_MS + 100).unwrap();
+    assert!((ahead.pos[0] - 2.0).abs() < 1e-4);
+    assert_eq!(ahead.rot, b.rot);
+    let far = it.sample(1100 + client::RENDER_DELAY_MS + 5000).unwrap();
+    assert!((far.pos[0] - 3.5).abs() < 1e-4, "stops after max_extrapolate_ms");
+    // Players blend their heading the short way too.
+    let p = PlayerState { heading_deg: 350.0, ..PlayerState::default() }.blend_for_test(&PlayerState { heading_deg: 10.0, ..PlayerState::default() });
+    assert!(p < 0.5 || p > 359.5, "{p}");
+}
+
+impl PlayerState {
+    fn blend_for_test(&self, to: &Self) -> f32 {
+        use client::Interpolate;
+        self.blend(to, 0.5).heading_deg
+    }
+}

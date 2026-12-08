@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use tides_coop_proto::{DEFAULT_COOP_PORT, MAX_COOP_PEERS};
+use tides_coop_proto::{DEFAULT_COOP_PORT, DEFAULT_STREAM_RADIUS, MAX_COOP_PEERS};
 
 /// Who decides the time of day and the weather for everyone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,8 @@ pub struct Config {
     pub minute_secs: f32,
     /// Weather number for `world = fixed`; -1 leaves each player's weather alone.
     pub weather: i32,
+    /// Players and cars farther than this (m) from a player are not sent to them.
+    pub stream_radius: u16,
 }
 
 impl Default for Config {
@@ -59,6 +61,7 @@ impl Default for Config {
             time: (12, 0),
             minute_secs: 2.0,
             weather: -1,
+            stream_radius: DEFAULT_STREAM_RADIUS,
         }
     }
 }
@@ -87,6 +90,10 @@ world = lead
 time = 12:00
 minute_secs = 2
 weather = off
+
+; Players and cars farther than this many metres from a player are not sent to them (50 to
+; 10000). Bigger means more traffic.
+stream_radius = 500
 ";
 
 pub fn parse_time(s: &str) -> Option<(u8, u8)> {
@@ -148,6 +155,13 @@ impl Config {
                 self.minute_secs = f;
             }
             "weather" => self.weather = parse_weather(v).ok_or(format!("weather: a number or off, not {v}"))?,
+            "stream_radius" => {
+                let r: u16 = v.parse().map_err(|_| format!("stream_radius: not a number: {v}"))?;
+                if !(50..=10_000).contains(&r) {
+                    return Err("stream_radius: 50 to 10000".into());
+                }
+                self.stream_radius = r;
+            }
             other => return Err(format!("unknown setting: {other}")),
         }
         Ok(())
@@ -191,12 +205,13 @@ mod tests {
     #[test]
     fn reads_values_and_reports_bad_lines() {
         let mut c = Config::default();
-        let p = c.apply_ini("name = Night Crew\nworld = fixed\ntime = 23:15\nweather = 4\nmax_players = 40\nbogus = 1\nport = x");
+        let p = c.apply_ini("name = Night Crew\nworld = fixed\ntime = 23:15\nweather = 4\nmax_players = 40\nbogus = 1\nport = x\nstream_radius = 300\nstream_radius = 5");
+        assert_eq!(c.stream_radius, 300);
         assert_eq!(c.name, "Night Crew");
         assert_eq!(c.world, WorldMode::Fixed);
         assert_eq!(c.time, (23, 15));
         assert_eq!(c.weather, 4);
         assert_eq!(c.max_players, 8);
-        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!(p.len(), 3, "{p:?}");
     }
 }

@@ -1,5 +1,6 @@
 //! `tides-server`: the dedicated co-op server for Tide's Trainer. Double-click it, or run
 //! `tides-server --port 7788 --name "My Server"`. Settings live in `tides-server.ini` next to it.
+//! A game that hosts its own server uses `tides_server::start` instead (no console).
 
 use std::io::BufRead;
 use std::sync::Arc;
@@ -81,7 +82,8 @@ fn main() {
             Event::Ready { port, v4, v6 } => {
                 println!("Tide's Trainer server \"{}\" is running.", cfg.name);
                 println!("  Settings: {}", ini.display());
-                println!("  Players:  up to {}   World: {}", cfg.max_players, cfg.world.name());
+                println!("  Players:  up to {}   World: {}   Stream radius: {} m", cfg.max_players, cfg.world.name(), cfg.stream_radius);
+                println!("  Protocol: co-op v{} (players need a Tide's Trainer of the same version)", tides_coop_proto::COOP_PROTO_VER);
                 println!();
                 println!("How friends join (trainer: Testing > Online > Join Server...):");
                 println!("  On this PC:            127.0.0.1:{port}");

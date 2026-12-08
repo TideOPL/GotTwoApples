@@ -1,48 +1,127 @@
-//! Dedicated co-op server for Tide's Trainer.
+//! Dedicated co-op server for Tide's Trainer (protocol v2, see `tides_coop_proto`).
 //!
-//! Players join it from the trainer's Online menu exactly as they would join a friend's lobby. The
-//! server relays each player's position to everyone else, keeps the time of day and weather the same
-//! for everyone (see [`WorldMode`]), and takes console commands (`help`).
+//! Players join from the trainer's Online menu. The server owns every car: each one has a single
+//! controller, the player whose game simulates it, and everyone else draws it from the server's
+//! snapshots. Every tick (20 Hz) each player gets a snapshot of the players and cars near them,
+//! stamped with the server's clock so the trainer can draw them smoothly. The server also keeps the
+//! time of day and weather the same for everyone (see [`WorldMode`]) and takes console commands
+//! (`help`).
 //!
-//! [`Server`] is the logic with no sockets, so it can be tested; [`run`] wires it to UDP.
+//! [`Server`] is the logic with no sockets, so it can be tested and embedded; [`run`] wires it to
+//! UDP on the calling thread (the `tides-server` program), and [`start`] runs it on a thread of its
+//! own for a game that hosts its own server ("Host in Your Game"), returning a [`ServerHandle`].
 
 pub mod config;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use config::{Config, WorldMode};
 use tides_coop_proto::{
-    COOP_PACKET_SIZE, CoopPacket, DisconnectReason, FLAG_IS_HOST, FLAG_SERVER, FLAG_SYNC_WORLD, PKT_BYE,
-    PKT_HELLO, PKT_STATE, SERVER_PEER_ID, ServerInfo, server_bye, server_state,
+    COOP_MAX_PACKET, COOP_PROTO_VER, DecodeError, DisconnectReason, HEADER_SIZE, Hello, MAX_EXT, MAX_VEHICLES_PER_PLAYER,
+    Packet, PlayerEntry, PlayerState, ServerInfo, Snapshot, StateMsg, TICK_RATE, VehicleEntry, VehicleMsg, VehicleState,
+    Welcome, World, client::random_u32, ext, seq_newer, v1,
 };
 
-/// A player silent this long is dropped.
+/// A player silent this long is dropped (and sent a `KICK`, timed out).
 pub const PLAYER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often each player gets the server's name, player count, clock and weather.
-pub const INFO_INTERVAL: Duration = Duration::from_millis(250);
+/// Time between ticks (snapshots).
+pub const TICK: Duration = Duration::from_millis(1000 / TICK_RATE as u64);
+/// An empty car stays with its controller while they are this close to it (m).
+pub const VEHICLE_HANDOVER_M: f32 = 150.0;
+/// A car nobody has been within the stream radius of for this long is removed.
+pub const VEHICLE_IDLE: Duration = Duration::from_secs(60);
+/// Packets of another protocol version are answered at most this often per address.
+pub const REFUSAL_EVERY: Duration = Duration::from_secs(1);
+/// A session's packets from a new address are taken once the old one has been silent this long
+/// (a home router that moved the player to another port).
+pub const ADDRESS_MOVE_AFTER: Duration = Duration::from_secs(3);
+const HELLOS_PER_SECOND_PER_IP: u32 = 5;
+/// Clients send at the tick rate; this leaves room for bursts.
+const STATES_PER_SECOND: u32 = 90;
+/// A client reports every car it controls, so this allows for a car park's worth.
+const VEHICLE_STATES_PER_SECOND: u32 = 1000;
+const MAX_SEAT: u8 = 15;
 
 pub type Datagram = (SocketAddr, Vec<u8>);
 
+/// Counts packets per second of server time.
+#[derive(Clone, Copy, Debug, Default)]
+struct Budget {
+    second: u64,
+    count: u32,
+}
+
+impl Budget {
+    fn take(&mut self, second: u64, max: u32) -> bool {
+        if self.second != second {
+            *self = Self { second, count: 0 };
+        }
+        self.count += 1;
+        self.count <= max
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Player {
-    pub id: u32,
+    pub id: u16,
+    pub session: u32,
+    nonce: u32,
     pub name: String,
     pub addr: SocketAddr,
     pub joined: Instant,
     pub last_rx: Instant,
-    pub last_state: Option<CoopPacket>,
+    /// The last accepted `STATE`'s seq.
+    pub seq: Option<u16>,
+    pub state: Option<PlayerState>,
+    /// The player's own time and weather, from their last `STATE`.
+    pub world: Option<World>,
+    /// Extension records for the next snapshot: the newest of each kind received since the last
+    /// one (the actions record is kept and repeated).
+    pub ext: Vec<u8>,
     pub packets: u64,
+    /// The car whose driver's seat they hold (0 = none).
+    pub driving: u16,
+    /// The player's local ids of the cars they registered, to vehicle ids.
+    pub local_vehicles: HashMap<u16, u16>,
+    budget: Budget,
+    vehicle_budget: Budget,
 }
 
 impl Player {
     pub fn clock(&self) -> Option<(u8, u8)> {
-        self.last_state.as_ref().map(|s| (s.hour, s.minute))
+        self.world.map(|w| (w.hour, w.minute))
     }
+
+    pub fn pos(&self) -> Option<[f32; 3]> {
+        self.state.map(|s| s.pos)
+    }
+}
+
+/// A car the server knows.
+#[derive(Clone, Debug)]
+pub struct Vehicle {
+    pub id: u16,
+    pub state: VehicleState,
+    /// Extension records (looks) for the next snapshot.
+    pub ext: Vec<u8>,
+    /// The player who registered it (0 once they left).
+    pub owner: u16,
+    /// The owner's local id for it.
+    pub local_id: u16,
+    /// The player whose game simulates it (0 = nobody).
+    pub controller: u16,
+    /// The player in its driver's seat (0 = nobody).
+    pub driver: u16,
+    /// The controller's last accepted seq for it (None after a change of controller).
+    pub seq: Option<u16>,
+    /// The last time a player was within the stream radius of it.
+    pub last_near: Instant,
 }
 
 /// What a console command did.
@@ -56,15 +135,21 @@ pub struct CommandResult {
 pub struct Server {
     pub cfg: Config,
     pub players: Vec<Player>,
+    pub vehicles: Vec<Vehicle>,
     pub bans: HashSet<IpAddr>,
     /// The player who sets time and weather in [`WorldMode::Lead`] (None = the first to join).
-    pub lead: Option<u32>,
+    pub lead: Option<u16>,
     /// Minutes since midnight for [`WorldMode::Fixed`].
     pub clock_min: f64,
     pub started: Instant,
+    /// Snapshots sent so far.
+    pub tick_count: u32,
     last_tick: Instant,
-    last_info: Option<Instant>,
-    seq: u16,
+    next_player_id: u16,
+    next_vehicle_id: u16,
+    /// When each address that spoke another protocol version was last answered.
+    refused: HashMap<SocketAddr, (Instant, Instant)>,
+    hello_budget: HashMap<IpAddr, Budget>,
     /// Lines for the console (joins, leaves).
     pub log: Vec<String>,
 }
@@ -74,32 +159,65 @@ fn clean_name(s: &str) -> String {
     if n.trim().is_empty() { "Player".to_owned() } else { n.trim().to_owned() }
 }
 
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum()
+}
+
+/// The next id after `last` that is not 0 and not taken.
+fn next_id(last: &mut u16, taken: impl Fn(u16) -> bool) -> u16 {
+    loop {
+        *last = last.wrapping_add(1);
+        if *last != 0 && !taken(*last) {
+            return *last;
+        }
+    }
+}
+
 impl Server {
     pub fn new(cfg: Config, now: Instant) -> Self {
         let clock_min = f64::from(cfg.time.0) * 60.0 + f64::from(cfg.time.1);
         Self {
             cfg,
             players: Vec::new(),
+            vehicles: Vec::new(),
             bans: HashSet::new(),
             lead: None,
             clock_min,
             started: now,
+            tick_count: 0,
             last_tick: now,
-            last_info: None,
-            seq: 0,
+            next_player_id: 0,
+            next_vehicle_id: 0,
+            refused: HashMap::new(),
+            hello_budget: HashMap::new(),
             log: Vec::new(),
         }
     }
 
+    /// Milliseconds since the server started, as sent in snapshots.
+    pub fn server_time(&self, now: Instant) -> u32 {
+        now.saturating_duration_since(self.started).as_millis() as u32
+    }
+
+    fn second(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_secs()
+    }
+
     fn info(&self) -> ServerInfo {
-        ServerInfo { players: self.players.len() as u8, max_players: self.cfg.max_players }
+        ServerInfo { players: self.players.len().min(255) as u8, max_players: self.cfg.max_players }
+    }
+
+    pub fn player(&self, id: u16) -> Option<&Player> {
+        self.players.iter().find(|p| p.id == id)
+    }
+
+    pub fn vehicle(&self, id: u16) -> Option<&Vehicle> {
+        self.vehicles.iter().find(|v| v.id == id)
     }
 
     /// The lead player: the one picked with `lead`, else whoever joined first.
     pub fn lead_player(&self) -> Option<&Player> {
-        self.lead
-            .and_then(|id| self.players.iter().find(|p| p.id == id))
-            .or_else(|| self.players.iter().min_by_key(|p| p.joined))
+        self.lead.and_then(|id| self.player(id)).or_else(|| self.players.iter().min_by_key(|p| p.joined))
     }
 
     /// The world time and weather to hand out now, or None if nobody's world is being set.
@@ -111,128 +229,420 @@ impl Server {
                 Some((((m / 60) as u8, (m % 60) as u8), self.cfg.weather))
             }
             WorldMode::Lead => {
-                let lead = self.lead_player()?;
-                let s = lead.last_state.as_ref()?;
-                Some(((s.hour, s.minute), s.weather_id))
+                let w = self.lead_player()?.world?;
+                Some(((w.hour, w.minute), w.weather))
             }
         }
     }
 
-    fn info_packet_for(&mut self, player_id: u32) -> Vec<u8> {
-        self.seq = self.seq.wrapping_add(1);
-        let lead_id = self.lead_player().map(|p| p.id);
-        let world = self.world();
-        // The lead player is the source of the world in lead mode: never set their own game back.
-        let sync = world.is_some() && !(self.cfg.world == WorldMode::Lead && lead_id == Some(player_id));
-        let ((h, m), w) = world.unwrap_or(((12, 0), -1));
-        server_state(&self.cfg.name, self.info(), sync, h, m, w, self.seq).encode()
+    /// The world for one player's snapshots: never the lead player's own world back to them.
+    fn world_for(&self, player_id: u16) -> Option<World> {
+        let ((hour, minute), weather) = self.world()?;
+        if self.cfg.world == WorldMode::Lead && self.lead_player().map(|p| p.id) == Some(player_id) {
+            return None;
+        }
+        Some(World { hour, minute, weather })
     }
 
-    fn remove_player(&mut self, idx: usize, why: &str) -> Vec<Datagram> {
+    fn welcome(&self, i: usize, now: Instant) -> Vec<u8> {
+        let p = &self.players[i];
+        Packet::Welcome(Welcome {
+            nonce: p.nonce,
+            session: p.session,
+            player_id: p.id,
+            tick_rate: TICK_RATE,
+            server_time: self.server_time(now),
+            info: self.info(),
+            stream_radius: self.cfg.stream_radius,
+            server_name: self.cfg.name.clone(),
+        })
+        .encode()
+    }
+
+    fn remove_player(&mut self, idx: usize, why: &str) {
         let p = self.players.remove(idx);
         if self.lead == Some(p.id) {
             self.lead = None;
         }
+        // Their cars get a new controller on the next tick.
+        for v in &mut self.vehicles {
+            if v.driver == p.id {
+                v.driver = 0;
+            }
+            if v.owner == p.id {
+                v.owner = 0;
+            }
+        }
         self.log.push(format!("{} left ({why}). {} playing.", p.name, self.players.len()));
-        let bye = CoopPacket { kind: PKT_BYE, peer_id: p.id, name: p.name, ..CoopPacket::default() }.encode();
-        self.players.iter().map(|o| (o.addr, bye.clone())).collect()
     }
 
     /// Handles one datagram from `src`; returns what to send.
     pub fn on_datagram(&mut self, src: SocketAddr, buf: &[u8], now: Instant) -> Vec<Datagram> {
-        let Some(mut pkt) = CoopPacket::decode(buf) else { return Vec::new() };
-        if pkt.peer_id == 0 || pkt.peer_id == SERVER_PEER_ID || (pkt.flags & FLAG_SERVER) != 0 {
+        let pkt = match Packet::decode(buf) {
+            Ok(p) => p,
+            Err(DecodeError::Version(v)) => return self.refuse_version(src, buf, v, now),
+            Err(_) => return Vec::new(),
+        };
+        match pkt {
+            Packet::Hello(h) => self.on_hello(src, h, now),
+            Packet::State(s) => match self.session(src, s.session, now) {
+                Some(i) => {
+                    self.on_state(i, s, now);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            },
+            Packet::VehicleState(v) => match self.session(src, v.session, now) {
+                Some(i) => self.on_vehicle_state(i, v, now),
+                None => Vec::new(),
+            },
+            Packet::Bye { session } => {
+                if let Some(i) = self.session(src, session, now) {
+                    self.remove_player(i, "quit");
+                }
+                Vec::new()
+            }
+            // Server packets: not for us.
+            _ => Vec::new(),
+        }
+    }
+
+    /// Answers a packet of another protocol version, at most once a second per address: a v1
+    /// player gets a v1 `BYE` (old builds show it as a disconnect), anyone else a v2 `KICK`, whose
+    /// version byte tells them which version this server runs.
+    fn refuse_version(&mut self, src: SocketAddr, buf: &[u8], version: u8, now: Instant) -> Vec<Datagram> {
+        let reply = if version == v1::PROTO_VER {
+            match v1::CoopPacket::decode(buf) {
+                Some(old) if v1::is_player_join_or_state(&old) => v1::server_bye(&self.cfg.name, DisconnectReason::VersionMismatch).encode(),
+                _ => return Vec::new(),
+            }
+        } else {
+            Packet::Kick(DisconnectReason::VersionMismatch).encode()
+        };
+        let first_seen = match self.refused.get(&src) {
+            Some(&(last, _)) if now.duration_since(last) < REFUSAL_EVERY => return Vec::new(),
+            Some(&(last, first)) if now.duration_since(last) < Duration::from_secs(60) => first,
+            _ => {
+                let newer = if version > COOP_PROTO_VER { "a newer" } else { "an older" };
+                self.log.push(format!("{src} tried to join with {newer} Tide's Trainer (co-op v{version}; this server runs v{COOP_PROTO_VER}): turned away."));
+                now
+            }
+        };
+        self.refused.insert(src, (now, first_seen));
+        vec![(src, reply)]
+    }
+
+    fn on_hello(&mut self, src: SocketAddr, h: Hello, now: Instant) -> Vec<Datagram> {
+        if h.nonce == 0 {
+            return Vec::new();
+        }
+        let second = self.second(now);
+        if !self.hello_budget.entry(src.ip()).or_default().take(second, HELLOS_PER_SECOND_PER_IP) {
             return Vec::new();
         }
         if self.bans.contains(&src.ip()) {
-            return if pkt.kind == PKT_BYE {
-                Vec::new()
-            } else {
-                vec![(src, server_bye(&self.cfg.name, DisconnectReason::Banned).encode())]
-            };
+            return vec![(src, Packet::Kick(DisconnectReason::Banned).encode())];
         }
-        let known = self.players.iter().position(|p| p.id == pkt.peer_id);
-        if pkt.kind == PKT_BYE {
-            return match known {
-                Some(i) if self.players[i].addr == src => self.remove_player(i, "quit"),
-                _ => Vec::new(),
-            };
+        // A resend (the WELCOME was lost): the same session again.
+        if let Some(i) = self.players.iter().position(|p| p.addr == src && p.nonce == h.nonce) {
+            return vec![(src, self.welcome(i, now))];
         }
-        let mut out = Vec::new();
-        let idx = match known {
-            Some(i) => {
-                let p = &mut self.players[i];
-                if p.addr != src {
-                    // Same id from somewhere else: ignore it while the real player is still talking.
-                    if now.duration_since(p.last_rx) < Duration::from_secs(3) {
-                        return Vec::new();
-                    }
-                    p.addr = src;
-                }
-                i
-            }
-            None => {
-                // A player who rejoined from the same address with a new id replaces their old self.
-                if let Some(old) = self.players.iter().position(|p| p.addr == src) {
-                    out.extend(self.remove_player(old, "rejoined"));
-                }
-                if self.players.len() >= usize::from(self.cfg.max_players) {
-                    out.push((src, server_bye(&self.cfg.name, DisconnectReason::ServerFull).encode()));
-                    return out;
-                }
-                self.players.push(Player {
-                    id: pkt.peer_id,
-                    name: clean_name(&pkt.name),
-                    addr: src,
-                    joined: now,
-                    last_rx: now,
-                    last_state: None,
-                    packets: 0,
-                });
-                let name = clean_name(&pkt.name);
-                self.log.push(format!("{name} joined from {src}. {} playing.", self.players.len()));
-                let id = pkt.peer_id;
-                out.push((src, self.info_packet_for(id)));
-                self.players.len() - 1
+        // The same address with a new nonce: the player restarted and rejoined.
+        if let Some(old) = self.players.iter().position(|p| p.addr == src) {
+            self.remove_player(old, "rejoined");
+        }
+        if self.players.len() >= usize::from(self.cfg.max_players) {
+            return vec![(src, Packet::Kick(DisconnectReason::ServerFull).encode())];
+        }
+        let id = {
+            let players = &self.players;
+            next_id(&mut self.next_player_id, |id| players.iter().any(|p| p.id == id))
+        };
+        let session = loop {
+            let s = random_u32();
+            if !self.players.iter().any(|p| p.session == s) {
+                break s;
             }
         };
-        let p = &mut self.players[idx];
+        let name = clean_name(&h.name);
+        self.players.push(Player {
+            id,
+            session,
+            nonce: h.nonce,
+            name: name.clone(),
+            addr: src,
+            joined: now,
+            last_rx: now,
+            seq: None,
+            state: None,
+            world: None,
+            ext: Vec::new(),
+            packets: 1,
+            driving: 0,
+            local_vehicles: HashMap::new(),
+            budget: Budget::default(),
+            vehicle_budget: Budget::default(),
+        });
+        self.log.push(format!("{name} joined from {src}. {} playing.", self.players.len()));
+        vec![(src, self.welcome(self.players.len() - 1, now))]
+    }
+
+    /// The player a packet with `session` from `src` belongs to.
+    fn session(&mut self, src: SocketAddr, session: u32, now: Instant) -> Option<usize> {
+        let i = self.players.iter().position(|p| p.session == session)?;
+        let p = &mut self.players[i];
+        if p.addr != src {
+            // Someone else using the session while the player is still talking: ignore them.
+            if now.duration_since(p.last_rx) < ADDRESS_MOVE_AFTER {
+                return None;
+            }
+            self.log.push(format!("{} is now at {src}.", p.name));
+            p.addr = src;
+        }
         p.last_rx = now;
         p.packets += 1;
-        p.name = clean_name(&pkt.name);
-        if pkt.kind == PKT_STATE {
-            // Players never get to act as the host for the others.
-            pkt.flags &= !(FLAG_IS_HOST | FLAG_SYNC_WORLD | FLAG_SERVER);
-            pkt.name = p.name.clone();
-            p.last_state = Some(pkt.clone());
-            let id = p.id;
-            let bytes = pkt.encode();
-            out.extend(self.players.iter().filter(|o| o.id != id).map(|o| (o.addr, bytes.clone())));
-        } else if pkt.kind == PKT_HELLO {
-            // Nothing to relay: the player shows up for others with their first STATE.
+        Some(i)
+    }
+
+    fn on_state(&mut self, i: usize, s: StateMsg, now: Instant) {
+        let second = self.second(now);
+        let p = &mut self.players[i];
+        if !p.budget.take(second, STATES_PER_SECOND) {
+            return;
         }
+        // Late or repeated: a newer one already arrived.
+        if p.seq.is_some_and(|last| !seq_newer(s.seq, last)) {
+            return;
+        }
+        let state = self.check_seat(i, s.state);
+        let p = &mut self.players[i];
+        p.seq = Some(s.seq);
+        p.state = Some(state);
+        p.world = Some(s.world);
+        ext::merge(&mut p.ext, ext::fit(&s.ext, MAX_EXT));
+        self.update_driver(i);
+    }
+
+    /// The state to keep: as reported, or on foot when the seat it claims cannot be had.
+    fn check_seat(&self, i: usize, state: PlayerState) -> PlayerState {
+        if !state.in_vehicle() || state.vehicle_id == 0 {
+            return state;
+        }
+        let me = self.players[i].id;
+        let Some(v) = self.vehicle(state.vehicle_id) else { return state.on_foot() };
+        if state.seat > MAX_SEAT {
+            return state.on_foot();
+        }
+        if state.seat == 0 && v.driver != 0 && v.driver != me && self.player(v.driver).is_some() {
+            return state.on_foot();
+        }
+        let taken = self.players.iter().any(|o| {
+            o.id != me && o.state.is_some_and(|s| s.in_vehicle() && s.vehicle_id == state.vehicle_id && s.seat == state.seat)
+        });
+        if taken { state.on_foot() } else { state }
+    }
+
+    /// Seat 0 is the driver's: the first to claim a free one gets it, and with it the car.
+    fn update_driver(&mut self, i: usize) {
+        let me = self.players[i].id;
+        let driving = self.players[i].state.filter(PlayerState::is_driving).map_or(0, |s| s.vehicle_id);
+        let before = self.players[i].driving;
+        if before != 0
+            && before != driving
+            && let Some(v) = self.vehicles.iter_mut().find(|v| v.id == before)
+            && v.driver == me
+        {
+            v.driver = 0;
+        }
+        if driving != 0
+            && let Some(v) = self.vehicles.iter_mut().find(|v| v.id == driving)
+        {
+            v.driver = me;
+            set_controller(v, me);
+        }
+        self.players[i].driving = driving;
+    }
+
+    fn on_vehicle_state(&mut self, i: usize, m: VehicleMsg, now: Instant) -> Vec<Datagram> {
+        let second = self.second(now);
+        let (me, addr) = (self.players[i].id, self.players[i].addr);
+        if !self.players[i].vehicle_budget.take(second, VEHICLE_STATES_PER_SECOND) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let vehicle_id = if m.vehicle_id == 0 {
+            if m.local_id == 0 {
+                return out;
+            }
+            match self.register(i, &m, now) {
+                Some(id) => {
+                    // Answered every time, so a lost answer is fixed by the next packet.
+                    out.push((addr, Packet::VehicleAssign { local_id: m.local_id, vehicle_id: id }.encode()));
+                    id
+                }
+                None => return out,
+            }
+        } else {
+            m.vehicle_id
+        };
+        let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id) else { return out };
+        // Only the controller reports a car, and a car never changes model.
+        if v.controller != me || v.state.model != m.state.model {
+            return out;
+        }
+        if v.seq.is_some_and(|last| !seq_newer(m.seq, last)) {
+            return out;
+        }
+        v.seq = Some(m.seq);
+        v.state = m.state;
+        ext::merge(&mut v.ext, ext::fit(&m.ext, MAX_EXT));
         out
     }
 
-    /// Call often (every 50 ms or so): drops silent players, runs the clock, and sends each player
-    /// the server's info.
+    /// The vehicle id for a car player `i` registers with local id `m.local_id` (None when they
+    /// have registered as many as they may).
+    fn register(&mut self, i: usize, m: &VehicleMsg, now: Instant) -> Option<u16> {
+        let me = self.players[i].id;
+        if let Some(&known) = self.players[i].local_vehicles.get(&m.local_id) {
+            match self.vehicles.iter().position(|v| v.id == known && v.owner == me) {
+                Some(vi) if self.vehicles[vi].state.model == m.state.model => return Some(known),
+                // The local id is another car now: the old one is gone from their game, unless
+                // someone else has it.
+                Some(vi) => {
+                    let old = &mut self.vehicles[vi];
+                    if (old.controller == me || old.controller == 0) && (old.driver == 0 || old.driver == me) {
+                        self.vehicles.remove(vi);
+                    } else {
+                        old.owner = 0;
+                    }
+                }
+                None => {}
+            }
+            self.players[i].local_vehicles.remove(&m.local_id);
+        }
+        if self.vehicles.iter().filter(|v| v.owner == me).count() >= MAX_VEHICLES_PER_PLAYER {
+            return None;
+        }
+        let id = {
+            let vehicles = &self.vehicles;
+            next_id(&mut self.next_vehicle_id, |id| vehicles.iter().any(|v| v.id == id))
+        };
+        self.vehicles.push(Vehicle {
+            id,
+            state: m.state,
+            ext: Vec::new(),
+            owner: me,
+            local_id: m.local_id,
+            controller: me,
+            driver: 0,
+            seq: None,
+            last_near: now,
+        });
+        self.players[i].local_vehicles.insert(m.local_id, id);
+        Some(id)
+    }
+
+    /// Decides who simulates each car, and removes cars nobody has been near.
+    fn assign_vehicles(&mut self, now: Instant) {
+        let r2 = f32::from(self.cfg.stream_radius).powi(2);
+        let h2 = VEHICLE_HANDOVER_M * VEHICLE_HANDOVER_M;
+        let live: Vec<(u16, [f32; 3])> = self.players.iter().filter_map(|p| Some((p.id, p.pos()?))).collect();
+        let connected: HashSet<u16> = self.players.iter().map(|p| p.id).collect();
+        self.vehicles.retain_mut(|v| {
+            if v.driver != 0 && !connected.contains(&v.driver) {
+                v.driver = 0;
+            }
+            let nearest = live
+                .iter()
+                .map(|&(id, pos)| (id, dist2(pos, v.state.pos)))
+                .filter(|&(_, d)| d <= r2)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if nearest.is_some() {
+                v.last_near = now;
+            }
+            if now.duration_since(v.last_near) > VEHICLE_IDLE {
+                return false;
+            }
+            if v.driver != 0 {
+                set_controller(v, v.driver);
+                return true;
+            }
+            let keep = v.controller != 0 && live.iter().any(|&(id, pos)| id == v.controller && dist2(pos, v.state.pos) <= h2);
+            if !keep {
+                set_controller(v, nearest.map_or(0, |(id, _)| id));
+            }
+            true
+        });
+        let alive: HashSet<u16> = self.vehicles.iter().map(|v| v.id).collect();
+        for p in &mut self.players {
+            p.local_vehicles.retain(|_, id| alive.contains(id));
+        }
+    }
+
+    /// What player `vi` gets this tick: the other players and the cars within the stream radius,
+    /// and every car they control.
+    pub fn snapshot_for(&self, vi: usize, now: Instant) -> Snapshot {
+        let viewer = &self.players[vi];
+        let r2 = f32::from(self.cfg.stream_radius).powi(2);
+        let near = |pos: [f32; 3]| viewer.pos().is_some_and(|vp| dist2(vp, pos) <= r2);
+        Snapshot {
+            tick: self.tick_count,
+            server_time: self.server_time(now),
+            part: 0,
+            parts: 1,
+            info: self.info(),
+            world: self.world_for(viewer.id),
+            players: self
+                .players
+                .iter()
+                .filter(|o| o.id != viewer.id)
+                .filter_map(|o| {
+                    let state = o.state.filter(|s| near(s.pos))?;
+                    Some(PlayerEntry { id: o.id, seq: o.seq.unwrap_or(0), name: o.name.clone(), state, ext: o.ext.clone() })
+                })
+                .collect(),
+            vehicles: self
+                .vehicles
+                .iter()
+                .filter(|v| v.controller == viewer.id || near(v.state.pos))
+                .map(|v| VehicleEntry { id: v.id, controller: v.controller, seq: v.seq.unwrap_or(0), state: v.state, ext: v.ext.clone() })
+                .collect(),
+        }
+    }
+
+    /// Call every [`TICK`]: drops silent players, runs the clock, hands cars over, and sends each
+    /// player their snapshot.
     pub fn tick(&mut self, now: Instant) -> Vec<Datagram> {
-        let dt = now.duration_since(self.last_tick).as_secs_f64();
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f64();
         self.last_tick = now;
         if self.cfg.world == WorldMode::Fixed && self.cfg.minute_secs > 0.0 {
             self.clock_min = (self.clock_min + dt / f64::from(self.cfg.minute_secs)).rem_euclid(1440.0);
         }
         let mut out = Vec::new();
-        while let Some(i) = self.players.iter().position(|p| now.duration_since(p.last_rx) > PLAYER_TIMEOUT) {
-            out.extend(self.remove_player(i, "timed out"));
+        while let Some(i) = self.players.iter().position(|p| now.saturating_duration_since(p.last_rx) > PLAYER_TIMEOUT) {
+            out.push((self.players[i].addr, Packet::Kick(DisconnectReason::TimedOut).encode()));
+            self.remove_player(i, "timed out");
         }
-        if self.last_info.is_none_or(|t| now.duration_since(t) >= INFO_INTERVAL) {
-            self.last_info = Some(now);
-            let targets: Vec<(u32, SocketAddr)> = self.players.iter().map(|p| (p.id, p.addr)).collect();
-            for (id, addr) in targets {
-                out.push((addr, self.info_packet_for(id)));
+        self.tick_count = self.tick_count.wrapping_add(1);
+        self.assign_vehicles(now);
+        for i in 0..self.players.len() {
+            let addr = self.players[i].addr;
+            out.extend(self.snapshot_for(i, now).encode_split().into_iter().map(|b| (addr, b)));
+        }
+        // Looks go out once per time they arrive; what the player is doing goes in every snapshot.
+        for p in &mut self.players {
+            let actions = ext::find(&p.ext, ext::TAG_ACTIONS).map(<[u8]>::to_vec);
+            p.ext.clear();
+            if let Some(a) = actions {
+                ext::push(&mut p.ext, ext::TAG_ACTIONS, &a);
             }
         }
+        for v in &mut self.vehicles {
+            v.ext.clear();
+        }
+        let second = self.second(now);
+        self.refused.retain(|_, (last, _)| now.saturating_duration_since(*last) < Duration::from_secs(60));
+        self.hello_budget.retain(|_, b| b.second + 1 >= second);
         out
     }
 
@@ -246,9 +656,7 @@ impl Server {
             return if n >= 1 && n <= self.players.len() { Ok(n - 1) } else { Err(format!("no player {n}")) };
         }
         let w = who.to_ascii_lowercase();
-        let hits: Vec<usize> = (0..self.players.len())
-            .filter(|&i| self.players[i].name.to_ascii_lowercase().starts_with(&w))
-            .collect();
+        let hits: Vec<usize> = (0..self.players.len()).filter(|&i| self.players[i].name.to_ascii_lowercase().starts_with(&w)).collect();
         match hits.as_slice() {
             [i] => Ok(*i),
             [] => Err(format!("nobody called {who}")),
@@ -274,6 +682,10 @@ impl Server {
         }
     }
 
+    fn name_of(&self, id: u16) -> String {
+        if id == 0 { "nobody".to_owned() } else { self.player(id).map_or_else(|| format!("#{id}"), |p| p.name.clone()) }
+    }
+
     pub fn command(&mut self, line: &str, now: Instant) -> CommandResult {
         let mut r = CommandResult::default();
         let line = line.trim();
@@ -285,6 +697,7 @@ impl Server {
             "help" | "?" => {
                 for l in [
                     "players              who is on, with their number",
+                    "cars                 the cars the server knows and who simulates them",
                     "kick <who>           disconnect a player (they can rejoin)",
                     "ban <who>            disconnect a player and block their IP until the server restarts",
                     "unban all            clear the ban list",
@@ -308,11 +721,28 @@ impl Server {
                 for (i, p) in self.players.iter().enumerate() {
                     let mins = now.duration_since(p.joined).as_secs() / 60;
                     say(&mut r, format!(
-                        "{:>2}. {:<12} {:<28} on {mins} min{}",
+                        "{:>2}. {:<12} {:<28} on {mins} min{}{}",
                         i + 1,
                         p.name,
                         p.addr.to_string(),
+                        if p.driving != 0 { format!(", driving car {}", p.driving) } else { String::new() },
                         if Some(p.id) == lead && self.cfg.world == WorldMode::Lead { "  (lead)" } else { "" }
+                    ));
+                }
+            }
+            "cars" | "vehicles" => {
+                if self.vehicles.is_empty() {
+                    say(&mut r, "No cars.".into());
+                }
+                for v in &self.vehicles {
+                    let [x, y, z] = v.state.pos;
+                    say(&mut r, format!(
+                        "car {:>5}: model {:#x} at ({x:.0}, {y:.0}, {z:.0}), simulated by {}, driver {}, registered by {}",
+                        v.id,
+                        v.state.model,
+                        self.name_of(v.controller),
+                        self.name_of(v.driver),
+                        self.name_of(v.owner)
                     ));
                 }
             }
@@ -321,11 +751,11 @@ impl Server {
                     let ban = cmd.eq_ignore_ascii_case("ban");
                     let p = self.players[i].clone();
                     let reason = if ban { DisconnectReason::Banned } else { DisconnectReason::Kicked };
-                    r.send.push((p.addr, server_bye(&self.cfg.name, reason).encode()));
+                    r.send.push((p.addr, Packet::Kick(reason).encode()));
                     if ban {
                         self.bans.insert(p.addr.ip());
                     }
-                    r.send.extend(self.remove_player(i, if ban { "banned" } else { "kicked" }));
+                    self.remove_player(i, if ban { "banned" } else { "kicked" });
                     say(&mut r, format!("{} {}.", if ban { "Banned" } else { "Kicked" }, p.name));
                 }
                 Err(e) => say(&mut r, e),
@@ -345,7 +775,8 @@ impl Server {
             },
             "world" => match WorldMode::parse(arg) {
                 Some(m) => {
-                    if m == WorldMode::Fixed && self.cfg.world == WorldMode::Lead
+                    if m == WorldMode::Fixed
+                        && self.cfg.world == WorldMode::Lead
                         && let Some(((h, mi), w)) = self.world()
                     {
                         // Carry on from where the lead player's world was.
@@ -388,19 +819,43 @@ impl Server {
                 None => say(&mut r, "weather <number> or weather off".into()),
             },
             "status" => {
-                say(&mut r, format!("{}: {}/{} players, up {} min, port {}", self.cfg.name, self.players.len(), self.cfg.max_players, now.duration_since(self.started).as_secs() / 60, self.cfg.port));
+                say(&mut r, format!(
+                    "{}: {}/{} players, {} cars, up {} min, port {}, co-op v{COOP_PROTO_VER}, stream radius {} m",
+                    self.cfg.name,
+                    self.players.len(),
+                    self.cfg.max_players,
+                    self.vehicles.len(),
+                    now.duration_since(self.started).as_secs() / 60,
+                    self.cfg.port,
+                    self.cfg.stream_radius
+                ));
                 say(&mut r, format!("World: {}", self.fmt_world()));
             }
             "stop" | "quit" | "exit" => {
-                let bye = server_bye(&self.cfg.name, DisconnectReason::ServerStopped).encode();
-                r.send.extend(self.players.iter().map(|p| (p.addr, bye.clone())));
-                self.players.clear();
+                r.send.extend(self.stop_all());
                 r.quit = true;
                 say(&mut r, "Server stopped.".into());
             }
             other => say(&mut r, format!("Unknown command: {other} (type help)")),
         }
         r
+    }
+
+    /// Tells every player the server stopped and forgets them.
+    pub fn stop_all(&mut self) -> Vec<Datagram> {
+        let bye = Packet::Kick(DisconnectReason::ServerStopped).encode();
+        let out = self.players.iter().map(|p| (p.addr, bye.clone())).collect();
+        self.players.clear();
+        self.vehicles.clear();
+        out
+    }
+}
+
+fn set_controller(v: &mut Vehicle, id: u16) {
+    if v.controller != id {
+        v.controller = id;
+        // Sequence numbers are per controller.
+        v.seq = None;
     }
 }
 
@@ -443,10 +898,14 @@ impl Sockets {
     }
 }
 
-/// Runs the server until `stop` is set or a `stop` command arrives. Console lines go in through
-/// `commands`; joins, leaves and command output come out through `events`.
+/// Runs the server on this thread until `stop` is set or a `stop` command arrives. Console lines
+/// go in through `commands`; joins, leaves and command output come out through `events`.
 pub fn run(cfg: Config, commands: Receiver<String>, events: Sender<Event>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     let (socks, port) = Sockets::bind(cfg.port)?;
+    serve(cfg, socks, port, commands, events, stop)
+}
+
+fn serve(cfg: Config, socks: Sockets, port: u16, commands: Receiver<String>, events: Sender<Event>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     let _ = events.send(Event::Ready { port, v4: socks.v4.is_some(), v6: socks.v6.is_some() });
     let socks = Arc::new(socks);
     let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>();
@@ -457,10 +916,10 @@ pub fn run(cfg: Config, commands: Receiver<String>, events: Sender<Event>, stop:
         let tx = pkt_tx.clone();
         let stop = stop.clone();
         readers.push(std::thread::spawn(move || {
-            let mut buf = [0u8; tides_coop_proto::COOP_MAX_PACKET];
+            let mut buf = [0u8; COOP_MAX_PACKET + 1];
             while !stop.load(Ordering::Relaxed) {
                 match s.recv_from(&mut buf) {
-                    Ok((n, src)) if n >= COOP_PACKET_SIZE => {
+                    Ok((n, src)) if (HEADER_SIZE..=COOP_MAX_PACKET).contains(&n) => {
                         if tx.send((src, buf[..n].to_vec())).is_err() {
                             break;
                         }
@@ -473,11 +932,12 @@ pub fn run(cfg: Config, commands: Receiver<String>, events: Sender<Event>, stop:
     }
     drop(pkt_tx);
 
-    let mut server = Server::new(cfg.clone(), Instant::now());
+    let mut server = Server::new(cfg, Instant::now());
     server.cfg.port = port;
-    let mut last_tick = Instant::now();
+    let mut next_tick = Instant::now() + TICK;
     while !stop.load(Ordering::Relaxed) {
-        match pkt_rx.recv_timeout(Duration::from_millis(50)) {
+        let wait = next_tick.saturating_duration_since(Instant::now()).min(TICK);
+        match pkt_rx.recv_timeout(wait) {
             Ok((src, bytes)) => {
                 for d in server.on_datagram(src, &bytes, Instant::now()) {
                     socks.send(&d);
@@ -499,8 +959,11 @@ pub fn run(cfg: Config, commands: Receiver<String>, events: Sender<Event>, stop:
             }
         }
         let now = Instant::now();
-        if now.duration_since(last_tick) >= Duration::from_millis(50) {
-            last_tick = now;
+        if now >= next_tick {
+            next_tick += TICK;
+            if next_tick < now {
+                next_tick = now + TICK;
+            }
             for d in server.tick(now) {
                 socks.send(&d);
             }
@@ -509,12 +972,94 @@ pub fn run(cfg: Config, commands: Receiver<String>, events: Sender<Event>, stop:
             let _ = events.send(Event::Line(l));
         }
     }
+    // Stopped from outside (the game that hosts it closing): say goodbye to whoever is left.
+    for d in server.stop_all() {
+        socks.send(&d);
+    }
     stop.store(true, Ordering::Relaxed);
     for r in readers {
         let _ = r.join();
     }
     let _ = events.send(Event::Stopped);
     Ok(())
+}
+
+/// A server running on a thread of its own: what a game uses to host ("Host in Your Game").
+/// Dropping it stops the server (players are told it was shut down).
+pub struct ServerHandle {
+    port: u16,
+    v4: bool,
+    v6: bool,
+    commands: Sender<String>,
+    events: Receiver<Event>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+/// Binds the server's port (an error comes back here, e.g. the port is in use) and runs it on a
+/// new thread.
+pub fn start(cfg: Config) -> std::io::Result<ServerHandle> {
+    let (socks, port) = Sockets::bind(cfg.port)?;
+    let (v4, v6) = (socks.v4.is_some(), socks.v6.is_some());
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = stop.clone();
+        std::thread::Builder::new().name("tides-server".into()).spawn(move || serve(cfg, socks, port, cmd_rx, ev_tx, stop))?
+    };
+    Ok(ServerHandle { port, v4, v6, commands: cmd_tx, events: ev_rx, stop, thread: Some(thread) })
+}
+
+impl ServerHandle {
+    /// The UDP port it listens on (the one asked for, or the one picked for port 0).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Whether the IPv4 and IPv6 sockets are open.
+    pub fn listening(&self) -> (bool, bool) {
+        (self.v4, self.v6)
+    }
+
+    /// Runs a console command (`help`, `kick`, `time`, ...); its output comes back as events.
+    pub fn command(&self, line: &str) {
+        let _ = self.commands.send(line.to_owned());
+    }
+
+    /// Everything the server reported since the last call (joins, leaves, command output).
+    pub fn poll_events(&self) -> Vec<Event> {
+        self.events.try_iter().collect()
+    }
+
+    /// The event stream itself, to wait on.
+    pub fn events(&self) -> &Receiver<Event> {
+        &self.events
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Stops the server, telling players it was shut down, and waits for it.
+    pub fn stop(mut self) -> std::io::Result<()> {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> std::io::Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        match self.thread.take().map(JoinHandle::join) {
+            Some(Ok(r)) => r,
+            Some(Err(_)) => Err(std::io::Error::other("the server thread panicked")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
 }
 
 /// This PC's addresses as other machines would see them on the local network, found from the
@@ -534,51 +1079,449 @@ pub fn local_addresses() -> (Option<IpAddr>, Option<IpAddr>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tides_coop_proto::{FLAG_IN_VEHICLE, clock_gap_minutes};
+    use tides_coop_proto::{ActionState, PedLooks, VehLooks, peek_version, pflag};
 
     fn addr(n: u8) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, n], 5000))
     }
 
-    fn state(id: u32, name: &str, hour: u8, minute: u8, weather: i32) -> Vec<u8> {
-        CoopPacket { kind: PKT_STATE, flags: FLAG_IN_VEHICLE, peer_id: id, name: name.into(), pos: [1.0, 2.0, 3.0], hour, minute, weather_id: weather, ..CoopPacket::default() }
-            .encode()
-            .to_vec()
+    fn decode_to(out: &[Datagram], to: SocketAddr) -> Vec<Packet> {
+        out.iter().filter(|(a, _)| *a == to).filter_map(|(_, b)| Packet::decode(b).ok()).collect()
     }
 
-    fn decode_to(out: &[Datagram], to: SocketAddr) -> Vec<CoopPacket> {
-        out.iter().filter(|(a, _)| *a == to).filter_map(|(_, b)| CoopPacket::decode(b)).collect()
+    /// Everything one player got in one tick, the parts put together.
+    fn snapshot(out: &[Datagram], to: SocketAddr) -> Snapshot {
+        let mut all: Option<Snapshot> = None;
+        for p in decode_to(out, to) {
+            if let Packet::Snapshot(s) = p {
+                match &mut all {
+                    None => all = Some(s),
+                    Some(a) => {
+                        assert_eq!(a.tick, s.tick);
+                        a.players.extend(s.players);
+                        a.vehicles.extend(s.vehicles);
+                    }
+                }
+            }
+        }
+        all.expect("a snapshot")
+    }
+
+    fn kicks_to(out: &[Datagram], to: SocketAddr) -> Vec<DisconnectReason> {
+        decode_to(out, to).into_iter().filter_map(|p| if let Packet::Kick(r) = p { Some(r) } else { None }).collect()
+    }
+
+    fn assigns_to(out: &[Datagram], to: SocketAddr) -> Vec<(u16, u16)> {
+        decode_to(out, to)
+            .into_iter()
+            .filter_map(|p| if let Packet::VehicleAssign { local_id, vehicle_id } = p { Some((local_id, vehicle_id)) } else { None })
+            .collect()
+    }
+
+    fn on_foot(x: f32) -> PlayerState {
+        PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() }
+    }
+
+    fn seated(x: f32, vehicle_id: u16, seat: u8) -> PlayerState {
+        PlayerState { pos: [x, 0.0, 0.0], flags: pflag::IN_VEHICLE, vehicle_id, seat, ..PlayerState::default() }
+    }
+
+    fn car(x: f32, model: u64) -> VehicleState {
+        VehicleState { model, pos: [x, 0.0, 0.0], ..VehicleState::default() }
+    }
+
+    const NOON: World = World { hour: 12, minute: 0, weather: -1 };
+
+    /// A test player.
+    struct Tc {
+        addr: SocketAddr,
+        session: u32,
+        id: u16,
+        seq: u16,
+        vseq: u16,
+    }
+
+    impl Tc {
+        fn join(s: &mut Server, n: u8, name: &str, t: Instant) -> Self {
+            let out = s.on_datagram(addr(n), &Packet::Hello(Hello { nonce: 1000 + u32::from(n), name: name.into() }).encode(), t);
+            let w = decode_to(&out, addr(n))
+                .into_iter()
+                .find_map(|p| if let Packet::Welcome(w) = p { Some(w) } else { None })
+                .expect("welcome");
+            Self { addr: addr(n), session: w.session, id: w.player_id, seq: 0, vseq: 0 }
+        }
+
+        fn send(&mut self, s: &mut Server, state: PlayerState, world: World, ext: &[u8], t: Instant) -> Vec<Datagram> {
+            self.seq = self.seq.wrapping_add(1);
+            self.send_seq(s, self.seq, state, world, ext, t)
+        }
+
+        fn send_seq(&mut self, s: &mut Server, seq: u16, state: PlayerState, world: World, ext: &[u8], t: Instant) -> Vec<Datagram> {
+            let pkt = Packet::State(StateMsg { session: self.session, seq, world, state, ext: ext.to_vec() });
+            s.on_datagram(self.addr, &pkt.encode(), t)
+        }
+
+        fn at(&mut self, s: &mut Server, state: PlayerState, t: Instant) {
+            self.send(s, state, NOON, &[], t);
+        }
+
+        fn car(&mut self, s: &mut Server, vehicle_id: u16, local_id: u16, state: VehicleState, ext: &[u8], t: Instant) -> Vec<Datagram> {
+            self.vseq = self.vseq.wrapping_add(1);
+            let pkt = Packet::VehicleState(VehicleMsg { session: self.session, seq: self.vseq, vehicle_id, local_id, state, ext: ext.to_vec() });
+            s.on_datagram(self.addr, &pkt.encode(), t)
+        }
+
+        fn register(&mut self, s: &mut Server, local_id: u16, state: VehicleState, t: Instant) -> u16 {
+            let out = self.car(s, 0, local_id, state, &[], t);
+            let a = assigns_to(&out, self.addr);
+            assert_eq!(a.len(), 1, "one answer");
+            assert_eq!(a[0].0, local_id);
+            a[0].1
+        }
     }
 
     #[test]
-    fn relays_state_to_the_others_only() {
+    fn joining_resending_and_rejoining() {
         let t = Instant::now();
         let mut s = Server::new(Config::default(), t);
-        s.on_datagram(addr(1), &state(11, "Ann", 9, 0, 2), t);
-        s.on_datagram(addr(2), &state(22, "Bob", 20, 0, 5), t);
-        assert_eq!(s.players.len(), 2);
-        let out = s.on_datagram(addr(1), &state(11, "Ann", 9, 1, 2), t);
-        let to_bob = decode_to(&out, addr(2));
-        assert_eq!(to_bob.len(), 1);
-        assert_eq!(to_bob[0].peer_id, 11);
-        assert_eq!(to_bob[0].flags & (FLAG_IS_HOST | FLAG_SERVER), 0);
-        assert!(decode_to(&out, addr(1)).is_empty(), "never echoed back");
+        let hello = Packet::Hello(Hello { nonce: 7, name: " Ann\u{1F600}!".into() }).encode();
+        let first = s.on_datagram(addr(1), &hello, t);
+        let again = s.on_datagram(addr(1), &hello, t);
+        let (Packet::Welcome(a), Packet::Welcome(b)) = (&decode_to(&first, addr(1))[0], &decode_to(&again, addr(1))[0]) else { panic!() };
+        assert_eq!((a.session, a.player_id), (b.session, b.player_id), "a resend gets the same session");
+        assert_eq!((a.nonce, a.tick_rate, a.stream_radius, a.server_name.as_str()), (7, TICK_RATE, 500, "Tide's Server"));
+        assert_eq!(s.players.len(), 1);
+        assert_eq!(s.players[0].name, "Ann!", "names are cleaned");
+        // A restart: same address, new nonce, replaces the old self.
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        assert_eq!(s.players.len(), 1);
+        assert_ne!(ann.id, a.player_id);
+        ann.at(&mut s, on_foot(5.0), t);
+        // Someone else with Ann's session is ignored while Ann is talking...
+        let mut fake = Tc { addr: addr(9), ..ann };
+        fake.send_seq(&mut s, 100, on_foot(999.0), NOON, &[], t + Duration::from_secs(1));
+        assert_eq!(s.players[0].pos(), Some([5.0, 0.0, 0.0]));
+        assert_eq!(s.players[0].addr, addr(1));
+        // ...but after 3 s of silence the session moves (the router gave Ann another port).
+        fake.send_seq(&mut s, 101, on_foot(6.0), NOON, &[], t + ADDRESS_MOVE_AFTER + Duration::from_secs(1));
+        assert_eq!(s.players[0].addr, addr(9));
+        // A packet with no session that matches does nothing.
+        let mut nobody = Tc { session: 12345, ..Tc { addr: addr(3), session: 0, id: 0, seq: 0, vseq: 0 } };
+        assert!(nobody.send(&mut s, on_foot(1.0), NOON, &[], t).is_empty());
+        assert_eq!(s.players.len(), 1);
+    }
+
+    #[test]
+    fn out_of_order_and_repeated_states_are_dropped() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        ann.send_seq(&mut s, 10, on_foot(1.0), NOON, &[], t);
+        ann.send_seq(&mut s, 9, on_foot(2.0), NOON, &[], t);
+        ann.send_seq(&mut s, 10, on_foot(3.0), NOON, &[], t);
+        assert_eq!(s.players[0].pos(), Some([1.0, 0.0, 0.0]), "late and repeated states dropped");
+        ann.send_seq(&mut s, 11, on_foot(4.0), NOON, &[], t);
+        assert_eq!(s.players[0].pos(), Some([4.0, 0.0, 0.0]));
+        // Far behind (more than half the counter away) is old, not new.
+        ann.send_seq(&mut s, 11u16.wrapping_add(0x8000), on_foot(5.0), NOON, &[], t);
+        assert_eq!(s.players[0].pos(), Some([4.0, 0.0, 0.0]));
+        // Across the wrap.
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        bob.send_seq(&mut s, 65534, on_foot(1.0), NOON, &[], t);
+        bob.send_seq(&mut s, 65535, on_foot(2.0), NOON, &[], t);
+        bob.send_seq(&mut s, 0, on_foot(3.0), NOON, &[], t);
+        bob.send_seq(&mut s, 65535, on_foot(4.0), NOON, &[], t);
+        assert_eq!(s.players[1].pos(), Some([3.0, 0.0, 0.0]));
+        assert_eq!(s.players[1].seq, Some(0));
+        // Snapshots carry the last accepted seq.
+        let out = s.tick(t);
+        assert_eq!(snapshot(&out, addr(1)).players[0].seq, 0);
+    }
+
+    #[test]
+    fn cars_are_registered_and_the_assign_is_repeated_until_used() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        ann.at(&mut s, seated(0.0, 0, 0), t);
+        let id = ann.register(&mut s, 5, car(0.0, 0xAA), t);
+        assert_ne!(id, 0);
+        // Until Ann uses the id, every registration packet is answered, with the same car.
+        assert_eq!(ann.register(&mut s, 5, car(1.0, 0xAA), t), id);
+        assert_eq!(s.vehicles.len(), 1);
+        assert_eq!(s.vehicles[0].state.pos, [1.0, 0.0, 0.0]);
+        let out = ann.car(&mut s, id, 5, car(2.0, 0xAA), &[], t);
+        assert!(assigns_to(&out, addr(1)).is_empty(), "no answer once the id is used");
+        assert_eq!(s.vehicles[0].state.pos, [2.0, 0.0, 0.0]);
+        // Ann learns from the snapshot that she controls it.
+        let snap = snapshot(&s.tick(t), addr(1));
+        assert_eq!(snap.controlled_by(ann.id).map(|v| v.id).collect::<Vec<_>>(), [id]);
+        assert_eq!(snap.vehicles[0].state.model, 0xAA);
+        // The same local id with another model is a new car (the old one went from Ann's game).
+        let other = ann.register(&mut s, 5, car(2.0, 0xBB), t);
+        assert_ne!(other, id);
+        assert!(s.vehicle(id).is_none());
+        assert_eq!(s.vehicle(other).unwrap().state.model, 0xBB);
+        // At most 8 cars each.
+        for local in 10..17 {
+            ann.register(&mut s, local, car(3.0, 0xCC), t);
+        }
+        assert_eq!(s.vehicles.len(), MAX_VEHICLES_PER_PLAYER);
+        let out = ann.car(&mut s, 0, 99, car(3.0, 0xCC), &[], t);
+        assert!(assigns_to(&out, addr(1)).is_empty(), "a ninth car is not taken");
+        assert_eq!(s.vehicles.len(), MAX_VEHICLES_PER_PLAYER);
+        // Local id 0 cannot register.
+        assert!(ann.car(&mut s, 0, 0, car(3.0, 0xCC), &[], t).is_empty());
+    }
+
+    #[test]
+    fn only_the_controller_reports_a_car() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        ann.at(&mut s, on_foot(0.0), t);
+        bob.at(&mut s, on_foot(5.0), t);
+        let id = ann.register(&mut s, 1, car(0.0, 0xAA), t);
+        bob.car(&mut s, id, 0, car(50.0, 0xAA), &[], t);
+        assert_eq!(s.vehicle(id).unwrap().state.pos, [0.0, 0.0, 0.0], "Bob does not control it");
+        ann.car(&mut s, id, 1, car(1.0, 0xAA), &[], t);
+        assert_eq!(s.vehicle(id).unwrap().state.pos, [1.0, 0.0, 0.0]);
+        // Ann's late packet is dropped; a car never changes model.
+        ann.vseq -= 2;
+        ann.car(&mut s, id, 1, car(9.0, 0xAA), &[], t);
+        ann.vseq += 5;
+        ann.car(&mut s, id, 1, car(9.0, 0xBB), &[], t);
+        assert_eq!(s.vehicle(id).unwrap().state.pos, [1.0, 0.0, 0.0]);
+        let snap = snapshot(&s.tick(t), addr(2));
+        assert_eq!(snap.vehicles.iter().map(|v| (v.id, v.controller)).collect::<Vec<_>>(), [(id, ann.id)]);
+        assert_eq!(snap.controlled_by(bob.id).count(), 0);
+    }
+
+    #[test]
+    fn driver_seat_claims_decide_the_controller() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        let mut cat = Tc::join(&mut s, 3, "Cat", t);
+        cat.at(&mut s, on_foot(20.0), t);
+        ann.at(&mut s, seated(0.0, 0, 0), t);
+        let id = ann.register(&mut s, 1, car(0.0, 0xAA), t);
+        ann.at(&mut s, seated(0.0, id, 0), t);
+        assert_eq!((s.vehicle(id).unwrap().driver, s.vehicle(id).unwrap().controller), (ann.id, ann.id));
+        // First claim wins: Bob cannot take the wheel while Ann has it, and is shown on foot.
+        bob.at(&mut s, seated(1.0, id, 0), t);
+        assert!(!s.player(bob.id).unwrap().state.unwrap().in_vehicle());
+        let snap = snapshot(&s.tick(t), addr(3));
+        let shown = |snap: &Snapshot, id: u16| snap.players.iter().find(|p| p.id == id).unwrap().state;
+        assert!(!shown(&snap, bob.id).in_vehicle());
+        assert!(shown(&snap, ann.id).is_driving());
+        // A passenger seat is fine; a seat in a car the server does not know is not.
+        bob.at(&mut s, seated(1.0, id, 1), t);
+        assert_eq!(s.player(bob.id).unwrap().state.unwrap().seat, 1);
+        cat.at(&mut s, seated(20.0, 999, 0), t);
+        assert!(!s.player(cat.id).unwrap().state.unwrap().in_vehicle());
+        // Ann gets out, Bob slides over: Bob drives and controls it, with his own sequence.
+        ann.at(&mut s, on_foot(3.0), t);
+        assert_eq!(s.vehicle(id).unwrap().driver, 0);
+        bob.at(&mut s, seated(1.0, id, 0), t);
+        let v = s.vehicle(id).unwrap();
+        assert_eq!((v.driver, v.controller, v.seq), (bob.id, bob.id, None));
+        bob.car(&mut s, id, 0, car(7.0, 0xAA), &[], t);
+        assert_eq!(s.vehicle(id).unwrap().state.pos, [7.0, 0.0, 0.0], "Bob's first state counts");
+        ann.car(&mut s, id, 1, car(0.0, 0xAA), &[], t);
+        assert_eq!(s.vehicle(id).unwrap().state.pos, [7.0, 0.0, 0.0], "Ann's no longer do");
+        let snap = snapshot(&s.tick(t), addr(2));
+        assert_eq!(snap.controlled_by(bob.id).count(), 1);
+        // The driver leaves the server: the car goes to whoever is nearest.
+        let bye = Packet::Bye { session: bob.session }.encode();
+        s.on_datagram(addr(2), &bye, t);
+        s.tick(t);
+        let v = s.vehicle(id).unwrap();
+        assert_eq!((v.driver, v.controller), (0, ann.id));
+    }
+
+    #[test]
+    fn an_empty_car_stays_close_to_its_controller_then_goes_to_the_nearest() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        ann.at(&mut s, on_foot(10.0), t);
+        bob.at(&mut s, on_foot(50.0), t);
+        let id = ann.register(&mut s, 1, car(0.0, 0xAA), t);
+        let controller = |s: &Server| s.vehicle(id).unwrap().controller;
+        s.tick(t);
+        assert_eq!(controller(&s), ann.id);
+        ann.at(&mut s, on_foot(140.0), t);
+        s.tick(t);
+        assert_eq!(controller(&s), ann.id, "within 150 m it stays, though Bob is nearer");
+        ann.at(&mut s, on_foot(200.0), t);
+        s.tick(t);
+        assert_eq!(controller(&s), bob.id, "then the nearest player takes it");
+        bob.at(&mut s, on_foot(600.0), t);
+        ann.at(&mut s, on_foot(700.0), t);
+        s.tick(t);
+        assert_eq!(controller(&s), 0, "nobody within the stream radius: nobody");
+        ann.at(&mut s, on_foot(100.0), t);
+        s.tick(t);
+        assert_eq!(controller(&s), ann.id);
+    }
+
+    #[test]
+    fn cars_nobody_comes_near_are_removed() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        ann.at(&mut s, on_foot(0.0), t);
+        bob.at(&mut s, on_foot(5000.0), t);
+        let lonely = ann.register(&mut s, 1, car(0.0, 0xAA), t);
+        let watched = bob.register(&mut s, 1, car(5000.0, 0xBB), t);
+        ann.at(&mut s, on_foot(2000.0), t);
+        for secs in [10, 20, 30, 40, 50, 59] {
+            let at = t + Duration::from_secs(secs);
+            ann.at(&mut s, on_foot(2000.0), at);
+            bob.at(&mut s, on_foot(5000.0), at);
+            s.tick(at);
+        }
+        assert!(s.vehicle(lonely).is_some());
+        let at = t + VEHICLE_IDLE + Duration::from_secs(2);
+        ann.at(&mut s, on_foot(2000.0), at);
+        bob.at(&mut s, on_foot(5000.0), at);
+        s.tick(at);
+        assert!(s.vehicle(lonely).is_none(), "60 s with nobody near");
+        assert!(s.vehicle(watched).is_some(), "Bob stayed by his");
+        assert!(s.player(ann.id).unwrap().local_vehicles.is_empty());
+        assert_ne!(ann.register(&mut s, 1, car(2000.0, 0xAA), at), 0, "the local id can be used again");
+    }
+
+    #[test]
+    fn snapshots_carry_only_what_is_within_the_stream_radius() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        let mut cat = Tc::join(&mut s, 3, "Cat", t);
+        ann.at(&mut s, on_foot(0.0), t);
+        bob.at(&mut s, on_foot(400.0), t);
+        cat.at(&mut s, on_foot(600.0), t);
+        let bobs = bob.register(&mut s, 1, car(400.0, 0xB), t);
+        let cats = cat.register(&mut s, 1, car(600.0, 0xC), t);
+        let out = s.tick(t);
+        let ids = |snap: &Snapshot| (snap.players.iter().map(|p| p.id).collect::<Vec<_>>(), snap.vehicles.iter().map(|v| v.id).collect::<Vec<_>>());
+        assert_eq!(ids(&snapshot(&out, addr(1))), (vec![bob.id], vec![bobs]));
+        assert_eq!(ids(&snapshot(&out, addr(3))), (vec![bob.id], vec![bobs, cats]));
+        let all = snapshot(&out, addr(2));
+        assert_eq!(all.players.len(), 2, "Bob is near both");
+        assert_eq!(all.players.iter().find(|p| p.id == ann.id).unwrap().name, "Ann");
+        // A car someone controls is always in their snapshot, wherever it is.
+        s.vehicles.iter_mut().find(|v| v.id == cats).unwrap().driver = cat.id;
+        s.vehicles.iter_mut().find(|v| v.id == cats).unwrap().state.pos = [3000.0, 0.0, 0.0];
+        assert_eq!(ids(&snapshot(&s.tick(t), addr(3))).1, vec![bobs, cats]);
+        // A smaller radius from the config.
+        let mut s = Server::new(Config { stream_radius: 300, ..Config::default() }, t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        ann.at(&mut s, on_foot(0.0), t);
+        bob.at(&mut s, on_foot(400.0), t);
+        let out = s.tick(t);
+        assert!(snapshot(&out, addr(1)).players.is_empty());
+        // Every snapshot carries the server clock; one goes out even when it has nothing in it.
+        let later = s.tick(t + Duration::from_millis(1234));
+        let snap = snapshot(&later, addr(1));
+        assert_eq!(snap.server_time, 1234);
+        assert_eq!(snap.info, ServerInfo { players: 2, max_players: 8 });
+        assert!(snapshot(&out, addr(1)).tick < snap.tick);
+    }
+
+    #[test]
+    fn actions_go_in_every_snapshot_and_looks_once() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        bob.at(&mut s, on_foot(0.0), t);
+        let mut e = Vec::new();
+        ext::push(&mut e, ext::TAG_ACTIONS, &ActionState { jumps: 3, ..ActionState::default() }.to_bytes());
+        ext::push(&mut e, ext::TAG_PED_LOOKS, &PedLooks { version: 2, outfit: 0x55, items: vec![1, 2] }.to_bytes());
+        ann.send(&mut s, on_foot(1.0), NOON, &e, t);
+        let id = ann.register(&mut s, 1, car(1.0, 0xAA), t);
+        let mut ce = Vec::new();
+        ext::push(&mut ce, ext::TAG_VEH_LOOKS, &VehLooks { version: 4, livery: 2, mods: vec![(1, 2)] }.to_bytes());
+        ann.car(&mut s, id, 1, car(1.0, 0xAA), &ce, t);
+        let first = snapshot(&s.tick(t), addr(2));
+        let p = &first.players[0];
+        assert_eq!(ActionState::from_bytes(ext::find(&p.ext, ext::TAG_ACTIONS).unwrap()).unwrap().jumps, 3);
+        assert_eq!(PedLooks::from_bytes(ext::find(&p.ext, ext::TAG_PED_LOOKS).unwrap()).unwrap().outfit, 0x55);
+        assert_eq!(VehLooks::from_bytes(ext::find(&first.vehicles[0].ext, ext::TAG_VEH_LOOKS).unwrap()).unwrap().livery, 2);
+        let second = snapshot(&s.tick(t), addr(2));
+        assert!(ext::find(&second.players[0].ext, ext::TAG_ACTIONS).is_some(), "actions repeat");
+        assert!(ext::find(&second.players[0].ext, ext::TAG_PED_LOOKS).is_none(), "looks once");
+        assert!(second.vehicles[0].ext.is_empty());
+    }
+
+    #[test]
+    fn old_v1_builds_are_turned_away_with_a_bye_they_can_show() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let hello = v1::probe_hello(42, "Oldie").encode();
+        let out = s.on_datagram(addr(1), &hello, t);
+        assert_eq!(out.len(), 1);
+        // Read the way a v1 trainer reads it.
+        let bye = v1::CoopPacket::decode(&out[0].1).expect("a v1 packet");
+        assert_eq!((bye.kind, bye.flags & v1::FLAG_SERVER), (v1::PKT_BYE, v1::FLAG_SERVER));
+        assert_eq!(DisconnectReason::from_u32(bye.weapon_hash), Some(DisconnectReason::VersionMismatch));
+        assert!(s.players.is_empty());
+        assert!(s.log.iter().any(|l| l.contains("older") && l.contains("v1")), "{:?}", s.log);
+        // Old builds go on sending STATE at 20 Hz: answered at most once a second.
+        let old_state = v1::CoopPacket { kind: v1::PKT_STATE, peer_id: 42, ..v1::CoopPacket::default() }.encode();
+        assert!(s.on_datagram(addr(1), &old_state, t + Duration::from_millis(500)).is_empty());
+        assert_eq!(s.on_datagram(addr(1), &old_state, t + REFUSAL_EVERY + Duration::from_millis(10)).len(), 1);
+        // Never answered: a v1 goodbye, or another server's packet.
+        let old_bye = v1::probe_bye(43, "x").encode();
+        assert!(s.on_datagram(addr(2), &old_bye, t).is_empty());
+        let old_server = v1::server_state("Other", ServerInfo::default(), 1, 2, 3).encode();
+        assert!(s.on_datagram(addr(3), &old_server, t).is_empty());
+    }
+
+    #[test]
+    fn other_newer_versions_are_refused_in_ours() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut v3 = Packet::Hello(Hello { nonce: 1, name: "Future".into() }).encode();
+        v3[4] = 3;
+        let out = s.on_datagram(addr(1), &v3, t);
+        assert_eq!(out.len(), 1);
+        assert_eq!(peek_version(&out[0].1), Some(COOP_PROTO_VER), "the client reads our version from it");
+        assert_eq!(Packet::decode(&out[0].1), Ok(Packet::Kick(DisconnectReason::VersionMismatch)));
+        assert!(s.players.is_empty());
+        assert!(s.log.iter().any(|l| l.contains("newer") && l.contains("v3")), "{:?}", s.log);
+        assert!(s.on_datagram(addr(1), &v3, t + Duration::from_millis(100)).is_empty());
+        // Not ours at all: silence.
+        assert!(s.on_datagram(addr(2), b"hello there, server", t).is_empty());
     }
 
     #[test]
     fn lead_world_goes_to_others_but_never_back_to_the_lead() {
         let t = Instant::now();
         let mut s = Server::new(Config::default(), t);
-        s.on_datagram(addr(1), &state(11, "Ann", 9, 30, 2), t);
-        s.on_datagram(addr(2), &state(22, "Bob", 20, 0, 5), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        ann.send(&mut s, on_foot(0.0), World { hour: 9, minute: 30, weather: 2 }, &[], t);
+        bob.send(&mut s, on_foot(0.0), World { hour: 20, minute: 0, weather: 5 }, &[], t);
         let out = s.tick(t + Duration::from_secs(1));
-        let ann = &decode_to(&out, addr(1))[0];
-        let bob = &decode_to(&out, addr(2))[0];
-        assert_ne!(ann.flags & FLAG_SERVER, 0);
-        assert_eq!(ann.flags & FLAG_SYNC_WORLD, 0, "lead is not set back");
-        assert_ne!(bob.flags & FLAG_SYNC_WORLD, 0);
-        assert_eq!((bob.hour, bob.minute, bob.weather_id), (9, 30, 2));
-        assert_eq!(ServerInfo::unpack(bob.weapon_hash), ServerInfo { players: 2, max_players: 8 });
+        assert_eq!(snapshot(&out, addr(1)).world, None, "lead is not set back");
+        let to_bob = snapshot(&out, addr(2));
+        assert_eq!(to_bob.world, Some(World { hour: 9, minute: 30, weather: 2 }));
+        assert_eq!(to_bob.info, ServerInfo { players: 2, max_players: 8 });
+        s.command("lead bob", t);
+        let out = s.tick(t + Duration::from_secs(2));
+        assert_eq!(snapshot(&out, addr(1)).world, Some(World { hour: 20, minute: 0, weather: 5 }));
+        assert_eq!(snapshot(&out, addr(2)).world, None);
+        s.command("world off", t);
+        assert_eq!(snapshot(&s.tick(t + Duration::from_secs(3)), addr(1)).world, None);
     }
 
     #[test]
@@ -592,18 +1535,16 @@ mod tests {
         s.tick(t + Duration::from_secs(600));
         assert_eq!(s.world(), Some(((6, 30), 3)));
         s.command("time 23:59", t);
-        assert!(clock_gap_minutes(s.world().unwrap().0, (0, 0)) <= 1);
+        assert!(tides_coop_proto::clock_gap_minutes(s.world().unwrap().0, (0, 0)) <= 1);
     }
 
     #[test]
     fn full_server_turns_people_away() {
         let t = Instant::now();
         let mut s = Server::new(Config { max_players: 1, ..Config::default() }, t);
-        s.on_datagram(addr(1), &state(11, "Ann", 9, 0, 2), t);
-        let out = s.on_datagram(addr(2), &state(22, "Bob", 9, 0, 2), t);
-        let bye = &decode_to(&out, addr(2))[0];
-        assert_eq!(bye.kind, PKT_BYE);
-        assert_eq!(DisconnectReason::from_u32(bye.weapon_hash), Some(DisconnectReason::ServerFull));
+        Tc::join(&mut s, 1, "Ann", t);
+        let out = s.on_datagram(addr(2), &Packet::Hello(Hello { nonce: 5, name: "Bob".into() }).encode(), t);
+        assert_eq!(kicks_to(&out, addr(2)), [DisconnectReason::ServerFull]);
         assert_eq!(s.players.len(), 1);
     }
 
@@ -611,42 +1552,50 @@ mod tests {
     fn kick_ban_quit_and_timeout() {
         let t = Instant::now();
         let mut s = Server::new(Config::default(), t);
-        s.on_datagram(addr(1), &state(11, "Ann", 9, 0, 2), t);
-        s.on_datagram(addr(2), &state(22, "Bob", 9, 0, 2), t);
-        s.on_datagram(addr(3), &state(33, "Bobby", 9, 0, 2), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let bob = Tc::join(&mut s, 2, "Bob", t);
+        Tc::join(&mut s, 3, "Bobby", t);
         assert!(s.command("kick bob", t).output[0].contains("more than one"));
         let r = s.command("ban 3", t);
-        assert_eq!(DisconnectReason::from_u32(decode_to(&r.send, addr(3))[0].weapon_hash), Some(DisconnectReason::Banned));
-        assert_eq!(decode_to(&r.send, addr(1))[0].kind, PKT_BYE, "others told so the ped goes away");
-        let back = s.on_datagram(addr(3), &state(34, "Bobby", 9, 0, 2), t);
-        assert_eq!(decode_to(&back, addr(3))[0].kind, PKT_BYE);
+        assert_eq!(kicks_to(&r.send, addr(3)), [DisconnectReason::Banned]);
+        let back = s.on_datagram(addr(3), &Packet::Hello(Hello { nonce: 77, name: "Bobby".into() }).encode(), t);
+        assert_eq!(kicks_to(&back, addr(3)), [DisconnectReason::Banned]);
         assert_eq!(s.players.len(), 2);
-        let bye = CoopPacket { kind: PKT_BYE, peer_id: 22, ..CoopPacket::default() }.encode();
-        s.on_datagram(addr(2), &bye, t);
+        let r = s.command("kick bob", t);
+        assert_eq!(kicks_to(&r.send, addr(2)), [DisconnectReason::Kicked]);
         assert_eq!(s.players.len(), 1);
-        s.tick(t + PLAYER_TIMEOUT + Duration::from_secs(1));
+        // A goodbye with the wrong session does nothing; Ann's own does.
+        s.on_datagram(addr(1), &Packet::Bye { session: bob.session }.encode(), t);
+        assert_eq!(s.players.len(), 1);
+        ann.at(&mut s, on_foot(0.0), t);
+        let out = s.tick(t + PLAYER_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(kicks_to(&out, addr(1)), [DisconnectReason::TimedOut]);
         assert!(s.players.is_empty());
-    }
-
-    #[test]
-    fn rejoin_with_new_id_replaces_the_old_one_and_spoofs_are_ignored() {
-        let t = Instant::now();
-        let mut s = Server::new(Config::default(), t);
-        s.on_datagram(addr(1), &state(11, "Ann", 9, 0, 2), t);
-        s.on_datagram(addr(1), &state(12, "Ann", 9, 0, 2), t);
-        assert_eq!(s.players.len(), 1);
-        assert_eq!(s.players[0].id, 12);
-        assert!(s.on_datagram(addr(9), &state(12, "Evil", 9, 0, 2), t).is_empty());
-        assert_eq!(s.players[0].addr, addr(1));
+        let mut cat = Tc::join(&mut s, 4, "Cat", t);
+        s.on_datagram(cat.addr, &Packet::Bye { session: cat.session }.encode(), t);
+        assert!(s.players.is_empty());
+        assert!(cat.send(&mut s, on_foot(0.0), NOON, &[], t).is_empty());
     }
 
     #[test]
     fn stop_says_goodbye() {
         let t = Instant::now();
         let mut s = Server::new(Config::default(), t);
-        s.on_datagram(addr(1), &state(11, "Ann", 9, 0, 2), t);
+        Tc::join(&mut s, 1, "Ann", t);
         let r = s.command("stop", t);
         assert!(r.quit);
-        assert_eq!(DisconnectReason::from_u32(decode_to(&r.send, addr(1))[0].weapon_hash), Some(DisconnectReason::ServerStopped));
+        assert_eq!(kicks_to(&r.send, addr(1)), [DisconnectReason::ServerStopped]);
+        assert!(s.players.is_empty());
+    }
+
+    #[test]
+    fn hellos_are_rate_limited_per_address() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let answered = (0..20u32)
+            .filter(|n| !s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: n + 1, name: "Spam".into() }).encode(), t).is_empty())
+            .count();
+        assert_eq!(answered, HELLOS_PER_SECOND_PER_IP as usize);
+        assert!(!s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: 99, name: "Spam".into() }).encode(), t + Duration::from_secs(1)).is_empty());
     }
 }

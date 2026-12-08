@@ -1,198 +1,169 @@
-//! The co-op wire format, shared by the trainer (in the game) and `tides-server` (the dedicated
-//! server), so the two can never disagree about a packet.
+//! The co-op wire format (protocol **v2**), shared by the trainer, `tides-server` and test bots, so
+//! they can never disagree about a packet. The design follows ProjectVI's player sync (MIT,
+//! github.com/Tronkster/ProjectVI, `docs/protocol.md`): the server owns every car, sends each
+//! player a snapshot of what is near them 20 times a second, and stamps it with its own clock so
+//! clients can draw everyone smoothly a little in the past.
 //!
-//! Every packet starts with a fixed 96-byte header, optionally followed by extension records
-//! (see [`ext`]): builds that do not know them read the header and ignore the rest.
-//! Every packet header is 96 bytes over UDP. Players send `HELLO` once, then `STATE` 20 times a second, and
-//! `BYE` when they leave. A host or server relays each player's `STATE` to everyone else.
+//! # Packets
 //!
-//! Packets from a dedicated server carry [`FLAG_SERVER`]. They are not a player: they carry the
-//! server's name, its player count ([`ServerInfo`]), the world clock and weather, and, in a `BYE`,
-//! why the player was disconnected ([`DisconnectReason`]).
+//! UDP, little-endian, floats are `f32`, every packet at most [`COOP_MAX_PACKET`] (1200) bytes.
+//! Every packet starts with the same 6 bytes:
+//!
+//! | offset | field |
+//! | --- | --- |
+//! | 0 | magic `MYCP` |
+//! | 4 | protocol version ([`COOP_PROTO_VER`], 2). v1 has it at the same place, so every build can tell the generations apart |
+//! | 5 | kind |
+//!
+//! | kind | direction | after the 6-byte header |
+//! | --- | --- | --- |
+//! | [`PKT_HELLO`] 1 | client → server | nonce u32 (random, non-zero, the same for every resend), name (u8 length + UTF-8) |
+//! | [`PKT_STATE`] 2 | client → server | session u32, seq u16, own world (hour u8, minute u8, weather i32), [`PlayerState`], then extension records to the end |
+//! | [`PKT_BYE`] 3 | client → server | session u32 |
+//! | [`PKT_VEHICLE_STATE`] 4 | client → server | session u32, seq u16, vehicle id u16 (0 = register), local id u16, [`VehicleState`], then extension records to the end |
+//! | [`PKT_WELCOME`] 5 | server → client | nonce u32, session u32, player id u16, tick rate u8, server time u32, players u8, max players u8, stream radius u16 (m), server name (u8 length + UTF-8) |
+//! | [`PKT_KICK`] 6 | server → client | reason u8 ([`DisconnectReason`]): a refused `HELLO`, a kick, a ban, a timeout, the server stopping |
+//! | [`PKT_SNAPSHOT`] 7 | server → client | tick u32, server time u32, part u8, parts u8, players u8, max players u8, world flags u8 (1 = apply), hour u8, minute u8, weather i32, then a u8 count of player entries, the entries, a u8 count of vehicle entries, the entries |
+//! | [`PKT_VEHICLE_ASSIGN`] 8 | server → client | local id u16, vehicle id u16 |
+//!
+//! Records:
+//!
+//! - [`PlayerState`] (45 bytes): position 3×f32, velocity 3×f32, heading f32 (degrees), ped model
+//!   u64, weapon hash u32, flags u16 ([`pflag`]), vehicle id u16 (0 = none), seat u8 (0 = driver,
+//!   1 and up passengers). In a car the server does not know yet: [`pflag::IN_VEHICLE`] with vehicle
+//!   id 0 (others draw the player where they are).
+//! - [`VehicleState`] (52 bytes): model u64 (the hash the game uses), position 3×f32, rotation
+//!   quaternion 4×f32 (x, y, z, w), velocity 3×f32, health i16, steering i8 (127 full left, -127
+//!   full right), flags u8 ([`vflag`]: engine, lights, siren, horn, destroyed).
+//! - Snapshot player entry: player id u16, seq u16 (their last accepted `STATE`), name (u8 length +
+//!   UTF-8), [`PlayerState`], extension records (u16 length + bytes).
+//! - Snapshot vehicle entry: vehicle id u16, controller u16 (the player who simulates it, 0 =
+//!   nobody), seq u16 (the controller's last accepted `VEHICLE_STATE`), [`VehicleState`],
+//!   extension records (u16 length + bytes).
+//! - Extension records ([`ext`]): `[tag u8][len u8][len bytes]`, unknown tags skipped. Tags:
+//!   [`ActionState`] (every `STATE`), [`PedLooks`] (about once a second, on `STATE`), [`VehLooks`]
+//!   (about once a second, on `VEHICLE_STATE`). At most [`MAX_EXT`] bytes per state, cut at a record.
+//!
+//! A snapshot too big for one packet is split into `parts` packets with the same tick, each a
+//! complete packet with some of the entries ([`Snapshot::encode_split`]); every part can be used on
+//! its own. At least one packet is sent each tick, so an empty snapshot is the server's heartbeat.
+//!
+//! # Server rules
+//!
+//! - `HELLO` gets `WELCOME` (a resend with the same nonce from the same address gets the same
+//!   session), or `KICK` (full, banned). After that, packets must carry the session and come from
+//!   the address that joined; anything else is ignored.
+//! - A packet with `MYCP` and another version is refused, at most once a second per address: a v1
+//!   `HELLO`/`STATE` with a v1 server `BYE` (reason [`DisconnectReason::VersionMismatch`]), which old
+//!   builds show as a disconnect; any other version with a v2 `KICK`, whose version byte tells
+//!   that client which version the server runs.
+//! - States whose seq is not newer than the last accepted one (16-bit, wrapping: [`seq_newer`]) are
+//!   dropped, and so are non-finite or out-of-range numbers and rotations that are not close to a
+//!   unit quaternion (those that are get normalised).
+//! - Cars: a client registers a car it got into with a `VEHICLE_STATE` of vehicle id 0 and a local
+//!   id of its own (1-65535). Every such packet is answered with `VEHICLE_ASSIGN`, so a lost answer
+//!   is fixed by the next one; the client switches to the vehicle id once it has it. The same local
+//!   id with another model is a new car. At most 8 registered cars per player
+//!   ([`MAX_VEHICLES_PER_PLAYER`]). Vehicle ids count up and wrap, skipping ids in use.
+//! - Each car has one controller, the only player whose `VEHICLE_STATE`s for it are accepted.
+//!   Vehicle seqs are per car and start over when the controller changes. A `STATE` in the driver's
+//!   seat (vehicle id, seat 0) claims the car: the first claim of a free seat wins and the driver
+//!   controls the car. A claim of a taken seat, or of a car the server does not know, is relayed as
+//!   on foot. An empty car stays with its controller while they are within 150 m of it, then goes
+//!   to the nearest player within the stream radius, else to nobody. A car nobody has been within
+//!   the stream radius of for 60 s is removed.
+//! - Every tick (20 Hz) each player gets a snapshot: the server time (ms since the server started),
+//!   the world (time and weather, when theirs is to be set), the other players within the stream
+//!   radius (500 m by default) and the cars within it, plus every car they control.
+//! - A player silent for 10 s is dropped and sent `KICK` (timed out).
+//!
+//! # Client rules
+//!
+//! [`client::Client`] does the bookkeeping below; [`client::Interpolator`] and
+//! [`client::ServerClock`] the drawing side.
+//!
+//! - Resend `HELLO` every 500 ms, up to 10 times, with the same nonce. After 3 unanswered, also send
+//!   a v1 `HELLO` ([`v1::probe_hello`]): a v1 server answers it in v1, which means "the server runs
+//!   an older version" (then send [`v1::probe_bye`]). A v1 `BYE` with reason
+//!   [`DisconnectReason::VersionMismatch`] is a newer server turning the probe away: ignore it.
+//! - [`Packet::decode`] returns [`DecodeError::Version`] for a packet of another version: before
+//!   joining, that is the server's version, to show the player.
+//! - Send `STATE` every tick with a seq one higher each time, and a `VEHICLE_STATE` for every car
+//!   the snapshots say you control (and for a car you got into as driver, with vehicle id 0 until it
+//!   is assigned). Don't spawn a copy of a car you registered: `VEHICLE_ASSIGN` says which id it is.
+//! - Draw others about two snapshot intervals (100 ms) in the past. Estimate the server clock as
+//!   local time plus the largest (snapshot server time − local arrival time) of the last 40
+//!   snapshots: the snapshot that waited least ([`client::ServerClock`]). Push a player's state
+//!   into its history only when its seq changes, a car's when its seq or controller changes.
+//!   Blend car rotations the short way round (flip one quaternion when their dot product is
+//!   negative, [`client::nlerp`]) and hold the rotation when extrapolating.
+//! - Simulate and report the cars whose controller is you; draw the rest. A known vehicle id that
+//!   arrives with another model is a different car: remove the old one, spawn the new one.
+//! - Drop a player or car missing from snapshots for 1 s (out of range or gone). Give up on the
+//!   server after 10 s without a packet. Send `BYE` when leaving.
 
-/// Compact binary wire magic (`MYCP`).
+pub mod client;
+pub mod v1;
+
+/// Packet magic (`MYCP`), the same in every protocol version.
 pub const COOP_MAGIC: [u8; 4] = *b"MYCP";
-/// Protocol revision `1`.
-pub const COOP_PROTO_VER: u8 = 1;
-/// Size of the fixed packet header (`96` bytes); extension records may follow it.
-pub const COOP_PACKET_SIZE: usize = 96;
-/// Largest packet sent or accepted, header and extension records together.
+/// Protocol version `2`.
+pub const COOP_PROTO_VER: u8 = 2;
+/// Magic, version and kind.
+pub const HEADER_SIZE: usize = 6;
+/// Largest packet sent or accepted.
 pub const COOP_MAX_PACKET: usize = 1200;
-/// Maximum simultaneous remote peers tracked (memory & perf cap).
+/// Most extension-record bytes carried with one state.
+pub const MAX_EXT: usize = 900;
+/// Longest name on the wire, in bytes (the server keeps 12 characters).
+pub const MAX_NAME_BYTES: usize = 32;
+/// Players a trainer can show at once (the server's default and largest `max_players`).
 pub const MAX_COOP_PEERS: usize = 8;
-/// Default UDP port for IPv6 / IPv4 P2P Co-Op lobbies.
+/// Default UDP port.
 pub const DEFAULT_COOP_PORT: u16 = 7788;
+/// Snapshots a second, and how often clients send their state.
+pub const TICK_RATE: u8 = 20;
+/// Default stream radius (m): players and cars farther away are not sent.
+pub const DEFAULT_STREAM_RADIUS: u16 = 500;
+/// Cars one player can register.
+pub const MAX_VEHICLES_PER_PLAYER: usize = 8;
+/// Positions beyond this (m, on any axis) are refused.
+pub const MAX_COORD: f32 = 100_000.0;
+/// Velocities beyond this (m/s, on any axis) are refused.
+pub const MAX_SPEED: f32 = 1_000.0;
 
 pub const PKT_HELLO: u8 = 1;
 pub const PKT_STATE: u8 = 2;
 pub const PKT_BYE: u8 = 3;
+pub const PKT_VEHICLE_STATE: u8 = 4;
+pub const PKT_WELCOME: u8 = 5;
+pub const PKT_KICK: u8 = 6;
+pub const PKT_SNAPSHOT: u8 = 7;
+pub const PKT_VEHICLE_ASSIGN: u8 = 8;
 
-pub const FLAG_IN_VEHICLE: u16 = 1 << 0;
-pub const FLAG_IS_HOST: u16 = 1 << 1;
-pub const FLAG_SYNC_WORLD: u16 = 1 << 2;
-
-
-/// Compact 96-byte binary UDP packet exchanged at 20 Hz between Co-Op peers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CoopPacket {
-    pub kind: u8,
-    pub flags: u16,
-    pub peer_id: u32,
-    pub name: String,
-    pub ped_model: u64,
-    pub pos: [f32; 3],
-    pub vel: [f32; 3],
-    pub heading_deg: f32,
-    pub veh_model: u64,
-    pub veh_pos: [f32; 3],
-    pub veh_heading_deg: f32,
-    pub weapon_hash: u32,
-    pub weather_id: i32,
-    pub hour: u8,
-    pub minute: u8,
-    pub seq: u16,
-    /// Extension records after the header (see [`ext`]), passed on untouched by servers.
-    pub ext: Vec<u8>,
+/// [`PlayerState::flags`] bits.
+pub mod pflag {
+    /// Sitting in a car: [`crate::PlayerState::vehicle_id`] (0 = one the server does not know yet)
+    /// at [`crate::PlayerState::seat`].
+    pub const IN_VEHICLE: u16 = 1 << 0;
 }
 
-impl Default for CoopPacket {
-    fn default() -> Self {
-        Self {
-            kind: PKT_STATE,
-            flags: 0,
-            peer_id: 0,
-            name: "Player".to_owned(),
-            ped_model: 0,
-            pos: [0.0; 3],
-            vel: [0.0; 3],
-            heading_deg: 0.0,
-            veh_model: 0,
-            veh_pos: [0.0; 3],
-            veh_heading_deg: 0.0,
-            weapon_hash: 0,
-            weather_id: -1,
-            hour: 12,
-            minute: 0,
-            seq: 0,
-            ext: Vec::new(),
-        }
-    }
+/// [`VehicleState::flags`] bits.
+pub mod vflag {
+    pub const ENGINE_ON: u8 = 1 << 0;
+    pub const LIGHTS: u8 = 1 << 1;
+    pub const SIREN: u8 = 1 << 2;
+    pub const HORN: u8 = 1 << 3;
+    pub const DESTROYED: u8 = 1 << 4;
 }
 
-impl CoopPacket {
-    /// Encodes this packet: the 96-byte little-endian header, then its extension records.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = self.encode_header().to_vec();
-        let room = COOP_MAX_PACKET - COOP_PACKET_SIZE;
-        buf.extend_from_slice(&self.ext[..self.ext.len().min(room)]);
-        buf
-    }
-
-    /// The fixed 96-byte header alone.
-    pub fn encode_header(&self) -> [u8; COOP_PACKET_SIZE] {
-        let mut buf = [0u8; COOP_PACKET_SIZE];
-        buf[0..4].copy_from_slice(&COOP_MAGIC);
-        buf[4] = COOP_PROTO_VER;
-        buf[5] = self.kind;
-        buf[6..8].copy_from_slice(&self.flags.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.peer_id.to_le_bytes());
-
-        let name_bytes = self.name.as_bytes();
-        let copy_len = name_bytes.len().min(12);
-        buf[12..12 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
-
-        buf[24..32].copy_from_slice(&self.ped_model.to_le_bytes());
-        for i in 0..3 {
-            buf[32 + i * 4..36 + i * 4].copy_from_slice(&self.pos[i].to_le_bytes());
-            buf[44 + i * 4..48 + i * 4].copy_from_slice(&self.vel[i].to_le_bytes());
-            buf[68 + i * 4..72 + i * 4].copy_from_slice(&self.veh_pos[i].to_le_bytes());
-        }
-        buf[56..60].copy_from_slice(&self.heading_deg.to_le_bytes());
-        buf[60..68].copy_from_slice(&self.veh_model.to_le_bytes());
-        buf[80..84].copy_from_slice(&self.veh_heading_deg.to_le_bytes());
-        buf[84..88].copy_from_slice(&self.weapon_hash.to_le_bytes());
-        buf[88..92].copy_from_slice(&self.weather_id.to_le_bytes());
-        buf[92] = self.hour;
-        buf[93] = self.minute;
-        buf[94..96].copy_from_slice(&self.seq.to_le_bytes());
-        buf
-    }
-
-    /// Decodes a 96-byte binary `MYCP` UDP datagram, rejecting invalid magic/version/NaN coordinates.
-    pub fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() < COOP_PACKET_SIZE {
-            return None;
-        }
-        if buf[0..4] != COOP_MAGIC || buf[4] != COOP_PROTO_VER {
-            return None;
-        }
-        let kind = buf[5];
-        if kind != PKT_HELLO && kind != PKT_STATE && kind != PKT_BYE {
-            return None;
-        }
-        let rd_u16 = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]);
-        let rd_u32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-        let rd_i32 = |o: usize| i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-        let rd_u64 = |o: usize| {
-            u64::from_le_bytes([
-                buf[o],
-                buf[o + 1],
-                buf[o + 2],
-                buf[o + 3],
-                buf[o + 4],
-                buf[o + 5],
-                buf[o + 6],
-                buf[o + 7],
-            ])
-        };
-        let rd_f32 = |o: usize| f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-
-        let name_end = buf[12..24].iter().position(|&b| b == 0).unwrap_or(12);
-        let name = String::from_utf8_lossy(&buf[12..12 + name_end])
-            .trim()
-            .to_owned();
-        let pos = [rd_f32(32), rd_f32(36), rd_f32(40)];
-        let vel = [rd_f32(44), rd_f32(48), rd_f32(52)];
-        let heading_deg = rd_f32(56);
-        let veh_pos = [rd_f32(68), rd_f32(72), rd_f32(76)];
-        let veh_heading_deg = rd_f32(80);
-        if !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0)
-            || !vel.iter().all(|v| v.is_finite() && v.abs() < 1_000.0)
-            || !heading_deg.is_finite()
-            || !veh_pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0)
-            || !veh_heading_deg.is_finite()
-        {
-            return None;
-        }
-        Some(Self {
-            kind,
-            flags: rd_u16(6),
-            peer_id: rd_u32(8),
-            name: if name.is_empty() { "Peer".to_owned() } else { name },
-            ped_model: rd_u64(24),
-            pos,
-            vel,
-            heading_deg,
-            veh_model: rd_u64(60),
-            veh_pos,
-            veh_heading_deg,
-            weapon_hash: rd_u32(84),
-            weather_id: rd_i32(88),
-            hour: buf[92].min(23),
-            minute: buf[93].min(59),
-            seq: rd_u16(94),
-            ext: buf[COOP_PACKET_SIZE..buf.len().min(COOP_MAX_PACKET)].to_vec(),
-        })
-    }
+/// True if sequence number `a` is newer than `b`, allowing for the 16-bit counter wrapping.
+pub fn seq_newer(a: u16, b: u16) -> bool {
+    let d = a.wrapping_sub(b);
+    d != 0 && d < 0x8000
 }
 
-/// Set on packets sent by a dedicated server (not a player, so nothing is spawned for it).
-pub const FLAG_SERVER: u16 = 1 << 3;
-/// The player rides in another player's car: `veh_model` holds that player's peer id (the low
-/// 32 bits) instead of a model, and `FLAG_IN_VEHICLE` is clear so no car is spawned for them.
-pub const FLAG_PASSENGER: u16 = 1 << 4;
-
-/// Player count and limit, packed into the `weapon_hash` field of a server's `STATE` packets.
+/// Player count and limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ServerInfo {
     pub players: u8,
@@ -200,6 +171,7 @@ pub struct ServerInfo {
 }
 
 impl ServerInfo {
+    /// Packed as v1 servers did, `players | max << 8`.
     pub fn pack(self) -> u32 {
         u32::from(self.players) | (u32::from(self.max_players) << 8)
     }
@@ -209,23 +181,32 @@ impl ServerInfo {
     }
 }
 
-/// Why a server sent a player a `BYE`, in its `weapon_hash` field.
+/// Why the server turned a player away or disconnected them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DisconnectReason {
+    /// A reason this build does not know.
+    Unknown = 0,
     ServerStopped = 1,
     Kicked = 2,
     ServerFull = 3,
     Banned = 4,
+    /// The player's trainer speaks another protocol version than the server.
+    VersionMismatch = 5,
+    /// Nothing heard from the player for 10 s.
+    TimedOut = 6,
 }
 
 impl DisconnectReason {
+    /// The reason for a known code (None for 0 and unknown codes).
     pub fn from_u32(v: u32) -> Option<Self> {
         Some(match v {
             1 => Self::ServerStopped,
             2 => Self::Kicked,
             3 => Self::ServerFull,
             4 => Self::Banned,
+            5 => Self::VersionMismatch,
+            6 => Self::TimedOut,
             _ => return None,
         })
     }
@@ -233,50 +214,27 @@ impl DisconnectReason {
     /// Plain text for the player.
     pub fn message(self) -> &'static str {
         match self {
+            Self::Unknown => "Disconnected by the server",
             Self::ServerStopped => "The server was shut down",
             Self::Kicked => "You were kicked from the server",
             Self::ServerFull => "The server is full",
             Self::Banned => "You are banned from this server",
+            Self::VersionMismatch => "The server runs a different version of Tide's Trainer: update both to the same build",
+            Self::TimedOut => "The server stopped hearing from you (timed out)",
         }
     }
 }
 
-/// A server packet: the world clock and weather (`weather_id` -1 = leave it alone) for one player.
-pub fn server_state(name: &str, info: ServerInfo, sync_world: bool, hour: u8, minute: u8, weather_id: i32, seq: u16) -> CoopPacket {
-    let mut flags = FLAG_SERVER | FLAG_IS_HOST;
-    if sync_world {
-        flags |= FLAG_SYNC_WORLD;
-    }
-    CoopPacket {
-        kind: PKT_STATE,
-        flags,
-        peer_id: SERVER_PEER_ID,
-        name: name.to_owned(),
-        weapon_hash: info.pack(),
-        weather_id,
-        hour,
-        minute,
-        seq,
-        ..CoopPacket::default()
+/// What to tell a player whose trainer speaks `ours` and whose server speaks `theirs`.
+pub fn version_mismatch_message(ours: u8, theirs: u8) -> String {
+    if theirs > ours {
+        format!("The server runs a newer Tide's Trainer (co-op v{theirs}, yours is v{ours}): update your trainer to join.")
+    } else {
+        format!("The server runs an older Tide's Trainer (co-op v{theirs}, yours is v{ours}): the server needs updating.")
     }
 }
 
-/// A server's goodbye to one player.
-pub fn server_bye(name: &str, reason: DisconnectReason) -> CoopPacket {
-    CoopPacket {
-        kind: PKT_BYE,
-        flags: FLAG_SERVER,
-        peer_id: SERVER_PEER_ID,
-        name: name.to_owned(),
-        weapon_hash: reason as u32,
-        ..CoopPacket::default()
-    }
-}
-
-/// The peer id a server uses for its own packets (players pick random non-zero ids).
-pub const SERVER_PEER_ID: u32 = 0xFFFF_FFFF;
-
-/// Minutes from `a` to `b` around the clock, as the shorter way (0..=720).
+/// Minutes from `a` to `b` around the clock, the shorter way (0..=720).
 pub fn clock_gap_minutes(a: (u8, u8), b: (u8, u8)) -> u32 {
     let am = u32::from(a.0) * 60 + u32::from(a.1);
     let bm = u32::from(b.0) * 60 + u32::from(b.1);
@@ -284,14 +242,483 @@ pub fn clock_gap_minutes(a: (u8, u8), b: (u8, u8)) -> u32 {
     d.min(1440 - d)
 }
 
-/// Extension records: a run of `[tag: u8][len: u8][len bytes]` after the header. Unknown tags
-/// are skipped, so new kinds of data can be added without breaking older builds.
+/// A time of day and weather (`weather` -1 = leave it alone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct World {
+    pub hour: u8,
+    pub minute: u8,
+    pub weather: i32,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self { hour: 12, minute: 0, weather: -1 }
+    }
+}
+
+fn finite3(v: &[f32; 3], max: f32) -> bool {
+    v.iter().all(|x| x.is_finite() && x.abs() < max)
+}
+
+/// Where a player is and what they hold (45 bytes on the wire).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlayerState {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub heading_deg: f32,
+    pub ped_model: u64,
+    pub weapon_hash: u32,
+    /// [`pflag`] bits.
+    pub flags: u16,
+    /// The car they sit in (0 = none, or one not registered yet).
+    pub vehicle_id: u16,
+    /// 0 = driver, 1 and up = passengers.
+    pub seat: u8,
+}
+
+impl PlayerState {
+    pub const SIZE: usize = 45;
+
+    pub fn in_vehicle(&self) -> bool {
+        (self.flags & pflag::IN_VEHICLE) != 0
+    }
+
+    /// In the driver's seat of a car the server knows.
+    pub fn is_driving(&self) -> bool {
+        self.in_vehicle() && self.vehicle_id != 0 && self.seat == 0
+    }
+
+    /// The same state on foot (a seat claim that was refused).
+    pub fn on_foot(mut self) -> Self {
+        self.flags &= !pflag::IN_VEHICLE;
+        self.vehicle_id = 0;
+        self.seat = 0;
+        self
+    }
+
+    pub fn is_valid(&self) -> bool {
+        finite3(&self.pos, MAX_COORD) && finite3(&self.vel, MAX_SPEED) && self.heading_deg.is_finite()
+    }
+
+    fn write(&self, w: &mut W) {
+        w.f32s(&self.pos).f32s(&self.vel).f32(self.heading_deg);
+        w.u64(self.ped_model).u32(self.weapon_hash).u16(self.flags).u16(self.vehicle_id).u8(self.seat);
+    }
+
+    fn read(r: &mut R) -> Option<Self> {
+        let s = Self {
+            pos: r.f32s()?,
+            vel: r.f32s()?,
+            heading_deg: r.f32()?,
+            ped_model: r.u64()?,
+            weapon_hash: r.u32()?,
+            flags: r.u16()?,
+            vehicle_id: r.u16()?,
+            seat: r.u8()?,
+        };
+        s.is_valid().then_some(s)
+    }
+}
+
+/// A car (52 bytes on the wire).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleState {
+    /// The model hash, as the game uses it.
+    pub model: u64,
+    pub pos: [f32; 3],
+    /// Rotation quaternion (x, y, z, w).
+    pub rot: [f32; 4],
+    pub vel: [f32; 3],
+    pub health: i16,
+    /// 127 full left, -127 full right.
+    pub steering: i8,
+    /// [`vflag`] bits.
+    pub flags: u8,
+}
+
+impl Default for VehicleState {
+    fn default() -> Self {
+        Self { model: 0, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], vel: [0.0; 3], health: 1000, steering: 0, flags: 0 }
+    }
+}
+
+impl VehicleState {
+    pub const SIZE: usize = 52;
+
+    /// Finite numbers in range and a rotation close to a unit quaternion.
+    pub fn is_valid(&self) -> bool {
+        let len = self.rot.iter().map(|v| v * v).sum::<f32>().sqrt();
+        finite3(&self.pos, MAX_COORD) && finite3(&self.vel, MAX_SPEED) && len.is_finite() && (0.5..1.5).contains(&len)
+    }
+
+    /// The same state with its rotation scaled to unit length (left as it is when it already is).
+    pub fn normalised(mut self) -> Self {
+        let len = self.rot.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if len > 0.0 && (len - 1.0).abs() > 1e-4 {
+            self.rot = self.rot.map(|v| v / len);
+        }
+        self
+    }
+
+    fn write(&self, w: &mut W) {
+        w.u64(self.model).f32s(&self.pos);
+        for v in self.rot {
+            w.f32(v);
+        }
+        w.f32s(&self.vel).u16(self.health as u16).u8(self.steering as u8).u8(self.flags);
+    }
+
+    fn read(r: &mut R) -> Option<Self> {
+        let s = Self {
+            model: r.u64()?,
+            pos: r.f32s()?,
+            rot: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
+            vel: r.f32s()?,
+            health: r.u16()? as i16,
+            steering: r.u8()? as i8,
+            flags: r.u8()?,
+        };
+        s.is_valid().then(|| s.normalised())
+    }
+}
+
+/// client → server: join.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hello {
+    pub nonce: u32,
+    pub name: String,
+}
+
+/// server → client: joined.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Welcome {
+    pub nonce: u32,
+    pub session: u32,
+    pub player_id: u16,
+    pub tick_rate: u8,
+    pub server_time: u32,
+    pub info: ServerInfo,
+    pub stream_radius: u16,
+    pub server_name: String,
+}
+
+/// client → server: the player's state, every tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateMsg {
+    pub session: u32,
+    pub seq: u16,
+    /// The player's own time and weather (the server uses the lead player's in `world = lead`).
+    pub world: World,
+    pub state: PlayerState,
+    /// Extension records ([`ext`]).
+    pub ext: Vec<u8>,
+}
+
+/// client → server: a car this client controls (or registers, with `vehicle_id` 0), every tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleMsg {
+    pub session: u32,
+    pub seq: u16,
+    pub vehicle_id: u16,
+    /// The client's own id for the car (1-65535), for registering it.
+    pub local_id: u16,
+    pub state: VehicleState,
+    pub ext: Vec<u8>,
+}
+
+/// Another player in a snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerEntry {
+    pub id: u16,
+    /// Their last accepted `STATE` seq: a new state only when it changes.
+    pub seq: u16,
+    pub name: String,
+    pub state: PlayerState,
+    pub ext: Vec<u8>,
+}
+
+/// A car in a snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleEntry {
+    pub id: u16,
+    /// Who simulates it (0 = nobody). A client simulates the cars whose controller is itself.
+    pub controller: u16,
+    /// The controller's last accepted seq for it.
+    pub seq: u16,
+    pub state: VehicleState,
+    pub ext: Vec<u8>,
+}
+
+/// server → client: one tick of what is near the player (one part of it, when split).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub tick: u32,
+    /// Milliseconds since the server started (wraps after 49 days).
+    pub server_time: u32,
+    /// This packet's index among `parts` packets of the same tick.
+    pub part: u8,
+    pub parts: u8,
+    pub info: ServerInfo,
+    /// The time and weather to apply, when the server sets this player's world.
+    pub world: Option<World>,
+    pub players: Vec<PlayerEntry>,
+    pub vehicles: Vec<VehicleEntry>,
+}
+
+/// Bytes before the entries of a snapshot packet (header, fields, two counts).
+const SNAPSHOT_HEAD: usize = HEADER_SIZE + 19 + 2;
+
+impl Snapshot {
+    /// The cars in this snapshot that `player_id` controls.
+    pub fn controlled_by(&self, player_id: u16) -> impl Iterator<Item = &VehicleEntry> {
+        self.vehicles.iter().filter(move |v| player_id != 0 && v.controller == player_id)
+    }
+
+    fn write_head(&self, w: &mut W, part: u8, parts: u8) {
+        w.header(PKT_SNAPSHOT).u32(self.tick).u32(self.server_time).u8(part).u8(parts);
+        w.u8(self.info.players).u8(self.info.max_players);
+        let world = self.world.unwrap_or(World { hour: 0, minute: 0, weather: -1 });
+        w.u8(u8::from(self.world.is_some())).u8(world.hour).u8(world.minute).i32(world.weather);
+    }
+
+    fn player_bytes(e: &PlayerEntry) -> Vec<u8> {
+        let mut w = W(Vec::with_capacity(64 + e.ext.len()));
+        w.u16(e.id).u16(e.seq).name(&e.name);
+        e.state.write(&mut w);
+        w.ext16(&e.ext);
+        w.0
+    }
+
+    fn vehicle_bytes(e: &VehicleEntry) -> Vec<u8> {
+        let mut w = W(Vec::with_capacity(64 + e.ext.len()));
+        w.u16(e.id).u16(e.controller).u16(e.seq);
+        e.state.write(&mut w);
+        w.ext16(&e.ext);
+        w.0
+    }
+
+    /// The whole snapshot as packets of at most [`COOP_MAX_PACKET`] bytes (at least one), each
+    /// with its `part` and the number of `parts`. `self.part` and `self.parts` are ignored.
+    pub fn encode_split(&self) -> Vec<Vec<u8>> {
+        let players: Vec<Vec<u8>> = self.players.iter().map(Self::player_bytes).collect();
+        let vehicles: Vec<Vec<u8>> = self.vehicles.iter().map(Self::vehicle_bytes).collect();
+        // Fill packets in order: players first, then cars. Every entry fits an empty packet,
+        // because names and extension records are capped.
+        let mut cuts: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+        let (mut p, mut v) = (0usize, 0usize);
+        loop {
+            let (p0, v0) = (p, v);
+            let mut size = SNAPSHOT_HEAD;
+            while p < players.len() && p - p0 < 255 && size + players[p].len() <= COOP_MAX_PACKET {
+                size += players[p].len();
+                p += 1;
+            }
+            if p == players.len() {
+                while v < vehicles.len() && v - v0 < 255 && size + vehicles[v].len() <= COOP_MAX_PACKET {
+                    size += vehicles[v].len();
+                    v += 1;
+                }
+            }
+            cuts.push((p0..p, v0..v));
+            if (p == players.len() && v == vehicles.len()) || cuts.len() == 255 {
+                break;
+            }
+        }
+        let parts = cuts.len() as u8;
+        cuts.into_iter()
+            .enumerate()
+            .map(|(i, (pr, vr))| {
+                let mut w = W(Vec::with_capacity(COOP_MAX_PACKET));
+                self.write_head(&mut w, i as u8, parts);
+                w.u8(pr.len() as u8);
+                for b in &players[pr] {
+                    w.bytes(b);
+                }
+                w.u8(vr.len() as u8);
+                for b in &vehicles[vr] {
+                    w.bytes(b);
+                }
+                w.0
+            })
+            .collect()
+    }
+
+    fn read(r: &mut R) -> Option<Self> {
+        let mut s = Self {
+            tick: r.u32()?,
+            server_time: r.u32()?,
+            part: r.u8()?,
+            parts: r.u8()?,
+            info: ServerInfo { players: r.u8()?, max_players: r.u8()? },
+            ..Self::default()
+        };
+        let (flags, hour, minute, weather) = (r.u8()?, r.u8()?, r.u8()?, r.i32()?);
+        if flags & 1 != 0 {
+            s.world = Some(World { hour: hour.min(23), minute: minute.min(59), weather });
+        }
+        for _ in 0..r.u8()? {
+            let (id, seq, name) = (r.u16()?, r.u16()?, r.name()?);
+            let state = PlayerState::read(r)?;
+            s.players.push(PlayerEntry { id, seq, name, state, ext: r.ext16()? });
+        }
+        for _ in 0..r.u8()? {
+            let (id, controller, seq) = (r.u16()?, r.u16()?, r.u16()?);
+            let state = VehicleState::read(r)?;
+            s.vehicles.push(VehicleEntry { id, controller, seq, state, ext: r.ext16()? });
+        }
+        Some(s)
+    }
+}
+
+/// Why a buffer is not a packet this build can use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Not a co-op packet at all.
+    NotOurs,
+    /// A co-op packet of another protocol version (the version it carries).
+    Version(u8),
+    /// Ours, but cut short, of an unknown kind, or with impossible numbers.
+    Malformed,
+}
+
+/// Every v2 packet.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Packet {
+    Hello(Hello),
+    State(StateMsg),
+    Bye { session: u32 },
+    VehicleState(VehicleMsg),
+    Welcome(Welcome),
+    Kick(DisconnectReason),
+    /// One snapshot packet. To send a whole snapshot, use [`Snapshot::encode_split`].
+    Snapshot(Snapshot),
+    VehicleAssign { local_id: u16, vehicle_id: u16 },
+}
+
+/// The version byte of a `MYCP` packet of any version.
+pub fn peek_version(buf: &[u8]) -> Option<u8> {
+    (buf.len() >= HEADER_SIZE && buf[0..4] == COOP_MAGIC).then(|| buf[4])
+}
+
+impl Packet {
+    pub fn kind(&self) -> u8 {
+        match self {
+            Self::Hello(_) => PKT_HELLO,
+            Self::State(_) => PKT_STATE,
+            Self::Bye { .. } => PKT_BYE,
+            Self::VehicleState(_) => PKT_VEHICLE_STATE,
+            Self::Welcome(_) => PKT_WELCOME,
+            Self::Kick(_) => PKT_KICK,
+            Self::Snapshot(_) => PKT_SNAPSHOT,
+            Self::VehicleAssign { .. } => PKT_VEHICLE_ASSIGN,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W(Vec::with_capacity(128));
+        match self {
+            Self::Snapshot(s) => {
+                s.write_head(&mut w, s.part, s.parts);
+                w.u8(s.players.len().min(255) as u8);
+                for e in s.players.iter().take(255) {
+                    w.bytes(&Snapshot::player_bytes(e));
+                }
+                w.u8(s.vehicles.len().min(255) as u8);
+                for e in s.vehicles.iter().take(255) {
+                    w.bytes(&Snapshot::vehicle_bytes(e));
+                }
+                return w.0;
+            }
+            _ => {
+                w.header(self.kind());
+            }
+        }
+        match self {
+            Self::Hello(h) => {
+                w.u32(h.nonce).name(&h.name);
+            }
+            Self::State(s) => {
+                w.u32(s.session).u16(s.seq).u8(s.world.hour).u8(s.world.minute).i32(s.world.weather);
+                s.state.write(&mut w);
+                w.bytes(ext::fit(&s.ext, MAX_EXT));
+            }
+            Self::Bye { session } => {
+                w.u32(*session);
+            }
+            Self::VehicleState(v) => {
+                w.u32(v.session).u16(v.seq).u16(v.vehicle_id).u16(v.local_id);
+                v.state.write(&mut w);
+                w.bytes(ext::fit(&v.ext, MAX_EXT));
+            }
+            Self::Welcome(m) => {
+                w.u32(m.nonce).u32(m.session).u16(m.player_id).u8(m.tick_rate).u32(m.server_time);
+                w.u8(m.info.players).u8(m.info.max_players).u16(m.stream_radius).name(&m.server_name);
+            }
+            Self::Kick(reason) => {
+                w.u8(*reason as u8);
+            }
+            Self::VehicleAssign { local_id, vehicle_id } => {
+                w.u16(*local_id).u16(*vehicle_id);
+            }
+            Self::Snapshot(_) => unreachable!(),
+        }
+        w.0
+    }
+
+    /// Reads a packet of this protocol version. Fields added after the known ones are ignored.
+    pub fn decode(buf: &[u8]) -> Result<Self, DecodeError> {
+        let version = peek_version(buf).ok_or(DecodeError::NotOurs)?;
+        if version != COOP_PROTO_VER {
+            return Err(DecodeError::Version(version));
+        }
+        if buf.len() > COOP_MAX_PACKET {
+            return Err(DecodeError::Malformed);
+        }
+        let mut r = R(buf, HEADER_SIZE);
+        let rest = |r: &R| buf[r.1..].to_vec();
+        let p = (|| {
+            Some(match buf[5] {
+                PKT_HELLO => Self::Hello(Hello { nonce: r.u32()?, name: r.name()? }),
+                PKT_STATE => {
+                    let (session, seq) = (r.u32()?, r.u16()?);
+                    let world = World { hour: r.u8()?.min(23), minute: r.u8()?.min(59), weather: r.i32()? };
+                    let state = PlayerState::read(&mut r)?;
+                    Self::State(StateMsg { session, seq, world, state, ext: rest(&r) })
+                }
+                PKT_BYE => Self::Bye { session: r.u32()? },
+                PKT_VEHICLE_STATE => {
+                    let (session, seq, vehicle_id, local_id) = (r.u32()?, r.u16()?, r.u16()?, r.u16()?);
+                    let state = VehicleState::read(&mut r)?;
+                    Self::VehicleState(VehicleMsg { session, seq, vehicle_id, local_id, state, ext: rest(&r) })
+                }
+                PKT_WELCOME => Self::Welcome(Welcome {
+                    nonce: r.u32()?,
+                    session: r.u32()?,
+                    player_id: r.u16()?,
+                    tick_rate: r.u8()?,
+                    server_time: r.u32()?,
+                    info: ServerInfo { players: r.u8()?, max_players: r.u8()? },
+                    stream_radius: r.u16()?,
+                    server_name: r.name()?,
+                }),
+                PKT_KICK => Self::Kick(DisconnectReason::from_u32(u32::from(r.u8()?)).unwrap_or(DisconnectReason::Unknown)),
+                PKT_SNAPSHOT => Self::Snapshot(Snapshot::read(&mut r)?),
+                PKT_VEHICLE_ASSIGN => Self::VehicleAssign { local_id: r.u16()?, vehicle_id: r.u16()? },
+                _ => return None,
+            })
+        })();
+        p.ok_or(DecodeError::Malformed)
+    }
+}
+
+/// Extension records: a run of `[tag: u8][len: u8][len bytes]`. Unknown tags are skipped, so new
+/// kinds of data can be added without breaking builds of the same protocol version.
 pub mod ext {
-    /// What the player is doing: [`crate::ActionState`].
+    /// What the player is doing: [`crate::ActionState`] (every `STATE`).
     pub const TAG_ACTIONS: u8 = 1;
     /// How the player's character looks: [`crate::PedLooks`].
     pub const TAG_PED_LOOKS: u8 = 2;
-    /// How the player's car looks: [`crate::VehLooks`].
+    /// How a car looks: [`crate::VehLooks`] (on `VEHICLE_STATE`).
     pub const TAG_VEH_LOOKS: u8 = 3;
 
     /// Appends one record (payloads over 255 bytes are not allowed and are dropped).
@@ -319,11 +746,47 @@ pub mod ext {
     pub fn find(ext: &[u8], tag: u8) -> Option<&[u8]> {
         records(ext).find(|(t, _)| *t == tag).map(|(_, b)| b)
     }
+
+    /// The leading whole records of `ext` that fit in `max` bytes.
+    pub fn fit(ext: &[u8], max: usize) -> &[u8] {
+        let mut end = 0usize;
+        for (_, body) in records(ext) {
+            let next = end + 2 + body.len();
+            if next > max {
+                break;
+            }
+            end = next;
+        }
+        &ext[..end]
+    }
+
+    /// `into` with every record of `newer` added, replacing records of the same tag (records are
+    /// kept in tag order). Used by the server to keep the newest of each kind between snapshots.
+    pub fn merge(into: &mut Vec<u8>, newer: &[u8]) {
+        let mut all: Vec<(u8, Vec<u8>)> = records(into).map(|(t, b)| (t, b.to_vec())).collect();
+        for (t, b) in records(newer) {
+            match all.iter_mut().find(|(at, _)| *at == t) {
+                Some(slot) => slot.1 = b.to_vec(),
+                None => all.push((t, b.to_vec())),
+            }
+        }
+        all.sort_by_key(|(t, _)| *t);
+        into.clear();
+        for (t, b) in all {
+            push(into, t, &b);
+        }
+    }
 }
 
-/// Little-endian field writer and reader for record payloads.
+/// Little-endian field writer.
 struct W(Vec<u8>);
 impl W {
+    fn header(&mut self, kind: u8) -> &mut Self {
+        self.0.extend_from_slice(&COOP_MAGIC);
+        self.0.push(COOP_PROTO_VER);
+        self.0.push(kind);
+        self
+    }
     fn u8(&mut self, v: u8) -> &mut Self {
         self.0.push(v);
         self
@@ -336,6 +799,10 @@ impl W {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    fn i32(&mut self, v: i32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
     fn u64(&mut self, v: u64) -> &mut Self {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
@@ -344,13 +811,43 @@ impl W {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    fn f32s(&mut self, v: &[f32; 3]) -> &mut Self {
+        for x in v {
+            self.f32(*x);
+        }
+        self
+    }
+    fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(b);
+        self
+    }
+    /// A u8 length and up to [`MAX_NAME_BYTES`] bytes of UTF-8 (cut at a character).
+    fn name(&mut self, s: &str) -> &mut Self {
+        let mut end = s.len().min(MAX_NAME_BYTES);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.u8(end as u8).bytes(&s.as_bytes()[..end])
+    }
+    /// A u16 length and the extension records that fit [`MAX_EXT`].
+    fn ext16(&mut self, ext: &[u8]) -> &mut Self {
+        let e = ext::fit(ext, MAX_EXT);
+        self.u16(e.len() as u16).bytes(e)
+    }
 }
+
+/// Little-endian field reader: `None` when the buffer runs out (or a float is not finite).
 struct R<'a>(&'a [u8], usize);
 impl R<'_> {
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
         let b = self.0.get(self.1..self.1 + N)?;
         self.1 += N;
         b.try_into().ok()
+    }
+    fn slice(&mut self, n: usize) -> Option<&[u8]> {
+        let b = self.0.get(self.1..self.1 + n)?;
+        self.1 += n;
+        Some(b)
     }
     fn u8(&mut self) -> Option<u8> {
         self.take::<1>().map(|b| b[0])
@@ -361,11 +858,25 @@ impl R<'_> {
     fn u32(&mut self) -> Option<u32> {
         self.take().map(u32::from_le_bytes)
     }
+    fn i32(&mut self) -> Option<i32> {
+        self.take().map(i32::from_le_bytes)
+    }
     fn u64(&mut self) -> Option<u64> {
         self.take().map(u64::from_le_bytes)
     }
     fn f32(&mut self) -> Option<f32> {
         self.take().map(f32::from_le_bytes).filter(|v| v.is_finite())
+    }
+    fn f32s(&mut self) -> Option<[f32; 3]> {
+        Some([self.f32()?, self.f32()?, self.f32()?])
+    }
+    fn name(&mut self) -> Option<String> {
+        let n = usize::from(self.u8()?);
+        Some(String::from_utf8_lossy(self.slice(n)?).into_owned())
+    }
+    fn ext16(&mut self) -> Option<Vec<u8>> {
+        let n = usize::from(self.u16()?);
+        self.slice(n).map(<[u8]>::to_vec)
     }
 }
 
@@ -472,8 +983,7 @@ impl PedLooks {
     }
 }
 
-/// How a player's car looks: its livery and every fitted part (paint included), as
-/// `(category, item)` pairs.
+/// How a car looks: its livery and every fitted part (paint included), as `(category, item)` pairs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VehLooks {
     /// Changes whenever the look changes.
@@ -519,71 +1029,4 @@ pub fn looks_version(parts: impl IntoIterator<Item = u64>) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extension_records_survive_and_old_readers_ignore_them() {
-        let actions = ActionState {
-            flags: act::AIMING | act::IN_AIR,
-            aim_at: [1.0, 2.0, 3.0],
-            shots: 7,
-            jumps: 2,
-            ragdolls: 3,
-            melees: 4,
-            stance: 1,
-            anim_dict: 9,
-            anim_clip: 10,
-            anim_flags: anim::LOOP,
-            anim_seq: 5,
-            walk_style: 12,
-        };
-        let looks = PedLooks { version: 3, outfit: 0xABC, items: (1..=40).collect() };
-        let car = VehLooks { version: 5, livery: -1, mods: (0..40).map(|i| (i, i * 2)).collect() };
-        let mut p = CoopPacket { kind: PKT_STATE, peer_id: 5, ..CoopPacket::default() };
-        ext::push(&mut p.ext, ext::TAG_ACTIONS, &actions.to_bytes());
-        ext::push(&mut p.ext, 99, b"from the future");
-        ext::push(&mut p.ext, ext::TAG_PED_LOOKS, &looks.to_bytes());
-        ext::push(&mut p.ext, ext::TAG_VEH_LOOKS, &car.to_bytes());
-        let raw = p.encode();
-        assert!(raw.len() > COOP_PACKET_SIZE);
-        let d = CoopPacket::decode(&raw).unwrap();
-        assert_eq!(ActionState::from_bytes(ext::find(&d.ext, ext::TAG_ACTIONS).unwrap()), Some(actions));
-        // Long lists are cut to what fits in a record.
-        let got_looks = PedLooks::from_bytes(ext::find(&d.ext, ext::TAG_PED_LOOKS).unwrap()).unwrap();
-        assert_eq!(got_looks.items, looks.items[..PedLooks::MAX_ITEMS]);
-        assert_eq!(got_looks.outfit, 0xABC);
-        let got_car = VehLooks::from_bytes(ext::find(&d.ext, ext::TAG_VEH_LOOKS).unwrap()).unwrap();
-        assert_eq!(got_car.mods, car.mods[..VehLooks::MAX_MODS]);
-        assert_eq!(got_car.livery, -1);
-        assert!(raw.len() <= COOP_MAX_PACKET);
-        assert_ne!(looks_version([1, 2]), looks_version([2, 1]));
-        // An older build reads only the header.
-        let header_only = CoopPacket::decode(&raw[..COOP_PACKET_SIZE]).unwrap();
-        assert_eq!(header_only.peer_id, 5);
-        assert!(header_only.ext.is_empty());
-        // A cut-off record is ignored, not misread.
-        assert!(ext::records(&d.ext[..d.ext.len() - 1]).all(|(t, _)| t != ext::TAG_VEH_LOOKS));
-    }
-
-    #[test]
-    fn server_packets_roundtrip() {
-        let p = server_state("My Server", ServerInfo { players: 3, max_players: 8 }, true, 21, 30, 4, 9);
-        let d = CoopPacket::decode(&p.encode()).unwrap();
-        assert_ne!(d.flags & FLAG_SERVER, 0);
-        assert_ne!(d.flags & FLAG_SYNC_WORLD, 0);
-        assert_eq!(ServerInfo::unpack(d.weapon_hash), ServerInfo { players: 3, max_players: 8 });
-        assert_eq!((d.hour, d.minute, d.weather_id), (21, 30, 4));
-        assert_eq!(d.name, "My Server");
-        let b = CoopPacket::decode(&server_bye("S", DisconnectReason::Kicked).encode()).unwrap();
-        assert_eq!(b.kind, PKT_BYE);
-        assert_eq!(DisconnectReason::from_u32(b.weapon_hash), Some(DisconnectReason::Kicked));
-    }
-
-    #[test]
-    fn clock_gap_wraps_midnight() {
-        assert_eq!(clock_gap_minutes((23, 59), (0, 1)), 2);
-        assert_eq!(clock_gap_minutes((12, 0), (12, 0)), 0);
-        assert_eq!(clock_gap_minutes((0, 0), (12, 0)), 720);
-    }
-}
+mod tests;
