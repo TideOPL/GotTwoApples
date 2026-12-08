@@ -744,13 +744,6 @@ struct CachedShadowMask {
 
 const MAX_SHADOW_CACHE: usize = 4;
 
-type GlareCacheKey = (i32, i32, u32, u32, i32);
-
-struct CachedGlare {
-    key: GlareCacheKey,
-    /// Non-zero `(rx, ry, white_alpha, black_alpha)` pixels in header-local coordinates.
-    pixels: Vec<(u16, u16, u8, u8)>,
-}
 
 #[inline]
 fn union_rects(a: Option<[usize; 4]>, b: Option<[usize; 4]>) -> Option<[usize; 4]> {
@@ -769,7 +762,6 @@ pub struct Canvas {
     pub pixels: Vec<u32>,
     dirty_rect: Option<[usize; 4]>,
     shadow_cache: Vec<CachedShadowMask>,
-    glare_cache: Option<CachedGlare>,
 }
 
 impl Canvas {
@@ -778,7 +770,6 @@ impl Canvas {
             pixels: vec![0u32; CANVAS_W * CANVAS_H],
             dirty_rect: None,
             shadow_cache: Vec::with_capacity(MAX_SHADOW_CACHE),
-            glare_cache: None,
         }
     }
 
@@ -1612,181 +1603,6 @@ impl Canvas {
                     }
                 }
             }
-        }
-    }
-
-    /// Subtle animated glare & wireframe globe clipped cleanly to a top-rounded header card.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_titlebox_glare_rounded(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        tl: f32,
-        tr: f32,
-        phase: f32,
-    ) {
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(CANVAS_W as i32);
-        let y1 = (y + h).min(CANVAS_H as i32);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        self.mark_dirty(x0, y0, x1, y1);
-        let spin_bucket = (phase / 0.15).floor() as i32;
-        let gkey: GlareCacheKey = (w, h, tl.to_bits(), tr.to_bits(), spin_bucket);
-        if let Some(ref cached) = self.glare_cache
-            && cached.key == gkey
-        {
-            for &(rx, ry, wa, ba) in &cached.pixels {
-                let px = x + i32::from(rx);
-                let py = y + i32::from(ry);
-                if px >= x0 && px < x1 && py >= y0 && py < y1 {
-                    let idx = py as usize * CANVAS_W + px as usize;
-                    if wa > 0 {
-                        self.pixels[idx] = blend_premul(self.pixels[idx], 255, 255, 255, wa);
-                    }
-                    if ba > 0 {
-                        self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, ba);
-                    }
-                }
-            }
-            return;
-        }
-
-        let wf = w.max(1) as f32;
-        let hf = h.max(1) as f32;
-        let top_corner_ly = tl.max(tr).ceil() as i32 + 1;
-
-        let gx = wf * 0.82;
-        let gy = hf * 0.48;
-        let gr = hf * 0.62;
-        let half_stroke = (hf * 0.022).max(1.1);
-        let max_r = gr + half_stroke + 1.0;
-        let max_r_sq = max_r * max_r;
-        let spin = (spin_bucket as f32) * 0.15 * 0.22;
-        let mut meridians = [0.0f32; 6];
-        let mut m_len = 0usize;
-        for k in 0..6 {
-            let lon = spin + k as f32 * std::f32::consts::FRAC_PI_3;
-            if lon.cos() > 0.0 {
-                meridians[m_len] = lon.sin();
-                m_len += 1;
-            }
-        }
-        let meridians = &meridians[..m_len];
-
-        let mut cached_px = Vec::with_capacity(((w * h) / 2).max(256) as usize);
-        for ry in 0..h {
-            let lfy = ry as f32 + 0.5;
-            let v = lfy / hf;
-            let top = (1.0 - v).powi(3) * 0.14;
-            let dy = lfy - gy;
-            let dy_sq = dy * dy;
-            let chord = (gr * gr - dy_sq).max(0.0).sqrt();
-            let check_corner = ry < top_corner_ly;
-            let py = y + ry;
-            let py_ok = py >= y0 && py < y1;
-            let row_off = if py_ok { py as usize * CANVAS_W } else { 0 };
-            for rx in 0..w {
-                let lfx = rx as f32 + 0.5;
-                let clip = if check_corner {
-                    let c = (0.5 - rounded_box_sdf(lfx, lfy, 0.0, 0.0, wf, hf, tl, tr, 0.0, 0.0))
-                        .clamp(0.0, 1.0);
-                    if c <= 0.0 {
-                        continue;
-                    }
-                    c
-                } else {
-                    1.0
-                };
-                let u = lfx / wf;
-                let diag = u * 0.75 + v * 0.65 - 0.48;
-                let sheen = if diag.abs() < 0.85 {
-                    (-diag * diag * 6.5).exp() * 0.10
-                } else {
-                    0.0
-                };
-                let light = (top + sheen) * clip;
-                let wa = if light > 0.01 {
-                    (light * 255.0) as u8
-                } else {
-                    0
-                };
-
-                let dx = lfx - gx;
-                let d_sq = dx * dx + dy_sq;
-                let ba = if d_sq <= max_r_sq {
-                    let d = d_sq.sqrt();
-                    let mut dist = (d - gr).abs();
-                    if d < gr {
-                        dist = dist.min(dy.abs());
-                        dist = dist.min((dy.abs() - gr * 0.5).abs());
-                        for &s in meridians {
-                            dist = dist.min((dx - s * chord).abs());
-                        }
-                    }
-                    let cov = (half_stroke + 0.5 - dist).clamp(0.0, 1.0) * clip;
-                    if cov > 0.0 {
-                        (cov * 26.0) as u8
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-
-                if wa > 0 || ba > 0 {
-                    if let (Ok(rx16), Ok(ry16)) = (u16::try_from(rx), u16::try_from(ry)) {
-                        cached_px.push((rx16, ry16, wa, ba));
-                    }
-                    if py_ok {
-                        let px = x + rx;
-                        if px >= x0 && px < x1 {
-                            let idx = row_off + px as usize;
-                            if wa > 0 {
-                                self.pixels[idx] = blend_premul(self.pixels[idx], 255, 255, 255, wa);
-                            }
-                            if ba > 0 {
-                                self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, ba);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.glare_cache = Some(CachedGlare {
-            key: gkey,
-            pixels: cached_px,
-        });
-    }
-
-    /// Sleek modern glowing emerald indicator for ON (`#10B981` + subtle halo) and clean muted ring for OFF.
-    pub fn draw_modern_toggle(&mut self, cx: f32, cy: f32, on: bool, light_surface: bool) {
-        if on {
-            // Soft outer emerald glow halo
-            let halo_a = if light_surface { 55 } else { 68 };
-            self.fill_circle(cx, cy, 9.2, Rgba::new(16, 185, 129, halo_a));
-            // Crisp emerald core (`#10B981` / `#00E676` blend)
-            self.fill_circle(cx, cy, 5.6, Rgba::new(16, 208, 128, 255));
-            // Subtle inner specular highlight
-            self.fill_circle(cx - 1.2, cy - 1.3, 2.1, Rgba::new(167, 243, 208, 145));
-        } else {
-            // Muted hollow ring / recessed dot for OFF
-            let fill = if light_surface {
-                Rgba::new(203, 213, 225, 210)
-            } else {
-                Rgba::new(18, 26, 40, 220)
-            };
-            let rim = if light_surface {
-                Rgba::new(100, 116, 139, 230)
-            } else {
-                Rgba::new(100, 116, 139, 175)
-            };
-            self.fill_circle(cx, cy, 5.4, rim);
-            self.fill_circle(cx, cy, 3.8, fill);
         }
     }
 
@@ -2644,7 +2460,6 @@ impl MenyooRenderer {
         self.icons.clear();
         self.text.clear_cache();
         self.canvas.shadow_cache.clear();
-        self.canvas.glare_cache = None;
         self.modern_card_cache = None;
     }
 
@@ -5524,10 +5339,6 @@ pub fn write_preview_bmp_over(
         }
     }
     std::fs::write(path, out)
-}
-
-pub fn write_preview_bmp(canvas: &Canvas, path: &std::path::Path) -> std::io::Result<()> {
-    write_preview_bmp_over(canvas, None, PostFxParams::default(), path)
 }
 
 #[cfg(test)]

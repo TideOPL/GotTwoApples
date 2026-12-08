@@ -1522,7 +1522,6 @@ pub struct StartupPreset {
     pub time_minute: i32,
     pub cam_fov_deg: f32,
     pub vision_preset: usize,
-    pub ssao_strength: f32,
     // Safe Cheats
     pub player_invincible: bool,
     pub player_never_wanted: bool,
@@ -1559,7 +1558,6 @@ impl Default for StartupPreset {
             time_minute: 0,
             cam_fov_deg: 0.0,
             vision_preset: 0,
-            ssao_strength: 1.10,
             player_invincible: false,
             player_never_wanted: false,
             player_inf_stamina: false,
@@ -1681,11 +1679,6 @@ impl StartupPreset {
                         p.vision_preset = val.min(15);
                     }
                 }
-                ("performance", "ssao_strength") => {
-                    if let Some(val) = f(0.0, 2.5) {
-                        p.ssao_strength = val;
-                    }
-                }
                 ("cheats", "player_invincible") => p.player_invincible = b(),
                 ("cheats", "player_never_wanted") => p.player_never_wanted = b(),
                 ("cheats", "player_inf_stamina") => p.player_inf_stamina = b(),
@@ -1745,8 +1738,7 @@ impl StartupPreset {
              time_hour = {}\n\
              time_minute = {}\n\
              cam_fov_deg = {:.1}\n\
-             vision_preset = {}\n\
-             ssao_strength = {:.2}\n\n\
+             vision_preset = {}\n\n\
              [cheats]\n\
              player_invincible = {}\n\
              player_never_wanted = {}\n\
@@ -1778,7 +1770,6 @@ impl StartupPreset {
             self.time_minute.clamp(0, 59),
             self.cam_fov_deg.clamp(0.0, 115.0),
             self.vision_preset.min(15),
-            self.ssao_strength.clamp(0.0, 2.5),
             b(self.player_invincible),
             b(self.player_never_wanted),
             b(self.player_inf_stamina),
@@ -1985,7 +1976,6 @@ mod tests {
             time_minute: 45,
             cam_fov_deg: 85.0,
             vision_preset: 4,
-            ssao_strength: 0.85,
             player_invincible: true,
             player_never_wanted: true,
             player_inf_stamina: true,

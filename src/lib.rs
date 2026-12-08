@@ -12,10 +12,7 @@
 //! - Authentic keyboard (`F8`, Arrows/Numpad, Enter, Backspace) + Gamepad
 //!   Controller (`RB + D-Pad Left`, D-Pad, A, B) controls with exact 630 ms
 //!   `MenuPressTimer` hold-repeat and real `Menu::DisableControls()` suppression.
-//! - Live DirectX 12 / DX12 Host engine hooks (`ambient.rs` real-time GI/SSAO/tint,
-//!   Vision Hax filters, FPS cap, PerfMon toggle, shader+RT capture, live PC
-//!   KB+M sensitivity/deadzone/invert, auto-sprint, auto-drive, rapid-fire,
-//!   and controller rumble control).
+//! - DirectX 12 overlay features: Vision Hax screen filters and an FPS cap.
 
 pub mod config;
 pub mod freecam;
@@ -1438,7 +1435,7 @@ fn poll_keyboard_now() {
             static PREV_QUICK_BITS: AtomicU32 = AtomicU32::new(0);
             if alt {
                 let mut prev_bits = PREV_QUICK_BITS.load(Ordering::Relaxed);
-                for (i, vk) in [(0u32, 0x48), (1, 0x42), (2, 0x56), (3, 0x54)] {
+                for (i, vk) in [(0u32, 0x48), (2, 0x56), (3, 0x54)] {
                     let bit = 1u32 << i;
                     let down = key_down(vk);
                     if down && (prev_bits & bit) == 0 && quick_triggered.is_none() {
@@ -2097,110 +2094,11 @@ pub fn blocks_game_char() -> bool {
     full_keyboard_capture_active() || capture_close_latch_blocks_char()
 }
 
-/// Live PC KB+M overrides set from Tide's Trainer -> Player Options -> Controls & Camera.
-pub fn live_kbm_overrides() -> Option<(f32, f32, bool)> {
-    if !enabled() || !BRIDGE.kbm_override.load(Ordering::Acquire) {
-        return None;
-    }
-    Some((
-        f32::from_bits(BRIDGE.mouse_sens_bits.load(Ordering::Relaxed)),
-        f32::from_bits(BRIDGE.mouse_deadzone_bits.load(Ordering::Relaxed)),
-        BRIDGE.mouse_invert_y.load(Ordering::Relaxed),
-    ))
-}
-
-pub fn take_mouse_look_toggle_request() -> bool {
-    enabled() && BRIDGE.toggle_mouse_look_req.swap(false, Ordering::AcqRel)
-}
-
-pub fn live_input_assists() -> (bool, bool, bool, u32) {
-    if !enabled() {
-        return (false, false, false, 12);
-    }
-    (
-        BRIDGE.auto_sprint.load(Ordering::Relaxed),
-        BRIDGE.auto_drive.load(Ordering::Relaxed),
-        BRIDGE.rapid_fire.load(Ordering::Relaxed),
-        BRIDGE.rapid_fire_hz.load(Ordering::Relaxed),
-    )
-}
-
-pub fn rumble_disabled() -> bool {
-    enabled() && BRIDGE.disable_rumble.load(Ordering::Relaxed)
-}
-
-pub fn take_test_rumble_tick() -> bool {
-    if !enabled() {
-        return false;
-    }
-    let cur = BRIDGE.test_rumble_ticks.load(Ordering::Relaxed);
-    if cur > 0 {
-        BRIDGE.test_rumble_ticks.store(cur - 1, Ordering::Relaxed);
-        true
-    } else {
-        false
-    }
-}
-
-/// Live ambient GI lighting overrides read directly by `ambient.rs` every frame!
-/// Returns `(level, [r, g, b], ssao_strength, ssao_radius, hemi)`.
-pub fn live_ambient_override() -> Option<(f32, [f32; 3], f32, f32, bool)> {
-    if !enabled() || !BRIDGE.ambient_override.load(Ordering::Acquire) {
-        return None;
-    }
-    let level = if BRIDGE.emp_blackout.load(Ordering::Relaxed) {
-        0.0
-    } else {
-        f32::from_bits(BRIDGE.ambient_level_bits.load(Ordering::Relaxed))
-    };
-    let tint = [
-        f32::from_bits(BRIDGE.ambient_r_bits.load(Ordering::Relaxed)),
-        f32::from_bits(BRIDGE.ambient_g_bits.load(Ordering::Relaxed)),
-        f32::from_bits(BRIDGE.ambient_b_bits.load(Ordering::Relaxed)),
-    ];
-    let strength = f32::from_bits(BRIDGE.ssao_strength_bits.load(Ordering::Relaxed));
-    let radius = f32::from_bits(BRIDGE.ssao_radius_bits.load(Ordering::Relaxed));
-    let hemi = BRIDGE.ambient_hemi.load(Ordering::Relaxed);
-    Some((level, tint, strength, radius, hemi))
-}
-
-pub fn perfmon_override_mode() -> u32 {
-    if !enabled() {
-        return 0;
-    }
-    BRIDGE.perfmon_mode.load(Ordering::Relaxed)
-}
-
-pub fn take_capture_request() -> bool {
-    enabled() && BRIDGE.capture_requested.swap(false, Ordering::AcqRel)
-}
-
 pub fn fps_cap() -> u32 {
     if !enabled() {
         return 0;
     }
     BRIDGE.fps_cap.load(Ordering::Relaxed)
-}
-
-/// True once the user has enabled Game Speed or Bullet Time (zero-overhead check on QPC!).
-pub fn timescale_engaged() -> bool {
-    enabled() && BRIDGE.timescale_engaged.load(Ordering::Relaxed)
-}
-
-/// Live monotonic `QueryPerformanceCounter` multiplier (`0.15..=3.00`, or Bullet Time on aim).
-pub fn live_timescale() -> f32 {
-    if !enabled() {
-        return 1.0;
-    }
-    if BRIDGE.bullet_time_on_aim.load(Ordering::Relaxed) && BRIDGE.aim_held.load(Ordering::Relaxed) {
-        return f32::from_bits(BRIDGE.bullet_time_scale_bits.load(Ordering::Relaxed)).clamp(0.15, 0.75);
-    }
-    f32::from_bits(BRIDGE.timescale_bits.load(Ordering::Relaxed)).clamp(0.15, 3.0)
-}
-
-/// Updated from `host-input/src/modules/gameinput.rs` for live Bullet Time on Aim.
-pub fn set_aim_held(held: bool) {
-    BRIDGE.aim_held.store(held, Ordering::Relaxed);
 }
 
 /// Lock-free Vision Hax / Color Grading parameters for `over::record_postfx`.
@@ -2643,7 +2541,6 @@ mod tests {
 
             // 2. Classic Armory shop banner + rankglobe_21x21_colour green/red toggles!
             state.current_sub = menu::SubmenuId::WeaponOptions;
-            state.rapid_fire = true;
             state.wep_inf_ammo = true;
             state.current_op = 1;
             renderer.render(&state);
@@ -2657,7 +2554,6 @@ mod tests {
             // 3. Studio Presets submenu + Golden Hour 2.39:1 + Breaking News Live Feed ticker + Delay Badge!
             state.current_sub = menu::SubmenuId::StudioPresets;
             state.current_op = 1;
-            state.geofence_alert_mode = false;
             state.cfg.cinematic_bars = true;
             state.toasts.clear();
             state.push_toast(

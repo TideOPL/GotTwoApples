@@ -66,7 +66,6 @@ fn ui_snapshots() {
     }
 
     // Toggles switched on, an adjustable value selected, and a toast on screen.
-    state.rapid_fire = true;
     state.current_sub = SubmenuId::WeaponOptions;
     state.current_op = 2;
     state.push_toast(
