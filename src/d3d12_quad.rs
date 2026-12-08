@@ -225,7 +225,7 @@ fn compile_hlsl_src(src: &str, entry: PCSTR, target: PCSTR) -> Option<ID3DBlob> 
                     String::from_utf8_lossy(bytes).into_owned()
                 })
                 .unwrap_or_else(|| "unknown D3DCompile error".into());
-            tracing::warn!(error = %msg, "Menyoo d3d12_quad HLSL compile failed");
+            tracing::warn!(error = %msg, "Tide's Trainer d3d12_quad HLSL compile failed");
             None
         }
     }
@@ -602,7 +602,7 @@ pub fn record_fullscreen_quad(
     true
 }
 
-/// Records the Menyoo Vision Hax / Color Grading fullscreen shader pass from
+/// Records the Tide's Trainer Vision Hax / Color Grading fullscreen shader pass from
 /// `scene` (`PIXEL_SHADER_RESOURCE`) into `back` (`RENDER_TARGET`).
 #[cfg(windows)]
 pub fn record_postfx(
@@ -787,7 +787,7 @@ pub fn record_postfx_on_backbuffer(
                 scratch_guard.len() - 1
             }
             (Err(e), _) => {
-                tracing::warn!(error = %e, "Menyoo Vision Hax scratch copy creation failed");
+                tracing::warn!(error = %e, "Tide's Trainer Vision Hax scratch copy creation failed");
                 return false;
             }
             _ => return false,

@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "proxy", "crates/menyoo-plugin-sdk", "examples/hello-plugin"]
-default-members = [".", "proxy"]
+members = [".", "proxy", "server", "crates/tides-coop-proto", "crates/menyoo-plugin-sdk", "examples/hello-plugin"]
+default-members = [".", "proxy", "server", "crates/tides-coop-proto"]
 resolver = "3"
 
 [package]
@@ -22,6 +22,7 @@ name = "menyoo-preview"
 path = "src/main.rs"
 
 [dependencies]
+tides-coop-proto = { path = "crates/tides-coop-proto" }
 anyhow = "1.0"
 tracing = "0.1"
 zlib-rs = { version = "0.6", default-features = false, features = ["std"] }

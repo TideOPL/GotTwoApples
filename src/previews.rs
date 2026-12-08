@@ -1,9 +1,9 @@
-//! Menyoo DX12 — Live Visual Preview PNG Cards (`menyooStuff/Previews/{vehicles,weapons,peds,props,weathers}/*.png`).
+//! Tide's Trainer — Live Visual Preview PNG Cards (`TidesTrainer/Previews/{vehicles,weapons,peds,props,weathers}/*.png`).
 //!
 //! Decodes real external 8-bit RGB/RGBA PNGs via `postfx::load_png_backdrop` (using the
 //! workspace's existing `zlib-rs` dependency) with an in-memory thumbnail cache (zero per-frame
 //! disk I/O), and supports live in-game viewport snapping to save new `.png` previews directly
-//! into `menyooStuff/Previews/`.
+//! into `TidesTrainer/Previews/`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -76,7 +76,7 @@ pub fn slugify(s: &str) -> String {
     out
 }
 
-/// Maps Menyoo's live vehicle category label (`"Bikes & Cycles"`, `"Cars"`, `"Helicopters"`, ...)
+/// Maps Tide's Trainer's live vehicle category label (`"Bikes & Cycles"`, `"Cars"`, `"Helicopters"`, ...)
 /// + optional vehicle name hints onto the best studio preview PNG slug.
 pub fn vehicle_category_slug(category: &str, name: &str) -> &'static str {
     let c = category.to_ascii_lowercase();
@@ -219,7 +219,7 @@ pub fn weather_category_slug(name: &str) -> &'static str {
     }
 }
 
-/// Bounded LRU in-memory RGBA (`0xFFRRGGBB`) thumbnail cache for `menyooStuff/Previews/*.png`.
+/// Bounded LRU in-memory RGBA (`0xFFRRGGBB`) thumbnail cache for `TidesTrainer/Previews/*.png`.
 ///
 /// Caches both decoded thumbnails (bounded to `MAX_ENTRIES = 64` via true LRU eviction)
 /// and negative path misses (cleared on `clear()` / live preview snap) so browsing menus
@@ -264,8 +264,8 @@ impl PreviewCache {
     /// 1. `Previews/<folder>/<exact_slug>.png`
     /// 2. `Previews/<folder>/<hash_hex>.png`
     /// 3. `Previews/<folder>/0x<hash_hex>.png`
-    /// 4. `Previews/<folder>/<category_slug>.png`
-    /// 5. `Previews/<folder>/default.png`
+    ///
+    /// Only an image of that exact item counts: with none, there is no preview card.
     pub fn resolve(&mut self, stuff_dir: &Path, spec: &PreviewSpec) -> Option<&[u32]> {
         let base = stuff_dir.join("Previews").join(spec.kind.folder());
         let mut candidates = Vec::<PathBuf>::with_capacity(5);
@@ -281,10 +281,6 @@ impl PreviewCache {
             candidates.push(base.join(format!("{clean_hex}.png")));
             candidates.push(base.join(format!("0x{clean_hex}.png")));
         }
-        if !spec.category_slug.is_empty() {
-            candidates.push(base.join(format!("{}.png", spec.category_slug)));
-        }
-        candidates.push(base.join("default.png"));
 
         let mut chosen: Option<PathBuf> = None;
         for cand in candidates {

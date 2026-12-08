@@ -13,172 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Compact binary wire magic (`MYCP`).
-pub const COOP_MAGIC: [u8; 4] = *b"MYCP";
-/// Protocol revision `1`.
-pub const COOP_PROTO_VER: u8 = 1;
-/// Exact wire packet byte size (`96` bytes).
-pub const COOP_PACKET_SIZE: usize = 96;
-/// Maximum simultaneous remote peers tracked (memory & perf cap).
-pub const MAX_COOP_PEERS: usize = 8;
-/// Default UDP port for IPv6 / IPv4 P2P Co-Op lobbies.
-pub const DEFAULT_COOP_PORT: u16 = 7788;
-
-pub const PKT_HELLO: u8 = 1;
-pub const PKT_STATE: u8 = 2;
-pub const PKT_BYE: u8 = 3;
-
-pub const FLAG_IN_VEHICLE: u16 = 1 << 0;
-pub const FLAG_IS_HOST: u16 = 1 << 1;
-pub const FLAG_SYNC_WORLD: u16 = 1 << 2;
+pub use tides_coop_proto::*;
 
 /// Co-Op operational mode (`0 = Off`, `1 = Host`, `2 = Client`).
 pub const COOP_MODE_OFF: u8 = 0;
 pub const COOP_MODE_HOST: u8 = 1;
 pub const COOP_MODE_CLIENT: u8 = 2;
-
-/// Compact 96-byte binary UDP packet exchanged at 20 Hz between Co-Op peers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CoopPacket {
-    pub kind: u8,
-    pub flags: u16,
-    pub peer_id: u32,
-    pub name: String,
-    pub ped_model: u64,
-    pub pos: [f32; 3],
-    pub vel: [f32; 3],
-    pub heading_deg: f32,
-    pub veh_model: u64,
-    pub veh_pos: [f32; 3],
-    pub veh_heading_deg: f32,
-    pub weapon_hash: u32,
-    pub weather_id: i32,
-    pub hour: u8,
-    pub minute: u8,
-    pub seq: u16,
-}
-
-impl Default for CoopPacket {
-    fn default() -> Self {
-        Self {
-            kind: PKT_STATE,
-            flags: 0,
-            peer_id: 0,
-            name: "Player".to_owned(),
-            ped_model: 0,
-            pos: [0.0; 3],
-            vel: [0.0; 3],
-            heading_deg: 0.0,
-            veh_model: 0,
-            veh_pos: [0.0; 3],
-            veh_heading_deg: 0.0,
-            weapon_hash: 0,
-            weather_id: -1,
-            hour: 12,
-            minute: 0,
-            seq: 0,
-        }
-    }
-}
-
-impl CoopPacket {
-    /// Encodes this packet into a compact 96-byte little-endian binary buffer.
-    pub fn encode(&self) -> [u8; COOP_PACKET_SIZE] {
-        let mut buf = [0u8; COOP_PACKET_SIZE];
-        buf[0..4].copy_from_slice(&COOP_MAGIC);
-        buf[4] = COOP_PROTO_VER;
-        buf[5] = self.kind;
-        buf[6..8].copy_from_slice(&self.flags.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.peer_id.to_le_bytes());
-
-        let name_bytes = self.name.as_bytes();
-        let copy_len = name_bytes.len().min(12);
-        buf[12..12 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
-
-        buf[24..32].copy_from_slice(&self.ped_model.to_le_bytes());
-        for i in 0..3 {
-            buf[32 + i * 4..36 + i * 4].copy_from_slice(&self.pos[i].to_le_bytes());
-            buf[44 + i * 4..48 + i * 4].copy_from_slice(&self.vel[i].to_le_bytes());
-            buf[68 + i * 4..72 + i * 4].copy_from_slice(&self.veh_pos[i].to_le_bytes());
-        }
-        buf[56..60].copy_from_slice(&self.heading_deg.to_le_bytes());
-        buf[60..68].copy_from_slice(&self.veh_model.to_le_bytes());
-        buf[80..84].copy_from_slice(&self.veh_heading_deg.to_le_bytes());
-        buf[84..88].copy_from_slice(&self.weapon_hash.to_le_bytes());
-        buf[88..92].copy_from_slice(&self.weather_id.to_le_bytes());
-        buf[92] = self.hour;
-        buf[93] = self.minute;
-        buf[94..96].copy_from_slice(&self.seq.to_le_bytes());
-        buf
-    }
-
-    /// Decodes a 96-byte binary `MYCP` UDP datagram, rejecting invalid magic/version/NaN coordinates.
-    pub fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() < COOP_PACKET_SIZE {
-            return None;
-        }
-        if buf[0..4] != COOP_MAGIC || buf[4] != COOP_PROTO_VER {
-            return None;
-        }
-        let kind = buf[5];
-        if kind != PKT_HELLO && kind != PKT_STATE && kind != PKT_BYE {
-            return None;
-        }
-        let rd_u16 = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]);
-        let rd_u32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-        let rd_i32 = |o: usize| i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-        let rd_u64 = |o: usize| {
-            u64::from_le_bytes([
-                buf[o],
-                buf[o + 1],
-                buf[o + 2],
-                buf[o + 3],
-                buf[o + 4],
-                buf[o + 5],
-                buf[o + 6],
-                buf[o + 7],
-            ])
-        };
-        let rd_f32 = |o: usize| f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-
-        let name_end = buf[12..24].iter().position(|&b| b == 0).unwrap_or(12);
-        let name = String::from_utf8_lossy(&buf[12..12 + name_end])
-            .trim()
-            .to_owned();
-        let pos = [rd_f32(32), rd_f32(36), rd_f32(40)];
-        let vel = [rd_f32(44), rd_f32(48), rd_f32(52)];
-        let heading_deg = rd_f32(56);
-        let veh_pos = [rd_f32(68), rd_f32(72), rd_f32(76)];
-        let veh_heading_deg = rd_f32(80);
-        if !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0)
-            || !vel.iter().all(|v| v.is_finite() && v.abs() < 1_000.0)
-            || !heading_deg.is_finite()
-            || !veh_pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0)
-            || !veh_heading_deg.is_finite()
-        {
-            return None;
-        }
-        Some(Self {
-            kind,
-            flags: rd_u16(6),
-            peer_id: rd_u32(8),
-            name: if name.is_empty() { "Peer".to_owned() } else { name },
-            ped_model: rd_u64(24),
-            pos,
-            vel,
-            heading_deg,
-            veh_model: rd_u64(60),
-            veh_pos,
-            veh_heading_deg,
-            weapon_hash: rd_u32(84),
-            weather_id: rd_i32(88),
-            hour: buf[92].min(23),
-            minute: buf[93].min(59),
-            seq: rd_u16(94),
-        })
-    }
-}
-
 /// Snapshot of local player & world state fed by `hook.rs` on main tick when Co-Op is active.
 #[derive(Clone, Debug, Default)]
 pub struct LocalCoopFrame {
@@ -194,6 +34,12 @@ pub struct LocalCoopFrame {
     pub weather_id: i32,
     pub hour: u8,
     pub minute: u8,
+    /// Peer id of the player whose car we are riding in (0 = none).
+    pub passenger_of: u32,
+    /// What we are doing, and how we and our car look (looks: `None` when not read yet).
+    pub actions: ActionState,
+    pub ped_looks: Option<PedLooks>,
+    pub veh_looks: Option<VehLooks>,
 }
 
 /// Interpolated pose & entity binding instruction emitted to `hook.rs` each simulation tick.
@@ -210,6 +56,16 @@ pub struct RemotePeerRenderState {
     pub interp_veh_heading_deg: f32,
     pub spawned_ped_ptr: u64,
     pub spawned_veh_ptr: u64,
+    /// Weapon in their hands (0 = none).
+    pub weapon_hash: u32,
+    /// Their speed, metres a second, so a moved car keeps rolling smoothly between updates.
+    pub vel: [f32; 3],
+    /// Peer id of the player whose car they ride in (0 = none); may be our own id.
+    pub passenger_of: u32,
+    /// What they are doing, and how they and their car look (from newer builds only).
+    pub actions: Option<ActionState>,
+    pub ped_looks: Option<PedLooks>,
+    pub veh_looks: Option<VehLooks>,
 }
 
 /// Actions emitted by `tick_network_and_peers` for `hook.rs` to synchronize world entities & weather/time.
@@ -244,6 +100,12 @@ pub struct CoopStatus {
     pub show_nametags: bool,
     pub sync_world: bool,
     pub empty_world: bool,
+    /// Set while joined to a dedicated server (its name; empty for a player-hosted lobby).
+    pub server_name: String,
+    pub server_players: u8,
+    pub server_max_players: u8,
+    /// Seconds since anything arrived from the host or server (0 while hosting).
+    pub host_silent_secs: u64,
 }
 
 struct RemotePeer {
@@ -264,6 +126,11 @@ struct RemotePeer {
     interp_veh_heading_deg: f32,
     spawned_ped_ptr: u64,
     spawned_veh_ptr: u64,
+    weapon_hash: u32,
+    passenger_of: u32,
+    actions: Option<ActionState>,
+    ped_looks: Option<PedLooks>,
+    veh_looks: Option<VehLooks>,
     last_rx: Instant,
 }
 
@@ -306,11 +173,22 @@ struct CoopRuntime {
     remote_display: String,
     peers: Vec<RemotePeer>,
     seq: u16,
+    /// Versions of the looks last sent (they go out once a second, and at once on a change).
+    last_looks_sent: (u32, u32),
     last_tx: Option<Instant>,
     last_step: Option<Instant>,
     last_world_sync_hour_min: (u8, u8),
     last_world_sync_weather: i32,
     loopback: Option<LoopbackHandle>,
+    server_name: String,
+    server_info: ServerInfo,
+    last_host_rx: Option<Instant>,
+    last_server_weather: i32,
+    last_weather_apply: Option<Instant>,
+    last_clock_apply: Option<Instant>,
+    silence_noticed: bool,
+    /// Clock and weather in the last world packet, to spot when someone changes them.
+    last_world_pkt: Option<((u8, u8), i32)>,
 }
 
 impl CoopRuntime {
@@ -326,12 +204,77 @@ impl CoopRuntime {
             remote_display: String::new(),
             peers: Vec::new(),
             seq: 0,
+            last_looks_sent: (0, 0),
             last_tx: None,
             last_step: None,
             last_world_sync_hour_min: (255, 255),
             last_world_sync_weather: -999,
             loopback: None,
+            server_name: String::new(),
+            server_info: ServerInfo { players: 0, max_players: 0 },
+            last_host_rx: None,
+            last_server_weather: -1,
+            last_weather_apply: None,
+            last_clock_apply: None,
+            silence_noticed: false,
+            last_world_pkt: None,
         }
+    }
+}
+
+/// Messages for the player (kicked, server stopped), collected by the menu with [`take_notices`].
+static COOP_NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+static COOP_NOTICE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn push_notice(msg: &str) {
+    let mut n = COOP_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    if n.len() < 8 {
+        n.push(msg.to_owned());
+    }
+    COOP_NOTICE_PENDING.store(true, Ordering::Release);
+}
+
+/// Whether a message is waiting (so the overlay wakes up to show it with the menu closed).
+pub fn has_notices() -> bool {
+    COOP_NOTICE_PENDING.load(Ordering::Acquire)
+}
+
+/// Takes the messages waiting for the player (shown as toasts by the menu).
+pub fn take_notices() -> Vec<String> {
+    if !has_notices() {
+        return Vec::new();
+    }
+    COOP_NOTICE_PENDING.store(false, Ordering::Release);
+    std::mem::take(&mut *COOP_NOTICES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Starts `tides-server.exe` from `dir` in its own minimised window, listening on `port`.
+/// Returns `Ok(false)` without starting another if something already uses that port (most likely a
+/// server started earlier), so the caller can just join it.
+pub fn start_local_server(dir: &std::path::Path, port: u16) -> Result<bool, String> {
+    if UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() {
+        return Ok(false);
+    }
+    let exe = dir.join("tides-server.exe");
+    if !exe.is_file() {
+        return Err(format!("tides-server.exe is not in {}", dir.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .raw_arg(format!("/c start \"Tide's Server\" /min \"{}\" --port {port}", exe.display()))
+            .current_dir(dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Could not start tides-server.exe: {e}"))?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Starting the server from the game needs Windows".to_owned())
     }
 }
 
@@ -391,7 +334,80 @@ pub fn status() -> CoopStatus {
         show_nametags: COOP_SHOW_NAMETAGS.load(Ordering::Relaxed),
         sync_world: COOP_SYNC_WORLD.load(Ordering::Relaxed),
         empty_world: COOP_EMPTY_WORLD.load(Ordering::Relaxed),
+        server_name: rt.server_name.clone(),
+        server_players: rt.server_info.players,
+        server_max_players: rt.server_info.max_players,
+        host_silent_secs: if rt.mode == COOP_MODE_CLIENT {
+            rt.last_host_rx.map_or(0, |t| t.elapsed().as_secs())
+        } else {
+            0
+        },
     }
+}
+
+impl CoopRuntime {
+    fn clear_server(&mut self) {
+        self.server_name.clear();
+        self.server_info = ServerInfo::default();
+        self.last_host_rx = None;
+        self.last_server_weather = -1;
+        self.last_weather_apply = None;
+        self.last_clock_apply = None;
+        self.silence_noticed = false;
+        self.last_world_pkt = None;
+    }
+
+    /// Keeps this game's clock and weather with the host's or server's, without setting them
+    /// again and again: setting the clock is heavy for the game (it stutters). They are set when
+    /// first joined, when someone changes them (a jump between packets), and otherwise only if
+    /// this game has drifted well away, at most every two minutes.
+    fn world_sync(&mut self, pkt: &CoopPacket, local: &LocalCoopFrame, now: Instant, actions: &mut CoopTickActions) {
+        let clock = (pkt.hour, pkt.minute);
+        let prev = self.last_world_pkt.replace((clock, pkt.weather_id));
+        let due = |t: Option<Instant>| t.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(120));
+        let jumped = prev.is_some_and(|(c, _)| clock_gap_minutes(c, clock) > 2);
+        let drifted = clock_gap_minutes((local.hour, local.minute), clock) > 10 && due(self.last_clock_apply);
+        if prev.is_none() || jumped || drifted {
+            self.last_clock_apply = Some(now);
+            actions.sync_clock = Some((i32::from(pkt.hour), i32::from(pkt.minute)));
+        }
+        if pkt.weather_id >= 0 {
+            let changed = prev.is_none_or(|(_, w)| w != pkt.weather_id);
+            let drifted = local.weather_id != pkt.weather_id && due(self.last_weather_apply);
+            if changed || drifted {
+                self.last_weather_apply = Some(now);
+                actions.sync_weather = Some(pkt.weather_id);
+            }
+        }
+    }
+}
+
+impl RemotePeer {
+    /// Takes in the extension records of a `STATE`: actions every time, looks when sent.
+    fn read_ext(&mut self, ext_bytes: &[u8]) {
+        self.actions = ext::find(ext_bytes, ext::TAG_ACTIONS).and_then(ActionState::from_bytes);
+        if let Some(l) = ext::find(ext_bytes, ext::TAG_PED_LOOKS).and_then(PedLooks::from_bytes) {
+            self.ped_looks = Some(l);
+        }
+        if let Some(l) = ext::find(ext_bytes, ext::TAG_VEH_LOOKS).and_then(VehLooks::from_bytes) {
+            self.veh_looks = Some(l);
+        }
+    }
+}
+
+/// Our own peer id while in a session (0 otherwise).
+pub fn local_peer_id() -> u32 {
+    let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if rt.mode == COOP_MODE_OFF { 0 } else { rt.local_peer_id }
+}
+
+/// The player whose shown car this is, if any.
+pub fn peer_id_for_vehicle(veh: u64) -> Option<u32> {
+    if veh <= 0x10000 {
+        return None;
+    }
+    let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    rt.peers.iter().find(|p| p.spawned_veh_ptr == veh).map(|p| p.peer_id)
 }
 
 /// Detects local routable non-link-local IPv6 address via OS UDP routing lookup (zero packets sent).
@@ -549,6 +565,8 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         rt.bind_display = format!("Client :{local_port}");
         rt.host_addr = Some(resolved);
         rt.remote_display = remote_str.clone();
+        rt.clear_server();
+        rt.last_host_rx = Some(Instant::now());
         rt.peers.clear();
         rt.seq = 1;
         rt.last_tx = Some(Instant::now());
@@ -596,6 +614,7 @@ pub fn leave_lobby() -> Vec<u64> {
     rt.remote_display.clear();
     rt.last_world_sync_hour_min = (255, 255);
     rt.last_world_sync_weather = -999;
+    rt.clear_server();
     to_despawn
 }
 
@@ -713,6 +732,32 @@ pub fn first_peer_pos() -> Option<(String, [f32; 3])> {
 }
 
 /// Binds a spawned live `CPed*` / `CVehicle*` pointer back onto a tracked remote peer.
+/// Records the person shown for a peer, keeping their car.
+pub fn set_peer_ped_ptr(peer_id: u32, ped_ptr: u64) {
+    let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = rt.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+        p.spawned_ped_ptr = ped_ptr;
+    }
+}
+
+/// Records the car shown for a peer.
+pub fn set_peer_vehicle_ptr(peer_id: u32, veh_ptr: u64) {
+    let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = rt.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+        p.spawned_veh_ptr = veh_ptr;
+    }
+}
+
+/// The car a peer is in and where (model, position, heading in degrees), if they are in one
+/// and no car is shown for them yet.
+pub fn peer_vehicle_wanted(peer_id: u32) -> Option<(u64, [f32; 3], f32)> {
+    let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    rt.peers
+        .iter()
+        .find(|p| p.peer_id == peer_id && p.in_vehicle && p.veh_model != 0 && p.spawned_veh_ptr == 0)
+        .map(|p| (p.veh_model, p.interp_veh_pos, p.interp_veh_heading_deg))
+}
+
 pub fn set_peer_entity_ptrs(peer_id: u32, ped_ptr: u64, veh_ptr: u64) {
     if let Ok(mut rt) = COOP_RUNTIME.try_lock()
         && let Some(peer) = rt.peers.iter_mut().find(|p| p.peer_id == peer_id)
@@ -720,6 +765,18 @@ pub fn set_peer_entity_ptrs(peer_id: u32, ped_ptr: u64, veh_ptr: u64) {
         peer.spawned_ped_ptr = ped_ptr;
         peer.spawned_veh_ptr = veh_ptr;
     }
+}
+
+/// Moves heading `from` a fraction `t` of the way to `to`, the short way round (degrees).
+pub fn lerp_heading_deg(from: f32, to: f32, t: f32) -> f32 {
+    if !from.is_finite() {
+        return to;
+    }
+    let d = (to - from + 540.0).rem_euclid(360.0) - 180.0;
+    if d.abs() > 120.0 {
+        return to;
+    }
+    (from + d * t + 360.0).rem_euclid(360.0)
 }
 
 /// Smooth dead-reckoning interpolation step combining `last_pos + vel * dt` with exponential smoothing.
@@ -878,7 +935,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     // 1. Drain up to 64 inbound non-blocking UDP datagrams.
     let mut recv_pkts: Vec<(SocketAddr, CoopPacket)> = Vec::new();
     if let Some(ref sock) = rt.socket {
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; COOP_MAX_PACKET];
         for _ in 0..64 {
             match sock.recv_from(&mut buf) {
                 Ok((n, src)) if n >= COOP_PACKET_SIZE => {
@@ -896,7 +953,33 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     }
 
     let sync_world = COOP_SYNC_WORLD.load(Ordering::Relaxed);
+    let mut disconnect: Option<&'static str> = None;
     for (src, pkt) in recv_pkts {
+        let from_host = rt.mode == COOP_MODE_CLIENT && rt.host_addr == Some(src);
+        if from_host {
+            rt.last_host_rx = Some(now);
+            rt.silence_noticed = false;
+        }
+        // A dedicated server's own packets: server name and player count, the world clock and
+        // weather, or a goodbye. Never a player, so nothing is spawned for them.
+        if (pkt.flags & FLAG_SERVER) != 0 {
+            if !from_host {
+                continue;
+            }
+            if pkt.kind == PKT_BYE {
+                disconnect = Some(
+                    DisconnectReason::from_u32(pkt.weapon_hash)
+                        .map_or("Disconnected by the server", DisconnectReason::message),
+                );
+                break;
+            }
+            rt.server_name = pkt.name.clone();
+            rt.server_info = ServerInfo::unpack(pkt.weapon_hash);
+            if sync_world && (pkt.flags & FLAG_SYNC_WORLD) != 0 {
+                rt.world_sync(&pkt, local, now, &mut actions);
+            }
+            continue;
+        }
         if pkt.kind == PKT_BYE {
             if let Some(idx) = rt.peers.iter().position(|p| p.peer_id == pkt.peer_id) {
                 let dead = rt.peers.remove(idx);
@@ -927,16 +1010,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             && (pkt.flags & FLAG_IS_HOST) != 0
             && (pkt.flags & FLAG_SYNC_WORLD) != 0
         {
-            if (pkt.hour, pkt.minute) != rt.last_world_sync_hour_min {
-                rt.last_world_sync_hour_min = (pkt.hour, pkt.minute);
-                actions.sync_clock = Some((i32::from(pkt.hour), i32::from(pkt.minute)));
-            }
-            if pkt.weather_id >= 0 && pkt.weather_id != rt.last_world_sync_weather {
-                rt.last_world_sync_weather = pkt.weather_id;
-                actions.sync_weather = Some(pkt.weather_id);
-            }
+            rt.world_sync(&pkt, local, now, &mut actions);
         }
-        let in_veh = (pkt.flags & FLAG_IN_VEHICLE) != 0;
+        let passenger_of = if (pkt.flags & FLAG_PASSENGER) != 0 { pkt.veh_model as u32 } else { 0 };
+        let in_veh = (pkt.flags & FLAG_IN_VEHICLE) != 0 && passenger_of == 0;
+        let pkt = CoopPacket { veh_model: if passenger_of != 0 { 0 } else { pkt.veh_model }, ..pkt };
         if let Some(peer) = rt.peers.iter_mut().find(|p| p.peer_id == pkt.peer_id) {
             peer.addr = src;
             peer.name = pkt.name;
@@ -948,6 +1026,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             peer.veh_model = pkt.veh_model;
             peer.last_veh_pos = pkt.veh_pos;
             peer.last_veh_heading_deg = pkt.veh_heading_deg;
+            peer.weapon_hash = pkt.weapon_hash;
+            peer.passenger_of = passenger_of;
+            peer.read_ext(&pkt.ext);
             peer.last_rx = now;
         } else if rt.peers.len() < MAX_COOP_PEERS {
             rt.peers.push(RemotePeer {
@@ -968,9 +1049,44 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 interp_veh_heading_deg: pkt.veh_heading_deg,
                 spawned_ped_ptr: 0,
                 spawned_veh_ptr: 0,
+                weapon_hash: pkt.weapon_hash,
+                passenger_of,
+                actions: None,
+                ped_looks: None,
+                veh_looks: None,
                 last_rx: now,
             });
+            if let Some(p) = rt.peers.last_mut() {
+                p.read_ext(&pkt.ext);
+            }
         }
+    }
+
+    if let Some(msg) = disconnect {
+        for dead in rt.peers.drain(..) {
+            for ptr in [dead.spawned_ped_ptr, dead.spawned_veh_ptr] {
+                if ptr > 0x10000 {
+                    actions.despawn_entities.push(ptr);
+                }
+            }
+        }
+        rt.socket = None;
+        rt.mode = COOP_MODE_OFF;
+        rt.host_addr = None;
+        rt.bind_display.clear();
+        rt.remote_display.clear();
+        rt.clear_server();
+        COOP_ACTIVE.store(false, Ordering::Release);
+        COOP_MODE.store(COOP_MODE_OFF, Ordering::Release);
+        push_notice(msg);
+        return actions;
+    }
+    if rt.mode == COOP_MODE_CLIENT
+        && !rt.silence_noticed
+        && rt.last_host_rx.is_some_and(|t| now.duration_since(t) > Duration::from_secs(10))
+    {
+        rt.silence_noticed = true;
+        push_notice("No reply from the server or host. Check the address, or that it is running.");
     }
 
     // 2. Evict timed-out peers (> 5.0s silent).
@@ -997,7 +1113,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         rt.last_tx = Some(now);
         rt.seq = rt.seq.wrapping_add(1);
         let mut flags = 0u16;
-        if local.in_vehicle {
+        if local.passenger_of != 0 {
+            flags |= FLAG_PASSENGER;
+        } else if local.in_vehicle {
             flags |= FLAG_IN_VEHICLE;
         }
         if rt.mode == COOP_MODE_HOST {
@@ -1015,7 +1133,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             pos: local.pos,
             vel: local.vel,
             heading_deg: local.heading_deg,
-            veh_model: local.veh_model,
+            veh_model: if local.passenger_of != 0 { u64::from(local.passenger_of) } else { local.veh_model },
             veh_pos: local.veh_pos,
             veh_heading_deg: local.veh_heading_deg,
             weapon_hash: local.weapon_hash,
@@ -1023,6 +1141,24 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             hour: local.hour,
             minute: local.minute,
             seq: rt.seq,
+            ext: {
+                let mut e = Vec::with_capacity(320);
+                ext::push(&mut e, ext::TAG_ACTIONS, &local.actions.to_bytes());
+                let every_second = rt.seq % 20 == 0;
+                if let Some(l) = &local.ped_looks
+                    && (every_second || l.version != rt.last_looks_sent.0)
+                {
+                    rt.last_looks_sent.0 = l.version;
+                    ext::push(&mut e, ext::TAG_PED_LOOKS, &l.to_bytes());
+                }
+                if let Some(l) = &local.veh_looks
+                    && (every_second || l.version != rt.last_looks_sent.1)
+                {
+                    rt.last_looks_sent.1 = l.version;
+                    ext::push(&mut e, ext::TAG_VEH_LOOKS, &l.to_bytes());
+                }
+                e
+            },
         }
         .encode();
         if let Some(ref sock) = rt.socket {
@@ -1047,7 +1183,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         let age = now.duration_since(peer.last_rx).as_secs_f32();
         peer.interp_pos =
             interpolate_peer_pose(peer.interp_pos, peer.last_pos, peer.last_vel, age, dt);
-        peer.interp_heading_deg = peer.last_heading_deg;
+        let turn = (dt.clamp(0.001, 0.1) * 12.0).clamp(0.08, 0.8);
+        peer.interp_heading_deg = lerp_heading_deg(peer.interp_heading_deg, peer.last_heading_deg, turn);
         if peer.in_vehicle {
             peer.interp_veh_pos = interpolate_peer_pose(
                 peer.interp_veh_pos,
@@ -1056,7 +1193,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 age,
                 dt,
             );
-            peer.interp_veh_heading_deg = peer.last_veh_heading_deg;
+            peer.interp_veh_heading_deg = lerp_heading_deg(peer.interp_veh_heading_deg, peer.last_veh_heading_deg, turn);
         }
         actions.peers.push(RemotePeerRenderState {
             peer_id: peer.peer_id,
@@ -1070,6 +1207,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             interp_veh_heading_deg: peer.interp_veh_heading_deg,
             spawned_ped_ptr: peer.spawned_ped_ptr,
             spawned_veh_ptr: peer.spawned_veh_ptr,
+            weapon_hash: peer.weapon_hash,
+            vel: peer.last_vel,
+            passenger_of: peer.passenger_of,
+            actions: peer.actions,
+            ped_looks: peer.ped_looks.clone(),
+            veh_looks: peer.veh_looks.clone(),
         });
     }
 
@@ -1078,6 +1221,51 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn world_sync_sets_the_clock_once_then_only_on_changes() {
+        let mut rt = CoopRuntime::new();
+        let t0 = Instant::now();
+        let pkt = |h: u8, m: u8, w: i32| CoopPacket { hour: h, minute: m, weather_id: w, ..CoopPacket::default() };
+        let local = |h: u8, m: u8, w: i32| LocalCoopFrame { hour: h, minute: m, weather_id: w, ..LocalCoopFrame::default() };
+        let run = |rt: &mut CoopRuntime, p: CoopPacket, l: LocalCoopFrame, secs: u64| {
+            let mut a = CoopTickActions::default();
+            rt.world_sync(&p, &l, t0 + Duration::from_secs(secs), &mut a);
+            (a.sync_clock, a.sync_weather)
+        };
+        // First packet: both set.
+        assert_eq!(run(&mut rt, pkt(12, 0, 3), local(9, 0, 1), 0), (Some((12, 0)), Some(3)));
+        // Normal ticking, game a few minutes off: left alone (setting the clock stutters the game).
+        for i in 1..60u64 {
+            let m = (i / 2) as u8;
+            assert_eq!(run(&mut rt, pkt(12, m, 3), local(12, m.saturating_sub(5), 3), i), (None, None), "tick {i}");
+        }
+        // Someone changes the time: set straight away.
+        assert_eq!(run(&mut rt, pkt(20, 0, 3), local(12, 30, 3), 61).0, Some((20, 0)));
+        // Weather change: set straight away.
+        assert_eq!(run(&mut rt, pkt(20, 0, 7), local(20, 0, 3), 62).1, Some(7));
+        // Drifted far: fixed, but at most every two minutes.
+        assert_eq!(run(&mut rt, pkt(20, 1, 7), local(21, 0, 7), 63).0, None);
+        assert_eq!(run(&mut rt, pkt(20, 1, 7), local(21, 0, 7), 62 + 120).0, Some((20, 1)));
+    }
+
+    #[test]
+    fn heading_smoothing_takes_the_short_way_round() {
+        assert!((lerp_heading_deg(350.0, 10.0, 0.5) - 0.0).abs() < 0.01);
+        assert!((lerp_heading_deg(10.0, 350.0, 0.5) - 0.0).abs() < 0.01 || (lerp_heading_deg(10.0, 350.0, 0.5) - 360.0).abs() < 0.01);
+        assert!((lerp_heading_deg(90.0, 100.0, 0.5) - 95.0).abs() < 0.01);
+        assert_eq!(lerp_heading_deg(0.0, 180.0, 0.5), 180.0, "a sudden about-turn is not swept through");
+    }
+
+    #[test]
+    fn passenger_flag_carries_whose_car() {
+        let local = LocalCoopFrame { in_vehicle: true, veh_model: 0xABCD, passenger_of: 42, ..LocalCoopFrame::default() };
+        let flags = if local.passenger_of != 0 { FLAG_PASSENGER } else { FLAG_IN_VEHICLE };
+        let p = CoopPacket { kind: PKT_STATE, flags, veh_model: u64::from(local.passenger_of), ..CoopPacket::default() };
+        let back = CoopPacket::decode(&p.encode()).unwrap();
+        assert_eq!(back.flags & FLAG_IN_VEHICLE, 0, "no car is spawned for a passenger");
+        assert_eq!(back.veh_model as u32, 42);
+    }
+
     use super::*;
 
     #[test]
@@ -1103,6 +1291,7 @@ mod tests {
             hour: 19,
             minute: 42,
             seq: 77,
+            ext: Vec::new(),
         };
         let raw = pkt.encode();
         assert_eq!(raw.len(), COOP_PACKET_SIZE);
@@ -1174,4 +1363,10 @@ mod tests {
         assert!(!is_active());
         assert_eq!(status().peer_count, 0);
     }
+}
+
+/// The cars shown for other players.
+pub fn peer_vehicle_ptrs() -> Vec<u64> {
+    let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    rt.peers.iter().map(|p| p.spawned_veh_ptr).filter(|&v| v > 0x10000).collect()
 }

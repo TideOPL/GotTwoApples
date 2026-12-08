@@ -1,4 +1,4 @@
-//! D3D12 swapchain overlay uploader for Menyoo DX12 — Universal DirectX 12 Overlay,
+//! D3D12 swapchain overlay uploader for Tide's Trainer — Universal DirectX 12 Overlay,
 //! plus a standalone interactive Win32 preview window (`menyoo-preview`).
 
 use std::path::{Path, PathBuf};
@@ -22,14 +22,25 @@ struct InflightSnap {
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     path: PathBuf,
     ready_at_frame: u64,
-    crop_preview: bool,
+    mode: SnapMode,
+}
+
+/// What a backbuffer readback is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapMode {
+    /// Full-resolution PNG at the given path.
+    FullPng,
+    /// 320x180 preview PNG at the given path.
+    PreviewPng,
+    /// Full-resolution RGB kept in memory for the photo studio ([`take_memory_capture`]).
+    Memory,
 }
 
 // SAFETY: accessed solely under `SNAP_STATE` mutex on the present path.
 unsafe impl Send for InflightSnap {}
 
 struct SnapState {
-    requested: Option<(PathBuf, bool)>,
+    requested: Option<(PathBuf, SnapMode)>,
     inflight: Option<InflightSnap>,
 }
 
@@ -41,19 +52,85 @@ static SNAP_STATE: Mutex<SnapState> = Mutex::new(SnapState {
 });
 
 /// Queues a one-shot GPU readback of the fully composited swapchain backbuffer
-/// (3D title + Post-FX + Menyoo overlay) saved to `path` as a full-resolution PNG.
+/// (3D title + Post-FX + Tide's Trainer overlay) saved to `path` as a full-resolution PNG.
 pub fn request_composited_png(path: PathBuf) {
     let mut g = SNAP_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    g.requested = Some((path, false));
+    g.requested = Some((path, SnapMode::FullPng));
     SNAP_ACTIVE.store(true, Ordering::Release);
 }
 
 /// Queues a one-shot cropped `320x180` live in-game preview PNG snapshot saved into
-/// `menyooStuff/Previews/.../*.png`, then invalidates `PreviewCache` immediately!
+/// `TidesTrainer/Previews/.../*.png`, then invalidates `PreviewCache` immediately!
 pub(crate) fn request_preview_snap(path: PathBuf) {
     let mut g = SNAP_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    g.requested = Some((path, true));
+    g.requested = Some((path, SnapMode::PreviewPng));
     SNAP_ACTIVE.store(true, Ordering::Release);
+}
+
+/// The last frame captured by [`request_memory_capture`], waiting to be taken.
+static MEM_FRAME: Mutex<Option<super::photo_booth::Frame>> = Mutex::new(None);
+
+/// Queues a readback of the next presented frame (with nothing of the trainer drawn on it while the
+/// HUD is hidden) into memory; collect it with [`take_memory_capture`] a few frames later.
+pub(crate) fn request_memory_capture() {
+    if let Ok(mut f) = MEM_FRAME.lock() {
+        *f = None;
+    }
+    let mut g = SNAP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.requested = Some((PathBuf::new(), SnapMode::Memory));
+    SNAP_ACTIVE.store(true, Ordering::Release);
+}
+
+/// The frame from [`request_memory_capture`], once it has arrived.
+pub(crate) fn take_memory_capture() -> Option<super::photo_booth::Frame> {
+    MEM_FRAME.lock().ok().and_then(|mut f| f.take())
+}
+
+/// Tightly packed RGB of a mapped readback, or `None` for a format we can't read.
+fn decode_rgb(format: DXGI_FORMAT, rows: &[u8], w: usize, h: usize, pitch: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let row = &rows[y * pitch..];
+        match format {
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_TYPELESS => {
+                for x in 0..w {
+                    out.extend_from_slice(&[row[x * 4 + 2], row[x * 4 + 1], row[x * 4]]);
+                }
+            }
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
+                for x in 0..w {
+                    out.extend_from_slice(&row[x * 4..x * 4 + 3]);
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
+                for x in 0..w {
+                    let px = u32::from_le_bytes([row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]]);
+                    out.extend_from_slice(&[
+                        (((px & 0x3FF) * 255 + 511) / 1023) as u8,
+                        ((((px >> 10) & 0x3FF) * 255 + 511) / 1023) as u8,
+                        ((((px >> 20) & 0x3FF) * 255 + 511) / 1023) as u8,
+                    ]);
+                }
+            }
+            DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                for x in 0..w {
+                    let o = x * 8;
+                    out.extend_from_slice(&[
+                        f16_to_srgb_u8(u16::from_le_bytes([row[o], row[o + 1]])),
+                        f16_to_srgb_u8(u16::from_le_bytes([row[o + 2], row[o + 3]])),
+                        f16_to_srgb_u8(u16::from_le_bytes([row[o + 4], row[o + 5]])),
+                    ]);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Makes the preview card reload images from disk (after new photos were written).
+pub(crate) fn mark_preview_cache_stale() {
+    PREVIEW_CACHE_STALE.store(true, Ordering::Release);
 }
 
 pub(crate) fn take_preview_cache_stale() -> bool {
@@ -120,11 +197,21 @@ fn save_inflight_png(snap: &InflightSnap) {
     // SAFETY: `ready_at_frame` waited >=4 presents so the GPU copy is retired.
     unsafe {
         if snap.buffer.Map(0, None, Some(&mut data)).is_err() {
-            tracing::warn!(path = %snap.path.display(), "Menyoo composited PNG Map failed");
+            tracing::warn!(path = %snap.path.display(), "Tide's Trainer composited PNG Map failed");
             return;
         }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
-        if snap.crop_preview {
+        if snap.mode == SnapMode::Memory {
+            let rgb = decode_rgb(fp.Format, rows, w, h, pitch);
+            snap.buffer.Unmap(0, None);
+            if let Some(rgb) = rgb
+                && let Ok(mut f) = MEM_FRAME.lock()
+            {
+                *f = Some(super::photo_booth::Frame { w, h, rgb });
+            }
+            return;
+        }
+        if snap.mode == SnapMode::PreviewPng {
             // Crop clean 16:9 center-right 3D viewport (clear of left menu panel) -> 320x180 RGBA PNG!
             let dst_w = super::previews::PREVIEW_W;
             let dst_h = super::previews::PREVIEW_H;
@@ -206,7 +293,7 @@ fn save_inflight_png(snap: &InflightSnap) {
                     dst_h as u32,
                     &rgba,
                 ) {
-                    tracing::warn!(error = %e, path = %snap.path.display(), "Menyoo live preview PNG write failed");
+                    tracing::warn!(error = %e, path = %snap.path.display(), "Tide's Trainer live preview PNG write failed");
                 } else {
                     PREVIEW_CACHE_STALE.store(true, Ordering::Release);
                 }
@@ -261,7 +348,7 @@ fn save_inflight_png(snap: &InflightSnap) {
                     }
                 }
                 other => {
-                    tracing::warn!(format = other.0, "Menyoo composited PNG unsupported format");
+                    tracing::warn!(format = other.0, "Tide's Trainer composited PNG unsupported format");
                     snap.buffer.Unmap(0, None);
                     return;
                 }
@@ -283,7 +370,7 @@ fn save_inflight_png(snap: &InflightSnap) {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Err(e) = std::fs::write(&snap.path, png) {
-            tracing::warn!(error = %e, path = %snap.path.display(), "Menyoo composited PNG write failed");
+            tracing::warn!(error = %e, path = %snap.path.display(), "Tide's Trainer composited PNG write failed");
         }
     }
 }
@@ -311,7 +398,7 @@ fn step_composited_snapshot(
 
     // 2. Kick off a newly requested backbuffer readback while `back` is in RENDER_TARGET state!
     if g.inflight.is_none()
-        && let Some((path, crop_preview)) = g.requested.take()
+        && let Some((path, mode)) = g.requested.take()
     {
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0u64;
@@ -392,7 +479,7 @@ fn step_composited_snapshot(
                     footprint,
                     path,
                     ready_at_frame: cur_frame.saturating_add(4),
-                    crop_preview,
+                    mode,
                 });
             }
         }
@@ -572,7 +659,7 @@ fn barrier(
     }
 }
 
-/// Uploads the Menyoo overlay texture (only when `dirty_pixels` is `Some`) using a
+/// Uploads the Tide's Trainer overlay texture (only when `dirty_pixels` is `Some`) using a
 /// full-frame staging transfer and alpha-blends it over `back` (`RENDER_TARGET` state).
 /// Backwards-compatible wrapper around [`record_overlay_rect`].
 #[allow(dead_code)]
@@ -610,7 +697,7 @@ pub(crate) fn record_overlay_rect(
             Err(e) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
-                    tracing::warn!(error = %e, "Menyoo GPU overlay surface creation failed");
+                    tracing::warn!(error = %e, "Tide's Trainer GPU overlay surface creation failed");
                 });
                 return false;
             }
@@ -722,7 +809,7 @@ pub(crate) fn record_overlay_rect(
 }
 
 /// Interactive standalone preview window (`menyoo-preview`) to test
-/// Menyoo DX12 — Universal DirectX 12 Overlay UI, sounds, themes & controls in 1 second!
+/// Tide's Trainer — Universal DirectX 12 Overlay UI, sounds, themes & controls in 1 second!
 pub fn run_interactive_preview() {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -803,7 +890,7 @@ pub fn run_interactive_preview() {
     super::force_enable_for_preview();
     let class: Vec<u16> = "MenyooDX12Preview\0".encode_utf16().collect();
     let title: Vec<u16> =
-        "Menyoo DX12 — Universal DirectX 12 Overlay [Live UI & Sound Preview | F7 = Toggle | Arrows/Enter/Bksp]\0"
+        "Tide's Trainer — Universal DirectX 12 Overlay [Live UI & Sound Preview | F7 = Toggle | Arrows/Enter/Bksp]\0"
             .encode_utf16()
             .collect();
 

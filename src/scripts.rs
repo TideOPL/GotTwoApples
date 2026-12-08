@@ -1,4 +1,4 @@
-//! Zero-compile embedded script & macro runner (`menyooStuff/scripts/*.ms` & `*.txt`).
+//! Zero-compile embedded script & macro runner (`TidesTrainer/scripts/*.ms` & `*.txt`).
 //!
 //! - Pure-Rust, zero external dependencies, non-blocking tick-by-tick execution.
 //! - **0.00 ms idle overhead** when no script is running (single relaxed `AtomicUsize` check).
@@ -74,7 +74,7 @@ pub fn has_running_scripts() -> bool {
     ACTIVE_SCRIPT_COUNT.load(Ordering::Relaxed) != 0
 }
 
-/// Ensures `menyooStuff/scripts/` exists and scans available `*.ms` and `*.txt` scripts.
+/// Ensures `TidesTrainer/scripts/` exists and scans available `*.ms` and `*.txt` scripts.
 pub fn init_scripts(stuff_dir: &Path) {
     {
         let mut g = SCRIPT_STUFF_DIR.lock().unwrap_or_else(|e| e.into_inner());
@@ -85,7 +85,7 @@ pub fn init_scripts(stuff_dir: &Path) {
     let _ = reload_scripts();
 }
 
-/// Rescans `menyooStuff/scripts/` (`*.ms` and `*.txt`, skipping `README.txt`).
+/// Rescans `TidesTrainer/scripts/` (`*.ms` and `*.txt`, skipping `README.txt`).
 pub fn reload_scripts() -> usize {
     let stuff_dir = SCRIPT_STUFF_DIR
         .lock()
@@ -144,7 +144,7 @@ pub fn reload_scripts() -> usize {
     cnt
 }
 
-/// Returns all discovered scripts in `menyooStuff/scripts/`.
+/// Returns all discovered scripts in `TidesTrainer/scripts/`.
 pub fn list_scripts() -> Vec<ScriptEntry> {
     SCRIPT_CATALOG
         .lock()

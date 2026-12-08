@@ -1,14 +1,14 @@
-//! Menyoo DX12 — Universal DirectX 12 Overlay (integrated into DX12 Host).
+//! Tide's Trainer — Universal DirectX 12 Overlay (integrated into DX12 Host).
 //!
 //! Opt-in behind `MENYOO_DX12=1` (default OFF so automated A/B benchmarks
 //! remain 100% untouched). Provides:
-//! - Pixel-faithful Menyoo DX12 UI (`Menu.cpp` geometry, gradients, rank-globe
+//! - Pixel-faithful Tide's Trainer UI (`Menu.cpp` geometry, gradients, rank-globe
 //!   ON/OFF orbs, Pricedown outlined titlebox, animated `MP_MENU_GLARE`,
 //!   `"REVAMPED FOR DirectX 12"` ribbon, 16 themes, colour swatch previews,
 //!   bottom-left overlay feed toasts, and bottom-right instructional buttons).
 //! - Authentic polyphonic frontend audio (`FocusIn`, `NAV_UP_DOWN`,
 //!   `NAV_LEFT_RIGHT`, `SELECT`, `BACK`, `Text_Arrive_Tone`, `ERROR`) + drop-in
-//!   custom `menyooStuff/Sounds/*.wav` support.
+//!   custom `TidesTrainer/Sounds/*.wav` support.
 //! - Authentic keyboard (`F8`, Arrows/Numpad, Enter, Backspace) + Gamepad
 //!   Controller (`RB + D-Pad Left`, D-Pad, A, B) controls with exact 630 ms
 //!   `MenuPressTimer` hold-repeat and real `Menu::DisableControls()` suppression.
@@ -18,21 +18,26 @@
 //!   and controller rumble control).
 
 pub mod config;
+pub mod freecam;
 pub mod coop;
 pub mod d3d12_quad;
 pub mod gpu;
 pub mod hook;
 pub mod host_bridge;
 pub mod i18n;
+pub mod larp_hold;
 pub mod menu;
 pub mod names;
+pub mod photo_booth;
 pub mod plugins;
 pub mod postfx;
+pub mod profiler;
 pub mod previews;
 pub mod render;
 pub mod scripts;
-pub mod sound;
 pub mod trainer;
+#[cfg(test)]
+mod ui_snapshots;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -140,6 +145,7 @@ fn sync_capture_flags(state: &MenyooState) {
     AWAITING_REBIND_ACTIVE.store(rebind_active, Ordering::Release);
     BRIDGE.awaiting_rebind.store(rebind_active, Ordering::Release);
     DISPLAY_FPS_ACTIVE.store(state.cfg.display_fps, Ordering::Relaxed);
+    profiler::set_enabled(state.cfg.profiler, state.cfg.profiler_on_screen);
     DISPLAY_TELEMETRY_ACTIVE.store(state.cfg.display_telemetry, Ordering::Relaxed);
     QUICK_HOTKEYS_ACTIVE.store(state.cfg.quick_hotkeys, Ordering::Relaxed);
     if prompt_active || rebind_active {
@@ -267,12 +273,12 @@ pub(crate) fn push_mouse_wheel(delta: i32) {
     PENDING_WHEEL.fetch_add(delta, Ordering::Relaxed);
 }
 
-/// Forwards host `WM_MOUSEWHEEL` deltas from the host window proc into Menyoo.
+/// Forwards host `WM_MOUSEWHEEL` deltas from the host window proc into Tide's Trainer.
 pub fn notify_mouse_wheel(delta: i32) {
     push_mouse_wheel(delta);
 }
 
-/// Enables Menyoo automatically when loaded as a drop-in DX12 proxy (`dxgi.dll`),
+/// Enables Tide's Trainer automatically when loaded as a drop-in DX12 proxy (`dxgi.dll`),
 /// unless explicitly disabled via `MENYOO_DX12=0`.
 pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
     if let Some(dir) = stuff_dir {
@@ -289,13 +295,13 @@ pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
     let _ = resolve_xinput_get_state();
     PROXY_MODE.store(true, Ordering::Release);
     PREVIEW_FORCED.store(true, Ordering::Release);
-    // Load `menyooConfig.ini` immediately so custom `open_key` / `startup_key` takes effect on frame 0.
+    // Load `TidesTrainer.ini` immediately so custom `open_key` / `startup_key` takes effect on frame 0.
     let _ = runtime();
     ensure_input_thread();
     true
 }
 
-/// Returns the active Win32 virtual-key code configured to toggle Menyoo (e.g. `0x76` = F7).
+/// Returns the active Win32 virtual-key code configured to toggle Tide's Trainer (e.g. `0x76` = F7).
 pub fn open_key_vk() -> u32 {
     BRIDGE.open_vk.load(Ordering::Relaxed)
 }
@@ -565,7 +571,7 @@ pub(crate) fn force_enable_for_preview() {
     rt.state.open_menu();
 }
 
-/// Exact Menyoo `MenuPressTimer` (`Menu.cpp` lines 54-113):
+/// Exact Tide's Trainer `MenuPressTimer` (`Menu.cpp` lines 54-113):
 /// 630 ms initial hold delay before rapid scroll repeats every 55 ms.
 #[derive(Default)]
 struct PressTimer {
@@ -711,7 +717,7 @@ fn runtime() -> &'static Mutex<Runtime> {
 type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
 
 /// Resolves the genuine unhooked `user32!GetAsyncKeyState` directly via `GetProcAddress`
-/// so Menyoo's own input polling never observes host `.exe` IAT suppression hooks.
+/// so Tide's Trainer's own input polling never observes host `.exe` IAT suppression hooks.
 fn resolve_real_get_async_key_state() -> Option<GetAsyncKeyStateFn> {
     static FN: OnceLock<Option<GetAsyncKeyStateFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
@@ -729,6 +735,48 @@ fn resolve_real_get_async_key_state() -> Option<GetAsyncKeyStateFn> {
             std::mem::transmute::<unsafe extern "system" fn() -> isize, GetAsyncKeyStateFn>(p)
         })
     })
+}
+
+/// Keys that can type a character: space, digits, letters, numpad, and the punctuation keys.
+const TYPING_KEYS: [std::ops::RangeInclusive<usize>; 7] =
+    [0x20..=0x20, 0x30..=0x39, 0x41..=0x5A, 0x60..=0x6F, 0xBA..=0xC0, 0xDB..=0xDF, 0xE2..=0xE2];
+
+fn caps_lock_on() -> bool {
+    // SAFETY: plain Win32 key state query.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x14) & 1 != 0 }
+}
+
+/// The character a key types with the foreground window's keyboard layout, or None for keys
+/// that type nothing (and dead keys). Does not disturb the game's own keyboard state.
+fn typed_char(vk: u32, shift: bool, altgr: bool, caps: bool) -> Option<char> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VK_TO_VSC, MapVirtualKeyW, ToUnicodeEx};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut state = [0u8; 256];
+    if shift {
+        state[0x10] = 0x80;
+        state[0xA0] = 0x80;
+    }
+    if altgr {
+        for k in [0x11, 0x12, 0xA2, 0xA5] {
+            state[k] = 0x80;
+        }
+    }
+    if caps {
+        state[0x14] = 0x01;
+    }
+    state[0x90] = 0x01; // Num Lock on, so the numpad types digits.
+    let mut buf = [0u16; 8];
+    // SAFETY: plain Win32 calls with stack buffers; flag 4 leaves the keyboard state untouched.
+    let n = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let layout = GetKeyboardLayout(thread);
+        let scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        ToUnicodeEx(vk, scan, &state, &mut buf, 4, Some(layout))
+    };
+    if n != 1 {
+        return None;
+    }
+    char::from_u32(u32::from(buf[0])).filter(|c| !c.is_control())
 }
 
 #[inline]
@@ -764,7 +812,7 @@ type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
 /// Resolves the genuine unhooked `XInputGetState` export directly from `xinput1_4.dll` /
 /// `xinput9_1_0.dll` / `xinput1_3.dll` via `GetProcAddress`, preferring whichever XInput DLL
-/// is already loaded in the process so Menyoo never reads its own host IAT hook.
+/// is already loaded in the process so Tide's Trainer never reads its own host IAT hook.
 fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
@@ -945,13 +993,13 @@ fn norm_joy_axis(raw: u32, invert: bool) -> f32 {
     }
 }
 
-/// Translates a WinMM `JOYINFOEX` snapshot into Menyoo's unified `BRIDGE.pad_*` bitmask & axes.
+/// Translates a WinMM `JOYINFOEX` snapshot into Tide's Trainer's unified `BRIDGE.pad_*` bitmask & axes.
 ///
 /// Works identically for PS5 DualSense & PS4 DualShock 4 over BOTH USB and Bluetooth:
-/// - **R1 + D-Pad Left** toggles Menyoo open/close (`0x0800 | 0x0100`).
+/// - **R1 + D-Pad Left** toggles Tide's Trainer open/close (`0x0800 | 0x0100`).
 /// - **Cross (`Bit 1`)** = Select (`0x0004`), **Circle (`Bit 2`)** = Back (`0x0008`).
 /// - **L1/R1 (`Bits 4/5`)** = LB/RB (`0x0400`/`0x0800`), **Left Stick** = FreeCam/NoClip.
-fn translate_joy_to_bridge(info: &JoyInfoEx, pad_kind: u8) -> (u32, u8, u8, f32, f32) {
+fn translate_joy_to_bridge(info: &JoyInfoEx, pad_kind: u8) -> (u32, u8, u8, f32, f32, f32, f32) {
     let b = info.dw_buttons;
     let mut mask = 0u32;
 
@@ -1011,12 +1059,17 @@ fn translate_joy_to_bridge(info: &JoyInfoEx, pad_kind: u8) -> (u32, u8, u8, f32,
 
     let lx = norm_joy_axis(info.dw_xpos, false);
     let ly = norm_joy_axis(info.dw_ypos, true);
-    (mask, lt, rt, lx, ly)
+    // DualSense / DualShock 4 report the right stick as Z (X axis) and Rz (Y axis).
+    let rx = norm_joy_axis(info.dw_zpos, false);
+    let ry = norm_joy_axis(info.dw_rpos, true);
+    (mask, lt, rt, lx, ly, rx, ry)
 }
 
 #[inline]
 fn publish_joy_connected_state(info: &JoyInfoEx, pad_kind: u8) {
-    let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(info, pad_kind);
+    let (mask, lt, rt, lx, ly, rx, ry) = translate_joy_to_bridge(info, pad_kind);
+    BRIDGE.pad_rx_bits.store(rx.to_bits(), Ordering::Relaxed);
+    BRIDGE.pad_ry_bits.store(ry.to_bits(), Ordering::Relaxed);
     BRIDGE.pad_kind.store(pad_kind, Ordering::Relaxed);
     BRIDGE.pad_lt_u8.store(u32::from(lt), Ordering::Relaxed);
     BRIDGE.pad_rt_u8.store(u32::from(rt), Ordering::Relaxed);
@@ -1121,6 +1174,8 @@ fn publish_xinput_connected_state(state: &XInputState) {
     BRIDGE.pad_rt_u8.store(u32::from(state.gamepad.b_right_trigger), Ordering::Relaxed);
     BRIDGE.pad_lx_bits.store(norm_axis(state.gamepad.s_thumb_lx).to_bits(), Ordering::Relaxed);
     BRIDGE.pad_ly_bits.store(norm_axis(state.gamepad.s_thumb_ly).to_bits(), Ordering::Relaxed);
+    BRIDGE.pad_rx_bits.store(norm_axis(state.gamepad.s_thumb_rx).to_bits(), Ordering::Relaxed);
+    BRIDGE.pad_ry_bits.store(norm_axis(state.gamepad.s_thumb_ry).to_bits(), Ordering::Relaxed);
     // When running via standalone proxy DLL (or when host reports no connected pad),
     // translate XInput buttons directly so `RB + D-Pad Left` works on any DX12 app!
     if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
@@ -1152,6 +1207,8 @@ fn xinput_has_activity(state: &XInputState) -> bool {
         || gp.b_right_trigger > 12
         || gp.s_thumb_lx.unsigned_abs() > 7849
         || gp.s_thumb_ly.unsigned_abs() > 7849
+        || gp.s_thumb_rx.unsigned_abs() > 8689
+        || gp.s_thumb_ry.unsigned_abs() > 8689
 }
 
 fn poll_xinput_analog(focused: bool) {
@@ -1164,6 +1221,8 @@ fn poll_xinput_analog(focused: bool) {
             BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
             BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
             BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            BRIDGE.pad_rx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            BRIDGE.pad_ry_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         }
         return;
     }
@@ -1222,6 +1281,8 @@ fn poll_xinput_analog(focused: bool) {
         BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
         BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        BRIDGE.pad_rx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        BRIDGE.pad_ry_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
             let _ = feed_gamepad_buttons_inner(0, false);
         }
@@ -1249,7 +1310,7 @@ fn mouse_hover_should_dispatch(
     (cx - prev_cx).abs() >= 2 || (cy - prev_cy).abs() >= 2
 }
 
-/// Starts a lightweight 120 Hz keyboard poller so Menyoo responds instantaneously
+/// Starts a lightweight 120 Hz keyboard poller so Tide's Trainer responds instantaneously
 /// even if DirectX 12 is currently loading or running at low FPS.
 fn ensure_input_thread() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1259,10 +1320,26 @@ fn ensure_input_thread() {
             .spawn(|| {
                 loop {
                     poll_keyboard_now();
+                    tick_larp_hold();
                     std::thread::sleep(Duration::from_millis(8));
                 }
             });
     });
+}
+
+/// Tells larp (when it runs us with `LARP_TRAINER=1`) to hold the menu's controller buttons
+/// back from the game while Tide's Trainer is open, its `RB + D-Pad Left` chord is down, or a text
+/// prompt / rebind owns the pad. See [`larp_hold`].
+fn tick_larp_hold() {
+    // Unit tests drive `larp_hold` directly against a page of their own.
+    if cfg!(test) {
+        return;
+    }
+    let want = enabled()
+        && (BRIDGE.menu_open.load(Ordering::Relaxed)
+            || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
+            || full_keyboard_capture_active());
+    larp_hold::tick(want, monotonic_ms());
 }
 
 /// Computes the normalized Cinema FreeCam roll axis (`-1` = Q / LB / L1 left, `0` = neutral,
@@ -1312,7 +1389,7 @@ fn poll_keyboard_now() {
     let open_raw = open_vk != 0 && key_down(open_vk);
     let ctrl = open_raw && key_down(0x11); // Only query VK_CONTROL when open_vk is held!
 
-    // Hot-reload `menyooConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav` on Ctrl + OpenKey!
+    // Hot-reload `TidesTrainer.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav` on Ctrl + OpenKey!
     static PREV_RELOAD: AtomicBool = AtomicBool::new(false);
     let reload_chord = ctrl && open_raw;
     let trigger_reload = reload_chord && !PREV_RELOAD.swap(reload_chord, Ordering::Relaxed);
@@ -1338,8 +1415,8 @@ fn poll_keyboard_now() {
             || (hook::active_loop_mask() & hook::LOOP_FREECAM_NOCLIP) != 0;
         if cam_roll_active {
             let roll = compute_freecam_roll_input(
-                key_down(0x51), // VK 'Q'
-                key_down(0x45), // VK 'E'
+                key_down(0x5A), // VK 'Z' (Q/E fly down/up)
+                key_down(0x43), // VK 'C'
                 BRIDGE.pad_buttons.load(Ordering::Relaxed),
             );
             BRIDGE.freecam_roll_input.store(roll, Ordering::Relaxed);
@@ -1517,37 +1594,15 @@ fn poll_keyboard_now() {
         } else if edge(0x08, &mut prev) {
             rt.state.handle_text_input(None, true, false, false);
         } else {
-            // A-Z
-            for vk in 0x41usize..=0x5A {
-                if edge(vk, &mut prev) {
-                    let c = if shift { vk as u8 as char } else { (vk as u8 + 32) as char };
+            // Every key that types something, read through the player's own keyboard layout, so
+            // `: [ ] / @` and the rest work on any layout (IP addresses need `:` and `[ ]`).
+            let altgr = key_down(0xA5);
+            let caps = caps_lock_on();
+            for vk in TYPING_KEYS.iter().flat_map(|r| r.clone()) {
+                if edge(vk, &mut prev)
+                    && let Some(c) = typed_char(vk as u32, shift, altgr, caps)
+                {
                     rt.state.handle_text_input(Some(c), false, false, false);
-                }
-            }
-            // 0-9 top row & numpad
-            for vk in 0x30usize..=0x39 {
-                if edge(vk, &mut prev) {
-                    rt.state.handle_text_input(Some(vk as u8 as char), false, false, false);
-                }
-            }
-            for vk in 0x60usize..=0x69 {
-                if edge(vk, &mut prev) {
-                    let c = (b'0' + (vk - 0x60) as u8) as char;
-                    rt.state.handle_text_input(Some(c), false, false, false);
-                }
-            }
-            // Space, -, ., ,, _
-            for (vk, normal, shifted) in [
-                (0x20usize, ' ', ' '),
-                (0xBDusize, '-', '_'),
-                (0xBEusize, '.', '.'),
-                (0xBCusize, ',', ','),
-                (0x6Dusize, '-', '-'),
-                (0x6Eusize, '.', '.'),
-            ] {
-                if edge(vk, &mut prev) {
-                    rt.state
-                        .handle_text_input(Some(if shift { shifted } else { normal }), false, false, false);
                 }
             }
         }
@@ -1568,7 +1623,7 @@ fn poll_keyboard_now() {
     let Runtime { state, timer, .. } = &mut *rt;
     timer.step(open, up, down, left, right, select, back, false, state);
 
-    // Classic Menyoo Mouse Support (`Menu::bit_mouse`) while menu is open.
+    // Classic Tide's Trainer Mouse Support (`Menu::bit_mouse`) while menu is open.
     if state.is_open && state.cfg.mouse_support {
         static PREV_LMB: AtomicBool = AtomicBool::new(false);
         static PREV_RMB: AtomicBool = AtomicBool::new(false);
@@ -1634,7 +1689,7 @@ pub fn shutdown() {
     plugins::unload_all_plugins();
 }
 
-/// Records the mapped title PE base address for Menyoo's Engine Inspector &
+/// Records the mapped title PE base address for Tide's Trainer's Engine Inspector &
 /// optionally installs the self-validating 5-byte main-thread cheat dispatcher
 /// when `MENYOO_DX12_LIVE_HOOKS=1`.
 pub fn set_title_image_base(base: usize) {
@@ -1653,14 +1708,14 @@ pub fn set_title_image_base(base: usize) {
                     tracing::info!(
                         base = format_args!("{base:#x}"),
                         callsite = format_args!("{:#x}", rvas.main_tick_callsite),
-                        "Menyoo 5-byte main-thread cheat dispatcher installed"
+                        "Tide's Trainer 5-byte main-thread cheat dispatcher installed"
                     );
                     if let Ok(mut rt) = runtime().try_lock() {
                         rt.state.rvas = rvas;
                         rt.state.dirty = true;
                     }
                 }
-                Err(e) => tracing::warn!(reason = e, "Menyoo main-thread cheat hook not installed"),
+                Err(e) => tracing::warn!(reason = e, "Tide's Trainer main-thread cheat hook not installed"),
             }
             res
         } else {
@@ -1669,9 +1724,9 @@ pub fn set_title_image_base(base: usize) {
     }
 }
 
-/// Feeds real Gamepad controller button bitmask (from host input) into Menyoo.
-/// Exact classic Menyoo combo: `RB (0x800) + D-Pad Left (0x100)` toggles open/close.
-/// Returns `true` if Menyoo is currently open and the caller should suppress menu buttons.
+/// Feeds real Gamepad controller button bitmask (from host input) into Tide's Trainer.
+/// Exact classic Tide's Trainer combo: `RB (0x800) + D-Pad Left (0x100)` toggles open/close.
+/// Returns `true` if Tide's Trainer is currently open and the caller should suppress menu buttons.
 pub fn feed_gamepad_buttons(buttons: u32, pad_connected: bool) -> bool {
     HOST_FEEDS_GAMEPAD.store(pad_connected, Ordering::Relaxed);
     feed_gamepad_buttons_inner(buttons, pad_connected)
@@ -1835,7 +1890,7 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
         || nav_suppress != 0
 }
 
-/// True while Menyoo is open (used by `gameinput.rs` for `Menu::DisableControls()`).
+/// True while Tide's Trainer is open (used by `gameinput.rs` for `Menu::DisableControls()`).
 pub fn is_open() -> bool {
     enabled() && BRIDGE.menu_open.load(Ordering::Relaxed)
 }
@@ -1848,13 +1903,13 @@ fn full_keyboard_capture_active() -> bool {
         || BRIDGE.awaiting_rebind.load(Ordering::Relaxed)
 }
 
-/// Returns whether `menyooStuff/menyoo_proxy.log` diagnostic logging is enabled in config.
+/// Returns whether `TidesTrainer/menyoo_proxy.log` diagnostic logging is enabled in config.
 pub fn proxy_log_enabled() -> bool {
     BRIDGE.proxy_log_enabled.load(Ordering::Relaxed)
 }
 
 /// Lock-free gate for per-frame FPS/frametime sampling in `dxgi.dll`:
-/// false whenever Menyoo is closed and both FPS & Telemetry HUD widgets are disabled!
+/// false whenever Tide's Trainer is closed and both FPS & Telemetry HUD widgets are disabled!
 pub fn wants_fps_telemetry() -> bool {
     enabled()
         && (BRIDGE.menu_open.load(Ordering::Relaxed)
@@ -1863,7 +1918,7 @@ pub fn wants_fps_telemetry() -> bool {
 }
 
 /// Lock-free gate for `QueryVideoMemoryInfo` / `K32GetProcessMemoryInfo` OS queries in `dxgi.dll`:
-/// true ONLY while Menyoo is open OR `display_telemetry` is explicitly enabled!
+/// true ONLY while Tide's Trainer is open OR `display_telemetry` is explicitly enabled!
 pub fn wants_memory_telemetry() -> bool {
     enabled()
         && (BRIDGE.menu_open.load(Ordering::Relaxed)
@@ -1872,7 +1927,7 @@ pub fn wants_memory_telemetry() -> bool {
 
 /// Returns whether Win32 virtual key `vk` should be blocked from reaching the host game.
 ///
-/// - While a Menyoo `text_prompt` (e.g. Search / Custom Coords) or keybind rebind is active
+/// - While a Tide's Trainer `text_prompt` (e.g. Search / Custom Coords) or keybind rebind is active
 ///   (plus a brief release latch after closing with `Enter`/`Esc`), blocks the entire keyboard
 ///   (`0x08..=0xFE`) so typing never moves the player or opens in-game menus.
 /// - During normal menu navigation: blocks ONLY the configured open toggle key (`open_vk`,
@@ -1895,12 +1950,32 @@ pub fn blocks_game_vk(vk: u32) -> bool {
         return true;
     }
     if !BRIDGE.menu_open.load(Ordering::Relaxed) {
-        return false;
+        return freecam_blocks_vk(vk);
     }
     matches!(vk, 0x25..=0x28)
 }
 
-/// Returns whether a Win32 virtual key belongs to Menyoo and should be blocked from the game.
+/// While FreeCam or No-Clip is flying, its keys move the camera, not the player.
+fn freecam_blocks_vk(vk: u32) -> bool {
+    let flying = (hook::active_loop_mask_ex() & hook::LOOP_EX_DETACHED_CAM) != 0
+        || (hook::active_loop_mask() & hook::LOOP_FREECAM_NOCLIP) != 0;
+    if !flying || vk == 0 {
+        return false;
+    }
+    let binds = [
+        &BRIDGE.fc_fwd_vk,
+        &BRIDGE.fc_back_vk,
+        &BRIDGE.fc_left_vk,
+        &BRIDGE.fc_right_vk,
+        &BRIDGE.fc_up_vk,
+        &BRIDGE.fc_down_vk,
+        &BRIDGE.fc_turbo_vk,
+    ];
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3 | 0x5A | 0x43)
+        || binds.iter().any(|b| b.load(Ordering::Relaxed) == vk)
+}
+
+/// Returns whether a Win32 virtual key belongs to Tide's Trainer and should be blocked from the game.
 pub fn blocks_key(vk: u32) -> bool {
     blocks_game_vk(vk)
 }
@@ -1936,7 +2011,7 @@ pub fn blocks_game_pad_capture() -> bool {
 /// Returns the exact `XINPUT_GAMEPAD_*` `wButtons` bitmask that should be cleared from the
 /// host game's `XInputGetState` result for controller `user_index` (`0..4`).
 ///
-/// - While a Menyoo `text_prompt` or keybind rebind is active (or during its 50 ms post-exit
+/// - While a Tide's Trainer `text_prompt` or keybind rebind is active (or during its 50 ms post-exit
 ///   grace window): returns [`XINPUT_CAPTURE_BUTTONS_MASK`] (`0xF33F`: D-Pad + Start/Back +
 ///   LB/RB + A/B/X/Y), leaving thumbstick clicks (`L3`/`R3`), sticks, and triggers untouched.
 /// - After the grace window while captured buttons remain held (capped at 500 ms): keeps masking
@@ -2002,7 +2077,7 @@ pub fn xinput_suppressed_buttons_mask(raw_buttons: u16) -> u16 {
 }
 
 /// Returns `true` when Controller D-Pad bits (`0x000F`: Up/Down/Left/Right) should be masked
-/// from the host game's `XInputGetState`: while Menyoo is open, while the `RB + D-Pad Left`
+/// from the host game's `XInputGetState`: while Tide's Trainer is open, while the `RB + D-Pad Left`
 /// toggle chord is active (until `D-Pad Left` releases), or during modal input capture.
 pub fn blocks_game_dpad() -> bool {
     if !enabled() {
@@ -2014,7 +2089,7 @@ pub fn blocks_game_dpad() -> bool {
 }
 
 /// Returns `true` when `WM_CHAR` / `WM_SYSCHAR` should be swallowed from the host game:
-/// ONLY while a Menyoo `text_prompt` or keybind rebind is active (plus its brief close latch).
+/// ONLY while a Tide's Trainer `text_prompt` or keybind rebind is active (plus its brief close latch).
 pub fn blocks_game_char() -> bool {
     if !enabled() {
         return false;
@@ -2022,7 +2097,7 @@ pub fn blocks_game_char() -> bool {
     full_keyboard_capture_active() || capture_close_latch_blocks_char()
 }
 
-/// Live PC KB+M overrides set from Menyoo -> Player Options -> Controls & Camera.
+/// Live PC KB+M overrides set from Tide's Trainer -> Player Options -> Controls & Camera.
 pub fn live_kbm_overrides() -> Option<(f32, f32, bool)> {
     if !enabled() || !BRIDGE.kbm_override.load(Ordering::Acquire) {
         return None;
@@ -2150,7 +2225,7 @@ pub fn live_postfx_params() -> Option<PostFxParams> {
     params.is_active().then_some(params)
 }
 
-/// Advances Menyoo's presented-frame counter once per swapchain Present (even when closed).
+/// Advances Tide's Trainer's presented-frame counter once per swapchain Present (even when closed).
 pub fn note_present_frame() {
     if enabled() {
         ensure_input_thread();
@@ -2181,7 +2256,7 @@ pub fn record_present_postfx(
 /// or IPv6 P2P Co-Op 3D peer nametags, so turning them off triggers one clean transparent clear frame.
 static PREV_PLUGIN_DRAWS: AtomicBool = AtomicBool::new(false);
 
-/// True if Menyoo has anything to composite on top of this frame.
+/// True if Tide's Trainer has anything to composite on top of this frame.
 /// Uses lock-free `AtomicBool` checks so closed-state overhead is ~0.5 ns (`0.00 ms` GPU!).
 pub fn has_overlay_to_draw() -> bool {
     if !enabled() {
@@ -2191,6 +2266,7 @@ pub fn has_overlay_to_draw() -> bool {
     BRIDGE.overlay_active.load(Ordering::Acquire)
         || plugins::has_plugin_draw_cmds()
         || coop::should_draw_nametags()
+        || coop::has_notices()
         || PREV_PLUGIN_DRAWS.load(Ordering::Relaxed)
         || scripts::has_running_scripts()
         || gpu::composited_png_pending()
@@ -2253,7 +2329,7 @@ pub fn record_present_overlay(
 }
 
 /// Cached optional real DirectX 12 3D gameplay backdrop PNG (`frame-3655.png` / `backdrop.png`)
-/// so `menyoo-preview` showcases Menyoo + real Vision Hax shaders offline!
+/// so `menyoo-preview` showcases Tide's Trainer + real Vision Hax shaders offline!
 fn cached_preview_backdrop(stuff_dir: &std::path::Path) -> Option<&'static [u32]> {
     static BACKDROP: OnceLock<Option<Vec<u32>>> = OnceLock::new();
     BACKDROP
@@ -2339,7 +2415,7 @@ mod tests {
         let mut renderer = MenyooRenderer::new();
         renderer.render(&state);
         let non_zero = renderer.canvas.pixels.iter().filter(|&&p| p != 0).count();
-        assert!(non_zero > 50_000, "expected substantial Menyoo UI coverage, got {non_zero}");
+        assert!(non_zero > 50_000, "expected substantial Tide's Trainer UI coverage, got {non_zero}");
 
         // Verify mouse hit-testing moves selection onto row 4 (Weapon Options) cleanly.
         let menu_x = ((0.06 + state.cfg.menu_pos_x) * CANVAS_W as f32).round() as i32;
@@ -2489,7 +2565,7 @@ mod tests {
             let found = items.iter().find(|it| it.label == label);
             assert!(
                 found.is_some_and(|it| it.is_live),
-                "expected '{label}' in {sub:?} to be LIVE (is_live == true)"
+                "Expected '{label}' in {sub:?} to be (is_live == true)"
             );
         };
         check_live(&mut state, menu::SubmenuId::MainMenu, "Object Spooner");
@@ -2497,7 +2573,7 @@ mod tests {
         check_live(&mut state, menu::SubmenuId::PlayerOptions, "Seatbelt");
         check_live(&mut state, menu::SubmenuId::PlayerOptions, "Ignored By Everyone");
         check_live(&mut state, menu::SubmenuId::VehicleOptions, "Seatbelt");
-        check_live(&mut state, menu::SubmenuId::MainMenu, "Teleport & Waypoints");
+        check_live(&mut state, menu::SubmenuId::MainMenu, "Teleport");
         check_live(&mut state, menu::SubmenuId::TeleportOptions, "Teleport To Waypoint [F6]");
         check_live(&mut state, menu::SubmenuId::TeleportOptions, "Auto-Teleport To Waypoint");
         check_live(&mut state, menu::SubmenuId::TeleportOptions, "Waypoint Manager [Shift+F6]");
@@ -2520,7 +2596,7 @@ mod tests {
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "One-Hit Kill");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "Damage Multiplier");
         check_live(&mut state, menu::SubmenuId::ObjectSpooner, "Spooner Mode");
-        check_live(&mut state, menu::SubmenuId::MiscOptions, "Meteor Shower Mode");
+        check_live(&mut state, menu::SubmenuId::FunChaos, "Meteor Shower");
 
         // Verify new loop bitmask propagation via sync_hook_loops()
         state.player_invisible = true;
@@ -2553,7 +2629,7 @@ mod tests {
             let bg = postfx::find_default_backdrop(&state.stuff_dir)
                 .and_then(|p| postfx::load_png_backdrop(&p, CANVAS_W, CANVAS_H));
 
-            // 1. Pure 1:1 MAFINS Menyoo Classic Cyan Main Menu over real DirectX 12 3D frame!
+            // 1. Pure 1:1 MAFINS Tide's Trainer Classic Cyan Main Menu over real DirectX 12 3D frame!
             state.cfg = config::MenyooConfig::default();
             state.current_sub = menu::SubmenuId::MainMenu;
             state.current_op = 0;
@@ -2582,13 +2658,12 @@ mod tests {
             state.current_sub = menu::SubmenuId::StudioPresets;
             state.current_op = 1;
             state.geofence_alert_mode = false;
-            state.cfg.uptime_badge = true;
             state.cfg.cinematic_bars = true;
             state.toasts.clear();
             state.push_toast(
-                "Live Feed",
-                "LIVE",
-                "BREAKING: Modders ported Menyoo to DirectX 12 before target engine announced PC.",
+                "Feed",
+                "",
+                "Golden hour preset on.",
                 Duration::from_secs(8),
                 false,
             );
@@ -2601,7 +2676,6 @@ mod tests {
             );
 
             // 4. Vehicle Spawner with Metro Garage shop banner + scrolling footer arrows!
-            state.cfg.uptime_badge = false;
             state.cfg.cinematic_bars = false;
             state.toasts.clear();
             state.current_sub = menu::SubmenuId::VehicleSpawner;
@@ -2661,6 +2735,23 @@ mod tests {
         assert!(!feed_gamepad_buttons_inner(RB_LEFT, true));
         assert!(!feed_gamepad_buttons_inner(0, true));
         assert!(!blocks_game_dpad());
+    }
+
+    #[test]
+    fn typed_char_gives_address_symbols_on_english_layouts() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+        // SAFETY: plain Win32 query of this thread's layout.
+        let lang = unsafe { GetKeyboardLayout(0) }.0 as usize & 0xFFFF;
+        if lang != 0x0409 && lang != 0x0809 {
+            return; // Symbols sit on other keys in other layouts.
+        }
+        let typed: String = [(0x31, false), (0x39, false), (0xBE, false), (0x32, false), (0xBA, true), (0xDB, false), (0xDD, false), (0x41, false), (0x41, true), (0x65, false), (0xBF, false)]
+            .iter()
+            .filter_map(|&(vk, shift)| typed_char(vk, shift, false, false))
+            .collect();
+        assert_eq!(typed, "19.2:[]aA5/");
+        assert_eq!(typed_char(0x70, false, false, false), None, "F1 types nothing");
+        assert_eq!(typed_char(0x41, false, false, true), Some('A'), "caps lock");
     }
 
     #[test]
@@ -3002,8 +3093,8 @@ mod tests {
         info.dw_buttons = (1 << 5) | (1 << 1) | (1 << 6); // R1 + Cross + L2
         info.dw_pov = 27000;
         info.dw_xpos = 65535;
-        info.dw_ypos = 0; // Up in WinMM -> +1.0 in Menyoo!
-        let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION);
+        info.dw_ypos = 0; // Up in WinMM -> +1.0 in Tide's Trainer!
+        let (mask, lt, rt, lx, ly, ..) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION);
         assert_eq!(mask & 0x0900, 0x0900, "R1 + D-Pad Left must map to RB | LEFT");
         assert_eq!(mask & 0x0004, 0x0004, "Cross must map to Select (A)");
         assert_eq!(lt, 255);
@@ -3016,7 +3107,7 @@ mod tests {
         info.dw_pov = 31500;
         info.dw_xpos = 32767;
         info.dw_ypos = 32767;
-        let (mask2, lt2, rt2, lx2, ly2) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION);
+        let (mask2, lt2, rt2, lx2, ly2, ..) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION);
         assert_eq!(mask2 & 0x0140, 0x0140, "31500 diagonal must set Up | Left");
         assert_eq!(mask2 & 0x0008, 0x0008, "Circle must map to Back (B)");
         assert_eq!(mask2 & 0x0400, 0x0400, "L1 must map to LB");

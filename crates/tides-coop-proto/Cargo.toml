@@ -1,0 +1,9 @@
+[package]
+name = "tides-coop-proto"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Wire format shared by Tide's Trainer co-op and tides-server."
+
+[dependencies]

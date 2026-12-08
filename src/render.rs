@@ -1,4 +1,4 @@
-//! Pixel-faithful Menyoo DX12 — Native DirectX 12 Overlay for GTA 1080p premultiplied-BGRA UI renderer.
+//! Pixel-faithful Tide's Trainer — Native DirectX 12 Overlay for GTA 1080p premultiplied-BGRA UI renderer.
 //!
 //! Geometry, proportions, gradients, rank-globe toggle indicators, footer chevrons,
 //! color swatch previews, feed notifications, and instructional buttons follow
@@ -23,7 +23,7 @@ use windows::core::PCWSTR;
 
 use super::config::{MenuFont, Rgba};
 use super::menu::{
-    Action, ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, MenyooState, SubmenuId,
+    ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, MenyooState, SubmenuId,
     TextPromptKind,
 };
 use super::postfx::{PostFxParams, apply_cpu_postfx};
@@ -80,7 +80,7 @@ struct FaceChoice {
     scale: f32,
 }
 
-/// Candidate faces per GTA font slot, real Menyoo faces first. The last entry is a stock
+/// Candidate faces per GTA font slot, real Tide's Trainer faces first. The last entry is a stock
 /// Windows 10/11 face and is always used when nothing earlier is installed.
 fn face_chain(style: MenuFont, bold: bool) -> Vec<FaceChoice> {
     let normal = FW_NORMAL.0 as i32;
@@ -88,20 +88,20 @@ fn face_chain(style: MenuFont, bold: bool) -> Vec<FaceChoice> {
     let body = if bold { semibold } else { normal };
     let fc = |face, weight, italic, scale| FaceChoice { face, weight, italic, scale };
     match style {
-        // GTA font 7: Pricedown (Menyoo titles). Pricedown's caps are shorter than Impact's.
+        // GTA font 7: Pricedown (Tide's Trainer titles). Pricedown's caps are shorter than Impact's.
         MenuFont::Pricedown => vec![
             fc("Pricedown Bl", normal, 0, 1.16),
             fc("Pricedown", normal, 0, 1.16),
             fc("Impact", FW_HEAVY.0 as i32, 0, 1.0),
         ],
-        // GTA font 4: Chalet Comprime Cologne (Menyoo option rows).
+        // GTA font 4: Chalet Comprime Cologne (Tide's Trainer option rows).
         MenuFont::Impact => vec![
             fc("Chalet Comprime Cologne", body, 0, 1.0),
             fc("Chalet Comprime", body, 0, 1.0),
             fc("ChaletComprime-CologneSixty", body, 0, 1.0),
             fc("Bahnschrift SemiCondensed", body, 0, 1.0),
         ],
-        // GTA font 1: HouseScript (Menyoo section breaks).
+        // GTA font 1: HouseScript (Tide's Trainer section breaks).
         MenuFont::Italic => vec![
             fc("HouseScript", normal, 0, 1.0),
             fc("House Script", normal, 0, 1.0),
@@ -140,8 +140,8 @@ fn create_gdi_font(face: &str, px_h: i32, weight: i32, italic: u32) -> HFONT {
     }
 }
 
-/// Registers every `.ttf` / `.otf` in `menyooStuff/Fonts/` as a process-private GDI font,
-/// so dropping in Pricedown (or other GTA font files you own) gives the exact Menyoo look.
+/// Registers every `.ttf` / `.otf` in `TidesTrainer/Fonts/` as a process-private GDI font,
+/// so dropping in Pricedown (or other GTA font files you own) gives the exact Tide's Trainer look.
 /// Runs once per process; returns how many font files were registered.
 pub fn register_private_fonts(stuff_dir: &std::path::Path) -> usize {
     static REGISTERED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -348,8 +348,8 @@ impl TextRasterizer {
         }
     }
 
-    /// Resolves a GTA font slot to a GDI font: the real Menyoo/GTA face when it is installed
-    /// (system-wide or dropped into `menyooStuff/Fonts/`), else the closest stock Windows face.
+    /// Resolves a GTA font slot to a GDI font: the real Tide's Trainer/GTA face when it is installed
+    /// (system-wide or dropped into `TidesTrainer/Fonts/`), else the closest stock Windows face.
     /// `px_h` is in stand-in units; a real face applies its own `scale` so sizes stay matched.
     fn font(&mut self, style: MenuFont, px_h: i32, bold: bool) -> HFONT {
         let key = (style as u8, px_h, bold);
@@ -921,7 +921,7 @@ impl Canvas {
         for py in y0..y1 {
             let t = ((py as i32 - y) as f32 / hf).clamp(0.0, 1.0);
             // CommonMenu/Gradient_Bgd carries its own alpha: the world stays clearly visible
-            // through the list in real Menyoo (~70% at the top easing to ~60% at the bottom).
+            // through the list in real Tide's Trainer (~70% at the top easing to ~60% at the bottom).
             let a = (f32::from(base.a) * (0.90 - 0.14 * t)).clamp(0.0, 255.0) as u8;
             let row = &mut self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1];
             for px in row {
@@ -930,7 +930,7 @@ impl Canvas {
         }
     }
 
-    /// Scaleform `MP_MENU_GLARE` as seen on Menyoo's titlebox: a large wireframe globe
+    /// Scaleform `MP_MENU_GLARE` as seen on Tide's Trainer's titlebox: a large wireframe globe
     /// (rim, equator, two latitudes, curved meridians) in thick translucent darker strokes,
     /// sitting right of centre and clipped by the box, under a soft diagonal sheen.
     /// The meridians turn slowly (in-game they follow the camera heading).
@@ -1009,7 +1009,7 @@ impl Canvas {
         }
     }
 
-    /// Anti-aliased filled circle (for Menyoo's iconic green/red rank-globe toggle & Gamepad buttons).
+    /// Anti-aliased filled circle (for Tide's Trainer's iconic green/red rank-globe toggle & Gamepad buttons).
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba) {
         let x0 = (cx - radius - 1.5).floor() as i32;
         let y0 = (cy - radius - 1.5).floor() as i32;
@@ -1028,9 +1028,9 @@ impl Canvas {
         }
     }
 
-    /// Menyoo's `mprankbadge / rankglobe_21x21_colour` ON (green) / OFF (red) toggle globe.
+    /// Tide's Trainer's `mprankbadge / rankglobe_21x21_colour` ON (green) / OFF (red) toggle globe.
     /// Colours from `Menu.cpp` lines 1304 & 1314: ON=(102,255,102,250), OFF=(255,102,102,250).
-    /// The square 21x21 texture is stretched into Menyoo's 0.022 x 0.030 sprite box, so the
+    /// The square 21x21 texture is stretched into Tide's Trainer's 0.022 x 0.030 sprite box, so the
     /// globe reads as a slightly wide oval: a solid tinted disc with darker grid lines.
     pub fn draw_rank_globe(&mut self, cx: f32, cy: f32, radius: f32, on: bool) {
         let (r, g, b): (u8, u8, u8) = if on { (102, 255, 102) } else { (255, 102, 102) };
@@ -1873,7 +1873,11 @@ fn mix_rgba(a: Rgba, b: Rgba, t: f32, alpha: u8) -> Rgba {
     )
 }
 
-/// Derived Modern Revamp palette computed harmoniously from any of the 16 built-in themes.
+/// Palette for the modern menu and the cards that share its look (toasts, previews, prompts).
+///
+/// Deliberately neutral: near-black surfaces, off-white text, a light selection bar, and a
+/// single accent colour taken from the theme's `accent` (or its title colour). Themes change
+/// the accent, not the whole surface, so nothing turns into neon.
 #[derive(Clone, Copy, Debug)]
 struct ModernPalette {
     head_top: Rgba,
@@ -1882,118 +1886,78 @@ struct ModernPalette {
     foot_bot: Rgba,
     foot_text: Rgba,
     body_bg: Rgba,
+    /// Hairline around cards.
     border: Rgba,
     sel_bg: Rgba,
     sel_text: Rgba,
-    sel_is_light: bool,
     row_text: Rgba,
     row_muted: Rgba,
     break_text: Rgba,
     break_line: Rgba,
+    /// The one accent colour (top strip, checkboxes, eyebrow text).
+    accent: Rgba,
+    /// Accent tuned for text on the dark header.
+    accent_text: Rgba,
+    /// Readable colour on top of `accent` (checkbox ticks).
+    on_accent: Rgba,
+    title_text: Rgba,
 }
 
 fn derive_modern_palette(cfg: &super::config::MenyooConfig) -> ModernPalette {
-    let tb = cfg.titlebox;
-    let ac = cfg.accent;
-    let tb_luma = color_luma(tb);
-    let tb_is_dark = tb_luma < 28.0;
-    let tb_is_white = tb.r > 235 && tb.g > 235 && tb.b > 235;
-
-    // Pick signature glow color for outer border & subtle glass tint.
-    let sig = if tb_is_dark || tb_is_white { ac } else { tb };
-    let border = Rgba::new(sig.r, sig.g, sig.b, 185);
-
-    // Header diagonal gradient (`hero.svg`: bright top-left -> slightly richer bottom-right).
-    let (head_top, head_bot) = if tb_is_dark {
-        (
-            mix_rgba(Rgba::new(14, 20, 32, 248), ac, 0.14, 248),
-            mix_rgba(Rgba::new(7, 11, 19, 248), ac, 0.06, 248),
-        )
-    } else if tb_is_white {
-        (
-            Rgba::new(252, 254, 255, 250),
-            mix_rgba(Rgba::new(224, 232, 244, 250), ac, 0.08, 250),
-        )
+    // Accent: the theme's accent, unless it is too dark or too grey to read as a colour, in
+    // which case the title-box colour is tried, then a calm default blue.
+    let chroma = |c: Rgba| i32::from(c.r.max(c.g).max(c.b)) - i32::from(c.r.min(c.g).min(c.b));
+    let usable = |c: Rgba| chroma(c) > 40 && color_luma(c) > 60.0;
+    let base = if usable(cfg.accent) {
+        cfg.accent
+    } else if usable(cfg.titlebox) {
+        cfg.titlebox
     } else {
-        let lifted = mix_rgba(tb, Rgba::new(255, 255, 255, 255), 0.10, 248);
-        let shaded = Rgba::new(
-            (f32::from(tb.r) * 0.70) as u8,
-            (f32::from(tb.g) * 0.70) as u8,
-            (f32::from(tb.b) * 0.76) as u8,
-            248,
-        );
-        let blended_bot = mix_rgba(shaded, ac, 0.18, 248);
-        (lifted, blended_bot)
+        Rgba::new(93, 182, 229, 255)
+    };
+    // Take the edge off fully saturated theme colours (pure cyan, magenta...).
+    let accent = mix_rgba(base, Rgba::new(150, 150, 150, 255), 0.18, 255);
+    let accent_text = mix_rgba(accent, Rgba::new(255, 255, 255, 255), 0.15, 255);
+    let on_accent = if color_luma(accent) > 140.0 {
+        Rgba::new(12, 13, 15, 255)
+    } else {
+        Rgba::new(250, 250, 250, 255)
     };
 
-    // Footer bar gradient & auto-contrasted crisp footer text.
-    let foot_top = mix_rgba(head_top, head_bot, 0.25, 248);
-    let foot_bot = head_bot;
-    let foot_luma = 0.5 * (color_luma(foot_top) + color_luma(foot_bot));
-    let foot_text = if tb_is_dark {
-        Rgba::new(cfg.optioncount.r, cfg.optioncount.g, cfg.optioncount.b, 255)
-    } else if foot_luma > 122.0 {
-        Rgba::new(4, 16, 28, 255)
-    } else {
-        Rgba::new(245, 249, 255, 255)
-    };
+    let head = Rgba::new(9, 10, 12, 242);
+    let body_bg = Rgba::new(16, 17, 20, 230);
 
-    // Deep midnight-glass body (~92% alpha), honoring colored theme backgrounds (e.g. Halloween).
-    let bg_chroma = cfg.bg.r.max(cfg.bg.g).max(cfg.bg.b) - cfg.bg.r.min(cfg.bg.g).min(cfg.bg.b);
-    let body_bg = if bg_chroma > 35 {
-        mix_rgba(Rgba::new(8, 10, 18, 235), cfg.bg, 0.42, 235)
-    } else {
-        mix_rgba(Rgba::new(6, 10, 18, 235), sig, 0.05, 235)
-    };
-
-    // Selection pill: crisp #F1F5F9 on classic/white highlights, rich tinted pill on colored themes.
-    let sel_luma = color_luma(cfg.selectionhi);
-    let sel_chroma = cfg.selectionhi.r.max(cfg.selectionhi.g).max(cfg.selectionhi.b)
-        - cfg.selectionhi.r.min(cfg.selectionhi.g).min(cfg.selectionhi.b);
-    let sel_bg = if sel_chroma < 28 && sel_luma > 180.0 {
-        Rgba::new(241, 245, 249, 248)
-    } else {
-        Rgba::new(
-            cfg.selectionhi.r,
-            cfg.selectionhi.g,
-            cfg.selectionhi.b,
-            cfg.selectionhi.a.max(232),
-        )
-    };
-    let sel_is_light = color_luma(sel_bg) > 135.0;
-    let sel_text = if sel_is_light {
-        Rgba::new(7, 12, 22, 255)
-    } else {
-        Rgba::new(248, 250, 252, 255)
-    };
-
-    // Option text: preserve colored text themes (e.g. Black & Green/Red/Yellow), refine pure white to #E2E8F0.
-    let opt_chroma = cfg.optiontext.r.max(cfg.optiontext.g).max(cfg.optiontext.b)
-        - cfg.optiontext.r.min(cfg.optiontext.g).min(cfg.optiontext.b);
-    let row_text = if opt_chroma < 20 && cfg.optiontext.r > 230 {
-        Rgba::new(226, 232, 240, 248)
+    // Option text: keep a deliberately coloured text theme, otherwise a soft off-white.
+    let opt_chroma = chroma(cfg.optiontext);
+    let row_text = if opt_chroma < 20 && cfg.optiontext.r > 200 {
+        Rgba::new(226, 227, 230, 250)
     } else {
         cfg.optiontext
     };
-    let row_muted = mix_rgba(row_text, Rgba::new(100, 116, 139, 255), 0.42, 220);
-    let break_text = mix_rgba(sig, Rgba::new(226, 232, 240, 255), 0.35, 225);
-    let break_line = Rgba::new(sig.r, sig.g, sig.b, 64);
+    let title_text = if chroma(cfg.titletext) < 20 {
+        Rgba::new(246, 246, 247, 255)
+    } else {
+        cfg.titletext
+    };
 
     ModernPalette {
-        head_top,
-        head_bot,
-        foot_top,
-        foot_bot,
-        foot_text,
+        head_top: head,
+        head_bot: head,
+        foot_top: head,
+        foot_bot: head,
+        foot_text: Rgba::new(138, 141, 148, 245),
         body_bg,
-        border,
-        sel_bg,
-        sel_text,
-        sel_is_light,
+        border: Rgba::new(255, 255, 255, 20),
+        sel_bg: Rgba::new(238, 239, 241, 252),
+        sel_text: Rgba::new(12, 13, 15, 255),
         row_text,
-        row_muted,
-        break_text,
-        break_line,
+        row_muted: Rgba::new(150, 153, 160, 235),
+        break_text: Rgba::new(118, 122, 130, 240),
+        break_line: Rgba::new(255, 255, 255, 16),
+        accent,
+        accent_text,
+        on_accent,
+        title_text,
     }
 }
 
@@ -2027,6 +1991,10 @@ fn state_use_playstation_glyphs(state: &MenyooState) -> bool {
 /// Built-in 100% original cleanroom vector/SDF icons for Modern Revamp mode.
 /// Users can optionally drop custom monochrome/transparent PNG overrides at
 /// `<stuff_dir>/icons/<slot>.png` without bundling any external assets in git or releases.
+///
+/// Menu rows no longer carry icons (only the search prompt draws one), so most slots are
+/// unused for now; they are kept so existing icon packs and the SDF set stay intact.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MenuIcon {
     Player,
@@ -2107,123 +2075,6 @@ impl MenuIcon {
             Self::Cinema => "cinema",
             Self::Bookmark => "bookmark",
             Self::Misc => "misc",
-        }
-    }
-}
-
-/// Maps a Modern Revamp menu row to its geometric icon (main menu categories,
-/// submenu category links, and search prompts).
-fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon> {
-    if item.is_break {
-        return None;
-    }
-    match item.action {
-        Action::OpenSub(target) => Some(match target {
-            SubmenuId::Players
-            | SubmenuId::PedSpawner
-            | SubmenuId::PlayAsAnimals
-            | SubmenuId::CoopOnline => MenuIcon::Players,
-            SubmenuId::PlayerOptions
-            | SubmenuId::PlayerModelChanger
-            | SubmenuId::PlayerBodyPhysique
-            | SubmenuId::BodyMorphs
-            | SubmenuId::PlayerProofs => MenuIcon::Player,
-            SubmenuId::WardrobeOutfits
-            | SubmenuId::SavedOutfits
-            | SubmenuId::WardrobePartTransfer
-            | SubmenuId::WardrobeItemsBrowser
-            | SubmenuId::TattooStudio => MenuIcon::Wardrobe,
-            SubmenuId::PlayerAnimations | SubmenuId::AnimationPlayer => MenuIcon::Anims,
-            SubmenuId::SurvivalCores
-            | SubmenuId::BodyProfiles
-            | SubmenuId::LiveStatsBrowser
-            | SubmenuId::CashEditor
-            | SubmenuId::HudOptions
-            | SubmenuId::MemoryScanner
-            | SubmenuId::RvaInspector => MenuIcon::Stats,
-            SubmenuId::PlayerControls => MenuIcon::Cinema,
-            SubmenuId::VisionHax | SubmenuId::StudioPresets => MenuIcon::Vision,
-            SubmenuId::VehicleOptions
-            | SubmenuId::VehicleTechSystems
-            | SubmenuId::VehicleSpawner
-            | SubmenuId::VehicleCustoms
-            | SubmenuId::VehicleTuningIds
-            | SubmenuId::VehicleExtras
-            | SubmenuId::VehicleDoors => MenuIcon::Vehicle,
-            SubmenuId::SavedVehicles | SubmenuId::VehicleLscMods => MenuIcon::Garage,
-            SubmenuId::TeleportOptions
-            | SubmenuId::WaypointManager
-            | SubmenuId::WaypointLandmarks
-            | SubmenuId::WaypointFavourites
-            | SubmenuId::TeleportMetro
-            | SubmenuId::TeleportCustomCoords => MenuIcon::Teleport,
-            SubmenuId::TeleportFavourites | SubmenuId::TeleportBookmarks => MenuIcon::Bookmark,
-            SubmenuId::WeaponOptions
-            | SubmenuId::WeaponAttachments
-            | SubmenuId::WeaponFunMods
-            | SubmenuId::NpcWeaponAssign
-            | SubmenuId::GravityGun
-            | SubmenuId::VehicleLaunchGun => MenuIcon::Weapon,
-            SubmenuId::WeatherLighting | SubmenuId::WeatherTint => MenuIcon::Weather,
-            SubmenuId::TimeOptions => MenuIcon::Time,
-            SubmenuId::ObjectSpooner
-            | SubmenuId::SpoonerDatabase
-            | SubmenuId::SpoonerScenes
-            | SubmenuId::SpoonerMaps
-            | SubmenuId::SpoonerSettings => MenuIcon::Spooner,
-            SubmenuId::WaterSeaLevel => MenuIcon::Water,
-            SubmenuId::ZombieApocalypse => MenuIcon::Zombie,
-            SubmenuId::MissionLauncher => MenuIcon::Missions,
-            SubmenuId::Plugins | SubmenuId::PluginCustom(_) | SubmenuId::Scripts => {
-                MenuIcon::Plugins
-            }
-            SubmenuId::InventoryItems => MenuIcon::Inventory,
-            SubmenuId::MiscOptions
-            | SubmenuId::EngineTools
-            | SubmenuId::ChaosRandomizer
-            | SubmenuId::Rainbomizer => MenuIcon::Misc,
-            SubmenuId::Settings
-            | SubmenuId::SettingsThemes
-            | SubmenuId::SettingsColours
-            | SubmenuId::SettingsColourEdit(_)
-            | SubmenuId::SettingsFonts
-            | SubmenuId::SettingsFontEdit(_)
-            | SubmenuId::SettingsMenuPos
-            | SubmenuId::SettingsSound
-            | SubmenuId::SettingsFreeCamBinds => MenuIcon::Settings,
-            SubmenuId::MainMenu => MenuIcon::Misc,
-        }),
-        Action::OpenTextPrompt(
-            TextPromptKind::VehicleSearch
-            | TextPromptKind::WeaponSearch
-            | TextPromptKind::PropSearch
-            | TextPromptKind::PedSearch
-            | TextPromptKind::OutfitSearch
-            | TextPromptKind::SkinSearch
-            | TextPromptKind::LiveStatSearch
-            | TextPromptKind::MissionSearch
-            | TextPromptKind::TattooSearch
-            | TextPromptKind::InventorySearch,
-        ) => Some(MenuIcon::Search),
-        _ => {
-            let low = item.label.to_ascii_lowercase();
-            if low.starts_with("search ") || low.contains("search...") {
-                Some(MenuIcon::Search)
-            } else if low.contains("inventory") || low.contains("consumable") || low.contains("tonic") {
-                Some(MenuIcon::Inventory)
-            } else if low.contains("garage") || low.contains("saved vehicle") {
-                Some(MenuIcon::Garage)
-            } else if low.contains("cinema") || low.contains("dolly") || low.contains("photo studio") {
-                Some(MenuIcon::Cinema)
-            } else if low.contains("bookmark") || low.contains("atlas") {
-                Some(MenuIcon::Bookmark)
-            } else if low.contains("mission") {
-                Some(MenuIcon::Missions)
-            } else if current_sub == SubmenuId::MainMenu {
-                Some(MenuIcon::Misc)
-            } else {
-                None
-            }
         }
     }
 }
@@ -2804,7 +2655,7 @@ impl MenyooRenderer {
         self.last_upload_rect
     }
 
-    /// Renders the complete Menyoo PC (Revamped for GTA) frame into `self.canvas`.
+    /// Renders the complete Tide's Trainer (Revamped for GTA) frame into `self.canvas`.
     pub fn render(&mut self, state: &MenyooState) {
         if super::gpu::take_preview_cache_stale() {
             self.previews.clear();
@@ -2833,7 +2684,7 @@ impl MenyooRenderer {
             self.draw_crosshair(state.cfg.crosshair_style, state.cfg.accent);
         }
 
-        // 3. Live Top-Right HUD overlays (Menyoo FPS Counter, Telemetry Bar, Clock, Analogue Watch).
+        // 3. Live Top-Right HUD overlays (Tide's Trainer FPS Counter, Telemetry Bar, Clock, Analogue Watch).
         self.draw_top_right_hud(state);
 
         // 3b. Live Top-Center Compass Heading Strip.
@@ -2841,12 +2692,12 @@ impl MenyooRenderer {
             self.draw_compass(state);
         }
 
-        // 3c. Live Bottom-Right Classic Menyoo Digital Speedometer (MPH / KPH).
+        // 3c. Live Bottom-Right Classic Tide's Trainer Digital Speedometer (MPH / KPH).
         if state.cfg.display_speedo {
             self.draw_speedometer(state);
         }
 
-        // 4. Main Menyoo Menu panel (exact MAFINS `Menu.cpp` geometry!).
+        // 4. Main Tide's Trainer Menu panel (exact MAFINS `Menu.cpp` geometry!).
         if state.is_open {
             self.draw_menu_panel(state, phase);
             if state.cfg.show_instructional {
@@ -2855,9 +2706,6 @@ impl MenyooRenderer {
         }
 
         // 4b. Optional hilarious Session Status Counter badge!
-        if state.cfg.uptime_badge {
-            self.draw_uptime_badge(state, phase);
-        }
 
         // 4c. Live Object Spooner HUD Card when Spooner Mode is active!
         if state.spooner_mode && state.spooner_box {
@@ -2911,7 +2759,7 @@ impl MenyooRenderer {
         let footer_h = 37i32; // 0.0345 * 1080 = 37.26px
 
         // Exact `Menu.cpp` lines 374-425 shop-banner rule (`titletext_ALPHA_DIS_TEMP`):
-        // ONLY shop submenus (Weapon Options, Vehicle Spawner, Menyoo Customs) draw a
+        // ONLY shop submenus (Weapon Options, Vehicle Spawner, Tide's Trainer Customs) draw a
         // graphic banner ABOVE a 22px `titlebox`-colored lower stripe; ALL other menus
         // draw one clean 90px `Gradient_Nav` titlebox flush against the options list!
         let shop_banner = if cfg.category_banners && !cfg.rainbow_mode {
@@ -2948,7 +2796,7 @@ impl MenyooRenderer {
                 cfg.titlebox,
                 cfg.gradients,
             );
-            // `Menu.cpp` line 1136: small centered title in the lower stripe. Menyoo calls
+            // `Menu.cpp` line 1136: small centered title in the lower stripe. Tide's Trainer calls
             // `setupdraw(font_title, 0.26, centred, !right, outline = false, ...)`, so no outline here.
             let (tw, th) = self.text.measure(&title, cfg.font_title, 16, true);
             self.text.draw(
@@ -2997,7 +2845,7 @@ impl MenyooRenderer {
             } else {
                 menu_x + 12
             };
-            // Menyoo anchors the title a little below the box's middle (`y = 0.1 + offset`).
+            // Tide's Trainer anchors the title a little below the box's middle (`y = 0.1 + offset`).
             let ty = hy + (banner_h - th) / 2 + 3;
             let outline = if cfg.titletext.r > 240 && cfg.titletext.g > 240 && cfg.titletext.b > 240 {
                 Some((Rgba::new(0, 0, 0, 235), if title_px >= 34 { 2 } else { 1 }))
@@ -3023,7 +2871,7 @@ impl MenyooRenderer {
         self.canvas
             .fill_gradient_bg(menu_x, list_y, menu_w, list_h, cfg.bg, cfg.gradients);
 
-        // Exact Menyoo scroll window (`Menu.cpp` lines 1181-1201):
+        // Exact Tide's Trainer scroll window (`Menu.cpp` lines 1181-1201):
         let cur_1 = state.current_op + 1;
         let start_idx = if total <= MENU_MAXOP || cur_1 < MENU_SCROLLOP {
             0
@@ -3087,7 +2935,7 @@ impl MenyooRenderer {
 
             let row_font = if is_sel { cfg.font_selection } else { cfg.font_options };
             let text_col = if is_sel { cfg.selectedtext } else { cfg.optiontext };
-            // Font 4 at scale 0.40 has a ~14px cap height at 1080p in real Menyoo; `Menu.cpp`
+            // Font 4 at scale 0.40 has a ~14px cap height at 1080p in real Tide's Trainer; `Menu.cpp`
             // line 1210 drops Font 0 (`Arial`) to 0.33.
             let opt_px = if matches!(row_font, MenuFont::Arial) { 17 } else { 21 };
             let right_edge = menu_x + menu_w - 8;
@@ -3304,7 +3152,7 @@ impl MenyooRenderer {
             None,
         );
 
-        // --- OPTIONAL DESCRIPTION BAR (OFF by default for pure 1:1 Menyoo silhouette!) ---
+        // --- OPTIONAL DESCRIPTION BAR (OFF by default for pure 1:1 Tide's Trainer silhouette!) ---
         if cfg.show_description_bar
             && let Some(sel) = selected_item
             && !sel.description.is_empty()
@@ -3357,29 +3205,32 @@ impl MenyooRenderer {
         }
     }
 
-    /// Modern Revamp rounded glass card renderer (`cfg.modern_ui == true`).
-    /// Preserves exact `(menu_x, list_y, menu_w=384, row_h=38)` row hit-testing coordinates
-    /// while rendering an anti-aliased SDF rounded card with soft ambient drop shadow,
-    /// diagonal theme gradient header/footer, inset rounded selection pill, glowing emerald
-    /// toggles, and crisp theme-tinted outer border glow across all 16 built-in themes.
-    fn draw_menu_panel_modern(&mut self, state: &MenyooState, phase: f32) {
+    /// Modern menu panel (`cfg.modern_ui == true`): a flat, square-cornered dark panel in the
+    /// style of the game's own menus. One accent colour (a thin strip on top, checkbox fills),
+    /// a solid light selection bar, plain right-aligned values and no row icons.
+    ///
+    /// Keeps the exact `(menu_x, list_y, menu_w = 384, row_h = 38)` row geometry that mouse
+    /// hit-testing in `menu.rs` relies on.
+    fn draw_menu_panel_modern(&mut self, state: &MenyooState, _phase: f32) {
         let cfg = &state.cfg;
         let pal = derive_modern_palette(cfg);
         let items = state.build_items();
         let total = items.len();
         let visible_rows = total.min(MENU_MAXOP);
 
-        // Exact mouse hit-testing geometry (`menu.rs:3335`):
+        // Exact mouse hit-testing geometry (`menu.rs`):
         let menu_w = 384i32;
         let menu_x = ((0.06 + cfg.menu_pos_x) * CANVAS_W as f32).round() as i32;
         let list_y = ((0.159 + cfg.menu_pos_y) * CANVAS_H as f32).round() as i32;
         let row_h = 38i32;
         let list_h = (visible_rows as i32) * row_h;
 
-        let card_r = 14.0f32;
-        let pad_v = 8i32;
-        let banner_h = 84i32;
-        let footer_h = 38i32;
+        let card_r = 3.0f32;
+        let pad_v = 6i32;
+        let banner_h = 78i32;
+        let footer_h = 34i32;
+        let accent_h = 3i32;
+        let inset = 18i32;
 
         let body_y = list_y - pad_v;
         let body_h = list_h + pad_v * 2;
@@ -3387,9 +3238,7 @@ impl MenyooRenderer {
         let footer_y = body_y + body_h;
         let card_h = (footer_y + footer_h) - header_y;
 
-        // 1-3, 5-6 (Static Card Chrome): soft shadow + glass body + header/footer gradients +
-        // divider rules + outer glow border — cached into a tight offscreen buffer so warm redraws
-        // blit in ~0.04 ms instead of re-evaluating SDF gradients and borders every tick!
+        // Static chrome (shadow, panel, header, footer, hairlines, accent strip), cached.
         let card_key = ModernCardCacheKey {
             menu_x,
             header_y,
@@ -3397,10 +3246,10 @@ impl MenyooRenderer {
             card_h,
             banner_h,
             footer_h,
-            gradients: cfg.gradients,
+            gradients: false,
             body_bg: pal.body_bg,
             head_top: pal.head_top,
-            head_bot: pal.head_bot,
+            head_bot: pal.accent,
             foot_top: pal.foot_top,
             foot_bot: pal.foot_bot,
             border: pal.border,
@@ -3427,91 +3276,26 @@ impl MenyooRenderer {
             true
         } else {
             self.canvas
-                .draw_soft_shadow(menu_x, header_y, menu_w, card_h, card_r, 0, 10, 18.0, 155);
+                .draw_soft_shadow(menu_x, header_y, menu_w, card_h, card_r, 0, 6, 16.0, 110);
             self.canvas
                 .fill_rounded_rect(menu_x, header_y, menu_w, card_h, card_r, pal.body_bg);
-            if cfg.gradients {
-                self.canvas.fill_rounded_gradient(
-                    menu_x,
-                    header_y,
-                    menu_w,
-                    banner_h,
-                    card_r,
-                    card_r,
-                    0.0,
-                    0.0,
-                    pal.head_top,
-                    pal.head_bot,
-                    true,
-                );
-            } else {
-                self.canvas.fill_rounded_rect_corners(
-                    menu_x,
-                    header_y,
-                    menu_w,
-                    banner_h,
-                    card_r,
-                    card_r,
-                    0.0,
-                    0.0,
-                    pal.head_top,
-                );
-            }
-            // Subtle 1px highlight rule along header bottom edge for depth separation.
-            self.canvas.fill_rect(
-                menu_x + 2,
-                header_y + banner_h - 1,
-                menu_w - 4,
-                1,
-                Rgba::new(255, 255, 255, 48),
+            // Header and footer: a shade darker than the list.
+            self.canvas.fill_rounded_rect_corners(
+                menu_x, header_y, menu_w, banner_h, card_r, card_r, 0.0, 0.0, pal.head_top,
             );
-            // Bottom-rounded theme-gradient footer bar & 1px top highlight rule.
-            if cfg.gradients {
-                self.canvas.fill_rounded_gradient(
-                    menu_x,
-                    footer_y,
-                    menu_w,
-                    footer_h,
-                    0.0,
-                    0.0,
-                    card_r,
-                    card_r,
-                    pal.foot_top,
-                    pal.foot_bot,
-                    true,
-                );
-            } else {
-                self.canvas.fill_rounded_rect_corners(
-                    menu_x,
-                    footer_y,
-                    menu_w,
-                    footer_h,
-                    0.0,
-                    0.0,
-                    card_r,
-                    card_r,
-                    pal.foot_top,
-                );
-            }
-            self.canvas.fill_rect(
-                menu_x + 2,
-                footer_y,
-                menu_w - 4,
-                1,
-                Rgba::new(255, 255, 255, 52),
+            self.canvas.fill_rounded_rect_corners(
+                menu_x, footer_y, menu_w, footer_h, 0.0, 0.0, card_r, card_r, pal.foot_top,
             );
-            // Crisp 1.5px theme-tinted outer glow border tying the entire rounded card together.
+            // Accent strip along the top edge.
+            self.canvas.fill_rounded_rect_corners(
+                menu_x, header_y, menu_w, accent_h, card_r, card_r, 0.0, 0.0, pal.accent,
+            );
+            // Hairlines under the header and over the footer, and around the panel.
+            self.canvas
+                .fill_rect(menu_x, header_y + banner_h - 1, menu_w, 1, pal.break_line);
+            self.canvas.fill_rect(menu_x, footer_y, menu_w, 1, pal.break_line);
             self.canvas.stroke_rounded_rect(
-                menu_x,
-                header_y,
-                menu_w,
-                card_h,
-                card_r,
-                card_r,
-                card_r,
-                card_r,
-                1.5,
-                pal.border,
+                menu_x, header_y, menu_w, card_h, card_r, card_r, card_r, card_r, 1.0, pal.border,
             );
 
             if can_cache_card {
@@ -3544,97 +3328,67 @@ impl MenyooRenderer {
         };
         let _ = used_card_cache;
 
-        // 3b. Shop subtitle badge & optional animated header glare.
-        let shop_sub_badge: Option<&str> = if cfg.category_banners && !cfg.rainbow_mode {
+        // Header: small eyebrow over the submenu title.
+        let eyebrow: &str = if cfg.category_banners {
             match state.current_sub {
-                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments | SubmenuId::WeaponFunMods => Some("ARMORY  •  LOADOUTS"),
+                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments | SubmenuId::WeaponFunMods => "TIDE'S TRAINER  /  ARMORY",
                 SubmenuId::VehicleCustoms
                 | SubmenuId::VehicleLscMods
                 | SubmenuId::VehicleExtras
                 | SubmenuId::VehicleDoors
                 | SubmenuId::SavedVehicles
-                | SubmenuId::VehicleTechSystems => Some("CUSTOMS  •  TUNING"),
-                SubmenuId::VehicleSpawner => Some("GARAGE  •  SPAWNER"),
-                _ => None,
+                | SubmenuId::VehicleTechSystems => "TIDE'S TRAINER  /  CUSTOMS",
+                SubmenuId::VehicleSpawner => "TIDE'S TRAINER  /  GARAGE",
+                _ => "TIDE'S TRAINER",
             }
         } else {
-            None
+            "TIDE'S TRAINER"
         };
-
-        if cfg.titlebox_globe {
-            self.canvas
-                .draw_titlebox_glare_rounded(menu_x, header_y, menu_w, banner_h, card_r, card_r, phase);
-        }
-
-        // Crisp title text (auto-fit horizontally so long titles never clip).
-        let raw_title = state.current_title();
-        let title = crate::i18n::tr(&raw_title);
-        let title_chars = title.chars().count();
-        let mut title_px = if title_chars < 13 {
-            42
-        } else if title_chars < 17 {
-            35
-        } else if title_chars < 22 {
-            28
+        let eyebrow = crate::i18n::tr(eyebrow);
+        let raw_title = if matches!(state.current_sub, SubmenuId::MainMenu) {
+            "Main Menu".to_owned()
         } else {
-            23
+            state.current_title()
         };
-        let (mut tw, mut th) = self.text.measure(&title, cfg.font_title, title_px, true);
-        while tw > menu_w - 30 && title_px > 18 {
-            title_px -= 2;
-            let (nw, nh) = self.text.measure(&title, cfg.font_title, title_px, true);
+        let title = crate::i18n::tr(&raw_title);
+        let mut title_px = 28i32;
+        let (mut tw, mut th) = self.text.measure(&title, MenuFont::Caps, title_px, true);
+        while tw > menu_w - inset * 2 && title_px > 18 {
+            title_px -= 1;
+            let (nw, nh) = self.text.measure(&title, MenuFont::Caps, title_px, true);
             tw = nw;
             th = nh;
         }
-        let tx = if cfg.centre_title {
-            menu_x + (menu_w - tw) / 2
-        } else {
-            menu_x + 16
-        };
-        let title_shift_y = if shop_sub_badge.is_some() { -6 } else { 2 };
-        let ty = header_y + (banner_h - th) / 2 + title_shift_y;
-        let head_luma = 0.5 * (color_luma(pal.head_top) + color_luma(pal.head_bot));
-        let title_outline = if color_luma(cfg.titletext) > 160.0 {
-            Some((Rgba::new(4, 14, 26, 235), if title_px >= 34 { 2 } else { 1 }))
-        } else if head_luma < 80.0 {
-            Some((Rgba::new(0, 0, 0, 200), 1))
-        } else {
-            None
-        };
+        let (_, eh) = self.text.measure(&eyebrow, MenuFont::Caps, 13, true);
+        let head_inner_top = header_y + accent_h;
+        let head_inner_h = banner_h - accent_h;
+        let block_h = eh + 2 + th;
+        let ey = head_inner_top + (head_inner_h - block_h) / 2;
+        let title_x = menu_x + inset;
+        self.text.draw(
+            &mut self.canvas,
+            &eyebrow,
+            menu_x + inset,
+            ey,
+            MenuFont::Caps,
+            13,
+            true,
+            pal.accent_text,
+            None,
+        );
         self.text.draw(
             &mut self.canvas,
             &title,
-            tx,
-            ty,
-            cfg.font_title,
+            title_x,
+            ey + eh + 2,
+            MenuFont::Caps,
             title_px,
             true,
-            cfg.titletext,
-            title_outline,
+            pal.title_text,
+            None,
         );
-        if let Some(sub_raw) = shop_sub_badge {
-            let sub_lbl = crate::i18n::tr(sub_raw);
-            let (sw, sh) = self.text.measure(&sub_lbl, MenuFont::Arial, 11, true);
-            let pill_w = sw + 18;
-            let pill_h = (sh + 4).max(16);
-            let px = menu_x + (menu_w - pill_w) / 2;
-            let py = header_y + banner_h - pill_h - 6;
-            self.canvas
-                .fill_rounded_rect(px, py, pill_w, pill_h, (pill_h as f32) * 0.5, Rgba::new(6, 12, 24, 155));
-            self.text.draw(
-                &mut self.canvas,
-                &sub_lbl,
-                px + 9,
-                py + (pill_h - sh) / 2,
-                MenuFont::Arial,
-                11,
-                true,
-                Rgba::new(240, 248, 255, 245),
-                None,
-            );
-        }
 
-        // 4. Scroll window & option rows.
+        // Scroll window & option rows.
         let cur_1 = state.current_op + 1;
         let start_idx = if total <= MENU_MAXOP || cur_1 < MENU_SCROLLOP {
             0
@@ -3660,46 +3414,22 @@ impl MenyooRenderer {
                 } else {
                     clean_lbl
                 };
-                let show = crate::i18n::tr(raw_show);
-                let mut brk_px = 12i32;
+                let show = crate::i18n::tr(raw_show).to_uppercase();
+                let mut brk_px = 13i32;
                 let (mut bw, mut bh) = self.text.measure(&show, MenuFont::Caps, brk_px, true);
-                while bw > menu_w - 56 && brk_px > 10 {
+                while bw > menu_w - inset * 2 && brk_px > 10 {
                     brk_px -= 1;
                     let (nw, nh) = self.text.measure(&show, MenuFont::Caps, brk_px, true);
                     bw = nw;
                     bh = nh;
                 }
-                let bx = if cfg.centre_breaks {
-                    menu_x + (menu_w - bw) / 2
-                } else {
-                    menu_x + 18
-                };
-                let mid_y = ry + row_h / 2;
-                if cfg.centre_breaks {
-                    let left_w = (bx - (menu_x + 16) - 8).max(0);
-                    if left_w > 4 {
-                        self.canvas
-                            .fill_rect(menu_x + 16, mid_y, left_w, 1, pal.break_line);
-                    }
-                    let right_x = bx + bw + 8;
-                    let right_w = ((menu_x + menu_w - 16) - right_x).max(0);
-                    if right_w > 4 {
-                        self.canvas
-                            .fill_rect(right_x, mid_y, right_w, 1, pal.break_line);
-                    }
-                } else {
-                    let right_x = bx + bw + 10;
-                    let right_w = ((menu_x + menu_w - 16) - right_x).max(0);
-                    if right_w > 4 {
-                        self.canvas
-                            .fill_rect(right_x, mid_y, right_w, 1, pal.break_line);
-                    }
-                }
+                let _ = bw;
+                // Sits low in its row so it reads as the heading of the rows below it.
                 self.text.draw(
                     &mut self.canvas,
                     &show,
-                    bx,
-                    ry + (row_h - bh) / 2,
+                    menu_x + inset,
+                    ry + row_h - bh - 7,
                     MenuFont::Caps,
                     brk_px,
                     true,
@@ -3712,93 +3442,69 @@ impl MenyooRenderer {
             if is_sel {
                 selected_item = Some(item);
                 selected_row_y = ry;
-                let px = menu_x + 10;
-                let py = ry + 2;
-                let pw = menu_w - 20;
-                let ph = row_h - 4;
-                self.canvas.fill_rounded_rect(px, py, pw, ph, 8.0, pal.sel_bg);
-                if pal.sel_is_light {
-                    // Subtle specular top lip on the bright pill
-                    self.canvas.fill_rounded_rect_corners(
-                        px + 2,
-                        py,
-                        pw - 4,
-                        2,
-                        4.0,
-                        4.0,
-                        0.0,
-                        0.0,
-                        Rgba::new(255, 255, 255, 95),
-                    );
-                }
+                self.canvas.fill_rect(menu_x + 1, ry, menu_w - 2, row_h, pal.sel_bg);
             }
 
-            // Use sleek modern sans (`Segoe UI` / `Chalet London`) when user keeps default Impact font;
-            // honor any explicit custom font pick (`Italic`, `Caps`, `Pricedown`, `Arial`).
+            // Rows use the clean sans (Chalet London / Segoe UI) unless the user picked a
+            // specific face other than the default.
             let raw_font = if is_sel { cfg.font_selection } else { cfg.font_options };
-            let row_font = if matches!(raw_font, MenuFont::Impact) {
+            let row_font = if matches!(raw_font, MenuFont::Impact | MenuFont::Italic) {
                 MenuFont::Arial
             } else {
                 raw_font
             };
             let opt_px = match row_font {
                 MenuFont::Arial => 17,
-                MenuFont::Caps => 15,
+                MenuFont::Caps => 17,
                 MenuFont::Pricedown => 20,
                 _ => 19,
             };
             let text_col = if is_sel { pal.sel_text } else { pal.row_text };
-            let right_edge = menu_x + menu_w - 16;
+            let value_col = if is_sel { pal.sel_text } else { pal.row_muted };
+            let right_edge = menu_x + menu_w - inset;
             let cy = ry as f32 + row_h as f32 * 0.5;
 
-            // Cap right-side Slider/Tag pill width (<= 42% of menu_w) so long tag/slider
-            // values never starve left-hand row labels, and reserve exact space so labels
-            // (whether left-aligned or centered) never collide with right-side controls.
+            // Right-side controls get at most 42% of the width; reserve it so labels never
+            // run into them.
             let max_right_w = (menu_w * RIGHT_CONTROL_MAX_FRAC_NUM) / RIGHT_CONTROL_MAX_FRAC_DEN;
             let (right_reserved, right_text_fitted) = match &item.right {
                 ItemRight::None => (0, None),
-                ItemRight::SubmenuArrow => (20, None),
-                ItemRight::ToggleGlobe(_) => (32, None),
-                ItemRight::Tick(_) => (26, None),
+                ItemRight::SubmenuArrow => (14, None),
+                ItemRight::ToggleGlobe(_) => (22, None),
+                ItemRight::Tick(_) => (20, None),
                 ItemRight::Slider { text, adjustable } => {
                     let tr_val = crate::i18n::tr(text);
-                    let pad = if is_sel && *adjustable { 36 } else { 22 };
+                    let pad = if is_sel && *adjustable { 30 } else { 4 };
                     let max_val_w = (max_right_w - pad).max(40);
                     let fitted = fit_text_ellipsis(
                         &mut self.text,
                         &tr_val,
                         MenuFont::Arial,
-                        15,
-                        is_sel,
+                        16,
+                        false,
                         max_val_w,
                     );
-                    let (vw, _) = self.text.measure(&fitted, MenuFont::Arial, 15, is_sel);
+                    let (vw, _) = self.text.measure(&fitted, MenuFont::Arial, 16, false);
                     (vw + pad, Some(fitted))
                 }
                 ItemRight::Tag(tag) => {
                     let tr_tag = crate::i18n::tr(tag);
-                    let pad = 22;
-                    let max_tag_w = (max_right_w - pad).max(40);
+                    let max_tag_w = (max_right_w - 4).max(40);
                     let fitted = fit_text_ellipsis(
                         &mut self.text,
                         &tr_tag,
                         MenuFont::Arial,
-                        14,
-                        true,
+                        16,
+                        false,
                         max_tag_w,
                     );
-                    let (vw, _) = self.text.measure(&fitted, MenuFont::Arial, 14, true);
-                    (vw + pad, Some(fitted))
+                    let (vw, _) = self.text.measure(&fitted, MenuFont::Arial, 16, false);
+                    (vw + 4, Some(fitted))
                 }
             };
 
-            let row_icon = detect_menu_icon(item, state.current_sub);
-            let span_left = if row_icon.is_some() {
-                menu_x + 44
-            } else {
-                menu_x + 20
-            };
-            let span_right = (right_edge - right_reserved - 6).max(span_left + 60);
+            let span_left = menu_x + inset;
+            let span_right = (right_edge - right_reserved - 10).max(span_left + 60);
             let max_label_w = (span_right - span_left).max(60);
             let tr_label = crate::i18n::tr(&item.label);
             let label_shown = fit_text_ellipsis(
@@ -3806,31 +3512,12 @@ impl MenyooRenderer {
                 &tr_label,
                 row_font,
                 opt_px,
-                is_sel,
+                false,
                 max_label_w,
             );
-            let (lw, lh) = self.text.measure(&label_shown, row_font, opt_px, is_sel);
+            let (lw, lh) = self.text.measure(&label_shown, row_font, opt_px, false);
             let lx = compute_row_text_x(span_left, span_right, lw, cfg.centre_options);
             let ly = ry + (row_h - lh) / 2;
-
-            if let Some(icon) = row_icon {
-                let icon_col = if is_sel {
-                    pal.sel_text
-                } else if color_luma(pal.border) > 64.0 {
-                    mix_rgba(pal.row_text, pal.border, 0.34, 236)
-                } else {
-                    pal.row_text
-                };
-                let icon_cx = if cfg.centre_options {
-                    lx - 15
-                } else {
-                    menu_x + 26
-                };
-                let mask = *self.icons.resolve(&state.stuff_dir, icon);
-                self.canvas
-                    .blit_alpha_mask(icon_cx, ry + row_h / 2, ICON_SZ, &mask, icon_col);
-            }
-
             self.text.draw(
                 &mut self.canvas,
                 &label_shown,
@@ -3838,113 +3525,78 @@ impl MenyooRenderer {
                 ly,
                 row_font,
                 opt_px,
-                is_sel,
+                false,
                 text_col,
                 None,
             );
 
-            // Right-side indicator (modern right-aligned `▸` chevron, glowing emerald toggle, clean slider/tag).
             match &item.right {
                 ItemRight::None => {}
                 ItemRight::SubmenuArrow => {
-                    let chev_x = (right_edge - 9) as f32;
-                    let chev_col = if is_sel {
-                        pal.sel_text
-                    } else {
-                        pal.row_muted
-                    };
-                    self.canvas.draw_chevron(chev_x, cy + 0.5, 4.4, 3, chev_col);
+                    self.canvas
+                        .draw_chevron((right_edge - 3) as f32, cy + 0.5, 4.0, 3, value_col);
                 }
                 ItemRight::ToggleGlobe(on) => {
-                    self.canvas.draw_modern_toggle(
-                        (right_edge - 10) as f32,
-                        cy,
-                        *on,
-                        is_sel && pal.sel_is_light,
-                    );
+                    self.draw_checkbox(right_edge - 7, cy, *on, is_sel, &pal);
                 }
                 ItemRight::Tick(active) => {
                     if *active {
-                        let tick_col = if is_sel && pal.sel_is_light {
-                            Rgba::new(5, 150, 105, 255)
-                        } else {
-                            Rgba::new(16, 208, 128, 255)
-                        };
-                        self.canvas.draw_tick((right_edge - 10) as f32, cy, 8.5, tick_col);
+                        let col = if is_sel { pal.sel_text } else { pal.accent };
+                        self.canvas.draw_tick((right_edge - 7) as f32, cy, 8.0, col);
                     }
                 }
                 ItemRight::Slider { text, adjustable } => {
                     let shown = right_text_fitted.as_deref().unwrap_or(text.as_str());
-                    let (vw, vh) = self.text.measure(shown, MenuFont::Arial, 15, is_sel);
+                    let (vw, vh) = self.text.measure(shown, MenuFont::Arial, 16, false);
                     let vy = ry + (row_h - vh) / 2;
                     if is_sel && *adjustable {
-                        let vx = right_edge - vw - 16;
-                        self.canvas.draw_chevron((vx - 9) as f32, cy, 4.8, 2, text_col);
+                        let vx = right_edge - vw - 14;
+                        self.canvas.draw_chevron((vx - 9) as f32, cy, 4.0, 2, value_col);
                         self.text.draw(
                             &mut self.canvas,
                             shown,
                             vx,
                             vy,
                             MenuFont::Arial,
-                            15,
-                            true,
-                            text_col,
+                            16,
+                            false,
+                            value_col,
                             None,
                         );
-                        self.canvas.draw_chevron((right_edge - 5) as f32, cy, 4.8, 3, text_col);
+                        self.canvas.draw_chevron((right_edge - 3) as f32, cy, 4.0, 3, value_col);
                     } else {
-                        let pill_w = vw + 14;
-                        let pill_h = 22;
-                        let px = right_edge - pill_w;
-                        let py = ry + (row_h - pill_h) / 2;
-                        let pill_bg = if is_sel && pal.sel_is_light {
-                            Rgba::new(7, 12, 22, 22)
-                        } else {
-                            Rgba::new(255, 255, 255, 18)
-                        };
-                        self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, 6.0, pill_bg);
                         self.text.draw(
                             &mut self.canvas,
                             shown,
-                            px + 7,
+                            right_edge - vw,
                             vy,
                             MenuFont::Arial,
-                            15,
+                            16,
                             false,
-                            text_col,
+                            value_col,
                             None,
                         );
                     }
                 }
                 ItemRight::Tag(tag) => {
                     let shown = right_text_fitted.as_deref().unwrap_or(tag.as_str());
-                    let (vw, vh) = self.text.measure(shown, MenuFont::Arial, 14, true);
-                    let pill_w = vw + 14;
-                    let pill_h = 22;
-                    let px = right_edge - pill_w;
-                    let py = ry + (row_h - pill_h) / 2;
-                    let pill_bg = if is_sel && pal.sel_is_light {
-                        Rgba::new(7, 12, 22, 24)
-                    } else {
-                        Rgba::new(255, 255, 255, 20)
-                    };
-                    self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, 6.0, pill_bg);
+                    let (vw, vh) = self.text.measure(shown, MenuFont::Arial, 16, false);
                     self.text.draw(
                         &mut self.canvas,
                         shown,
-                        px + 7,
+                        right_edge - vw,
                         ry + (row_h - vh) / 2,
                         MenuFont::Arial,
-                        14,
-                        true,
-                        text_col,
+                        16,
+                        false,
+                        value_col,
                         None,
                     );
                 }
             }
         }
 
-        // 5. Footer text & dynamic scroll indicators (`<KEY> TOGGLE • DX12` / `R1 + ◀ TOGGLE` left, `<idx> / <total>` right).
+        // Footer: open/close hint on the left, scroll arrows, `<cur> / <total>` on the right.
         let use_ps = state_use_playstation_glyphs(state);
         let foot = compute_modern_footer_layout(
             &mut self.text,
@@ -3967,12 +3619,10 @@ impl MenyooRenderer {
             pal.foot_text,
             None,
         );
-
         if let Some(fcx) = foot.scroll_arrows_cx {
             let fcy = footer_y as f32 + footer_h as f32 * 0.5;
             self.canvas.draw_scroll_arrows(fcx, fcy, pal.foot_text);
         }
-
         self.text.draw(
             &mut self.canvas,
             &foot.count_text,
@@ -3985,92 +3635,58 @@ impl MenyooRenderer {
             None,
         );
 
-        // 6. Outer glow border already rendered inside static card chrome above.
-
-        // 7. Matching rounded Description Bar below footer (when enabled).
+        // Description bar below the footer (when enabled).
         if cfg.show_description_bar
             && let Some(sel) = selected_item
             && !sel.description.is_empty()
         {
-            let desc_y = footer_y + footer_h + 8;
-            let max_desc_w = menu_w - 30;
+            let desc_y = footer_y + footer_h + 6;
+            let max_desc_w = menu_w - inset * 2;
             let desc_tr = crate::i18n::tr(&sel.description);
             let lines = wrap_text(&mut self.text, &desc_tr, MenuFont::Arial, 15, max_desc_w);
-            let desc_h = 16 + (lines.len() as i32) * 19;
+            let desc_h = 18 + (lines.len() as i32) * 19;
             self.canvas
-                .draw_soft_shadow(menu_x, desc_y, menu_w, desc_h, 10.0, 0, 6, 12.0, 120);
+                .draw_soft_shadow(menu_x, desc_y, menu_w, desc_h, card_r, 0, 4, 12.0, 90);
             self.canvas
-                .fill_rounded_rect(menu_x, desc_y, menu_w, desc_h, 10.0, pal.body_bg);
-            self.canvas.fill_rounded_rect(
-                menu_x + 8,
-                desc_y + 8,
-                3,
-                desc_h - 16,
-                1.5,
-                pal.border,
-            );
+                .fill_rounded_rect(menu_x, desc_y, menu_w, desc_h, card_r, pal.body_bg);
             self.canvas.stroke_rounded_rect(
-                menu_x,
-                desc_y,
-                menu_w,
-                desc_h,
-                10.0,
-                10.0,
-                10.0,
-                10.0,
-                1.2,
-                Rgba::new(pal.border.r, pal.border.g, pal.border.b, 130),
+                menu_x, desc_y, menu_w, desc_h, card_r, card_r, card_r, card_r, 1.0, pal.border,
             );
             for (li, line) in lines.iter().enumerate() {
                 self.text.draw(
                     &mut self.canvas,
                     line,
-                    menu_x + 18,
-                    desc_y + 8 + (li as i32) * 19,
+                    menu_x + inset,
+                    desc_y + 9 + (li as i32) * 19,
                     MenuFont::Arial,
                     15,
                     false,
-                    Rgba::new(226, 234, 244, 245),
+                    pal.row_text,
                     None,
                 );
             }
         }
 
-        // 8. Matching rounded Colour Preview Swatch OR Studio Preview Card beside the menu.
+        // Colour swatch OR studio preview card beside the menu.
         if let Some(sel) = selected_item
             && let Some(prev) = sel.preview_colour
         {
             let sw = 192i32;
             let sh = 96i32;
             let sx = if menu_x + menu_w + sw + 32 < CANVAS_W as i32 {
-                menu_x + menu_w + 20
+                menu_x + menu_w + 16
             } else {
-                (menu_x - sw - 20).max(12)
+                (menu_x - sw - 16).max(12)
             };
             let sy = selected_row_y.clamp(header_y, CANVAS_H as i32 - sh - 24);
             self.canvas
-                .draw_soft_shadow(sx - 6, sy - 6, sw + 12, sh + 12, 12.0, 0, 8, 14.0, 135);
+                .draw_soft_shadow(sx - 4, sy - 4, sw + 8, sh + 8, card_r, 0, 4, 12.0, 100);
             self.canvas
-                .fill_rounded_rect(sx - 6, sy - 6, sw + 12, sh + 12, 12.0, pal.body_bg);
-            self.canvas.fill_rounded_rect(
-                sx,
-                sy,
-                sw,
-                sh,
-                8.0,
-                Rgba::new(prev.r, prev.g, prev.b, 255),
-            );
+                .fill_rounded_rect(sx - 4, sy - 4, sw + 8, sh + 8, card_r, pal.body_bg);
+            self.canvas
+                .fill_rect(sx, sy, sw, sh, Rgba::new(prev.r, prev.g, prev.b, 255));
             self.canvas.stroke_rounded_rect(
-                sx - 6,
-                sy - 6,
-                sw + 12,
-                sh + 12,
-                12.0,
-                12.0,
-                12.0,
-                12.0,
-                1.4,
-                pal.border,
+                sx - 4, sy - 4, sw + 8, sh + 8, card_r, card_r, card_r, card_r, 1.0, pal.border,
             );
         } else if cfg.show_previews
             && let Some(sel) = selected_item
@@ -4080,8 +3696,29 @@ impl MenyooRenderer {
         }
     }
 
+    /// Square checkbox for on/off rows: accent fill with a tick when on, an outline when off.
+    fn draw_checkbox(&mut self, cx: i32, cy: f32, on: bool, selected: bool, pal: &ModernPalette) {
+        let size = 14i32;
+        let x = cx - size / 2;
+        let y = (cy - size as f32 / 2.0).round() as i32;
+        if on {
+            let fill = if selected { pal.sel_text } else { pal.accent };
+            let tick = if selected { pal.sel_bg } else { pal.on_accent };
+            self.canvas.fill_rounded_rect(x, y, size, size, 2.0, fill);
+            self.canvas.draw_tick(cx as f32, cy, 6.5, tick);
+        } else {
+            let rim = if selected {
+                Rgba::new(pal.sel_text.r, pal.sel_text.g, pal.sel_text.b, 150)
+            } else {
+                pal.row_muted
+            };
+            self.canvas
+                .stroke_rounded_rect(x, y, size, size, 2.0, 2.0, 2.0, 2.0, 1.5, rim);
+        }
+    }
+
     /// Floating studio / live-snapshot PNG preview card beside the main menu panel
-    /// for Vehicles, Weapons, Peds, Props, and Weathers (`menyooStuff/Previews/*/*.png`).
+    /// for Vehicles, Weapons, Peds, Props, and Weathers (`TidesTrainer/Previews/*/*.png`).
     fn draw_preview_card(
         &mut self,
         state: &MenyooState,
@@ -4090,6 +3727,10 @@ impl MenyooRenderer {
         header_y: i32,
         menu_w: i32,
     ) {
+        // A card only for items that have a real photo.
+        if self.previews.resolve(&state.stuff_dir, spec).is_none() {
+            return;
+        }
         let cfg = &state.cfg;
         let card_w = PREVIEW_W as i32 + 20;
         let card_h = 34 + PREVIEW_H as i32 + 54;
@@ -4370,7 +4011,7 @@ impl MenyooRenderer {
     /// Classic GTA V `THEFEED` bottom-left feed notifications (`Game::Print::PrintBottomLeft`).
     fn draw_toasts(&mut self, state: &MenyooState, now: Instant) {
         let card_w = 348i32;
-        // Keep toasts clear of the menu panel/footer while Menyoo is open; classic bottom-left when closed.
+        // Keep toasts clear of the menu panel/footer while Tide's Trainer is open; classic bottom-left when closed.
         let (base_x, mut cur_y) = if state.is_open {
             (CANVAS_W as i32 - card_w - 34, CANVAS_H as i32 - 86)
         } else {
@@ -4699,57 +4340,38 @@ impl MenyooRenderer {
         }
     }
 
-    /// Cheeky Session Status Counter HUD badge (opt-in inside Misc -> Studio Presets!).
-    fn draw_uptime_badge(&mut self, state: &MenyooState, phase: f32) {
-        let messages = [
-            "MENYOO DX12 FOR GTA  |  PURE RUST OVERLAY",
-            "DIRECTX 12 SWAPCHAIN OVERLAY  |  PRESS F7 TO TOGGLE",
-            "0.00ms GPU OVERHEAD WHEN CLOSED  |  16 BUILT-IN THEMES",
-            "3D OBJECT SPOONER  •  18 FUN GUNS  •  SCHEMA v12.0",
-        ];
-        let idx = ((phase as usize) / 6) % messages.len();
-        let text = if state.geofence_alert_mode {
-            "BOUNDARY MONITOR: ACTIVE  |  STAY INSIDE ZONE"
-        } else {
-            messages[idx]
-        };
-        let (tw, th) = self.text.measure(text, MenuFont::Arial, 15, true);
-        let bw = tw + 22;
-        let bh = th + 10;
-        let bx = (CANVAS_W as i32 - bw) / 2;
-        let by = CANVAS_H as i32 - 50;
-        self.canvas
-            .fill_rect(bx, by, bw, bh, Rgba::new(0, 0, 0, 165));
-        let bar_col = if state.geofence_alert_mode && ((phase * 3.0) as u32) % 2 == 0 {
-            Rgba::new(255, 72, 72, 255)
-        } else {
-            state.cfg.titlebox
-        };
-        self.canvas.fill_rect(bx, by + bh - 2, bw, 2, bar_col);
-        self.text.draw(
-            &mut self.canvas,
-            text,
-            bx + 11,
-            by + 5,
-            MenuFont::Arial,
-            15,
-            true,
-            Rgba::new(240, 244, 250, 245),
-            None,
-        );
-    }
-
     fn draw_top_right_hud(&mut self, state: &MenyooState) {
         // Start cleanly below GTA's native top-right Wanted Stars + Cash/Bank HUD stack (`y = 24..156`)!
         let mut y = 168i32;
         let right = CANVAS_W as i32 - 32;
         let snap = crate::host_bridge::latest_perf();
 
+        if crate::profiler::show_on_screen() {
+            for line in crate::profiler::latest_lines() {
+                let (w, h) = self.text.measure(&line, MenuFont::Arial, 17, true);
+                self.canvas
+                    .fill_rect(right - w - 20, y - 4, w + 20, h + 8, Rgba::new(8, 10, 16, 200));
+                self.text.draw(
+                    &mut self.canvas,
+                    &line,
+                    right - w - 10,
+                    y,
+                    MenuFont::Arial,
+                    17,
+                    true,
+                    Rgba::new(255, 225, 120, 255),
+                    None,
+                );
+                y += h + 10;
+            }
+            y += 6;
+        }
+
         if state.cfg.display_fps {
             let text = if snap.fps > 0.05 {
                 format!("{:.1} FPS  ({:.1} ms)", snap.fps, snap.frame_ms)
             } else {
-                "MENYOO DX12  •  READY".to_owned()
+                "TIDE'S TRAINER  •  READY".to_owned()
             };
             let (w, h) = self.text.measure(&text, MenuFont::Impact, 26, true);
             self.canvas
@@ -4904,7 +4526,7 @@ impl MenyooRenderer {
             y += h + 16;
         }
 
-        // Classic Menyoo Circular Analogue Watch Face
+        // Classic Tide's Trainer Circular Analogue Watch Face
         if state.cfg.display_analogue_clock {
             let secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -4961,7 +4583,7 @@ impl MenyooRenderer {
         }
     }
 
-    /// Classic Menyoo Bottom-Right Digital Speedometer (MPH / KPH + Cyan->Magenta Bar).
+    /// Classic Tide's Trainer Bottom-Right Digital Speedometer (MPH / KPH + Cyan->Magenta Bar).
     fn draw_speedometer(&mut self, state: &MenyooState) {
         let speed = if state.cfg.speedo_kph {
             state.world.speed_kph()
@@ -5492,7 +5114,7 @@ impl MenyooRenderer {
         }
     }
 
-    /// Authentic GTA shop-banner artwork rendered ONLY on Menyoo's shop submenus
+    /// Authentic GTA shop-banner artwork rendered ONLY on Tide's Trainer's shop submenus
     /// (`shopui_title_gunclub`, `shopui_title_carmod`, `shopui_title_carmod2`, `Menu.cpp` lines 389-401).
     fn draw_category_banner_art(&mut self, x: i32, y: i32, w: i32, h: i32, kind: u8) {
         match kind {
@@ -5537,7 +5159,7 @@ impl MenyooRenderer {
                 );
             }
             2 => {
-                // `shopui_title_carmod`: Los Santos / Menyoo Customs metallic chrome garage emblem!
+                // `shopui_title_carmod`: Los Santos / Tide's Trainer Customs metallic chrome garage emblem!
                 self.canvas.fill_gradient_nav(x, y, w, h, Rgba::new(28, 30, 38, 252), true);
                 for i in 0..3 {
                     let col = match i {
@@ -5554,7 +5176,7 @@ impl MenyooRenderer {
                         col,
                     );
                 }
-                let lbl = "MENYOO CUSTOMS";
+                let lbl = "TIDE'S TRAINER CUSTOMS";
                 let (tw, th) = self.text.measure(lbl, MenuFont::Pricedown, 40, true);
                 self.text.draw(
                     &mut self.canvas,
@@ -5567,7 +5189,7 @@ impl MenyooRenderer {
                     Rgba::new(245, 248, 255, 255),
                     Some((Rgba::new(0, 0, 0, 240), 2)),
                 );
-                let sub = "MENYOO MOTORSPORTS  •  CUSTOMS";
+                let sub = "CUSTOMS";
                 let (sw, _) = self.text.measure(sub, MenuFont::Caps, 11, true);
                 self.text.draw(
                     &mut self.canvas,
@@ -5601,7 +5223,7 @@ impl MenyooRenderer {
                     Rgba::new(255, 255, 255, 255),
                     Some((Rgba::new(0, 0, 0, 240), 2)),
                 );
-                let sub = "DELIVERED FASTER THAN GTA PC";
+                let sub = "VEHICLES";
                 let (sw, _) = self.text.measure(sub, MenuFont::Caps, 11, true);
                 self.text.draw(
                     &mut self.canvas,
@@ -5682,13 +5304,8 @@ fn compute_modern_footer_layout(
         super::config::vk_name(open_key_vk).to_uppercase()
     };
     let toggle_word = crate::i18n::tr("TOGGLE");
-    let full_badge = format!("{key_lbl} {toggle_word}  •  DX12");
-    let badge_text = if text_rast.measure(&full_badge, MenuFont::Arial, 13, true).0 <= max_badge_w {
-        full_badge
-    } else {
-        let compact = format!("{key_lbl} {toggle_word}");
-        fit_text_ellipsis(text_rast, &compact, MenuFont::Arial, 13, true, max_badge_w)
-    };
+    let full_badge = format!("{key_lbl} {toggle_word}");
+    let badge_text = fit_text_ellipsis(text_rast, &full_badge, MenuFont::Arial, 13, true, max_badge_w);
     let (badge_w, badge_h) = text_rast.measure(&badge_text, MenuFont::Arial, 13, true);
 
     let scroll_arrows_cx = if has_scroll {
@@ -5932,7 +5549,7 @@ mod tests {
         // Every slot resolves to a usable font even with no GTA fonts installed.
         for style in [MenuFont::Arial, MenuFont::Italic, MenuFont::Caps, MenuFont::Impact, MenuFont::Pricedown] {
             assert!(!text.font(style, 20, false).is_invalid());
-            assert!(text.measure("Menyoo", style, 20, false).0 > 0);
+            assert!(text.measure("Tide's Trainer", style, 20, false).0 > 0);
         }
     }
 
@@ -6160,7 +5777,7 @@ mod tests {
                 base_x,
                 card_w,
                 pad,
-                "Menyoo Trainer",
+                "Tide's Trainer Trainer",
                 "Extremely Long Notification Subtitle That Would Overflow The 348px Toast Card Right Edge",
             );
             let (sw, _) = text.measure(&hdr.sender_text, MenuFont::Arial, 16, true);
@@ -6284,45 +5901,6 @@ mod tests {
 
     #[test]
     fn wave10_submenu_icons_and_translated_modern_ui_render_cleanly() {
-        let mk_sub = |label: &str, sub: SubmenuId| MenuItem {
-            label: label.to_owned(),
-            is_break: false,
-            right: ItemRight::SubmenuArrow,
-            description: String::new(),
-            is_live: true,
-            preview_colour: None,
-            preview_spec: None,
-            action: Action::OpenSub(sub),
-        };
-        assert_eq!(
-            detect_menu_icon(
-                &mk_sub("Stunt Maps & Builds", SubmenuId::SpoonerMaps),
-                SubmenuId::ObjectSpooner
-            ),
-            Some(MenuIcon::Spooner)
-        );
-        assert_eq!(
-            detect_menu_icon(
-                &mk_sub("Scripts & Macros", SubmenuId::Scripts),
-                SubmenuId::MainMenu
-            ),
-            Some(MenuIcon::Plugins)
-        );
-        assert_eq!(
-            detect_menu_icon(
-                &mk_sub("TRUE Rainbomizer", SubmenuId::Rainbomizer),
-                SubmenuId::MainMenu
-            ),
-            Some(MenuIcon::Misc)
-        );
-        assert_eq!(
-            detect_menu_icon(
-                &mk_sub("Online (P2P Co-Op)", SubmenuId::CoopOnline),
-                SubmenuId::MainMenu
-            ),
-            Some(MenuIcon::Players)
-        );
-
         // Verify starter language packs load and render accented UTF-8 cleanly in Modern + Classic UI.
         let repo_cfg = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config");
         if repo_cfg.join("languages").join("pt-BR.json").is_file() {

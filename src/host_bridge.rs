@@ -34,7 +34,7 @@ static PERF: Mutex<HostPerfSnapshot> = Mutex::new(HostPerfSnapshot {
 
 static MOUSE_LOOK: AtomicBool = AtomicBool::new(false);
 
-/// Updates live host frame telemetry consumed by the Menyoo HUD and Engine Tools page.
+/// Updates live host frame telemetry consumed by the Tide's Trainer HUD and Engine Tools page.
 pub fn update_perf(snapshot: HostPerfSnapshot) {
     if let Ok(mut g) = PERF.lock() {
         *g = snapshot;

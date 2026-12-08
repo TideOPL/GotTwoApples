@@ -1,11 +1,11 @@
-//! Cleanroom, self-validating 5-byte `CALL rel32` main-thread tick dispatcher for Menyoo PC.
+//! Cleanroom, self-validating 5-byte `CALL rel32` main-thread tick dispatcher for Tide's Trainer.
 //!
 //! Why a call-site hook instead of a 14-byte prologue detour?
 //! - ZERO stolen instructions & ZERO RIP-relative instruction relocation bugs!
 //! - Verifies the exact `0xE8` opcode + original `rel32` target before patching.
 //! - Allocates a tiny 33-byte Win64-aligned executable stub within ±1.8 GB of the call site:
 //!     `sub rsp, 0x28; mov rax, orig; call rax; mov rax, rust_tick; call rax; add rsp, 0x28; ret`
-//! - Drains Menyoo's thread-safe command queue directly on the title's own main simulation
+//! - Drains Tide's Trainer's thread-safe command queue directly on the title's own main simulation
 //!   thread (with valid engine TLS), handles async model-streaming vehicle spawn retries,
 //!   and runs all active trainer loops with ~10 ns idle overhead.
 
@@ -31,6 +31,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::menu::BRIDGE;
 use super::trainer::{self, RvaTable};
+use super::{freecam, gpu, photo_booth, previews};
 
 /// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
 pub const LOOP_PLAYER_GOD: u64 = 1 << 0;
@@ -64,7 +65,7 @@ pub const LOOP_VEH_POWER: u64 = 1 << 27;
 pub const LOOP_FUN_GUN: u64 = 1 << 28;
 pub const LOOP_BODYGUARD_FOLLOW: u64 = 1 << 29;
 pub const LOOP_SPOONER_ATTACH: u64 = 1 << 30;
-// Schema v8.0 GTA & Classic Menyoo loops
+// Schema v8.0 GTA & Classic Tide's Trainer loops
 pub const LOOP_INF_CORES_SPECIAL: u64 = 1 << 31;
 pub const LOOP_VEH_INF_FUEL: u64 = 1 << 32;
 pub const LOOP_NO_WITNESSES: u64 = 1 << 33;
@@ -75,7 +76,7 @@ pub const LOOP_BULLETPROOF_IN_VEH: u64 = 1 << 37;
 pub const LOOP_VEH_CAR_JUMP: u64 = 1 << 38;
 pub const LOOP_VEH_SUPER_BRAKE: u64 = 1 << 39;
 pub const LOOP_VEH_STICKY_TIRES: u64 = 1 << 40;
-// Schema v9.0 Full Menyoo Remake loops
+// Schema v9.0 Full Tide's Trainer Remake loops
 pub const LOOP_VEH_RAINBOW_NEON: u64 = 1 << 41;
 pub const LOOP_VEH_AUTO_FLIP: u64 = 1 << 42;
 pub const LOOP_VEH_INVISIBLE: u64 = 1 << 43;
@@ -143,7 +144,7 @@ pub const LOOP_EX_DISABLE_TRACKER: u64 = 1 << 45;
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
 
-/// Engine action queued from Menyoo UI/Hotkeys and executed safely on the main simulation thread.
+/// Engine action queued from Tide's Trainer UI/Hotkeys and executed safely on the main simulation thread.
 #[derive(Clone, Copy, Debug)]
 pub enum MainThreadCmd {
     ReplenishAndRepair,
@@ -161,6 +162,8 @@ pub enum MainThreadCmd {
     SetWantedLevel(i32),
     CycleWeather,
     ForceWeather { prev: i32, next: i32, interp: f32, lock: bool },
+    /// Unlocks and hands the weather back to the game's cycle, keeping the current weather.
+    ReleaseWeather,
     SpawnVehicleHash64 { hash64: u64, keep_prev: bool, warp_inside: bool },
     SetClockTime { hour: i32, minute: i32, second: i32 },
     SetClockPaused(bool),
@@ -252,7 +255,7 @@ pub enum MainThreadCmd {
     VehicleInstantStop,
     CleanActiveWeapon,
     CycleWeaponAmmoType,
-    // Schema v9.0 Full Menyoo Remake: Armed Defending/Attacking Peds, Gang Wars, Vehicle Wheel/Stunt, World Chaos & Spooner DB
+    // Schema v9.0 Full Tide's Trainer Remake: Armed Defending/Attacking Peds, Gang Wars, Vehicle Wheel/Stunt, World Chaos & Spooner DB
     SpawnPedEx {
         hash64: u64,
         /// 0 = Neutral, 1 = Armed Defending Bodyguard, 2 = Armed Hostile Attacker
@@ -456,6 +459,12 @@ pub enum MainThreadCmd {
         var_hash: u32,
         nearest_npc: bool,
     },
+    /// Wardrobe category opened: remember what the player wears in it (category index).
+    WardrobeBegin { cat: u8 },
+    /// Wardrobe try-on: replace whatever is worn in the category with this item.
+    WardrobePreview { cat: u8, item_hash: u32 },
+    /// Wardrobe category left: put back the old clothes, keep an item, or wear nothing there.
+    WardrobeFinish { cat: u8, end: WardrobeEnd },
     RemoveMetaPedCategory {
         cat_hash: u32,
         nearest_npc: bool,
@@ -945,6 +954,9 @@ enum VehPostSpawn {
     Launch(CarLaunchSpec),
     Chaos(ChaosVehSpec),
     GhostPreview(u64),
+    PhotoBooth(u64),
+    /// Another co-op player's car: (their peer id, model).
+    CoopPeer(u32, u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1322,7 +1334,7 @@ pub fn inject_freecam_mouse_delta(dx: f32, dy: f32) {
 }
 
 fn step_freecam_mouse_look(base: u64, rvas: &RvaTable, active: bool, menu_open: bool) {
-    if !active || !FREECAM_MOUSE_LOOK_ON.load(Ordering::Relaxed) {
+    if !active {
         if FREECAM_LOOK_SEEDED.load(Ordering::Relaxed) {
             FREECAM_LOOK_SEEDED.store(false, Ordering::Release);
         }
@@ -1345,7 +1357,7 @@ fn step_freecam_mouse_look(base: u64, rvas: &RvaTable, active: bool, menu_open: 
         FREECAM_CURSOR_ARMED.store(false, Ordering::Relaxed);
         return;
     }
-    if menu_open {
+    if menu_open || !FREECAM_MOUSE_LOOK_ON.load(Ordering::Relaxed) {
         FREECAM_CURSOR_ARMED.store(false, Ordering::Relaxed);
         return;
     }
@@ -2465,6 +2477,825 @@ static SAVED_SWAP_WEAPONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static SAVED_SWAP_ACTIVE_WEP: AtomicU32 = AtomicU32::new(0);
 static SAVED_SWAP_RESTORED: AtomicBool = AtomicBool::new(false);
 static COOP_PREV_LOCAL_POS: Mutex<Option<([f32; 3], Instant)>> = Mutex::new(None);
+/// Models already asked for, so the request is made once per model.
+static COOP_MODELS_REQUESTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static COOP_LOG_FAIL_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static COOP_LOG_BEAT_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// What has been done to the person shown for each co-op player.
+#[derive(Clone, Copy)]
+struct CoopPeerSide {
+    peer_id: u32,
+    ped: u64,
+    /// Weapon last put in their hands (u32::MAX = none yet).
+    weapon: u32,
+    weapon_try: Option<Instant>,
+    /// Car they were seated in (0 = on foot).
+    seated_in: u64,
+    seat_try: Option<Instant>,
+    /// Hidden copy kept exactly where they are; the person you see walks or runs after it, so
+    /// the game plays real walking and running animations.
+    leader: u64,
+    leader_try: Option<Instant>,
+    /// Last time a standing person was turned to face the way the player faces.
+    face_at: Option<Instant>,
+    /// Pace of the last walk order (0 none, 1 walk, 2 run, 3 sprint) and when it was given.
+    pace: u8,
+    pace_at: Option<Instant>,
+    /// Since when the person has been well behind; if the walk orders never work, they are moved
+    /// directly instead (the old way).
+    far_since: Option<Instant>,
+    follow_broken: bool,
+    /// Their last actions seen: one-off moves are played when a counter moves on from here.
+    acts_seen: Option<crate::coop::ActionState>,
+    /// Hidden person they shoot at / punch (placed where they aim), made when first needed.
+    aim_target: u64,
+    aim_target_try: Option<Instant>,
+    /// Shooting: until when, and when the order to shoot was last given.
+    combat_until: Option<Instant>,
+    combat_at: Option<Instant>,
+    /// Mid-jump, falling over or punching: left alone until then.
+    busy_until: Option<Instant>,
+    /// Emote: the counter last played, what is playing (0 none, 1 upper body, 2 whole body),
+    /// since when, and since when its animations have been loading.
+    anim_seq: Option<u8>,
+    anim_on: u8,
+    anim_at: Option<Instant>,
+    anim_wait: Option<Instant>,
+    stance: u8,
+    walk_style: u32,
+    /// Clothing: version applied, when, and when the items go on (after the outfit).
+    looks_ver: u32,
+    looks_try: Option<Instant>,
+    looks_items_at: Option<Instant>,
+    /// Their car's look: version, for which car, tries, last try, done.
+    veh_looks_ver: u32,
+    veh_looks_for: u64,
+    veh_looks_tries: u8,
+    veh_looks_at: Option<Instant>,
+    veh_looks_done: bool,
+}
+
+impl CoopPeerSide {
+    fn new(peer_id: u32, ped: u64, leader: u64) -> Self {
+        Self {
+            peer_id,
+            ped,
+            weapon: u32::MAX,
+            weapon_try: None,
+            seated_in: 0,
+            seat_try: None,
+            leader,
+            leader_try: None,
+            face_at: None,
+            pace: 0,
+            pace_at: None,
+            far_since: None,
+            follow_broken: false,
+            acts_seen: None,
+            aim_target: 0,
+            aim_target_try: None,
+            combat_until: None,
+            combat_at: None,
+            busy_until: None,
+            anim_seq: None,
+            anim_on: 0,
+            anim_at: None,
+            anim_wait: None,
+            stance: 0,
+            walk_style: 0,
+            looks_ver: 0,
+            looks_try: None,
+            looks_items_at: None,
+            veh_looks_ver: 0,
+            veh_looks_for: 0,
+            veh_looks_tries: 0,
+            veh_looks_at: None,
+            veh_looks_done: false,
+        }
+    }
+}
+
+/// Moves an entity without the full teleport: no portal rescan and, for people, none of the
+/// task/animation reset `CPed::TeleportInner` does, so a walking person keeps walking.
+fn set_entity_position_light(ent: u64, pos: [f32; 3]) -> bool {
+    if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
+        return false;
+    }
+    let Some(vtable) = trainer::safe_read::<u64>(ent as usize).filter(|&v| v > 0x10000) else {
+        return false;
+    };
+    let Some(set_pos_addr) = trainer::safe_read::<u64>((vtable + 0x178) as usize).filter(|&a| a > 0x10000) else {
+        return false;
+    };
+    let world_pos = trainer::Vec4A([pos[0], pos[1], pos[2], 0.0]);
+    // SAFETY: verified 5-arg virtual `CEntity::SetPosition(ent, &Vec4A, bUpdatePhys=1, bUpdateWorld=1, bWarp=0)`.
+    let set_pos: extern "system" fn(u64, *const trainer::Vec4A, u8, u8, u8) =
+        unsafe { std::mem::transmute(set_pos_addr as usize) };
+    set_pos(ent, &world_pos, 1, 1, 0);
+    crate::profiler::count(crate::profiler::Count::Teleport);
+    true
+}
+
+/// Turns `basis` (right, forward, up) about the world's up axis by `yaw` radians, keeping its
+/// pitch and roll.
+fn rotate_basis_z(basis: ([f32; 3], [f32; 3], [f32; 3]), yaw: f32) -> ([f32; 3], [f32; 3]) {
+    let (s, c) = yaw.sin_cos();
+    let rot = |v: [f32; 3]| [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]];
+    (rot(basis.0), rot(basis.1))
+}
+
+/// Smallest signed difference `to - from` between two headings, in degrees.
+fn heading_delta_deg(from: f32, to: f32) -> f32 {
+    (to - from + 540.0).rem_euclid(360.0) - 180.0
+}
+
+/// Keeps another player's car with them the way a real car moves: its speed is set to theirs
+/// plus a gentle pull towards where it should be, and it is turned a little each frame towards
+/// their heading (keeping its own tilt on slopes). Only when it is far off is it put in place.
+fn drive_coop_peer_vehicle(base: u64, rvas: &RvaTable, veh: u64, target: [f32; 3], heading_deg: f32, vel: [f32; 3]) {
+    let Some((r, f, u, cur)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let err = [target[0] - cur[0], target[1] - cur[1], target[2] - cur[2]];
+    let dist = (err[0].powi(2) + err[1].powi(2) + err[2].powi(2)).sqrt();
+    if dist > 10.0 {
+        let (sn, cs) = heading_deg.to_radians().sin_cos();
+        let _ = teleport_entity_native(base, rvas, veh, target, Some(([cs, sn, 0.0], [-sn, cs, 0.0])), false);
+        set_entity_velocity_native(base, rvas, veh, vel);
+        return;
+    }
+    let cur_heading = (-f[0]).atan2(f[1]).to_degrees();
+    let dyaw = heading_delta_deg(cur_heading, heading_deg);
+    if dyaw.abs() > 1.5 {
+        let turn = (dyaw * 0.3).clamp(-12.0, 12.0).to_radians();
+        let (nr, nf) = rotate_basis_z((r, f, u), turn);
+        let _ = teleport_entity_native(base, rvas, veh, cur, Some((nr, nf)), false);
+    }
+    // Pull towards the right spot, at most 12 m/s extra; leave vertical mostly to the suspension.
+    let pull = |e: f32| (e * 2.5).clamp(-12.0, 12.0);
+    let v = [vel[0] + pull(err[0]), vel[1] + pull(err[1]), vel[2] + pull(err[2]) * 0.5];
+    set_entity_velocity_native(base, rvas, veh, v);
+}
+
+// ---- Co-op: actions and looks ---------------------------------------------------------------
+
+/// Stance the trainer last put you in (0 standing .. 4 prone), for co-op.
+static COOP_LOCAL_STANCE: AtomicU8 = AtomicU8::new(0);
+/// Counts the times the trainer knocked you over, for co-op.
+static COOP_LOCAL_RAGDOLLS: AtomicU8 = AtomicU8::new(0);
+/// Emote you are playing: (clip dictionary, clip, `coop::anim` bits, start counter).
+static COOP_LOCAL_ANIM: Mutex<(u32, u32, u8, u8)> = Mutex::new((0, 0, 0, 0));
+/// The shot detector's memory, for co-op.
+static COOP_SHOT_WEP: AtomicU64 = AtomicU64::new(0);
+static COOP_SHOT_NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// What is tracked between frames to work out your actions and looks.
+#[derive(Default)]
+struct CoopActSender {
+    acts: crate::coop::ActionState,
+    fire_was_down: bool,
+    jump_was_down: bool,
+    jump_pressed_at: Option<Instant>,
+    in_air_until: Option<Instant>,
+    tilted: bool,
+    tilt_quiet_until: Option<Instant>,
+    ragdolls_seen: u8,
+    looks_at: Option<Instant>,
+    ped_looks: Option<crate::coop::PedLooks>,
+    veh_looks: Option<crate::coop::VehLooks>,
+}
+
+static COOP_ACT_SENDER: Mutex<Option<CoopActSender>> = Mutex::new(None);
+
+/// Your actions this frame, and your looks (read every 2 seconds).
+#[allow(clippy::too_many_arguments)]
+fn coop_local_actions_and_looks(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    up_z: f32,
+    on_foot: bool,
+    driving: Option<u64>,
+    weapon_hash: u32,
+    vel: [f32; 3],
+    cam: Option<([f32; 3], [f32; 3])>,
+) -> (crate::coop::ActionState, Option<crate::coop::PedLooks>, Option<crate::coop::VehLooks>) {
+    use crate::coop::act;
+    let now = Instant::now();
+    let mut g = COOP_ACT_SENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let s = g.get_or_insert_with(CoopActSender::default);
+    let menu = hotkeys_held_by_menu(BRIDGE.menu_open.load(Ordering::Relaxed));
+    let aim_point = cam.map(|(cf, cp)| [cp[0] + cf[0] * 60.0, cp[1] + cf[1] * 60.0, cp[2] + cf[2] * 60.0]);
+    let a = &mut s.acts;
+    a.flags = 0;
+
+    // Aiming, and where.
+    if on_foot && !menu && is_player_aiming_live(base, rvas, ped) {
+        a.flags |= act::AIMING;
+        if let Some(p) = aim_point {
+            a.aim_at = p;
+        }
+    }
+    // Shots (the weapon's own cooldown timer moving on), and punches (attack with bare hands).
+    if on_foot && detect_weapon_shot_rising_edge(base, rvas, ped, &COOP_SHOT_WEP, &COOP_SHOT_NEXT) && weapon_hash != 0 {
+        a.shots = a.shots.wrapping_add(1);
+        if let Some(p) = aim_point {
+            a.aim_at = p;
+        }
+    }
+    let fire = input_fire_held();
+    if fire && !s.fire_was_down && on_foot && !menu && weapon_hash == 0 {
+        a.melees = a.melees.wrapping_add(1);
+    }
+    s.fire_was_down = fire;
+    // A jump: the jump button, then rising.
+    let jump = input_jump_held();
+    if jump && !s.jump_was_down && on_foot && !menu {
+        s.jump_pressed_at = Some(now);
+    }
+    s.jump_was_down = jump;
+    if let Some(t) = s.jump_pressed_at {
+        if now.duration_since(t) > Duration::from_millis(600) {
+            s.jump_pressed_at = None;
+        } else if vel[2] > 1.2 {
+            a.jumps = a.jumps.wrapping_add(1);
+            s.jump_pressed_at = None;
+            s.in_air_until = Some(now + Duration::from_millis(900));
+        }
+    }
+    if s.in_air_until.is_some_and(|t| now < t) {
+        a.flags |= act::IN_AIR;
+    }
+    // Falling over: knocked over by the trainer, or the body tipped well over.
+    let events = COOP_LOCAL_RAGDOLLS.load(Ordering::Relaxed);
+    let tilted = on_foot && up_z < 0.5;
+    if events != s.ragdolls_seen {
+        s.ragdolls_seen = events;
+        a.ragdolls = a.ragdolls.wrapping_add(1);
+        s.tilt_quiet_until = Some(now + Duration::from_secs(4));
+    } else if tilted && !s.tilted && s.tilt_quiet_until.is_none_or(|t| now >= t) {
+        a.ragdolls = a.ragdolls.wrapping_add(1);
+    }
+    s.tilted = tilted;
+    if tilted {
+        a.flags |= act::RAGDOLL;
+    }
+    // A stance the trainer set ends when you sprint or jump (the game stands you back up).
+    if (vel[0].powi(2) + vel[1].powi(2)).sqrt() > 5.0 || a.flags & act::IN_AIR != 0 || !on_foot {
+        COOP_LOCAL_STANCE.store(0, Ordering::Relaxed);
+    }
+    a.stance = COOP_LOCAL_STANCE.load(Ordering::Relaxed);
+    let (d, c, f, q) = *COOP_LOCAL_ANIM.lock().unwrap_or_else(|e| e.into_inner());
+    a.anim_dict = d;
+    a.anim_clip = c;
+    a.anim_flags = f;
+    a.anim_seq = q;
+    a.walk_style = ACTIVE_LOCO_STYLE_HASH.load(Ordering::Relaxed);
+    let acts = *a;
+
+    if s.looks_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2)) {
+        s.looks_at = Some(now);
+        s.ped_looks = read_ped_looks(base, rvas, ped);
+        s.veh_looks = driving.and_then(|v| read_vehicle_looks(base, rvas, v));
+    }
+    if driving.is_none() {
+        s.veh_looks = None;
+    }
+    (acts, s.ped_looks.clone(), s.veh_looks.clone())
+}
+
+/// A person's outfit and the clothing on it (`None` for animals).
+fn read_ped_looks(base: u64, rvas: &RvaTable, ped: u64) -> Option<crate::coop::PedLooks> {
+    if !ped_has_metaped(base, rvas, ped) {
+        return None;
+    }
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).filter(|&e| e != 0)?;
+    let (_, outfit) = read_active_ped_outfit_state(base, rvas, ent_id);
+    let items: Vec<u64> = read_equipped_metaped_parts(base, rvas, ped)
+        .map(|(_, parts)| {
+            parts
+                .iter()
+                .map(|p| (u64::from(p.item_hash) << 32) | u64::from(p.var_hash))
+                .take(crate::coop::PedLooks::MAX_ITEMS)
+                .collect()
+        })
+        .unwrap_or_default();
+    if outfit == 0 && items.is_empty() {
+        return None;
+    }
+    let version = crate::coop::looks_version(std::iter::once(u64::from(outfit)).chain(items.iter().copied()));
+    Some(crate::coop::PedLooks { version, outfit, items })
+}
+
+/// A car's livery and every fitted part (paint included).
+fn read_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64) -> Option<crate::coop::VehLooks> {
+    if rvas.fn_veh_get_available_categories == 0 || rvas.fn_get_veh_mod_by_cat == 0 {
+        return None;
+    }
+    let ent_id = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).filter(|&e| e != 0)?;
+    let get_cats: extern "system" fn(u32, *mut EngineAtArrayU32) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_get_available_categories) as usize) };
+    // SAFETY: verified 3-arg `GetVehicleModByCategory(&mut out_hash, ent_id, cat_hash) -> *mut u32`.
+    let get_cur: extern "system" fn(*mut u32, u32, u32) -> *mut u32 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_by_cat) as usize) };
+    let mut cat_arr = EngineAtArrayU32::default();
+    get_cats(ent_id, &mut cat_arr);
+    let mut mods = Vec::new();
+    for cat in copy_and_free_engine_u32_array(base, rvas, &mut cat_arr) {
+        if cat == 0 || mods.len() >= crate::coop::VehLooks::MAX_MODS {
+            continue;
+        }
+        let mut cur = 0u32;
+        let _ = get_cur(&mut cur, ent_id, cat);
+        if cur != 0 {
+            mods.push((cat, cur));
+        }
+    }
+    let livery = match get_entity_script_handle(base, rvas, veh) {
+        Some(h) if rvas.fn_veh_get_livery_byte != 0 => {
+            let get_liv: extern "system" fn(*const trainer::ScriptHandle) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_get_livery_byte) as usize) };
+            i16::from(get_liv(&h))
+        }
+        _ => -1,
+    };
+    let version = crate::coop::looks_version(
+        std::iter::once(livery as u16 as u64).chain(mods.iter().map(|&(c, i)| (u64::from(c) << 32) | u64::from(i))),
+    );
+    Some(crate::coop::VehLooks { version, livery, mods })
+}
+
+/// Fits a car with a look. True when it already had it all (nothing left to do).
+fn apply_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64, l: &crate::coop::VehLooks) -> bool {
+    if rvas.fn_veh_add_mod_item_native == 0 || rvas.fn_get_veh_mod_by_cat == 0 {
+        return true;
+    }
+    if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+        return false;
+    }
+    let (Some(ent_id), Some(h)) = (
+        trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).filter(|&e| e != 0),
+        get_entity_script_handle(base, rvas, veh),
+    ) else {
+        return false;
+    };
+    let get_cur: extern "system" fn(*mut u32, u32, u32) -> *mut u32 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_by_cat) as usize) };
+    let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
+    let mut all_there = true;
+    for &(cat, item) in &l.mods {
+        let mut cur = 0u32;
+        let _ = get_cur(&mut cur, ent_id, cat);
+        if cur != item && item != 0 {
+            all_there = false;
+            let _ = add_mod(&h, item);
+        }
+    }
+    if l.livery >= 0 && rvas.fn_veh_get_livery_byte != 0 && rvas.fn_veh_set_livery_byte != 0 {
+        let get_liv: extern "system" fn(*const trainer::ScriptHandle) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_get_livery_byte) as usize) };
+        if i16::from(get_liv(&h)) != l.livery {
+            all_there = false;
+            let set_liv: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_livery_byte) as usize) };
+            set_liv(&h, l.livery as u32);
+            // Commit it, without re-painting your own car the way `safe_veh_apply_variation` does.
+            let var_comp = read_veh_variation_comp_any(base, rvas, veh);
+            if rvas.fn_veh_apply_variation != 0
+                && var_comp > 0x10000
+                && trainer::safe_read::<u64>((var_comp + 0x700) as usize).is_some_and(|p| p > 0x10000)
+            {
+                let apply_var: extern "system" fn(u64, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_veh_apply_variation) as usize) };
+                apply_var(var_comp, 1);
+            }
+        }
+    }
+    all_there
+}
+
+/// Puts one clothing item on a given person (through the trainer's streaming queue).
+fn enqueue_metaped_item_for_ped(ped: u64, item_hash: u32, var_hash: u32) {
+    if item_hash == 0 || ped < 0x10000 {
+        return;
+    }
+    let mut q = METAPED_ITEM_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 128
+        || q.iter().any(|p| p.target_ped == ped && p.item_hash == item_hash && p.var_hash == var_hash)
+    {
+        return;
+    }
+    q.push_back(QueuedMetaPedItem { item_hash, var_hash, nearest_npc: true, target_ped: ped, force_stack: false });
+    METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+    HAS_METAPED_WORK.store(true, Ordering::Release);
+}
+
+fn clear_ped_tasks_now(base: u64, rvas: &RvaTable, ped: u64) {
+    if rvas.fn_clear_ped_tasks != 0 && ped > 0x10000 {
+        let clr: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
+}
+
+fn clear_ped_secondary_task_now(base: u64, rvas: &RvaTable, ped: u64) {
+    if rvas.fn_clear_ped_secondary_task != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, ped)
+    {
+        let clr: extern "system" fn(*const trainer::ScriptHandle) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_secondary_task) as usize) };
+        clr(&h);
+    }
+}
+
+/// A walk style on any person (0 = their own).
+fn set_ped_walk_style(base: u64, rvas: &RvaTable, ped: u64, style_hash: u32) {
+    if style_hash == 0 {
+        if rvas.fn_reset_ped_movement_style != 0 {
+            let reset: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_reset_ped_movement_style) as usize) };
+            reset(ped);
+        }
+    } else if rvas.fn_set_ped_movement_style != 0 {
+        let set: extern "system" fn(u64, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_movement_style) as usize) };
+        set(ped, style_hash);
+    }
+}
+
+/// The hidden person a co-op player's copy shoots at or punches, made when first needed.
+fn coop_aim_target(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, local_ped: u64, model: u64, pos: [f32; 3], now: Instant) -> u64 {
+    if st.aim_target != 0 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, st.aim_target) {
+        return st.aim_target;
+    }
+    st.aim_target = 0;
+    if st.aim_target_try.is_some_and(|t| now.duration_since(t) < Duration::from_secs(3)) {
+        return 0;
+    }
+    st.aim_target_try = Some(now);
+    let t = spawn_coop_peer_ped(base, rvas, local_ped, model, pos, 0.0);
+    if t > 0x10000 {
+        hide_coop_leader(base, rvas, t);
+        st.aim_target = t;
+    } else {
+        coop_log_fail("could not make the hidden target for a player's shots");
+    }
+    st.aim_target
+}
+
+/// Plays a co-op player's actions on the person shown for them. Returns what the movement code
+/// may still do: 0 anything, 1 small corrections only (no walk orders or turning: an emote or
+/// gunfire is playing), 2 nothing (mid-jump, falling over or punching).
+#[allow(clippy::too_many_arguments)]
+fn apply_coop_peer_actions(
+    base: u64,
+    rvas: &RvaTable,
+    st: &mut CoopPeerSide,
+    p_ptr: u64,
+    peer: &crate::coop::RemotePeerRenderState,
+    on_foot: bool,
+    local_ped: u64,
+    now: Instant,
+) -> u8 {
+    use crate::coop::{act, anim};
+    let Some(a) = peer.actions else {
+        return 0;
+    };
+    // The first time: only note where their counters are (moves made before you saw them stay
+    // in the past).
+    let seen = *st.acts_seen.get_or_insert(a);
+    st.acts_seen = Some(a);
+    let jumped = a.jumps != seen.jumps;
+    let fell = a.ragdolls != seen.ragdolls;
+    let punched = a.melees != seen.melees;
+    let shot = a.shots != seen.shots;
+    let speed = (peer.vel[0].powi(2) + peer.vel[1].powi(2)).sqrt();
+    let (sn, cs) = peer.interp_heading_deg.to_radians().sin_cos();
+    let fwd = [-sn, cs];
+    let pos = peer.interp_pos;
+
+    if !on_foot {
+        if st.combat_at.take().is_some() || st.anim_on != 0 {
+            st.anim_on = 0;
+        }
+        st.combat_until = None;
+        return 0;
+    }
+
+    if fell {
+        trigger_ped_nm_ragdoll(base, rvas, p_ptr, 1500, 4000);
+        st.busy_until = Some(now + Duration::from_secs(3));
+        st.combat_until = None;
+        st.combat_at = None;
+        st.anim_on = 0;
+        st.pace = 0;
+    } else if a.flags & act::RAGDOLL != 0 {
+        st.busy_until = Some(st.busy_until.map_or(now, |t| t.max(now)) + Duration::from_millis(100));
+    }
+    if jumped && !fell {
+        // Off the ground first, or the push upwards is lost to the floor.
+        if let Some(b) = trainer::read_entity_basis_and_pos(p_ptr, rvas) {
+            let _ = set_entity_position_light(p_ptr, [b.3[0], b.3[1], b.3[2] + 0.25]);
+        }
+        set_entity_velocity_native(base, rvas, p_ptr, [peer.vel[0], peer.vel[1], 5.5]);
+        st.busy_until = Some(now + Duration::from_millis(900));
+    }
+    if punched && !fell {
+        let tgt = coop_aim_target(base, rvas, st, local_ped, peer.ped_model, pos, now);
+        if tgt != 0 {
+            let _ = set_entity_position_light(tgt, [pos[0] + fwd[0] * 1.0, pos[1] + fwd[1] * 1.0, pos[2]]);
+            if let (Some(ph), Some(th)) = (get_entity_script_handle(base, rvas, p_ptr), get_entity_script_handle(base, rvas, tgt)) {
+                let _ = invoke_put_ped_into_melee(base, rvas, &ph, &th, 1);
+                st.busy_until = Some(now + Duration::from_millis(1200));
+                st.pace = 0;
+            }
+        }
+    }
+
+    // Shooting: they fire at a hidden target kept where the player aims.
+    let aim_at = if a.aim_at != [0.0; 3] {
+        a.aim_at
+    } else {
+        [pos[0] + fwd[0] * 30.0, pos[1] + fwd[1] * 30.0, pos[2] + 1.2]
+    };
+    if shot && !fell && peer.weapon_hash != 0 {
+        st.combat_until = Some(now + Duration::from_millis(1200));
+        if st.combat_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3)) {
+            let tgt = coop_aim_target(base, rvas, st, local_ped, peer.ped_model, aim_at, now);
+            if tgt != 0 {
+                let _ = set_entity_position_light(tgt, aim_at);
+                if issue_task_combat_ped(base, rvas, p_ptr, tgt) {
+                    st.combat_at = Some(now);
+                    st.pace = 0;
+                    if st.anim_on != 0 {
+                        st.anim_on = 0;
+                    }
+                }
+            }
+        }
+    }
+    if st.combat_at.is_some() {
+        if st.combat_until.is_some_and(|t| now < t) {
+            if st.aim_target != 0 {
+                let _ = set_entity_position_light(st.aim_target, aim_at);
+            }
+        } else {
+            // Stopped shooting: back to following them.
+            clear_ped_tasks_now(base, rvas, p_ptr);
+            st.combat_at = None;
+            st.combat_until = None;
+            st.pace = 0;
+        }
+    }
+
+    // Stance and walk style, when they change.
+    if a.stance != st.stance {
+        if apply_ped_stance_native(base, rvas, p_ptr, u32::from(a.stance), true) {
+            st.stance = a.stance;
+        }
+    }
+    if a.walk_style != st.walk_style {
+        set_ped_walk_style(base, rvas, p_ptr, a.walk_style);
+        st.walk_style = a.walk_style;
+    }
+
+    // Emotes.
+    if a.anim_dict != 0 && a.anim_clip != 0 && st.anim_seq != Some(a.anim_seq) && st.combat_at.is_none() {
+        if ensure_clip_dict_ready(base, rvas, a.anim_dict) {
+            let upper = a.anim_flags & anim::UPPER_BODY != 0;
+            let p = PlayAnimParams::new(
+                a.anim_dict,
+                a.anim_clip,
+                a.anim_flags & anim::LOOP != 0,
+                upper,
+                a.anim_flags & anim::HOLD_LAST != 0,
+            );
+            if play_anim_task_raw(base, rvas, p_ptr, &p) {
+                st.anim_on = if upper { 1 } else { 2 };
+                st.anim_at = Some(now);
+                st.pace = 0;
+            }
+            st.anim_seq = Some(a.anim_seq);
+            st.anim_wait = None;
+        } else if now.duration_since(*st.anim_wait.get_or_insert(now)) > Duration::from_secs(5) {
+            // Its animations never loaded here: skip it.
+            st.anim_seq = Some(a.anim_seq);
+            st.anim_wait = None;
+        }
+    }
+    if st.anim_on != 0 {
+        let one_shot_over = a.anim_flags & (anim::LOOP | anim::HOLD_LAST) == 0
+            && st.anim_at.is_some_and(|t| now.duration_since(t) > Duration::from_secs(8));
+        let stopped = a.anim_dict == 0 || (st.anim_on == 2 && speed > 0.8);
+        if stopped || one_shot_over {
+            if stopped {
+                if st.anim_on == 2 {
+                    clear_ped_tasks_now(base, rvas, p_ptr);
+                } else {
+                    clear_ped_secondary_task_now(base, rvas, p_ptr);
+                }
+            }
+            st.anim_on = 0;
+            st.pace = 0;
+        }
+    }
+
+    if st.busy_until.is_some_and(|t| now < t) {
+        2
+    } else if st.combat_at.is_some() || st.anim_on == 2 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Dresses the person shown for a co-op player like them: the outfit now, the items on top
+/// a moment later (once the outfit has gone on), so the outfit does not cover them.
+fn apply_coop_peer_looks(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, p_ptr: u64, peer: &crate::coop::RemotePeerRenderState, now: Instant) {
+    let Some(l) = &peer.ped_looks else {
+        return;
+    };
+    if l.version != st.looks_ver && st.looks_try.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3)) {
+        st.looks_try = Some(now);
+        st.looks_ver = l.version;
+        if l.outfit != 0 {
+            let (_, applied) = apply_metaped_outfit_for_ped(base, rvas, p_ptr, l.outfit);
+            if applied == 0 {
+                coop_log_fail("could not put a player's outfit on them");
+            }
+        }
+        st.looks_items_at = Some(now + Duration::from_millis(if l.outfit != 0 { 1500 } else { 0 }));
+    }
+    if st.looks_items_at.is_some_and(|t| now >= t) {
+        st.looks_items_at = None;
+        for &it in &l.items {
+            enqueue_metaped_item_for_ped(p_ptr, (it >> 32) as u32, it as u32);
+        }
+        crate::larp_hold::log(&format!(
+            "[Tide's Trainer] Co-op: dressing a player (outfit {:#x}, {} items)",
+            l.outfit,
+            l.items.len()
+        ));
+    }
+}
+
+/// Fits the car shown for a co-op player with their car's look (tries a few times: parts may
+/// need loading first).
+fn apply_coop_peer_vehicle_looks(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, veh: u64, peer: &crate::coop::RemotePeerRenderState, now: Instant) {
+    let Some(l) = &peer.veh_looks else {
+        return;
+    };
+    if st.veh_looks_for != veh || st.veh_looks_ver != l.version {
+        st.veh_looks_for = veh;
+        st.veh_looks_ver = l.version;
+        st.veh_looks_tries = 0;
+        st.veh_looks_done = false;
+    }
+    if st.veh_looks_done
+        || st.veh_looks_tries >= 5
+        || st.veh_looks_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
+    {
+        return;
+    }
+    st.veh_looks_at = Some(now);
+    st.veh_looks_tries += 1;
+    if apply_vehicle_looks(base, rvas, veh, l) {
+        st.veh_looks_done = true;
+    } else if st.veh_looks_tries == 1 {
+        crate::larp_hold::log(&format!(
+            "[Tide's Trainer] Co-op: fitting a player's car ({} parts, livery {})",
+            l.mods.len(),
+            l.livery
+        ));
+    }
+}
+
+/// Removes the hidden copies kept for players (when they leave, or the session ends).
+fn destroy_coop_leaders(base: u64, rvas: &RvaTable, leaders: impl IntoIterator<Item = u64>) {
+    if rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    for l in leaders {
+        if l > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, l) {
+            destroy(l, 0);
+        }
+    }
+}
+
+/// Makes a hidden copy: see-through, no collision, held in place (moved by hand every tick).
+fn hide_coop_leader(base: u64, rvas: &RvaTable, leader: u64) {
+    if rvas.fn_set_entity_alpha != 0 {
+        let f: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+        f(leader, 0, 0);
+    }
+    if rvas.fn_set_entity_collision != 0 {
+        // SAFETY: verified 4-arg `CEntity::SetCollision(entity, toggle=0, keep_physics=1, record=1)`.
+        let set_col: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set_col(leader, 0, 1, 1);
+    }
+    if rvas.fn_phys_freeze != 0 {
+        let freeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+        freeze(leader);
+    }
+    let _ = call_damage_proof(base, rvas, leader, true);
+}
+
+/// Whether the enter-car button (F, or Y on a pad) was pressed last tick.
+static COOP_ENTER_WAS_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// F / Y next to another player's car puts you in its passenger seat (the game itself would try
+/// to pull them out of the driver's seat, which their car does not allow).
+fn coop_try_enter_peer_car(base: u64, rvas: &RvaTable, local_pos: [f32; 3], in_vehicle: bool) {
+    let down = key_down(0x46) || pad_btn(0x0020);
+    let pressed = down && !COOP_ENTER_WAS_DOWN.swap(down, Ordering::Relaxed);
+    if !down {
+        COOP_ENTER_WAS_DOWN.store(false, Ordering::Relaxed);
+    }
+    if !pressed || in_vehicle || hotkeys_held_by_menu(BRIDGE.menu_open.load(Ordering::Relaxed)) {
+        return;
+    }
+    let mut best: Option<(f32, u64)> = None;
+    for veh in crate::coop::peer_vehicle_ptrs() {
+        if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+            continue;
+        }
+        let Some((_, _, _, vp)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+            continue;
+        };
+        let d = ((vp[0] - local_pos[0]).powi(2) + (vp[1] - local_pos[1]).powi(2) + (vp[2] - local_pos[2]).powi(2)).sqrt();
+        if d < 5.0 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, veh));
+        }
+    }
+    if let Some((_, veh)) = best {
+        let ok = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 1);
+        crate::larp_hold::log(&format!(
+            "[Tide's Trainer] Co-op: getting into a player's car as passenger ({})",
+            if ok { "done" } else { "the game refused" }
+        ));
+    }
+}
+
+static COOP_LOCAL_VEL_EMA: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
+static COOP_PEER_SIDE: Mutex<Vec<CoopPeerSide>> = Mutex::new(Vec::new());
+/// A car being spawned for a co-op player: (peer id, model, when asked). One at a time.
+static COOP_VEH_INFLIGHT: Mutex<Option<(u32, u64, Instant)>> = Mutex::new(None);
+
+/// Starts spawning a co-op player's car (one at a time, and never while your own spawn runs).
+fn request_coop_peer_vehicle(base: u64, rvas: &RvaTable, peer_id: u32, hash64: u64) {
+    if rvas.fn_spawn_cheat_vehicle == 0 || rvas.cheat_vehicle_handle == 0 {
+        coop_log_fail("the game's vehicle spawn functions are missing from rvas.json");
+        return;
+    }
+    let mut inflight = COOP_VEH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if inflight.is_some_and(|(_, _, t)| t.elapsed() < Duration::from_secs(10)) {
+        return;
+    }
+    if HAS_PENDING_SPAWN.load(Ordering::Acquire) || HAS_PENDING_VEH_DROP.load(Ordering::Acquire) {
+        return;
+    }
+    *inflight = Some((peer_id, hash64, Instant::now()));
+    drop(inflight);
+    crate::larp_hold::log(&format!("[Tide's Trainer] Co-op: spawning a player's car, model {hash64:#x}"));
+    crate::profiler::count(crate::profiler::Count::CarSpawned);
+    start_vehicle_spawn_ex(base, rvas, hash64, true, false, Some(VehPostSpawn::CoopPeer(peer_id, hash64)));
+}
+
+/// A co-op player's car has spawned: hand it over to them, or remove it if they have left it.
+fn apply_coop_peer_vehicle(base: u64, rvas: &RvaTable, veh: u64, peer_id: u32, hash64: u64) {
+    // Release the game's "last spawned car" slot so your own next spawn never deletes it.
+    let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+    *COOP_VEH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let Some((model, pos, heading)) = crate::coop::peer_vehicle_wanted(peer_id).filter(|w| w.0 == hash64) else {
+        destroy_vehicle_if_live(base, rvas, veh);
+        return;
+    };
+    let _ = model;
+    let (sn, cs) = heading.to_radians().sin_cos();
+    let _ = teleport_entity_native(base, rvas, veh, pos, Some(([cs, sn, 0.0], [-sn, cs, 0.0])), false);
+    let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
+    let _ = call_damage_proof(base, rvas, veh, true);
+    crate::coop::set_peer_vehicle_ptr(peer_id, veh);
+    crate::larp_hold::log(&format!(
+        "[Tide's Trainer] Co-op: a player's car is here (model {hash64:#x}) at {:.0}, {:.0}, {:.0}",
+        pos[0], pos[1], pos[2]
+    ));
+}
+
+/// Logs why another player could not be shown, at most every 10 seconds.
+fn coop_log_fail(why: &str) {
+    let mut at = COOP_LOG_FAIL_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+        *at = Some(Instant::now());
+        crate::larp_hold::log(&format!("[Tide's Trainer] Co-op: could not show a player: {why}"));
+    }
+}
 // Wave 10 Community Part 2 (Schema v23) runtime state
 static PENDING_MISSION_UI: Mutex<Option<PendingMissionUiReplay>> = Mutex::new(None);
 static HAS_PENDING_MISSION_UI: AtomicBool = AtomicBool::new(false);
@@ -3014,7 +3845,7 @@ static FUN_GUN_MODE: AtomicU32 = AtomicU32::new(0);
 static PED_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static VEH_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
-/// Seeds initial population density multipliers (`0.0..=3.0`) from `menyooConfig.ini`
+/// Seeds initial population density multipliers (`0.0..=3.0`) from `TidesTrainer.ini`
 /// so persisted population settings take effect on the very first main-thread tick.
 pub fn set_initial_population(ped_density: f32, veh_density: f32) {
     let pd = if ped_density.is_finite() {
@@ -3449,7 +4280,7 @@ pub fn set_probe_input_bits(bits: u32) {
     PROBE_INPUT_BITS.store(bits, Ordering::Release);
 }
 
-/// Opt-in auto-install flag: `MENYOO_DX12_LIVE_HOOKS=1` (also installable live from Menyoo UI).
+/// Opt-in auto-install flag: `MENYOO_DX12_LIVE_HOOKS=1` (also installable live from Tide's Trainer UI).
 pub fn auto_install_env() -> bool {
     std::env::var("MENYOO_DX12_LIVE_HOOKS")
         .ok()
@@ -3934,9 +4765,7 @@ extern "system" fn menyoo_cam_fov_post_update() {
     let want_fp = (mask & LOOP_EX_FIRST_PERSON) != 0;
     let want_detached = (mask & LOOP_EX_DETACHED_CAM) != 0;
     let want_noclip = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) != 0;
-    let want_fc_look = FREECAM_MOUSE_LOOK_ON.load(Ordering::Relaxed)
-        && (want_detached || want_noclip)
-        && FREECAM_LOOK_SEEDED.load(Ordering::Acquire);
+    let want_fc_look = (want_detached || want_noclip) && FREECAM_LOOK_SEEDED.load(Ordering::Acquire);
     let want_dolly = DOLLY_OUT_ACTIVE.load(Ordering::Acquire);
     let roll_deg = f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed));
     let want_roll = roll_deg.is_finite() && roll_deg.abs() >= 0.05;
@@ -5164,6 +5993,35 @@ fn pad_btn(mask: u32) -> bool {
     ((BRIDGE.pad_buttons.load(Ordering::Relaxed) | sim) & mask) != 0
 }
 
+/// Set while the menu is open; cleared once the buttons that drive the menu are all let go.
+static MENU_RELEASE_GUARD: AtomicBool = AtomicBool::new(false);
+
+/// True while gameplay hotkeys must wait: the menu is open, or it has just closed and a button
+/// used to drive it is still held. Without this, the B press that closes the menu also fired the
+/// transformed-ped melee hotkey (B), which cleared the player's tasks and put them in an AI melee
+/// task: the "sits down / random animation / can't move" after changing model.
+fn hotkeys_held_by_menu(menu_open: bool) -> bool {
+    if menu_open {
+        MENU_RELEASE_GUARD.store(true, Ordering::Relaxed);
+        return true;
+    }
+    if !MENU_RELEASE_GUARD.load(Ordering::Relaxed) {
+        return false;
+    }
+    const MENU_PAD: u32 = 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x0400 | 0x0800;
+    // Enter, Backspace, Escape, F, Space, E, numpad, arrows, the open key and the mouse buttons.
+    const MENU_KEYS: [i32; 16] = [0x0D, 0x08, 0x1B, 0x46, 0x20, 0x45, 0x60, 0x68, 0x62, 0x64, 0x66, 0x25, 0x26, 0x27, 0x28, 0x76];
+    let held = pad_btn(MENU_PAD)
+        || pad_rt()
+        || MENU_KEYS.iter().any(|&vk| key_down(vk))
+        || key_down(0x01)
+        || key_down(0x02);
+    if !held {
+        MENU_RELEASE_GUARD.store(false, Ordering::Relaxed);
+    }
+    held
+}
+
 #[inline]
 fn pad_lt() -> bool {
     (PROBE_INPUT_BITS.load(Ordering::Relaxed) & PROBE_IN_AIM_LT) != 0
@@ -5403,7 +6261,14 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
-    let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip;
+    let need_per_tick = (loops & PER_TICK_MASK) != 0
+        || need_density
+        || need_ex
+        || need_custom_grip
+        || BOOTH_RUNNING.load(Ordering::Relaxed)
+        || WARDROBE_CAM_FOCUS.load(Ordering::Relaxed) != 0
+        || WARDROBE_CAM_OWNS_DOLLY.load(Ordering::Relaxed)
+        || HAS_SPAWNED_KEY_CARS.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
     let need_periodic = (loops & PERIODIC_MASK) != 0 && (tick % 15 == 0);
@@ -5467,6 +6332,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     };
 
     let t_tick_start = Instant::now();
+    let _prof_tick = crate::profiler::scope(crate::profiler::Sect::MainTick);
     let batch_len = batch.len();
 
     // 0a. Main-thread batch localization lookup (`theText::GetByHash`, 100% TLS-safe!).
@@ -5819,7 +6685,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
             text_ms,
             cmd_ms,
             wep_q_ms,
-            "[MENYOO-HOOK] SLOW_TICK"
+            "[TIDE'S TRAINER-HOOK] SLOW_TICK"
         );
     }
     if has_plugins {
@@ -6047,6 +6913,7 @@ fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3
         unsafe { std::mem::transmute((base + rvas.fn_set_entity_velocity) as usize) };
     f(ph_inst, ent_id, &v, 1);
     DIAG_VEL_WRITES.fetch_add(1, Ordering::Relaxed);
+    crate::profiler::count(crate::profiler::Count::SetVelocity);
 }
 
 /// Teleports any `CEntity*` (`CPed*`, `CVehicle*`, `CObject*`) cleanly via the engine's own
@@ -6066,6 +6933,7 @@ fn teleport_entity_native(
     let Some((orig_r, orig_f, orig_u, orig_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
         return false;
     };
+    crate::profiler::count(crate::profiler::Count::Teleport);
     let dx = pos[0] - orig_pos[0];
     let dy = pos[1] - orig_pos[1];
     let dz = pos[2] - orig_pos[2];
@@ -6208,59 +7076,125 @@ fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
     let Some((ent_r, ent_f, _up, mut pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
         return;
     };
-    // Prefer FreeCam Mouse-Look basis when active, else live 3D rendered camera look vectors (`cam_mat_base`)!
-    let (right, fwd, cam_3d) = if FREECAM_MOUSE_LOOK_ON.load(Ordering::Relaxed)
-        && FREECAM_LOOK_SEEDED.load(Ordering::Acquire)
-    {
+    // Always kill gravity velocity while floating in No-Clip.
+    set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+    let dt = flight_tick_dt();
+    if menu_open {
+        flight_state().stop();
+        return;
+    }
+    let input = gather_flight_input();
+    apply_stick_look(&input, dt);
+    let (right, fwd) = if FREECAM_LOOK_SEEDED.load(Ordering::Acquire) {
         let (yaw, pitch) = freecam_angles_diag();
         let (cr, cf, _cu) = freecam_basis_from_yaw_pitch(yaw, pitch);
-        (cr, cf, true)
+        (cr, cf)
     } else if let Some((cr, cf, _cu, _cp)) = trainer::read_camera_mat34(base, rvas) {
-        (cr, cf, true)
+        (cr, cf)
     } else {
-        (ent_r, ent_f, false)
+        (ent_r, ent_f)
     };
-    // Always kill gravity velocity while floating in No-Clip!
-    set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
-    if !menu_open {
-        let mut speed = 0.65 * f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
-        let vk_fwd = BRIDGE.fc_fwd_vk.load(Ordering::Relaxed) as i32;
-        let vk_back = BRIDGE.fc_back_vk.load(Ordering::Relaxed) as i32;
-        let vk_left = BRIDGE.fc_left_vk.load(Ordering::Relaxed) as i32;
-        let vk_right = BRIDGE.fc_right_vk.load(Ordering::Relaxed) as i32;
-        let vk_up = BRIDGE.fc_up_vk.load(Ordering::Relaxed) as i32;
-        let vk_down = BRIDGE.fc_down_vk.load(Ordering::Relaxed) as i32;
-        let vk_turbo = BRIDGE.fc_turbo_vk.load(Ordering::Relaxed) as i32;
+    let speed = f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
+    let d = flight_state().step(&input, right, fwd, speed, dt);
+    if d.iter().any(|v| v.abs() > 1e-4) {
+        pos[0] += d[0];
+        pos[1] += d[1];
+        pos[2] += d[2];
+        let _ = teleport_entity_native(base, rvas, ent, pos, None, true);
+    }
+}
 
-        if (vk_turbo != 0 && key_down(vk_turbo)) || pad_btn(PAD_A) {
-            // Custom Turbo bind (default Shift) / Xbox A = 4x turbo flight
-            speed *= 4.0;
+// --- FreeCam flight input (shared by the detached FreeCam and No-Clip) -------------------------
+
+const PAD_R3: u32 = 0x2000;
+static FLIGHT: Mutex<(freecam::FlightState, Option<Instant>)> =
+    Mutex::new((freecam::FlightState { vel: [0.0; 3] }, None));
+
+struct FlightGuard(std::sync::MutexGuard<'static, (freecam::FlightState, Option<Instant>)>);
+impl std::ops::Deref for FlightGuard {
+    type Target = freecam::FlightState;
+    fn deref(&self) -> &Self::Target {
+        &self.0.0
+    }
+}
+impl std::ops::DerefMut for FlightGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.0
+    }
+}
+
+fn flight_state() -> FlightGuard {
+    FlightGuard(FLIGHT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Seconds since the last flight tick (the first tick after a pause counts as one 60th).
+fn flight_tick_dt() -> f32 {
+    let mut g = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let dt = g.1.map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32());
+    g.1 = Some(now);
+    if dt > 0.25 { 1.0 / 60.0 } else { dt }
+}
+
+/// Reads keys, sticks and triggers for FreeCam / No-Clip flight.
+fn gather_flight_input() -> freecam::FlightInput {
+    let kd = |vk: u32| vk != 0 && key_down(vk as i32);
+    let axis = |pos: bool, neg: bool| f32::from(u8::from(pos)) - f32::from(u8::from(neg));
+    let vk = |slot: &AtomicU32| slot.load(Ordering::Relaxed);
+    let down_vk = vk(&BRIDGE.fc_down_vk);
+    let (lx, ly) = pad_stick_axes();
+    let rx = f32::from_bits(BRIDGE.pad_rx_bits.load(Ordering::Relaxed));
+    let ry = f32::from_bits(BRIDGE.pad_ry_bits.load(Ordering::Relaxed));
+    let lt = BRIDGE.pad_lt_u8.load(Ordering::Relaxed).min(255) as f32 / 255.0;
+    let rt = BRIDGE.pad_rt_u8.load(Ordering::Relaxed).min(255) as f32 / 255.0;
+    let trig = |v: f32| if v < 0.12 { 0.0 } else { v };
+    freecam::FlightInput {
+        forward: (axis(kd(vk(&BRIDGE.fc_fwd_vk)), kd(vk(&BRIDGE.fc_back_vk))) + ly).clamp(-1.0, 1.0),
+        right: (axis(kd(vk(&BRIDGE.fc_right_vk)), kd(vk(&BRIDGE.fc_left_vk))) + lx).clamp(-1.0, 1.0),
+        up: (axis(kd(vk(&BRIDGE.fc_up_vk)), kd(down_vk)) + trig(rt) - trig(lt)).clamp(-1.0, 1.0),
+        look_x: if rx.is_finite() { rx } else { 0.0 },
+        look_y: if ry.is_finite() { ry } else { 0.0 },
+        fast: kd(vk(&BRIDGE.fc_turbo_vk)) || pad_btn(PAD_L3),
+        slow: (down_vk != 0x11 && key_down(0x11)) || pad_btn(PAD_R3),
+    }
+}
+
+/// Turns the FreeCam view with the right stick.
+fn apply_stick_look(input: &freecam::FlightInput, dt: f32) {
+    if !FREECAM_LOOK_SEEDED.load(Ordering::Acquire) || (input.look_x == 0.0 && input.look_y == 0.0) {
+        return;
+    }
+    let sens = f32::from_bits(FREECAM_MOUSE_SENS_BITS.load(Ordering::Relaxed));
+    let (d_yaw, d_pitch) = freecam::stick_look(input.look_x, input.look_y, sens, dt);
+    let (yaw, pitch) = freecam_angles_diag();
+    let (ny, np) = freecam::apply_look(yaw, pitch, d_yaw, d_pitch);
+    FREECAM_YAW_BITS.store(ny.to_bits(), Ordering::Relaxed);
+    FREECAM_PITCH_BITS.store(np.to_bits(), Ordering::Relaxed);
+}
+
+/// The player stays put while the camera flies: frozen on foot for as long as FreeCam is on.
+static FREECAM_PED_FROZEN: AtomicU64 = AtomicU64::new(0);
+
+fn hold_player_for_freecam(base: u64, rvas: &RvaTable, on: bool) {
+    let frozen = FREECAM_PED_FROZEN.load(Ordering::Relaxed);
+    if on {
+        if frozen != 0 || read_current_vehicle(base, rvas).is_some() || rvas.fn_phys_freeze == 0 {
+            return;
         }
-        let (lx, ly) = pad_stick_axes();
-        let fwd_in = (if vk_fwd != 0 && key_down(vk_fwd) { 1.0 } else { 0.0 }
-            - if vk_back != 0 && key_down(vk_back) { 1.0 } else { 0.0 }
-            + ly)
-            .clamp(-1.0, 1.0);
-        let right_in = (if vk_right != 0 && key_down(vk_right) { 1.0 } else { 0.0 }
-            - if vk_left != 0 && key_down(vk_left) { 1.0 } else { 0.0 }
-            + lx)
-            .clamp(-1.0, 1.0);
-        let dx = fwd[0] * (fwd_in * speed) + right[0] * (right_in * speed);
-        let dy = fwd[1] * (fwd_in * speed) + right[1] * (right_in * speed);
-        let mut dz = if cam_3d { fwd[2] * (fwd_in * speed) } else { 0.0 };
-        if (vk_up != 0 && key_down(vk_up)) || pad_btn(PAD_RB) || pad_rt() {
-            // Custom Up bind (default Space) / RB / RT = ascend
-            dz += speed * 0.75;
+        if let Some(ped) = read_local_ped(base, rvas) {
+            let freeze: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+            freeze(ped);
+            FREECAM_PED_FROZEN.store(ped, Ordering::Relaxed);
         }
-        if (vk_down != 0 && key_down(vk_down)) || pad_btn(PAD_LB) || pad_lt() {
-            // Custom Down bind (default Ctrl) / LB / LT = descend
-            dz -= speed * 0.75;
-        }
-        if dx.abs() > 1e-4 || dy.abs() > 1e-4 || dz.abs() > 1e-4 {
-            pos[0] += dx;
-            pos[1] += dy;
-            pos[2] += dz;
-            let _ = teleport_entity_native(base, rvas, ent, pos, None, true);
+    } else if frozen != 0 {
+        FREECAM_PED_FROZEN.store(0, Ordering::Relaxed);
+        if rvas.fn_phys_unfreeze != 0
+            && read_local_ped(base, rvas) == Some(frozen)
+        {
+            let unfreeze: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            unfreeze(frozen);
         }
     }
 }
@@ -6344,65 +7278,45 @@ fn step_first_person_and_detached_cam(
             }
             return;
         }
-        let cam_basis = if FREECAM_MOUSE_LOOK_ON.load(Ordering::Relaxed)
-            && FREECAM_LOOK_SEEDED.load(Ordering::Acquire)
-        {
+        hold_player_for_freecam(base, rvas, true);
+        let dt = flight_tick_dt();
+        if menu_open {
+            flight_state().stop();
+            return;
+        }
+        let input = gather_flight_input();
+        apply_stick_look(&input, dt);
+        let cam_basis = if FREECAM_LOOK_SEEDED.load(Ordering::Acquire) {
             let (yaw, pitch) = freecam_angles_diag();
             let (r, f, _u) = freecam_basis_from_yaw_pitch(yaw, pitch);
             Some((r, f))
         } else {
             trainer::read_camera_mat34(base, rvas).map(|(r, f, _, _)| (r, f))
         };
-        if !menu_open
-            && let Some((right, fwd)) = cam_basis
-        {
-            let mut speed = 0.55 * f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
-            let vk_fwd = BRIDGE.fc_fwd_vk.load(Ordering::Relaxed) as i32;
-            let vk_back = BRIDGE.fc_back_vk.load(Ordering::Relaxed) as i32;
-            let vk_left = BRIDGE.fc_left_vk.load(Ordering::Relaxed) as i32;
-            let vk_right = BRIDGE.fc_right_vk.load(Ordering::Relaxed) as i32;
-            let vk_up = BRIDGE.fc_up_vk.load(Ordering::Relaxed) as i32;
-            let vk_down = BRIDGE.fc_down_vk.load(Ordering::Relaxed) as i32;
-            let vk_turbo = BRIDGE.fc_turbo_vk.load(Ordering::Relaxed) as i32;
-
-            if (vk_turbo != 0 && key_down(vk_turbo)) || pad_btn(PAD_A) {
-                speed *= 4.0;
-            }
-            let (lx, ly) = pad_stick_axes();
-            let fwd_in = (if vk_fwd != 0 && key_down(vk_fwd) { 1.0 } else { 0.0 }
-                - if vk_back != 0 && key_down(vk_back) { 1.0 } else { 0.0 }
-                + ly)
-                .clamp(-1.0, 1.0);
-            let right_in = (if vk_right != 0 && key_down(vk_right) { 1.0 } else { 0.0 }
-                - if vk_left != 0 && key_down(vk_left) { 1.0 } else { 0.0 }
-                + lx)
-                .clamp(-1.0, 1.0);
-            let dx = fwd[0] * (fwd_in * speed) + right[0] * (right_in * speed);
-            let dy = fwd[1] * (fwd_in * speed) + right[1] * (right_in * speed);
-            let mut dz = fwd[2] * (fwd_in * speed);
+        if let Some((right, fwd)) = cam_basis {
             let roll_in = BRIDGE.freecam_roll_input.load(Ordering::Relaxed);
             if roll_in != 0 {
                 let cur_roll = f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed));
-                let next_roll = (cur_roll + f32::from(roll_in) * 0.85).clamp(-45.0, 45.0);
+                let next_roll = (cur_roll + f32::from(roll_in) * 60.0 * dt).clamp(-45.0, 45.0);
                 CAM_ROLL_DEG_BITS.store(next_roll.to_bits(), Ordering::Relaxed);
             }
-            if (vk_up != 0 && key_down(vk_up)) || pad_rt() || (roll_in == 0 && pad_btn(PAD_RB)) {
-                dz += speed * 0.75;
-            }
-            if (vk_down != 0 && key_down(vk_down)) || pad_lt() || (roll_in == 0 && pad_btn(PAD_LB)) {
-                dz -= speed * 0.75;
-            }
-            if dx.abs() > 1e-4 || dy.abs() > 1e-4 || dz.abs() > 1e-4 {
-                let nx = f32::from_bits(DETACHED_CAM_X_BITS.load(Ordering::Relaxed)) + dx;
-                let ny = f32::from_bits(DETACHED_CAM_Y_BITS.load(Ordering::Relaxed)) + dy;
-                let nz = f32::from_bits(DETACHED_CAM_Z_BITS.load(Ordering::Relaxed)) + dz;
+            let speed = f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
+            let d = flight_state().step(&input, right, fwd, speed, dt);
+            if d.iter().any(|v| v.abs() > 1e-5) {
+                let nx = f32::from_bits(DETACHED_CAM_X_BITS.load(Ordering::Relaxed)) + d[0];
+                let ny = f32::from_bits(DETACHED_CAM_Y_BITS.load(Ordering::Relaxed)) + d[1];
+                let nz = f32::from_bits(DETACHED_CAM_Z_BITS.load(Ordering::Relaxed)) + d[2];
                 DETACHED_CAM_X_BITS.store(nx.to_bits(), Ordering::Relaxed);
                 DETACHED_CAM_Y_BITS.store(ny.to_bits(), Ordering::Relaxed);
                 DETACHED_CAM_Z_BITS.store(nz.to_bits(), Ordering::Relaxed);
             }
         }
-    } else if DETACHED_CAM_SEEDED.load(Ordering::Relaxed) {
-        DETACHED_CAM_SEEDED.store(false, Ordering::Release);
+    } else {
+        hold_player_for_freecam(base, rvas, false);
+        if DETACHED_CAM_SEEDED.load(Ordering::Relaxed) {
+            DETACHED_CAM_SEEDED.store(false, Ordering::Release);
+            flight_state().stop();
+        }
     }
 }
 
@@ -6617,9 +7531,14 @@ fn step_extra_powers_and_photo_freeze(
     if ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0 {
         step_animal_jump_arc(base, rvas);
     }
+    step_photo_booth(base, rvas, menu_open);
+    step_wardrobe_camera(base, rvas);
+    step_spawned_car_keys(base, rvas, tick);
 
-    if menu_open {
-        release_gravity_gun_target();
+    if hotkeys_held_by_menu(menu_open) {
+        if menu_open {
+            release_gravity_gun_target();
+        }
         return;
     }
 
@@ -6892,7 +7811,10 @@ fn try_complete_veh_drop(
             unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
         let veh = get_ent(after_handle);
         if veh > 0x10000 {
-            if !matches!(post, Some(VehPostSpawn::GhostPreview(_))) {
+            if !matches!(
+                post,
+                Some(VehPostSpawn::GhostPreview(_) | VehPostSpawn::PhotoBooth(_) | VehPostSpawn::CoopPeer(..))
+            ) {
                 let normal_spawn = !matches!(
                     post,
                     Some(VehPostSpawn::Launch(_) | VehPostSpawn::Chaos(_))
@@ -6918,8 +7840,18 @@ fn try_complete_veh_drop(
                     apply_ghost_preview_vehicle(base, rvas, veh, hash64);
                     return true;
                 }
+                Some(VehPostSpawn::PhotoBooth(hash64)) => {
+                    apply_booth_vehicle(base, rvas, veh, hash64);
+                    return true;
+                }
+                Some(VehPostSpawn::CoopPeer(peer_id, hash64)) => {
+                    apply_coop_peer_vehicle(base, rvas, veh, peer_id, hash64);
+                    return true;
+                }
                 None => {
                     DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
+                    remember_spawned_car(veh);
+                    let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
                     drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
                     if warp_inside {
                         let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
@@ -6966,7 +7898,10 @@ fn finish_vehicle_spawn_now(
     }
     if !matches!(
         post,
-        Some(VehPostSpawn::Chaos(_)) | Some(VehPostSpawn::GhostPreview(_))
+        Some(VehPostSpawn::Chaos(_))
+            | Some(VehPostSpawn::GhostPreview(_))
+            | Some(VehPostSpawn::PhotoBooth(_))
+            | Some(VehPostSpawn::CoopPeer(..))
     ) {
         DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
     }
@@ -7249,6 +8184,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_set_wanted_level_6star(base, rvas, stars);
         }
         MainThreadCmd::CycleWeather => {
+            // A scripted weather left by an earlier set is re-applied every frame and would
+            // snap the cycle straight back, so end it (and the lock) first.
+            release_weather_script(base, rvas);
             if rvas.fn_cheat_cycle_weather != 0 {
                 let f: extern "system" fn() =
                     unsafe { std::mem::transmute((base + rvas.fn_cheat_cycle_weather) as usize) };
@@ -7256,11 +8194,10 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::ForceWeather { prev, next, interp, lock } => {
-            if rvas.fn_force_weather != 0 {
-                let f: extern "system" fn(i32, i32, f32, u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_force_weather) as usize) };
-                f(prev, next, interp, u8::from(lock));
-            }
+            apply_weather(base, rvas, prev, next, interp, lock);
+        }
+        MainThreadCmd::ReleaseWeather => {
+            release_weather_script(base, rvas);
         }
         MainThreadCmd::SpawnVehicleHash64 {
             hash64,
@@ -7955,6 +8892,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         } => {
             enqueue_metaped_item_on_main(base, rvas, item_hash, var_hash, nearest_npc);
         }
+        MainThreadCmd::WardrobeBegin { cat } => wardrobe_begin(base, rvas, cat),
+        MainThreadCmd::WardrobePreview { cat, item_hash } => wardrobe_preview(base, rvas, cat, item_hash),
+        MainThreadCmd::WardrobeFinish { cat, end } => wardrobe_finish(base, rvas, cat, end),
         MainThreadCmd::RemoveMetaPedCategory {
             cat_hash,
             nearest_npc,
@@ -11353,6 +12293,7 @@ fn warp_any_ped_into_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, sea
             unsafe { std::mem::transmute((base + rvas.fn_set_ped_into_vehicle_direct) as usize) };
         set_into(ped, veh, 0, internal_seat);
         DIAG_WARP_CALLS.fetch_add(1, Ordering::Relaxed);
+        crate::profiler::count(crate::profiler::Count::SeatChange);
         return true;
     }
     if rvas.fn_get_ped_seat_warp_comp == 0 || rvas.fn_warp_ped_into_vehicle == 0 {
@@ -12679,7 +13620,7 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
             chosen_slot = format_args!("{slot_h:#x}"),
             cur_val,
             next_val,
-            "Menyoo story cash update"
+            "Tide's Trainer story cash update"
         );
         if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, next_val) {
             DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
@@ -12969,6 +13910,19 @@ fn issue_task_follow_offset(
     leader: u64,
     offset: [f32; 3],
 ) -> bool {
+    issue_task_follow_offset_ex(base, rvas, ped, leader, offset, 2.5, 2.2)
+}
+
+/// The follow task with its pace (`mbr`: 1 walk, 2 run, 3 sprint) and how close it stops.
+fn issue_task_follow_offset_ex(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    leader: u64,
+    offset: [f32; 3],
+    mbr: f32,
+    stop_range: f32,
+) -> bool {
     if rvas.fn_task_follow_to_offset == 0
         || ped < 0x10000
         || leader < 0x10000
@@ -12996,7 +13950,8 @@ fn issue_task_follow_offset(
         u8,
         u8,
     ) = unsafe { std::mem::transmute((base + rvas.fn_task_follow_to_offset) as usize) };
-    task_follow(&ped_h, &ldr_h, &off_v, 2.5, -1, 2.2, 1, 0);
+    task_follow(&ped_h, &ldr_h, &off_v, mbr, -1, stop_range, 1, 0);
+    crate::profiler::count(crate::profiler::Count::WalkOrder);
     true
 }
 
@@ -13599,7 +14554,7 @@ fn finish_ped_spawn_now(
         mp_comp = format_args!("{mp_comp:#x}"),
         applied_oh = format_args!("{applied_oh:#x}"),
         spawn_pos = ?spawn_pos,
-        "[MENYOO-PED-SPAWN] dressed & verified visible"
+        "[TIDE'S TRAINER-PED-SPAWN] dressed & verified visible"
     );
 
     DIAG_LAST_SPAWNED_PED.store(new_ped, Ordering::Relaxed);
@@ -13866,7 +14821,7 @@ fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
     }
 }
 
-/// Classic Menyoo Ped Riot Mode: nearby NPCs turn hostile to everyone, get armed & brawl each other!
+/// Classic Tide's Trainer Ped Riot Mode: nearby NPCs turn hostile to everyone, get armed & brawl each other!
 fn step_ped_riot(base: u64, rvas: &RvaTable) {
     let Some(player) = read_local_ped(base, rvas) else {
         return;
@@ -14241,6 +15196,7 @@ fn apply_force_player_ragdoll(base: u64, rvas: &RvaTable) {
     };
     apply_ped_no_ragdoll(base, rvas, false);
     trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
+    COOP_LOCAL_RAGDOLLS.fetch_add(1, Ordering::Relaxed);
 }
 
 fn apply_clear_player_tasks(base: u64, rvas: &RvaTable) {
@@ -14826,7 +15782,7 @@ fn spawn_placed_prop_with_spec(
 }
 
 // ---------------------------------------------------------------------------
-// Schema v8.0 GTA Exclusive Systems & Classic Menyoo Live Helpers
+// Schema v8.0 GTA Exclusive Systems & Classic Tide's Trainer Live Helpers
 // ---------------------------------------------------------------------------
 
 /// Replenishes player stamina & health silently (uses real `CPedStaminaComp` when mapped).
@@ -15342,7 +16298,7 @@ fn apply_vehicle_instant_stop(base: u64, rvas: &RvaTable) {
     set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.3]);
 }
 
-/// Classic Menyoo Car Jump: press Spacebar / Xbox RB (`0x0800`) while driving to bunny-hop!
+/// Classic Tide's Trainer Car Jump: press Spacebar / Xbox RB (`0x0800`) while driving to bunny-hop!
 fn step_veh_car_jump(base: u64, rvas: &RvaTable) {
     let pressed = input_car_jump_held(); // Space or RB (0x0800)
     if !pressed {
@@ -15366,7 +16322,7 @@ fn step_veh_car_jump(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Instant Super Brake: press `X` or Xbox `LT + A` while driving to freeze momentum instantly!
+/// Classic Tide's Trainer Instant Super Brake: press `X` or Xbox `LT + A` while driving to freeze momentum instantly!
 fn step_veh_super_brake(base: u64, rvas: &RvaTable) {
     if !input_super_brake_held() {
         return;
@@ -15377,7 +16333,7 @@ fn step_veh_super_brake(base: u64, rvas: &RvaTable) {
     set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.35]);
 }
 
-/// Classic Menyoo Sticky Tires / Downforce Grip: applies gentle downward grip while holding W / RT!
+/// Classic Tide's Trainer Sticky Tires / Downforce Grip: applies gentle downward grip while holding W / RT!
 fn step_veh_sticky_tires(base: u64, rvas: &RvaTable) {
     if !input_accel_held() {
         return;
@@ -15711,7 +16667,7 @@ fn apply_cycle_weapon_ammo_type(base: u64, rvas: &RvaTable) {
 }
 
 // ---------------------------------------------------------------------------
-// Schema v9.0 Classic Menyoo Vehicle Extras & World Chaos Helpers
+// Schema v9.0 Classic Tide's Trainer Vehicle Extras & World Chaos Helpers
 // ---------------------------------------------------------------------------
 
 fn apply_vehicle_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
@@ -15904,7 +16860,7 @@ fn step_veh_auto_flip(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Force Push Shockwave: blasts all nearby vehicles & NPCs radially outward + skyward!
+/// Classic Tide's Trainer Force Push Shockwave: blasts all nearby vehicles & NPCs radially outward + skyward!
 fn apply_force_push_shockwave(base: u64, rvas: &RvaTable, radius: f32, strength: f32) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -15934,7 +16890,7 @@ fn apply_force_push_shockwave(base: u64, rvas: &RvaTable, radius: f32, strength:
     }
 }
 
-/// Classic Menyoo Black Hole Vortex: pulls nearby vehicles & NPCs smoothly into a swirling vortex 18m ahead!
+/// Classic Tide's Trainer Black Hole Vortex: pulls nearby vehicles & NPCs smoothly into a swirling vortex 18m ahead!
 fn step_black_hole_vortex(base: u64, rvas: &RvaTable, tick: u64) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -16445,7 +17401,7 @@ fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
     DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
-/// Classic Menyoo One-Click Max Upgrade:
+/// Classic Tide's Trainer One-Click Max Upgrade:
 /// - Safe on EVERY vehicle class (cars, bikes, quads, watercraft/boats, aircraft, trains, bicycles):
 ///   full silent repair + super-wash + full fuel + 0x fuel burn + showroom gloss + saved custom RGB.
 /// - Automotive road mods (Mod Kit 0 + Nitrous/Turbo/Subwoofer/TyreSmoke/Hydraulics/Xenon/FireRetardent +
@@ -16573,7 +17529,7 @@ fn apply_weapon_never_degrade(base: u64, rvas: &RvaTable, never_degrade: bool) {
     }
 }
 
-/// Classic Menyoo Drive On Water / Invisible Sky Highway: clamps vehicle Z >= `WATER_PLANE_Z`
+/// Classic Tide's Trainer Drive On Water / Invisible Sky Highway: clamps vehicle Z >= `WATER_PLANE_Z`
 /// so you glide smoothly over ocean, rivers, and canals without sinking!
 fn step_veh_drive_on_water(base: u64, rvas: &RvaTable) {
     let Some(veh) = read_current_vehicle(base, rvas) else {
@@ -16604,7 +17560,7 @@ fn step_veh_drive_on_water(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Drive On Walls / Super Downforce: pushes vehicle gently along `-up` vector while accelerating!
+/// Classic Tide's Trainer Drive On Walls / Super Downforce: pushes vehicle gently along `-up` vector while accelerating!
 fn step_veh_super_downforce(base: u64, rvas: &RvaTable) {
     if !input_accel_held() {
         return;
@@ -16624,7 +17580,7 @@ fn step_veh_super_downforce(base: u64, rvas: &RvaTable) {
     );
 }
 
-/// Classic Menyoo Phantom Wedge / Ramp Plow: blasts oncoming vehicles in a 10m forward cone skyward & out of your lane!
+/// Classic Tide's Trainer Phantom Wedge / Ramp Plow: blasts oncoming vehicles in a 10m forward cone skyward & out of your lane!
 fn step_veh_ramp_plow(base: u64, rvas: &RvaTable) {
     let Some(veh) = read_current_vehicle(base, rvas) else {
         return;
@@ -16663,7 +17619,7 @@ fn step_veh_ramp_plow(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Soft-Lock Aimbot / Lethal Crosshair Assist: while aiming (RMB / LT) + firing (LMB / RT),
+/// Classic Tide's Trainer Soft-Lock Aimbot / Lethal Crosshair Assist: while aiming (RMB / LT) + firing (LMB / RT),
 /// automatically locks a lethal pinpoint strike onto the closest ped within 9° of your camera crosshair!
 fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
     if !input_fire_held() || !input_aim_held() || read_current_vehicle(base, rvas).is_some() {
@@ -16702,7 +17658,7 @@ fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Drunk Mode: gentle staggered lateral sway while walking on foot!
+/// Classic Tide's Trainer Drunk Mode: gentle staggered lateral sway while walking on foot!
 fn step_drunk_mode(base: u64, rvas: &RvaTable, tick: u64) {
     if read_current_vehicle(base, rvas).is_some() {
         return;
@@ -16728,7 +17684,7 @@ fn step_drunk_mode(base: u64, rvas: &RvaTable, tick: u64) {
     }
 }
 
-/// Classic Menyoo Super Swim: turbo forward velocity when holding Shift+W or Stick+A near/below water level!
+/// Classic Tide's Trainer Super Swim: turbo forward velocity when holding Shift+W or Stick+A near/below water level!
 fn step_super_swim(base: u64, rvas: &RvaTable) {
     if !input_forward_on_foot() || !input_sprint_held() || read_current_vehicle(base, rvas).is_some() {
         return;
@@ -16923,6 +17879,54 @@ pub fn wanted_points_diag(base: u64, rvas: &RvaTable) -> (u32, u32) {
 /// True 6-Star Wanted Setter: calls native `set_max_wanted_level(6)` (updating BOTH `max_wanted_level`
 /// AND `max_wanted_points = wanted_max_points_cap`!) before `set_wanted_level`, locks 6-star cleanly,
 /// and cleanly clears both `[net_player + 0xb224]` wanted floor and `CWanted` when clearing to 0!
+fn weather_set_lock(base: u64, rvas: &RvaTable, lock: bool) {
+    if rvas.fn_weather_set_lock != 0 {
+        let f: extern "system" fn(u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_weather_set_lock) as usize) };
+        f(u8::from(lock));
+    }
+}
+
+/// Hands the weather back to the game, as its own clear-weather script command does: unlock,
+/// end any scripted weather (`force_weather` starts one that the game re-applies every frame),
+/// clear the kept weather, and put the natural cycle back. Main thread only.
+fn release_weather_script(base: u64, rvas: &RvaTable) {
+    weather_set_lock(base, rvas, false);
+    for rva in [rvas.fn_weather_clear_scripted, rvas.fn_weather_clear_persist, rvas.fn_weather_restore_cycle] {
+        if rva != 0 {
+            let f: extern "system" fn() = unsafe { std::mem::transmute((base + rva) as usize) };
+            f();
+        }
+    }
+}
+
+/// Sets the weather the way the game's script commands do: unlock, then "set now and keep"
+/// with flag 2, which also re-reads the weather's settings into the live rain/hail/fog values
+/// (only this step makes precipitation follow the type). Works for any type, including ones
+/// the region's schedule never picks. `lock` also sets the game's weather lock byte.
+/// Falls back to `force_weather` on an rvas.json without the entries. Main thread only.
+fn apply_weather(base: u64, rvas: &RvaTable, prev: i32, next: i32, interp: f32, lock: bool) {
+    let count = trainer::safe_read::<u32>((base + rvas.weather_struct) as usize).unwrap_or(0);
+    if rvas.weather_struct == 0 || next < 0 || next as u32 >= count {
+        return;
+    }
+    if prev == next && rvas.fn_weather_set_persist != 0 {
+        weather_set_lock(base, rvas, false);
+        let f: extern "system" fn(i32, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_weather_set_persist) as usize) };
+        f(next, 2);
+        if lock {
+            weather_set_lock(base, rvas, true);
+        }
+        return;
+    }
+    if rvas.fn_force_weather != 0 && prev >= 0 && (prev as u32) < count {
+        let f: extern "system" fn(i32, i32, f32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_force_weather) as usize) };
+        f(prev, next, interp, u8::from(lock));
+    }
+}
+
 fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
     let clamped = stars.clamp(0, 6);
     let cap = if clamped >= 6 { 6u32 } else { 5u32 };
@@ -17406,6 +18410,9 @@ fn apply_ped_stance_native(base: u64, rvas: &RvaTable, ped: u64, stance: u32, im
     let set_stance: extern "system" fn(u64, u32, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_stance) as usize) };
     set_stance(ped, stance.min(4), u8::from(immediate));
+    if read_local_ped(base, rvas) == Some(ped) {
+        COOP_LOCAL_STANCE.store(stance.min(4) as u8, Ordering::Relaxed);
+    }
     true
 }
 
@@ -18857,7 +19864,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 2. Breathe Fire (classic Menyoo): breathes flame jets ahead while holding F or Xbox RB!
+    // 2. Breathe Fire (classic Tide's Trainer): breathes flame jets ahead while holding F or Xbox RB!
     if (ex & LOOP_EX_BREATHE_FIRE) != 0 && !menu_open && tick % 6 == 0 && input_breathe_fire_held()
         && let Some(ped) = read_local_ped(base, rvas)
         && let Some((_, pfwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -18980,7 +19987,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 9. Classic Menyoo Animal / Ped Riding Loop: seats player atop mount and steers via WASD/Stick + Space/X!
+    // 9. Classic Tide's Trainer Animal / Ped Riding Loop: seats player atop mount and steers via WASD/Stick + Space/X!
     if (ex & LOOP_EX_ANIMAL_RIDE) != 0 {
         let mount = RIDDEN_PED_PTR.load(Ordering::Relaxed);
         if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, mount) {
@@ -20890,25 +21897,20 @@ fn resolve_player_or_nearest_npc(base: u64, rvas: &RvaTable, nearest_npc: bool) 
 
 /// W3C: Reads all live equipped removable MetaPed `(category_hash, item_hash, var_hash)` entries
 /// from `mp_data` (`get_ped_metaped_data`) for Player or Nearest NPC!
-fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc: bool) {
-    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
-        return;
-    };
-    if !ped_has_metaped(base, rvas, ped) || rvas.fn_get_ped_metaped_data == 0 {
-        if let Ok(mut g) = INSPECTED_PARTS.lock() {
-            g.clear();
-        }
-        INSPECTED_PARTS_COUNT.store(0, Ordering::Relaxed);
-        return;
+/// The clothing items a person wears (base body parts left out), with their colourways, and
+/// their MetaPed type (0 male, 1 female).
+fn read_equipped_metaped_parts(base: u64, rvas: &RvaTable, ped: u64) -> Option<(u8, Vec<trainer::SavedMetaPedPart>)> {
+    if rvas.fn_get_ped_metaped_data == 0 || !ped_has_metaped(base, rvas, ped) {
+        return None;
     }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return;
+        return None;
     };
     let get_mp: extern "system" fn(u32) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_data) as usize) };
     let mp_data = get_mp(ent_id);
     if mp_data <= 0x10000 {
-        return;
+        return None;
     }
     let mut reader = trainer::FastSafeReader::new();
     let count = reader
@@ -20979,6 +21981,23 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
             });
         }
     }
+    Some((mp_type, parts))
+}
+
+fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc: bool) {
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if !ped_has_metaped(base, rvas, ped) || rvas.fn_get_ped_metaped_data == 0 {
+        if let Ok(mut g) = INSPECTED_PARTS.lock() {
+            g.clear();
+        }
+        INSPECTED_PARTS_COUNT.store(0, Ordering::Relaxed);
+        return;
+    }
+    let Some((mp_type, parts)) = read_equipped_metaped_parts(base, rvas, ped) else {
+        return;
+    };
     INSPECTED_MP_TYPE.store(u32::from(mp_type), Ordering::Relaxed);
     INSPECTED_PARTS_COUNT.store(parts.len(), Ordering::Relaxed);
     if let Ok(mut g) = INSPECTED_PARTS.lock() {
@@ -21372,7 +22391,8 @@ fn release_all_pinned_anim_dicts(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn dispatch_scripted_anim_now(base: u64, rvas: &RvaTable, ped: u64, params: &PlayAnimParams) -> bool {
+/// Starts an animation on any person (nothing recorded).
+fn play_anim_task_raw(base: u64, rvas: &RvaTable, ped: u64, params: &PlayAnimParams) -> bool {
     if rvas.fn_task_play_anim == 0
         || ped <= 0x10000
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
@@ -21386,6 +22406,28 @@ fn dispatch_scripted_anim_now(base: u64, rvas: &RvaTable, ped: u64, params: &Pla
     let play: extern "system" fn(*const trainer::ScriptHandle, *const PlayAnimParams) =
         unsafe { std::mem::transmute((base + rvas.fn_task_play_anim) as usize) };
     play(&ped_h, params);
+    true
+}
+
+fn dispatch_scripted_anim_now(base: u64, rvas: &RvaTable, ped: u64, params: &PlayAnimParams) -> bool {
+    if !play_anim_task_raw(base, rvas, ped, params) {
+        return false;
+    }
+    if read_local_ped(base, rvas) == Some(ped) {
+        // For co-op: what you are playing, so others see it too.
+        let mut flags = 0u8;
+        if params.anim_flags & 0x1 != 0 {
+            flags |= crate::coop::anim::LOOP;
+        }
+        if params.anim_flags & 0x2 != 0 {
+            flags |= crate::coop::anim::HOLD_LAST;
+        }
+        if params.ik_or_slot_flags & 1 != 0 {
+            flags |= crate::coop::anim::UPPER_BODY;
+        }
+        let mut g = COOP_LOCAL_ANIM.lock().unwrap_or_else(|e| e.into_inner());
+        *g = (params.clip_dict_hash, params.clip_hash, flags, g.3.wrapping_add(1));
+    }
     LAST_PLAYED_ANIM_DICT.store(params.clip_dict_hash, Ordering::Relaxed);
     LAST_PLAYED_ANIM_CLIP.store(params.clip_hash, Ordering::Relaxed);
     ANIM_PLAY_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -21478,6 +22520,7 @@ fn apply_stop_scripted_anim(base: u64, rvas: &RvaTable, nearest_npc: bool, _imme
             clr(ped);
         }
     }
+    COOP_LOCAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()).0 = 0;
     LAST_PLAYED_ANIM_DICT.store(0, Ordering::Relaxed);
     LAST_PLAYED_ANIM_CLIP.store(0, Ordering::Relaxed);
 }
@@ -28488,6 +29531,11 @@ fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
     if let Ok(mut p) = COOP_PREV_LOCAL_POS.lock() {
         *p = None;
     }
+    let leaders: Vec<u64> = std::mem::take(&mut *COOP_PEER_SIDE.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .flat_map(|st| [st.leader, st.aim_target])
+        .collect();
+    destroy_coop_leaders(base, rvas, leaders);
     let to_despawn = crate::coop::leave_lobby();
     if to_despawn.is_empty() || rvas.fn_destroy_entity == 0 {
         return;
@@ -28534,6 +29582,7 @@ fn spawn_coop_peer_ped(
         || rvas.fn_create_ped_direct == 0
         || rvas.fn_is_model_loaded_by_id == 0
     {
+        coop_log_fail("the game functions for creating people are missing from rvas.json");
         return 0;
     }
     let is_loaded: extern "system" fn(u32) -> u8 =
@@ -28543,6 +29592,17 @@ fn spawn_coop_peer_ped(
     } else {
         0x3F_FFFF
     };
+    // Ask the game to load the other player's own character, so a later spawn can use it.
+    if (mid & 0x3F_FFFF) != 0x3F_FFFF && is_loaded(mid) == 0 && rvas.fn_request_model_by_id != 0 {
+        let mut asked = COOP_MODELS_REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !asked.contains(&mid) && asked.len() < 32 {
+            asked.push(mid);
+            let mut token: u32 = 0;
+            let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+                unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+            req(&mut token, mid);
+        }
+    }
     if (mid & 0x3F_FFFF) == 0x3F_FFFF || is_loaded(mid) == 0 {
         let local_hash = read_entity_model_hash64(local_ped);
         let fallback_hash = if local_hash != 0 {
@@ -28553,6 +29613,9 @@ fn spawn_coop_peer_ped(
         mid = resolve_model_id_any(base, rvas, fallback_hash);
     }
     if (mid & 0x3F_FFFF) == 0x3F_FFFF || is_loaded(mid) == 0 {
+        coop_log_fail(&format!(
+            "no character model loaded to show them with (theirs {requested_model_hash64:#x})"
+        ));
         return 0;
     }
     let rad = heading_deg.to_radians();
@@ -28580,7 +29643,9 @@ fn spawn_coop_peer_ped(
     params.raw[0x64] = 1;
     params.raw[0x69] = 1;
     let new_ped = create(&mut params);
+    crate::profiler::count(crate::profiler::Count::PersonSpawned);
     if new_ped <= 0x10000 {
+        coop_log_fail(&format!("the game refused to create the person (model {mid:#x})"));
         return 0;
     }
     if rvas.fn_set_ped_random_variation != 0 {
@@ -28588,11 +29653,27 @@ fn spawn_coop_peer_ped(
             unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
         rand_var(new_ped, 0, 0);
     }
+    // Without these two the person exists but is never drawn: put them in the world, and dress
+    // them (story characters have no default clothes).
+    if rvas.fn_add_ped_to_world != 0 {
+        let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
+        add_world(new_ped, 0, 0, 0, 0, 0);
+    }
+    let dressed = if ped_has_metaped(base, rvas, new_ped) {
+        apply_metaped_outfit_for_ped(base, rvas, new_ped, 0).1
+    } else {
+        0
+    };
     if rvas.fn_reset_entity_alpha != 0 {
         let reset_alpha: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
         reset_alpha(new_ped);
     }
+    crate::larp_hold::log(&format!(
+        "[Tide's Trainer] Co-op: showing a player as model {mid:#x} at {:.0}, {:.0}, {:.0} (added to world: {}, outfit {dressed:#x})",
+        pos[0], pos[1], pos[2], rvas.fn_add_ped_to_world != 0
+    ));
     call_damage_proof(base, rvas, new_ped, true);
     if rvas.fn_ped_set_mission_owner != 0 {
         let set_own: extern "system" fn(u64, u32) =
@@ -28609,14 +29690,16 @@ fn spawn_coop_peer_ped(
 
 /// Main-thread tick pump for Experimental IPv6 / UDP P2P Free-Roam Co-Op (`0.00 ms` when OFF).
 fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
-    if let Some((cr, cf, cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+    let _prof = crate::profiler::scope(crate::profiler::Sect::Coop);
+    let cam_mat = trainer::read_camera_mat34(base, rvas);
+    if let Some((cr, cf, cu, cp)) = cam_mat {
         let vfov = read_live_camera_vfov_deg(base, rvas);
         crate::coop::update_camera_cache(cp, cr, cf, cu, vfov);
     }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+    let Some((_, fwd, up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
     let now = Instant::now();
@@ -28631,8 +29714,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         } else {
             [0.0; 3]
         };
+        let frame_dt = prev.map_or(0.0, |p| now.duration_since(p.1).as_secs_f32());
         *prev = Some((pos, now));
-        v
+        // Smoothed over about a tenth of a second: a frame-by-frame estimate is noisy, and other
+        // players' games move you along it between updates.
+        let mut ema = COOP_LOCAL_VEL_EMA.lock().unwrap_or_else(|e| e.into_inner());
+        let k = (frame_dt / 0.1).clamp(0.05, 1.0);
+        let jump = (v[0] - ema[0]).powi(2) + (v[1] - ema[1]).powi(2) > 400.0;
+        for i in 0..3 {
+            ema[i] = if jump { v[i] } else { ema[i] + (v[i] - ema[i]) * k };
+        }
+        *ema
     } else {
         [0.0; 3]
     };
@@ -28689,6 +29781,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         -1
     };
 
+    let passenger_of = cur_veh.and_then(crate::coop::peer_id_for_vehicle).unwrap_or(0);
+    let (my_actions, my_looks, my_car_looks) = coop_local_actions_and_looks(
+        base,
+        rvas,
+        ped,
+        up[2],
+        !in_vehicle,
+        cur_veh.filter(|_| passenger_of == 0),
+        weapon_hash,
+        vel,
+        cam_mat.map(|(_, cf, _, cp)| (cf, cp)),
+    );
     let local_frame = crate::coop::LocalCoopFrame {
         ped_model,
         pos,
@@ -28702,10 +29806,37 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         weather_id,
         hour,
         minute,
+        passenger_of,
+        actions: my_actions,
+        ped_looks: my_looks,
+        veh_looks: my_car_looks,
     };
-    let actions = crate::coop::tick_network_and_peers(&local_frame);
+    let riding_with = local_frame.passenger_of;
+    coop_try_enter_peer_car(base, rvas, pos, in_vehicle);
+    let actions = {
+        let _p = crate::profiler::scope(crate::profiler::Sect::CoopNet);
+        crate::coop::tick_network_and_peers(&local_frame)
+    };
+    crate::profiler::set_players_shown(actions.peers.len());
 
+    {
+        let mut at = COOP_LOG_BEAT_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            *at = Some(Instant::now());
+            let st = crate::coop::status();
+            crate::larp_hold::log(&format!(
+                "[Tide's Trainer] Co-op: mode {} server '{}' players shown {} | my clock {hour:02}:{minute:02} weather {weather_id} | sync {} | sent {} received {}",
+                st.mode, st.server_name, actions.peers.len(), st.sync_world, st.tx_packets, st.rx_packets
+            ));
+        }
+    }
+    let prof_world = crate::profiler::scope(crate::profiler::Sect::CoopWorld);
     if let Some((h, m)) = actions.sync_clock {
+        crate::profiler::count(crate::profiler::Count::ClockSet);
+        crate::larp_hold::log(&format!(
+            "[Tide's Trainer] Co-op: setting clock to {h:02}:{m:02} (was {hour:02}:{minute:02}, set_time fn {})",
+            if rvas.fn_clock_set_time != 0 { "found" } else { "missing, writing memory" }
+        ));
         if rvas.fn_clock_set_time != 0 {
             let f: extern "system" fn(i32, i32, i32) =
                 unsafe { std::mem::transmute((base + rvas.fn_clock_set_time) as usize) };
@@ -28715,6 +29846,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     if let Some(wid) = actions.sync_weather {
+        crate::profiler::count(crate::profiler::Count::WeatherSet);
+        crate::larp_hold::log(&format!("[Tide's Trainer] Co-op: setting weather to {wid} (was {weather_id})"));
         if rvas.fn_force_weather != 0 {
             let f: extern "system" fn(i32, i32, f32, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_force_weather) as usize) };
@@ -28723,6 +29856,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             let _ = trainer::direct_set_weather(base, rvas, wid, true);
         }
     }
+    drop(prof_world);
     if !actions.despawn_entities.is_empty() && rvas.fn_destroy_entity != 0 {
         let local_veh = cur_veh.unwrap_or(0);
         let destroy: extern "system" fn(u64, u8) =
@@ -28739,6 +29873,21 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
+    let _prof_players = crate::profiler::scope(crate::profiler::Sect::CoopPlayers);
+    let mut side = COOP_PEER_SIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<u64> = side
+        .iter()
+        .filter(|st| !actions.peers.iter().any(|p| p.peer_id == st.peer_id))
+        .flat_map(|st| [st.leader, st.aim_target])
+        .collect();
+    if !gone.is_empty() {
+        destroy_coop_leaders(base, rvas, gone);
+        side.retain(|st| actions.peers.iter().any(|p| p.peer_id == st.peer_id));
+    }
+    let local_veh = cur_veh.unwrap_or(0);
+    let my_id = crate::coop::local_peer_id();
+    let peer_cars: Vec<(u32, u64)> = actions.peers.iter().map(|p| (p.peer_id, p.spawned_veh_ptr)).collect();
+    let due = |t: Option<Instant>, secs: f32| t.is_none_or(|t| now.duration_since(t).as_secs_f32() >= secs);
     for peer in actions.peers {
         let target_pos = if peer.in_vehicle {
             peer.interp_veh_pos
@@ -28764,25 +29913,217 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     target_pos,
                     target_heading,
                 );
-                crate::coop::set_peer_entity_ptrs(peer.peer_id, p_ptr, 0);
+                crate::coop::set_peer_ped_ptr(peer.peer_id, p_ptr);
             } else {
                 continue;
             }
         }
-        if p_ptr > 0x10000 {
-            let rad = target_heading.to_radians();
-            let (s, c) = rad.sin_cos();
-            let right = [c, s, 0.0];
-            let fwd_v = [-s, c, 0.0];
-            let _ = teleport_entity_native(
-                base,
-                rvas,
-                p_ptr,
-                target_pos,
-                Some((right, fwd_v)),
-                false,
-            );
-            set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+        if p_ptr <= 0x10000 {
+            continue;
+        }
+        let idx = match side.iter().position(|st| st.peer_id == peer.peer_id) {
+            Some(i) => i,
+            None => {
+                side.push(CoopPeerSide::new(peer.peer_id, 0, 0));
+                side.len() - 1
+            }
+        };
+        let st = &mut side[idx];
+        if st.ped != p_ptr {
+            // A new person was spawned for them: nothing has been done to this one yet.
+            let aim_target = st.aim_target;
+            *st = CoopPeerSide::new(peer.peer_id, p_ptr, st.leader);
+            st.aim_target = aim_target;
+        }
+
+        // Their own car: the same model, them at the wheel, moved to where they are.
+        let mut veh = peer.spawned_veh_ptr;
+        if veh != 0
+            && (!trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+                || (veh == local_veh && !peer.in_vehicle))
+        {
+            // Gone, or you took the car they left: it is no longer theirs.
+            crate::coop::set_peer_vehicle_ptr(peer.peer_id, 0);
+            veh = 0;
+            st.seated_in = 0;
+        }
+        let mut seat_in: Option<(u64, i32)> = None;
+        if peer.in_vehicle && peer.veh_model != 0 {
+            if veh != 0 && read_entity_model_hash64(veh) != peer.veh_model {
+                // They swapped cars: their old one goes.
+                if st.seated_in == veh {
+                    detach_ped_from_vehicle(base, rvas, p_ptr);
+                }
+                destroy_vehicle_if_live(base, rvas, veh);
+                crate::coop::set_peer_vehicle_ptr(peer.peer_id, 0);
+                veh = 0;
+                st.seated_in = 0;
+            }
+            if veh == 0 {
+                request_coop_peer_vehicle(base, rvas, peer.peer_id, peer.veh_model);
+            } else {
+                drive_coop_peer_vehicle(base, rvas, veh, peer.interp_veh_pos, peer.interp_veh_heading_deg, peer.vel);
+                seat_in = Some((veh, 0));
+            }
+        } else if peer.passenger_of != 0 {
+            // Riding along: in your car, or in the car shown for whoever is driving.
+            let car = if peer.passenger_of == my_id {
+                local_veh
+            } else {
+                peer_cars.iter().find(|(id, _)| *id == peer.passenger_of).map_or(0, |c| c.1)
+            };
+            if car > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, car) {
+                // The front passenger seat, or the one behind it if you sit in front.
+                let seat = if car == local_veh && riding_with != 0 { 2 } else { 1 };
+                seat_in = Some((car, seat));
+            }
+        }
+        let seated = match seat_in {
+            Some((car, seat)) => {
+                if st.seated_in != car && due(st.seat_try, 2.0) {
+                    st.seat_try = Some(now);
+                    if warp_any_ped_into_vehicle(base, rvas, p_ptr, car, seat) {
+                        st.seated_in = car;
+                    } else {
+                        coop_log_fail("could not seat a player in a car");
+                    }
+                }
+                st.seated_in == car
+            }
+            None => {
+                if st.seated_in != 0 {
+                    // They got out: their car stays parked where they left it.
+                    detach_ped_from_vehicle(base, rvas, p_ptr);
+                    st.seated_in = 0;
+                }
+                false
+            }
+        };
+
+        // Their actions (shots, jumps, emotes...): may hold back the movement code below.
+        let hold = apply_coop_peer_actions(base, rvas, st, p_ptr, &peer, !seated, ped, now);
+
+        if !seated {
+            let (sn, cs) = target_heading.to_radians().sin_cos();
+            let basis = ([cs, sn, 0.0], [-sn, cs, 0.0]);
+            // The hidden copy stands exactly where they are.
+            let mut leader = st.leader;
+            if leader != 0 && !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, leader) {
+                leader = 0;
+                st.leader = 0;
+            }
+            if leader == 0 && !st.follow_broken && rvas.fn_task_follow_to_offset != 0 && due(st.leader_try, 2.0) {
+                st.leader_try = Some(now);
+                leader = spawn_coop_peer_ped(base, rvas, ped, peer.ped_model, target_pos, target_heading);
+                if leader > 0x10000 {
+                    hide_coop_leader(base, rvas, leader);
+                    st.leader = leader;
+                    st.pace = 0;
+                } else {
+                    leader = 0;
+                }
+            }
+            let speed = (peer.vel[0].powi(2) + peer.vel[1].powi(2)).sqrt();
+            if leader != 0 {
+                // A little ahead of them while moving, so the person following never slows to a stop.
+                let lead = if speed >= 0.3 { 0.45 } else { 0.0 };
+                let want = [target_pos[0] + peer.vel[0] * lead, target_pos[1] + peer.vel[1] * lead, target_pos[2]];
+                let _ = set_entity_position_light(leader, want);
+                // If the light move did not take (held in place), use the full one.
+                if trainer::read_entity_basis_and_pos(leader, rvas)
+                    .is_some_and(|b| (b.3[0] - want[0]).powi(2) + (b.3[1] - want[1]).powi(2) > 2.25)
+                {
+                    let _ = teleport_entity_native(base, rvas, leader, want, Some(basis), false);
+                }
+            }
+            let here_basis = trainer::read_entity_basis_and_pos(p_ptr, rvas);
+            let here = here_basis.map_or(target_pos, |b| b.3);
+            let err = [target_pos[0] - here[0], target_pos[1] - here[1], target_pos[2] - here[2]];
+            let dist = (err[0].powi(2) + err[1].powi(2) + err[2].powi(2)).sqrt();
+            if hold == 2 && dist <= 10.0 {
+                // Mid-jump, falling over or punching: let it play out.
+                st.far_since = None;
+            } else if (leader == 0 || st.follow_broken) && hold == 1 && dist <= 6.0 {
+                // An emote or gunfire is playing: a full move would stop it, so only nudge them.
+                if dist > 0.5 {
+                    let _ = set_entity_position_light(p_ptr, [here[0] + err[0] * 0.2, here[1] + err[1] * 0.2, here[2] + err[2] * 0.2]);
+                }
+            } else if leader == 0 || st.follow_broken || dist > 6.0 {
+                // No walk orders (or far off): put them right where they are.
+                let _ = teleport_entity_native(base, rvas, p_ptr, target_pos, Some(basis), false);
+                set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+                st.far_since = None;
+                st.pace = 0;
+            } else {
+                let pace = if speed < 0.3 {
+                    0
+                } else if speed < 2.4 {
+                    1
+                } else if speed < 5.5 {
+                    2
+                } else {
+                    3
+                };
+                if hold == 0 && pace != 0 && (pace != st.pace || due(st.pace_at, 4.0)) {
+                    st.pace = pace;
+                    st.pace_at = Some(now);
+                    let _ = issue_task_follow_offset_ex(base, rvas, p_ptr, leader, [0.0, 0.0, 0.0], f32::from(pace), 0.25);
+                }
+                if pace == 0 && st.pace != 0 && dist < 0.8 {
+                    // Stopped and arrived: the walk order has done its job.
+                    st.pace = 0;
+                }
+                if dist > 1.0 {
+                    // Drifted off their path: ease them back, a tenth of the gap each frame, without
+                    // stopping the walk animation.
+                    let k = if pace == 0 { 0.15 } else { 0.1 };
+                    let _ = set_entity_position_light(p_ptr, [here[0] + err[0] * k, here[1] + err[1] * k, here[2] + err[2] * k]);
+                }
+                if hold == 0 && pace == 0 && dist < 0.8 && due(st.face_at, 1.5) {
+                    // Standing: turn to face the way they face (only when clearly off, as this resets
+                    // what the person is doing).
+                    let cur_heading = here_basis.map_or(target_heading, |b| (-b.1[0]).atan2(b.1[1]).to_degrees());
+                    if heading_delta_deg(cur_heading, target_heading).abs() > 25.0 {
+                        st.face_at = Some(now);
+                        let _ = teleport_entity_native(base, rvas, p_ptr, here, Some(basis), false);
+                    }
+                }
+                // Walk orders that never move them: go back to moving them directly.
+                if hold == 0 && dist > 3.0 && pace != 0 {
+                    let since = *st.far_since.get_or_insert(now);
+                    if now.duration_since(since) >= Duration::from_secs(5) {
+                        st.follow_broken = true;
+                        crate::larp_hold::log("[Tide's Trainer] Co-op: walking animations did not work for a player, moving them directly instead");
+                        destroy_coop_leaders(base, rvas, [leader]);
+                        st.leader = 0;
+                    }
+                } else {
+                    st.far_since = None;
+                }
+            }
+        }
+
+        // Their weapon, in their hands (fists when they hold nothing).
+        if st.weapon != peer.weapon_hash && due(st.weapon_try, 1.0) {
+            st.weapon_try = Some(now);
+            if peer.weapon_hash == 0 {
+                sync_ped_default_unarmed_weapon(base, rvas, p_ptr);
+                st.weapon = 0;
+            } else {
+                let ok = arm_ped_with_weapon(base, rvas, p_ptr, peer.weapon_hash);
+                crate::larp_hold::log(&format!(
+                    "[Tide's Trainer] Co-op: a player now holds weapon {:#x} ({})",
+                    peer.weapon_hash,
+                    if ok { "given" } else { "could not give it" }
+                ));
+                st.weapon = peer.weapon_hash;
+            }
+        }
+
+        // How they and their car look.
+        apply_coop_peer_looks(base, rvas, st, p_ptr, &peer, now);
+        if veh != 0 && st.seated_in == veh {
+            apply_coop_peer_vehicle_looks(base, rvas, st, veh, &peer, now);
         }
     }
 }
@@ -29147,8 +30488,9 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
         }
     }
 
-    if !NPC_ANIMAL_ATTACK_HOTKEY.load(Ordering::Relaxed) || menu_open {
-        PREV_MELEE_KEY_DOWN.store(false, Ordering::Relaxed);
+    if !NPC_ANIMAL_ATTACK_HOTKEY.load(Ordering::Relaxed) || hotkeys_held_by_menu(menu_open) {
+        // Count the key as held, so only a fresh press after the menu closes attacks.
+        PREV_MELEE_KEY_DOWN.store(true, Ordering::Relaxed);
         return;
     }
     let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
@@ -32286,5 +33628,697 @@ mod tests {
         assert_eq!(MOCK_MAX_WANTED_CALLED.load(Ordering::Relaxed), 5);
         assert_eq!(MOCK_SET_WANTED_CALLED.load(Ordering::Relaxed), 0);
         assert_eq!(wanted_points_diag(0, &RvaTable::default()), (0, 0));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vehicle photo studio: photographs vehicles against a white backdrop, one after another.
+//
+// Each vehicle is spawned high above the player, frozen in the air, and framed by the dolly camera
+// override from the front-right three-quarter angle. Frame A is captured, the vehicle is moved out
+// of view, frame B is captured from the same camera, and `photo_booth` cuts the vehicle out of the
+// difference and puts it on a white studio backdrop. The result is saved as
+// `Previews/vehicles/<hash64>.png`, which the spawner's preview card picks up.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoothStep {
+    /// Pick the next vehicle and request its spawn.
+    Next,
+    /// Waiting for the spawn callback to place the vehicle.
+    Spawning,
+    /// Camera set; waiting for streaming and the upscaler to settle.
+    Settling,
+    /// Waiting for frame A (vehicle in view).
+    CaptureA,
+    /// Vehicle moved away; waiting for the image to settle.
+    HideCar,
+    /// Waiting for frame B (background only).
+    CaptureB,
+    /// The cutout is being made on a worker thread.
+    Processing,
+}
+
+type BoothResult = Result<bool, photo_booth::CutoutError>;
+
+struct BoothState {
+    queue: VecDeque<u64>,
+    out_dir: std::path::PathBuf,
+    step: BoothStep,
+    ticks: u32,
+    hash64: u64,
+    veh: u64,
+    anchor: [f32; 3],
+    dist: f32,
+    attempt: u8,
+    frame_a: Option<photo_booth::Frame>,
+    result: Arc<Mutex<Option<BoothResult>>>,
+    restore_clock: Option<(i32, i32, i32)>,
+    started: bool,
+}
+
+static BOOTH: Mutex<Option<BoothState>> = Mutex::new(None);
+static BOOTH_RUNNING: AtomicBool = AtomicBool::new(false);
+static BOOTH_STOP: AtomicBool = AtomicBool::new(false);
+/// The vehicle the spawn callback placed for the studio (0 until placed).
+static BOOTH_VEH: AtomicU64 = AtomicU64::new(0);
+/// The hash the studio is waiting for, so a late spawn of a skipped vehicle is thrown away.
+static BOOTH_WANTED_HASH: AtomicU64 = AtomicU64::new(0);
+static BOOTH_DONE: AtomicU32 = AtomicU32::new(0);
+static BOOTH_FAILED: AtomicU32 = AtomicU32::new(0);
+static BOOTH_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// Where studio vehicles are parked; read by the spawn callback, which can run while `BOOTH` is held.
+static BOOTH_ANCHOR: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Camera distance for the first try; doubled-ish when the vehicle doesn't fit.
+const BOOTH_START_DIST: f32 = 8.5;
+const BOOTH_MAX_ATTEMPTS: u8 = 4;
+/// Height above the player where the vehicles are photographed (sky and far ground behind).
+const BOOTH_ALTITUDE: f32 = 350.0;
+/// Output picture size.
+const BOOTH_OUT_W: usize = 640;
+const BOOTH_OUT_H: usize = 360;
+
+/// Starts photographing `hashes` into `out_dir` (`Previews/vehicles`). `restore_clock` is the
+/// time of day to put back afterwards (the studio shoots at 13:00 with the clock paused).
+pub fn start_photo_booth(
+    hashes: Vec<u64>,
+    out_dir: std::path::PathBuf,
+    restore_clock: Option<(i32, i32, i32)>,
+) -> bool {
+    if !is_installed() || hashes.is_empty() || BOOTH_RUNNING.load(Ordering::Acquire) {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(&out_dir);
+    BOOTH_DONE.store(0, Ordering::Relaxed);
+    BOOTH_FAILED.store(0, Ordering::Relaxed);
+    BOOTH_TOTAL.store(hashes.len() as u32, Ordering::Relaxed);
+    BOOTH_STOP.store(false, Ordering::Relaxed);
+    BOOTH_VEH.store(0, Ordering::Relaxed);
+    let mut g = BOOTH.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(BoothState {
+        queue: hashes.into(),
+        out_dir,
+        step: BoothStep::Next,
+        ticks: 0,
+        hash64: 0,
+        veh: 0,
+        anchor: [0.0; 3],
+        dist: BOOTH_START_DIST,
+        attempt: 0,
+        frame_a: None,
+        result: Arc::new(Mutex::new(None)),
+        restore_clock,
+        started: false,
+    });
+    BOOTH_RUNNING.store(true, Ordering::Release);
+    booth_log(&format!(
+        "started: {} vehicles, camera hook {}",
+        BOOTH_TOTAL.load(Ordering::Relaxed),
+        if CAM_MAT_ADDR.load(Ordering::Relaxed) > 0x10000 { "ready" } else { "NOT installed" }
+    ));
+    true
+}
+
+fn booth_log(msg: &str) {
+    crate::larp_hold::log(&format!("Photo Studio: {msg}"));
+}
+
+/// Asks the studio to stop after cleaning up (the vehicle is removed and the camera released).
+pub fn stop_photo_booth() {
+    if BOOTH_RUNNING.load(Ordering::Acquire) {
+        BOOTH_STOP.store(true, Ordering::Release);
+    }
+}
+
+/// Whether the studio is running (the menu hides all of its drawing while it is).
+pub fn photo_booth_running() -> bool {
+    BOOTH_RUNNING.load(Ordering::Acquire)
+}
+
+/// `(photographed, failed, total)` for the current or last run.
+pub fn photo_booth_progress() -> (u32, u32, u32) {
+    (
+        BOOTH_DONE.load(Ordering::Relaxed),
+        BOOTH_FAILED.load(Ordering::Relaxed),
+        BOOTH_TOTAL.load(Ordering::Relaxed),
+    )
+}
+
+/// Spawn callback: parks the studio vehicle frozen in the air, with no gravity or collision.
+fn apply_booth_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64) {
+    let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+    if !BOOTH_RUNNING.load(Ordering::Acquire) || BOOTH_WANTED_HASH.load(Ordering::Acquire) != hash64 {
+        destroy_vehicle_if_live(base, rvas, veh);
+        return;
+    }
+    let anchor = BOOTH_ANCHOR.each_ref().map(|a| f32::from_bits(a.load(Ordering::Acquire)));
+    let _ = teleport_entity_native(base, rvas, veh, anchor, Some(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])), true);
+    if rvas.fn_set_entity_collision != 0 {
+        // SAFETY: verified 4-arg `CEntity::SetCollision(entity, toggle=0, keep_physics=1, record=1)`.
+        let set_col: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set_col(veh, 0, 1, 1);
+    }
+    if rvas.fn_phys_freeze != 0 {
+        let freeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+        freeze(veh);
+    }
+    if let Some(vh) = get_entity_script_handle(base, rvas, veh)
+        && rvas.fn_veh_set_gravity_enabled != 0
+    {
+        let set_grav: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_enabled) as usize) };
+        set_grav(&vh, 0);
+    }
+    let _ = call_damage_proof(base, rvas, veh, true);
+    BOOTH_VEH.store(veh, Ordering::Release);
+}
+
+fn destroy_vehicle_if_live(base: u64, rvas: &RvaTable, veh: u64) {
+    if veh > 0x10000
+        && rvas.fn_destroy_entity != 0
+        && read_current_vehicle(base, rvas) != Some(veh)
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+    {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(veh, 0);
+    }
+}
+
+/// Drops a studio spawn that is still streaming.
+fn cancel_pending_booth_spawn(base: u64, rvas: &RvaTable) {
+    if let Ok(mut p) = PENDING_SPAWN.try_lock()
+        && p.as_ref().is_some_and(|j| matches!(j.post, Some(VehPostSpawn::PhotoBooth(_))))
+        && let Some(mut old) = p.take()
+    {
+        release_str_request(base, rvas, &mut old.token);
+        HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Points the dolly camera override at the vehicle from the front-right three-quarter angle.
+fn set_booth_camera(anchor: [f32; 3], dist: f32) {
+    // The vehicle faces +Y (right = +X). Camera 38 degrees round from the front, 12 degrees up.
+    let (az, el) = (38f32.to_radians(), 12f32.to_radians());
+    let dir = [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
+    let target = [anchor[0], anchor[1], anchor[2] + 0.1];
+    let pos = [target[0] + dir[0] * dist, target[1] + dir[1] * dist, target[2] + dir[2] * dist];
+    let f = [-dir[0], -dir[1], -dir[2]];
+    let rl = f[0].hypot(f[1]).max(1e-4);
+    let r = [f[1] / rl, -f[0] / rl, 0.0];
+    let u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    for (slot, v) in [
+        (&DOLLY_OUT_POS_X, pos[0]),
+        (&DOLLY_OUT_POS_Y, pos[1]),
+        (&DOLLY_OUT_POS_Z, pos[2]),
+        (&DOLLY_OUT_RX, r[0]),
+        (&DOLLY_OUT_RY, r[1]),
+        (&DOLLY_OUT_RZ, r[2]),
+        (&DOLLY_OUT_FX, f[0]),
+        (&DOLLY_OUT_FY, f[1]),
+        (&DOLLY_OUT_FZ, f[2]),
+        (&DOLLY_OUT_UX, u[0]),
+        (&DOLLY_OUT_UY, u[1]),
+        (&DOLLY_OUT_UZ, u[2]),
+        (&DOLLY_OUT_FOV, 40.0),
+    ] {
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
+    DOLLY_OUT_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Ends the run: removes the vehicle, releases the camera and restores the clock.
+fn finish_photo_booth(base: u64, rvas: &RvaTable, st: &BoothState) {
+    cancel_pending_booth_spawn(base, rvas);
+    destroy_vehicle_if_live(base, rvas, st.veh);
+    destroy_vehicle_if_live(base, rvas, BOOTH_VEH.swap(0, Ordering::AcqRel));
+    BOOTH_WANTED_HASH.store(0, Ordering::Release);
+    if !DOLLY_PLAYING.load(Ordering::Relaxed) {
+        DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+    }
+    if st.started {
+        if let Some((h, m, s)) = st.restore_clock {
+            let _ = trainer::direct_set_clock_time(base, rvas, h, m, s);
+        }
+        let _ = trainer::direct_set_clock_paused(base, rvas, false);
+    }
+    let (done, failed, total) = photo_booth_progress();
+    booth_log(&format!("finished: {done} saved, {failed} failed, {total} queued"));
+    BOOTH_RUNNING.store(false, Ordering::Release);
+    BOOTH_STOP.store(false, Ordering::Relaxed);
+}
+
+/// Runs one game tick of the studio. Opening the menu stops it.
+fn step_photo_booth(base: u64, rvas: &RvaTable, menu_open: bool) {
+    if !BOOTH_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = BOOTH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = guard.as_mut() else {
+        BOOTH_RUNNING.store(false, Ordering::Release);
+        return;
+    };
+    if BOOTH_STOP.load(Ordering::Acquire) || menu_open {
+        booth_log(if menu_open { "stopped: menu opened" } else { "stopped" });
+        finish_photo_booth(base, rvas, st);
+        *guard = None;
+        return;
+    }
+    if !st.started {
+        let Some((_, _, _, ppos)) = read_local_ped(base, rvas).and_then(|p| trainer::read_entity_basis_and_pos(p, rvas))
+        else {
+            if st.ticks % 120 == 0 {
+                booth_log("waiting: can't read the player's position");
+            }
+            st.ticks += 1;
+            return;
+        };
+        st.anchor = [ppos[0], ppos[1], ppos[2] + BOOTH_ALTITUDE];
+        for (slot, v) in BOOTH_ANCHOR.iter().zip(st.anchor) {
+            slot.store(v.to_bits(), Ordering::Release);
+        }
+        let _ = trainer::direct_set_clock_time(base, rvas, 13, 0, 0);
+        let _ = trainer::direct_set_clock_paused(base, rvas, true);
+        st.started = true;
+    }
+    st.ticks += 1;
+    match st.step {
+        BoothStep::Next => {
+            destroy_vehicle_if_live(base, rvas, st.veh);
+            st.veh = 0;
+            BOOTH_VEH.store(0, Ordering::Release);
+            let Some(hash64) = st.queue.pop_front() else {
+                finish_photo_booth(base, rvas, st);
+                *guard = None;
+                return;
+            };
+            st.hash64 = hash64;
+            st.dist = BOOTH_START_DIST;
+            st.attempt = 0;
+            st.frame_a = None;
+            st.ticks = 0;
+            BOOTH_WANTED_HASH.store(hash64, Ordering::Release);
+            booth_log(&format!("spawning {hash64:016x}"));
+            start_vehicle_spawn_ex(base, rvas, hash64, true, false, Some(VehPostSpawn::PhotoBooth(hash64)));
+            st.step = BoothStep::Spawning;
+        }
+        BoothStep::Spawning => {
+            let veh = BOOTH_VEH.load(Ordering::Acquire);
+            if veh > 0x10000 {
+                st.veh = veh;
+                set_booth_camera(st.anchor, st.dist);
+                st.ticks = 0;
+                st.step = BoothStep::Settling;
+            } else if st.ticks > 480 {
+                booth_log(&format!("{:016x}: spawn timed out", st.hash64));
+                cancel_pending_booth_spawn(base, rvas);
+                BOOTH_FAILED.fetch_add(1, Ordering::Relaxed);
+                st.step = BoothStep::Next;
+            }
+        }
+        BoothStep::Settling => {
+            set_booth_camera(st.anchor, st.dist);
+            if st.ticks >= 50 {
+                gpu::request_memory_capture();
+                st.ticks = 0;
+                st.step = BoothStep::CaptureA;
+            }
+        }
+        BoothStep::CaptureA => {
+            if let Some(frame) = gpu::take_memory_capture() {
+                booth_log(&format!("{:016x}: frame A {}x{} (camera {:.1} m)", st.hash64, frame.w, frame.h, st.dist));
+                st.frame_a = Some(frame);
+                let away = [st.anchor[0], st.anchor[1], st.anchor[2] + 300.0];
+                let _ = teleport_entity_native(base, rvas, st.veh, away, None, true);
+                st.ticks = 0;
+                st.step = BoothStep::HideCar;
+            } else if st.ticks > 120 {
+                booth_log("frame A not delivered, asking again");
+                gpu::request_memory_capture();
+                st.ticks = 0;
+            }
+        }
+        BoothStep::HideCar => {
+            if st.ticks >= 24 {
+                gpu::request_memory_capture();
+                st.ticks = 0;
+                st.step = BoothStep::CaptureB;
+            }
+        }
+        BoothStep::CaptureB => {
+            if let Some(frame_b) = gpu::take_memory_capture() {
+                let Some(frame_a) = st.frame_a.take() else {
+                    st.step = BoothStep::Next;
+                    return;
+                };
+                let slot = Arc::new(Mutex::new(None));
+                st.result = slot.clone();
+                let path = st.out_dir.join(format!("{:016x}.png", st.hash64));
+                let last_try = st.attempt + 1 >= BOOTH_MAX_ATTEMPTS;
+                std::thread::spawn(move || {
+                    let res = photo_booth::extract_cutout(&frame_a, &frame_b).map(|cut| {
+                        if cut.touches_edge && !last_try {
+                            return false;
+                        }
+                        let rgba = photo_booth::compose_studio(&cut, BOOTH_OUT_W, BOOTH_OUT_H);
+                        let _ = previews::write_rgba_png(&path, BOOTH_OUT_W as u32, BOOTH_OUT_H as u32, &rgba);
+                        true
+                    });
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(res);
+                    }
+                });
+                st.ticks = 0;
+                st.step = BoothStep::Processing;
+            } else if st.ticks > 120 {
+                gpu::request_memory_capture();
+                st.ticks = 0;
+            }
+        }
+        BoothStep::Processing => {
+            let res = st.result.lock().ok().and_then(|mut r| r.take());
+            match res {
+                None => {}
+                Some(Ok(true)) => {
+                    booth_log(&format!("{:016x}: saved", st.hash64));
+                    BOOTH_DONE.fetch_add(1, Ordering::Relaxed);
+                    st.step = BoothStep::Next;
+                }
+                Some(Ok(false)) => {
+                    booth_log(&format!("{:016x}: cut off by the frame, moving back", st.hash64));
+                    // Cut off by the frame: step back and shoot again.
+                    st.attempt += 1;
+                    st.dist *= 1.8;
+                    let _ = teleport_entity_native(base, rvas, st.veh, st.anchor, None, true);
+                    set_booth_camera(st.anchor, st.dist);
+                    st.ticks = 0;
+                    st.step = BoothStep::Settling;
+                }
+                Some(Err(e)) => {
+                    booth_log(&format!("{:016x}: no picture ({e:?})", st.hash64));
+                    BOOTH_FAILED.fetch_add(1, Ordering::Relaxed);
+                    st.step = BoothStep::Next;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wardrobe camera: while the Wardrobe is open the camera faces the player, framed on the part
+// being dressed (1 = head, 2 = upper body, 3 = full body, 4 = legs and feet).
+// ---------------------------------------------------------------------------------------------
+
+static WARDROBE_CAM_FOCUS: AtomicU8 = AtomicU8::new(0);
+static WARDROBE_CAM_OWNS_DOLLY: AtomicBool = AtomicBool::new(false);
+/// Smoothed camera position and look target, so changing category glides instead of cutting.
+static WARDROBE_CAM_STATE: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
+
+/// Sets what the Wardrobe camera frames (`0` = off, camera back to normal).
+pub fn set_wardrobe_camera(focus: u8) {
+    WARDROBE_CAM_FOCUS.store(focus.min(4), Ordering::Relaxed);
+}
+
+fn release_wardrobe_camera() {
+    if WARDROBE_CAM_OWNS_DOLLY.swap(false, Ordering::AcqRel)
+        && !DOLLY_PLAYING.load(Ordering::Relaxed)
+        && !BOOTH_RUNNING.load(Ordering::Acquire)
+    {
+        DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+    }
+    if let Ok(mut g) = WARDROBE_CAM_STATE.lock() {
+        *g = None;
+    }
+}
+
+fn step_wardrobe_camera(base: u64, rvas: &RvaTable) {
+    let focus = WARDROBE_CAM_FOCUS.load(Ordering::Relaxed);
+    if focus == 0
+        || BOOTH_RUNNING.load(Ordering::Acquire)
+        || DOLLY_PLAYING.load(Ordering::Relaxed)
+        || read_current_vehicle(base, rvas).is_some()
+    {
+        release_wardrobe_camera();
+        return;
+    }
+    let Some((r, f, _u, pos)) =
+        read_local_ped(base, rvas).and_then(|p| trainer::read_entity_basis_and_pos(p, rvas))
+    else {
+        return;
+    };
+    let fl = f[0].hypot(f[1]);
+    if fl < 0.1 || !pos.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let (fx, fy) = (f[0] / fl, f[1] / fl);
+    let rl = r[0].hypot(r[1]).max(1e-4);
+    let (rx, ry) = (r[0] / rl, r[1] / rl);
+    // Heights are from the ped's root (about hip height); distance is in front of the ped.
+    let (look_h, cam_h, dist, side, fov) = match focus {
+        1 => (0.62, 0.68, 1.25, 0.18, 38.0),
+        2 => (0.30, 0.42, 2.0, 0.30, 40.0),
+        4 => (-0.62, -0.30, 1.75, 0.30, 40.0),
+        _ => (0.05, 0.25, 3.3, 0.45, 42.0),
+    };
+    let target = [pos[0], pos[1], pos[2] + look_h];
+    let want_cam = [
+        pos[0] + fx * dist + rx * side,
+        pos[1] + fy * dist + ry * side,
+        pos[2] + cam_h,
+    ];
+    let (cam, look) = {
+        let mut g = WARDROBE_CAM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match *g {
+            Some((c, t)) => {
+                let k = 0.18;
+                let lerp = |a: [f32; 3], b: [f32; 3]| {
+                    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+                };
+                (lerp(c, want_cam), lerp(t, target))
+            }
+            None => (want_cam, target),
+        };
+        *g = Some(next);
+        next
+    };
+    let d = [look[0] - cam[0], look[1] - cam[1], look[2] - cam[2]];
+    let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-4);
+    let fw = [d[0] / dl, d[1] / dl, d[2] / dl];
+    let hl = fw[0].hypot(fw[1]).max(1e-4);
+    let rt = [fw[1] / hl, -fw[0] / hl, 0.0];
+    let up = [
+        rt[1] * fw[2] - rt[2] * fw[1],
+        rt[2] * fw[0] - rt[0] * fw[2],
+        rt[0] * fw[1] - rt[1] * fw[0],
+    ];
+    for (slot, v) in [
+        (&DOLLY_OUT_POS_X, cam[0]),
+        (&DOLLY_OUT_POS_Y, cam[1]),
+        (&DOLLY_OUT_POS_Z, cam[2]),
+        (&DOLLY_OUT_RX, rt[0]),
+        (&DOLLY_OUT_RY, rt[1]),
+        (&DOLLY_OUT_RZ, rt[2]),
+        (&DOLLY_OUT_FX, fw[0]),
+        (&DOLLY_OUT_FY, fw[1]),
+        (&DOLLY_OUT_FZ, fw[2]),
+        (&DOLLY_OUT_UX, up[0]),
+        (&DOLLY_OUT_UY, up[1]),
+        (&DOLLY_OUT_UZ, up[2]),
+        (&DOLLY_OUT_FOV, fov),
+    ] {
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
+    WARDROBE_CAM_OWNS_DOLLY.store(true, Ordering::Release);
+    DOLLY_OUT_ACTIVE.store(true, Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spawned cars just work: keep the trainer's own cars unlocked and tracker-free, exactly like
+// the "Unlock All Cars" and "Auto-Disable Vehicle Trackers" toggles do, but only for them.
+// ---------------------------------------------------------------------------------------------
+
+static SPAWNED_KEY_CARS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static HAS_SPAWNED_KEY_CARS: AtomicBool = AtomicBool::new(false);
+/// We switched the game's keyless kill-switch on for a spawned car (and must switch it off).
+static SPAWNED_KEYS_GLOBAL_ON: AtomicBool = AtomicBool::new(false);
+
+fn remember_spawned_car(veh: u64) {
+    if veh <= 0x10000 {
+        return;
+    }
+    let mut cars = SPAWNED_KEY_CARS.lock().unwrap_or_else(|e| e.into_inner());
+    cars.retain(|&v| v != veh);
+    cars.push(veh);
+    if cars.len() > 8 {
+        cars.remove(0);
+    }
+    HAS_SPAWNED_KEY_CARS.store(true, Ordering::Release);
+}
+
+fn step_spawned_car_keys(base: u64, rvas: &RvaTable, tick: u64) {
+    if !HAS_SPAWNED_KEY_CARS.load(Ordering::Acquire) || tick % 15 != 0 {
+        return;
+    }
+    let mut cars = SPAWNED_KEY_CARS.lock().unwrap_or_else(|e| e.into_inner());
+    cars.retain(|&v| trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v));
+    let cur = read_current_vehicle(base, rvas);
+    let ppos = read_local_ped(base, rvas)
+        .and_then(|p| trainer::read_entity_basis_and_pos(p, rvas))
+        .map(|(_, _, _, p)| p);
+    let mut near = false;
+    for &veh in cars.iter() {
+        let close = cur == Some(veh)
+            || ppos.zip(trainer::read_entity_basis_and_pos(veh, rvas).map(|(_, _, _, p)| p)).is_some_and(
+                |(a, b)| {
+                    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 18.0 * 18.0
+                },
+            );
+        if close {
+            near = true;
+            let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
+            if cur == Some(veh) && tick % 90 == 0 {
+                let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
+            }
+        }
+    }
+    let toggle_on = (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_CLONE_KEY) != 0;
+    if near {
+        if !SPAWNED_KEYS_GLOBAL_ON.swap(true, Ordering::AcqRel) || tick % 60 == 0 {
+            set_disable_veh_keyless_global(base, rvas, true);
+        }
+    } else if SPAWNED_KEYS_GLOBAL_ON.swap(false, Ordering::AcqRel) && !toggle_on {
+        set_disable_veh_keyless_global(base, rvas, false);
+    }
+    if cars.is_empty() {
+        HAS_SPAWNED_KEY_CARS.store(false, Ordering::Release);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wardrobe sessions (FiveM style): opening a category remembers what is worn there; scrolling
+// swaps the try-on; leaving puts the old clothes back unless an item was picked.
+// ---------------------------------------------------------------------------------------------
+
+/// How a Wardrobe category visit ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WardrobeEnd {
+    /// Put back what was worn when the category was opened.
+    Restore,
+    /// Keep wearing this item.
+    Wear(u32),
+    /// Wear nothing in this category.
+    Nothing,
+}
+
+/// What was worn in the open category when it was opened.
+static WARDROBE_SNAPSHOT: Mutex<Vec<trainer::SavedMetaPedPart>> = Mutex::new(Vec::new());
+/// MetaPed category hashes of the open Wardrobe category (from the item catalog).
+static WARDROBE_CAT_HASHES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Sets the MetaPed category hashes of the Wardrobe category about to open.
+pub fn set_wardrobe_category_hashes(hashes: Vec<u32>) {
+    if let Ok(mut g) = WARDROBE_CAT_HASHES.lock() {
+        *g = hashes;
+    }
+}
+
+fn wardrobe_item_in_cat(cat: u8, item_hash: u32) -> bool {
+    let def = &crate::menu::WARDROBE_CATEGORIES[cat as usize % crate::menu::WARDROBE_CATEGORIES.len()];
+    crate::names::lookup_wardrobe_item(item_hash)
+        .is_some_and(|e| def.slots.iter().any(|s| e.slot.eq_ignore_ascii_case(s)))
+}
+
+fn wardrobe_part_in_cat(cat: u8, part: &trainer::SavedMetaPedPart, cat_hashes: &[u32]) -> bool {
+    wardrobe_item_in_cat(cat, part.item_hash) || cat_hashes.contains(&part.category_hash)
+}
+
+/// The player's worn parts that belong to the Wardrobe category.
+fn wardrobe_worn_in_cat(base: u64, rvas: &RvaTable, cat: u8) -> Vec<trainer::SavedMetaPedPart> {
+    apply_inspect_equipped_metaped_parts(base, rvas, false);
+    let cat_hashes = WARDROBE_CAT_HASHES.lock().map(|g| g.clone()).unwrap_or_default();
+    inspected_metaped_parts()
+        .1
+        .into_iter()
+        .filter(|p| wardrobe_part_in_cat(cat, p, &cat_hashes))
+        .collect()
+}
+
+/// Drops queued (not yet applied) items of the category, except `keep`.
+fn wardrobe_purge_queue(cat: u8, keep: u32) {
+    if let Ok(mut q) = METAPED_ITEM_QUEUE.lock() {
+        q.retain(|it| it.nearest_npc || it.item_hash == keep || !wardrobe_item_in_cat(cat, it.item_hash));
+        METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+    }
+    if let Ok(mut a) = ACTIVE_METAPED_STREAM.lock()
+        && a.as_ref().is_some_and(|act| act.item_hash != keep && wardrobe_item_in_cat(cat, act.item_hash))
+    {
+        *a = None;
+    }
+}
+
+/// Takes off everything worn in the category, except `keep`. Returns whether `keep` is worn.
+fn wardrobe_take_off(base: u64, rvas: &RvaTable, cat: u8, keep: u32) -> bool {
+    let mut keep_worn = false;
+    for p in wardrobe_worn_in_cat(base, rvas, cat) {
+        if keep != 0 && p.item_hash == keep {
+            keep_worn = true;
+        } else {
+            apply_remove_metaped_category(base, rvas, p.item_hash, false);
+        }
+    }
+    // Anything that didn't come off by item comes off by its clothing category.
+    for p in wardrobe_worn_in_cat(base, rvas, cat) {
+        if p.item_hash != keep && p.category_hash != 0 {
+            apply_remove_metaped_category(base, rvas, p.category_hash, false);
+        }
+    }
+    keep_worn
+}
+
+fn wardrobe_begin(base: u64, rvas: &RvaTable, cat: u8) {
+    let worn = wardrobe_worn_in_cat(base, rvas, cat);
+    if let Ok(mut g) = WARDROBE_SNAPSHOT.lock() {
+        *g = worn;
+    }
+}
+
+fn wardrobe_preview(base: u64, rvas: &RvaTable, cat: u8, item_hash: u32) {
+    wardrobe_purge_queue(cat, 0);
+    wardrobe_take_off(base, rvas, cat, 0);
+    enqueue_metaped_item_on_main_ex(base, rvas, item_hash, 0, false, true);
+}
+
+fn wardrobe_finish(base: u64, rvas: &RvaTable, cat: u8, end: WardrobeEnd) {
+    match end {
+        WardrobeEnd::Wear(item_hash) => {
+            wardrobe_purge_queue(cat, item_hash);
+            let queued = METAPED_ITEM_QUEUE
+                .lock()
+                .map(|q| q.iter().any(|it| it.item_hash == item_hash))
+                .unwrap_or(false)
+                || ACTIVE_METAPED_STREAM
+                    .lock()
+                    .map(|a| a.as_ref().is_some_and(|act| act.item_hash == item_hash))
+                    .unwrap_or(false);
+            if !wardrobe_take_off(base, rvas, cat, item_hash) && !queued {
+                enqueue_metaped_item_on_main_ex(base, rvas, item_hash, 0, false, true);
+            }
+        }
+        WardrobeEnd::Nothing => {
+            wardrobe_purge_queue(cat, 0);
+            wardrobe_take_off(base, rvas, cat, 0);
+        }
+        WardrobeEnd::Restore => {
+            wardrobe_purge_queue(cat, 0);
+            wardrobe_take_off(base, rvas, cat, 0);
+            let snap = WARDROBE_SNAPSHOT.lock().map(|g| g.clone()).unwrap_or_default();
+            for p in snap {
+                enqueue_metaped_item_on_main_ex(base, rvas, p.item_hash, p.var_hash, false, true);
+            }
+        }
     }
 }

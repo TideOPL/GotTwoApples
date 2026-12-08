@@ -1,8 +1,8 @@
-//! Cleanroom external catalog name database (`<menyooStuff>/names.json`).
+//! Cleanroom external catalog name database (`<TidesTrainer>/names.json`).
 //!
 //! Zero game-specific names or hashes are embedded in source: all human-readable
 //! labels for peds, vehicles, weapons, and outfits are loaded dynamically (and
-//! hot-reloaded on `Ctrl+F7`) from `<menyooStuff>/names.json`.
+//! hot-reloaded on `Ctrl+F7`) from `<TidesTrainer>/names.json`.
 //!
 //! Uses a small self-contained std-only JSON parser so compile times stay fast
 //! and zero extra crate dependencies are required.
@@ -220,7 +220,7 @@ fn global_table() -> &'static RwLock<NameTable> {
 /// Loads (or hot-reloads) `<dir>/names.json` into the global lookup cache.
 ///
 /// Mirrors `RvaTable::load` search fallbacks (`<dir>/names.json`, sibling
-/// `config/names.json`, and executable-relative `menyooStuff/names.json`),
+/// `config/names.json`, and executable-relative `TidesTrainer/names.json`),
 /// preferring the first candidate containing at least one non-zero entry.
 /// Returns the total number of loaded entries (`peds + vehicles + weapons + outfits`).
 pub fn reload(dir: &Path) -> usize {
@@ -232,7 +232,7 @@ pub fn reload(dir: &Path) -> usize {
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        candidates.push(exe_dir.join("menyooStuff").join("names.json"));
+        candidates.push(crate::config::stuff_dir_in(exe_dir).join("names.json"));
         candidates.push(exe_dir.join("config").join("names.json"));
         candidates.push(exe_dir.join("names.json"));
     }

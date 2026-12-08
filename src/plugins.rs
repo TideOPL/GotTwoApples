@@ -1,9 +1,9 @@
-//! Cleanroom native DLL plugin host (`menyooStuff/plugins/*.dll`) for `menyoo-dx12` v2.7.0+.
+//! Cleanroom native DLL plugin host (`TidesTrainer/plugins/*.dll`) for `menyoo-dx12` v2.7.0+.
 //!
 //! - Stable C-ABI v1 matching `crates/menyoo-plugin-sdk` (`MENYOO_PLUGIN_API_VERSION = 1`).
 //! - **0.00 ms idle overhead** when 0 plugins are loaded (single relaxed `AtomicUsize` check).
 //! - Safe live hot-reload (`Reload Plugins`) & clean unload (`Unload All Plugins` -> `shutdown` ->
-//!   unregister menus -> `FreeLibrary`) with structured logging to `menyooStuff/plugins.log`.
+//!   unregister menus -> `FreeLibrary`) with structured logging to `TidesTrainer/plugins.log`.
 //! - Every memory read/write from plugins goes through Win32 `VirtualQuery` page validation so a
 //!   bad plugin pointer can never crash the host process.
 
@@ -364,7 +364,7 @@ pub fn update_world_snapshot(ped: u64, veh: u64, xyz: Option<[f32; 3]>) {
     }
 }
 
-/// Ensures `menyooStuff/plugins/` exists and loads all `*.dll` plugins if `enabled == true`.
+/// Ensures `TidesTrainer/plugins/` exists and loads all `*.dll` plugins if `enabled == true`.
 pub fn init_plugins(stuff_dir: &Path, enabled: bool) {
     PLUGINS_ENABLED.store(enabled, Ordering::Release);
     {
@@ -380,7 +380,7 @@ pub fn init_plugins(stuff_dir: &Path, enabled: bool) {
     let _ = reload_plugins();
 }
 
-/// Unloads any active plugins and scans `menyooStuff/plugins/*.dll` fresh.
+/// Unloads any active plugins and scans `TidesTrainer/plugins/*.dll` fresh.
 /// Returns `(loaded_count, error_count)`.
 pub fn reload_plugins() -> (usize, usize) {
     let _life = PLUGIN_LIFECYCLE_LOCK
@@ -588,7 +588,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
     let version = read_cstr_opt(info.version).unwrap_or_else(|| "1.0.0".to_owned());
     let author = read_cstr_opt(info.author).unwrap_or_else(|| "Unknown".to_owned());
     let description =
-        read_cstr_opt(info.description).unwrap_or_else(|| "Native Menyoo DX12 plugin".to_owned());
+        read_cstr_opt(info.description).unwrap_or_else(|| "Native Tide's Trainer plugin".to_owned());
 
     let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     reg.active_init_token = 0;

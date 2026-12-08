@@ -1,0 +1,119 @@
+//! `tides-server`: the dedicated co-op server for Tide's Trainer. Double-click it, or run
+//! `tides-server --port 7788 --name "My Server"`. Settings live in `tides-server.ini` next to it.
+
+use std::io::BufRead;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+
+use tides_server::config::{self, Config};
+use tides_server::{Event, local_addresses, run};
+
+const USAGE: &str = "\
+tides-server: dedicated co-op server for Tide's Trainer
+
+  tides-server [--config FILE] [--port N] [--name NAME]
+
+Settings come from tides-server.ini next to this program (written on the first run), then
+from these options. Type `help` once it is running for the commands.";
+
+fn hold_window_open() {
+    eprintln!("\nPress Enter to close.");
+    let _ = std::io::stdin().lock().read_line(&mut String::new());
+}
+
+fn main() {
+    let mut ini = config::default_ini_path();
+    let mut overrides: Vec<(&str, String)> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut value = |what: &str| {
+            args.next().unwrap_or_else(|| {
+                eprintln!("{a} needs {what}\n\n{USAGE}");
+                std::process::exit(2);
+            })
+        };
+        match a.as_str() {
+            "--config" | "-c" => ini = value("a file").into(),
+            "--port" | "-p" => overrides.push(("port", value("a port number"))),
+            "--name" | "-n" => overrides.push(("name", value("a name"))),
+            "--help" | "-h" | "/?" => {
+                println!("{USAGE}");
+                return;
+            }
+            other => {
+                eprintln!("Unknown option: {other}\n\n{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let (mut cfg, problems): (Config, _) = Config::load_or_create(&ini);
+    for p in problems {
+        eprintln!("{}: {p} (ignored)", ini.display());
+    }
+    for (k, v) in overrides {
+        if let Err(e) = cfg.set(k, &v) {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+    let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let net = {
+        let cfg = cfg.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || run(cfg, cmd_rx, ev_tx, stop))
+    };
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    for ev in ev_rx {
+        match ev {
+            Event::Ready { port, v4, v6 } => {
+                println!("Tide's Trainer server \"{}\" is running.", cfg.name);
+                println!("  Settings: {}", ini.display());
+                println!("  Players:  up to {}   World: {}", cfg.max_players, cfg.world.name());
+                println!();
+                println!("How friends join (trainer: Testing > Online > Join Server...):");
+                println!("  On this PC:            127.0.0.1:{port}");
+                let (lan4, pub6) = local_addresses();
+                if let (true, Some(ip)) = (v4, lan4) {
+                    println!("  Same home network:     {ip}:{port}");
+                }
+                if v4 {
+                    println!("  Over the internet:     <your public IP>:{port}  (forward UDP port {port} on your router to this PC)");
+                }
+                if let (true, Some(ip)) = (v6, pub6) {
+                    println!("  Over the internet, IPv6: [{ip}]:{port}  (no forwarding if your router lets it in)");
+                }
+                println!();
+                println!("Type help for commands, stop to shut down.");
+            }
+            Event::Line(l) => println!("{l}"),
+            Event::Stopped => break,
+        }
+    }
+    match net.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("Could not start the server on port {}: {e}", cfg.port);
+            eprintln!("Is another server already using it? Pick another with --port or in the .ini.");
+            hold_window_open();
+            std::process::exit(1);
+        }
+        Err(_) => {
+            eprintln!("The server stopped unexpectedly.");
+            hold_window_open();
+            std::process::exit(1);
+        }
+    }
+}

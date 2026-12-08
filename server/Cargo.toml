@@ -1,0 +1,21 @@
+[package]
+name = "tides-server"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Dedicated co-op server for Tide's Trainer."
+
+[lib]
+name = "tides_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tides-server"
+path = "src/main.rs"
+
+[dependencies]
+tides-coop-proto = { path = "../crates/tides-coop-proto" }
+
+[dev-dependencies]
+menyoo-dx12 = { path = ".." }

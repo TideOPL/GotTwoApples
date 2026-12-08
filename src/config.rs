@@ -1,4 +1,4 @@
-//! Menyoo PC themes, typography presets, RGBA colors, and `menyooStuff/menyooConfig.ini`
+//! Tide's Trainer themes, typography presets, RGBA colors, and `TidesTrainer/TidesTrainer.ini`
 //! persistence (matching MAFINS's original MenyooSP `Settings.cpp` & `MenuConfig.cpp`).
 //!
 //! Includes all 12 official MAFINS themes plus 4 GTA / DirectX 12 revamp themes.
@@ -19,7 +19,7 @@ impl Rgba {
     }
 }
 
-/// GTA V / Menyoo font identifiers (`GTAfont` in `MenyooSP/Scripting/enums.h`).
+/// GTA V / Tide's Trainer font identifiers (`GTAfont` in `MenyooSP/Scripting/enums.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MenuFont {
@@ -86,11 +86,11 @@ pub struct MenyooTheme {
     pub font_breaks: MenuFont,
 }
 
-/// Full catalog: 1:1 Classic Menyoo Cyan default + GTA Neon themes + all 12 exact `Settings.cpp` MAFINS themes!
+/// Full catalog: 1:1 Classic Tide's Trainer Cyan default + GTA Neon themes + all 12 exact `Settings.cpp` MAFINS themes!
 pub const THEMES: &[MenyooTheme] = &[
-    // 0: Exact MAFINS Menu.cpp lines 150-158 1:1 original Menyoo PC default!
+    // 0: Exact MAFINS Menu.cpp lines 150-158 1:1 original Tide's Trainer default!
     MenyooTheme {
-        name: "Menyoo Classic Cyan",
+        name: "Tide's Trainer Classic Cyan",
         gradients: true,
         rainbow: false,
         thin_line_over_footer: true,
@@ -399,7 +399,7 @@ pub const THEMES: &[MenyooTheme] = &[
     },
 ];
 
-/// Classic Menyoo neon/color presets (`_vNeonColours` in `ModelNames.h`).
+/// Classic Tide's Trainer neon/color presets (`_vNeonColours` in `ModelNames.h`).
 pub const PRESET_COLOURS: &[(&str, [u8; 3])] = &[
     ("Electric Cyan", [0, 255, 255]),
     ("Vice Hot Pink", [255, 42, 148]),
@@ -419,7 +419,7 @@ pub const PRESET_COLOURS: &[(&str, [u8; 3])] = &[
 /// Available open/close hotkeys (default: F7 = 0x76, keeping F8 free for Host shader capture).
 pub const OPEN_KEYS: &[(&str, u8)] = &[
     ("F7 (Default)", 0x76),
-    ("F8 (Classic Menyoo)", 0x77),
+    ("F8 (Classic Tide's Trainer)", 0x77),
     ("F4", 0x73),
     ("F5", 0x74),
     ("F6", 0x75),
@@ -431,7 +431,7 @@ pub const OPEN_KEYS: &[(&str, u8)] = &[
     ("Numpad *", 0x6A),
 ];
 
-/// Persistent Menyoo configuration saved to `menyooStuff/menyooConfig.ini`.
+/// Persistent Tide's Trainer configuration saved to `TidesTrainer/TidesTrainer.ini`.
 #[derive(Clone, Debug)]
 pub struct MenyooConfig {
     pub sync_with_config: bool,
@@ -461,10 +461,12 @@ pub struct MenyooConfig {
     pub font_selection: MenuFont,
     pub font_breaks: MenuFont,
 
-    pub sound_enabled: bool,
-    pub sound_volume: u32,
 
     pub display_fps: bool,
+    /// Built-in performance profiler: writes `profile.log` every 5 seconds.
+    pub profiler: bool,
+    /// Shows the profiler's latest numbers on screen too.
+    pub profiler_on_screen: bool,
     pub display_telemetry: bool,
     pub display_clock: bool,
     pub display_analogue_clock: bool,
@@ -481,7 +483,6 @@ pub struct MenyooConfig {
     pub startup_toast: bool,
     pub show_instructional: bool,
     pub show_description_bar: bool,
-    pub uptime_badge: bool,
     pub quick_hotkeys: bool,
 
     pub vision_preset: usize,
@@ -533,7 +534,7 @@ pub struct MenyooConfig {
     /// Controller prompt glyph style (`0` = Auto, `1` = Xbox, `2` = PlayStation PS5).
     pub controller_glyphs: u8,
 
-    /// Auto-apply `menyooStuff/startup_preset.ini` once live player ped loads on boot.
+    /// Auto-apply `TidesTrainer/startup_preset.ini` once live player ped loads on boot.
     pub startup_preset_auto_apply: bool,
 
     /// Active menu language code (`[ui] language = en`, Wave 10C external JSON language packs).
@@ -552,6 +553,8 @@ pub struct MenyooConfig {
     /// Experimental IPv6/UDP P2P Co-Op display name, last joined `[IPv6]:port` peer & host port.
     pub coop_player_name: String,
     pub coop_last_peer: String,
+    /// Last dedicated server joined from the menu (empty until one is).
+    pub coop_last_server: String,
     pub coop_port: u16,
 }
 
@@ -738,9 +741,9 @@ impl Default for MenyooConfig {
             font_options: t.font_options,
             font_selection: t.font_selection,
             font_breaks: t.font_breaks,
-            sound_enabled: true,
-            sound_volume: 75,
             display_fps: false,
+            profiler: false,
+            profiler_on_screen: false,
             display_telemetry: false,
             display_clock: false,
             display_analogue_clock: false,
@@ -756,8 +759,7 @@ impl Default for MenyooConfig {
             show_notifications: true,
             startup_toast: true,
             show_instructional: true,
-            show_description_bar: false,
-            uptime_badge: false,
+            show_description_bar: true,
             quick_hotkeys: true,
             vision_preset: 0,
             vision_strength: 0.75,
@@ -772,8 +774,8 @@ impl Default for MenyooConfig {
             freecam_back_vk: 0x53,   // S
             freecam_left_vk: 0x41,   // A
             freecam_right_vk: 0x44,  // D
-            freecam_up_vk: 0x20,     // Space
-            freecam_down_vk: 0x11,   // Ctrl
+            freecam_up_vk: 0x45,     // E
+            freecam_down_vk: 0x51,   // Q
             freecam_turbo_vk: 0x10,  // Shift
             freecam_toggle_vk: 0x00, // None
             disable_all_npcs: false,
@@ -802,6 +804,7 @@ impl Default for MenyooConfig {
             freecam_mouse_sens: 1.0,
             coop_player_name: "Player".to_owned(),
             coop_last_peer: "[::1]:7788".to_owned(),
+            coop_last_server: String::new(),
             coop_port: 7788,
         }
     }
@@ -918,8 +921,9 @@ impl MenyooConfig {
     }
 
     pub fn load(dir: &Path) -> Self {
-        let path = dir.join("menyooConfig.ini");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = std::fs::read_to_string(dir.join(CONFIG_FILE_NAME))
+            .or_else(|_| std::fs::read_to_string(dir.join(LEGACY_CONFIG_FILE_NAME)))
+        else {
             return Self::default();
         };
         Self::parse_ini(&text)
@@ -928,6 +932,7 @@ impl MenyooConfig {
     pub fn parse_ini(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut section = String::new();
+        let mut freecam_layout = 1u32;
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
@@ -964,7 +969,7 @@ impl MenyooConfig {
                 ("settings", "centre_title") | ("settings", "center_title") => cfg.centre_title = b(),
                 ("settings", "centre_options") | ("settings", "center_options") => cfg.centre_options = b(),
                 ("settings", "centre_breaks") | ("settings", "center_breaks") => cfg.centre_breaks = b(),
-                ("settings", "sounds") => cfg.sound_enabled = b(),
+                ("settings", "sounds") => {}
                 ("settings", "button_instructions") => cfg.show_instructional = b(),
                 ("settings", "rainbow_theme") => cfg.rainbow_mode = b(),
                 ("settings", "display_fps") => cfg.display_fps = b(),
@@ -1034,13 +1039,10 @@ impl MenyooConfig {
                         cfg.font_breaks = MenuFont::from_id(id);
                     }
                 }
-                ("audio", "enabled") => cfg.sound_enabled = b(),
-                ("audio", "volume") => {
-                    if let Ok(vol) = v.parse::<u32>() {
-                        cfg.sound_volume = vol.min(100);
-                    }
-                }
+                ("audio", _) => {}
                 ("hud", "display_fps") => cfg.display_fps = b(),
+                ("hud", "profiler") => cfg.profiler = b(),
+                ("hud", "profiler_on_screen") => cfg.profiler_on_screen = b(),
                 ("hud", "display_telemetry") => cfg.display_telemetry = b(),
                 ("hud", "display_clock") => cfg.display_clock = b(),
                 ("hud", "display_analogue_clock") => cfg.display_analogue_clock = b(),
@@ -1064,7 +1066,7 @@ impl MenyooConfig {
                 | ("", "startup_toast") => cfg.startup_toast = b(),
                 ("hud", "show_instructional") => cfg.show_instructional = b(),
                 ("hud", "show_description_bar") => cfg.show_description_bar = b(),
-                ("hud", "uptime_badge") => cfg.uptime_badge = b(),
+                ("hud", "uptime_badge") => {}
                 ("settings", "quick_hotkeys") => cfg.quick_hotkeys = b(),
                 ("freecam", "forward") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_fwd_vk = vk; },
                 ("freecam", "backward") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_back_vk = vk; },
@@ -1074,6 +1076,7 @@ impl MenyooConfig {
                 ("freecam", "down") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_down_vk = vk; },
                 ("freecam", "turbo") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_turbo_vk = vk; },
                 ("freecam", "toggle") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_toggle_vk = vk; },
+                ("freecam", "layout") => freecam_layout = v.parse().unwrap_or(1),
                 ("settings", "proxy_log_enabled")
                 | ("settings", "proxy_log")
                 | ("debug", "proxy_log_enabled")
@@ -1226,6 +1229,12 @@ impl MenyooConfig {
                         cfg.coop_last_peer = p.to_owned();
                     }
                 }
+                ("coop", "last_server") => {
+                    let p = v.trim();
+                    if p.len() <= 96 {
+                        cfg.coop_last_server = p.to_owned();
+                    }
+                }
                 ("coop", "port") => {
                     if let Ok(port) = v.trim().parse::<u16>()
                         && port >= 1024
@@ -1236,13 +1245,18 @@ impl MenyooConfig {
                 _ => {}
             }
         }
+        // The 2026-12 FreeCam rework moved up/down from Space/Ctrl to E/Q (Ctrl is now slow).
+        if freecam_layout < 2 && cfg.freecam_up_vk == 0x20 && cfg.freecam_down_vk == 0x11 {
+            cfg.freecam_up_vk = 0x45;
+            cfg.freecam_down_vk = 0x51;
+        }
         cfg
     }
 
     pub fn format_ini(&self) -> String {
         let b = |v: bool| if v { "true" } else { "false" };
         format!(
-            "; Menyoo DX12 — Native DirectX 12 Overlay Configuration\n\
+            "; Tide's Trainer — Native DirectX 12 Overlay Configuration\n\
              [settings]\n\
              sync_with_config_at_intervals = {}\n\
              open_key = {}\n\
@@ -1304,9 +1318,6 @@ impl MenyooConfig {
              options = {}\n\
              selection = {}\n\
              breaks = {}\n\n\
-             [audio]\n\
-             enabled = {}\n\
-             volume = {}\n\n\
              [hud]\n\
              display_fps = {}\n\
              display_telemetry = {}\n\
@@ -1323,7 +1334,8 @@ impl MenyooConfig {
              startup_toast = {}\n\
              show_instructional = {}\n\
              show_description_bar = {}\n\
-             uptime_badge = {}\n\n\
+             profiler = {}\n\
+             profiler_on_screen = {}\n\n\
              [freecam]\n\
              forward = {}\n\
              backward = {}\n\
@@ -1332,7 +1344,8 @@ impl MenyooConfig {
              up = {}\n\
              down = {}\n\
              turbo = {}\n\
-             toggle = {}\n\n\
+             toggle = {}\n\
+             layout = 2\n\n\
              [world]\n\
              disable_all_npcs = {}\n\
              disable_all_traffic = {}\n\
@@ -1368,6 +1381,7 @@ impl MenyooConfig {
              [coop]\n\
              player_name = {}\n\
              last_peer = {}\n\
+             last_server = {}\n\
              port = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
@@ -1427,8 +1441,6 @@ impl MenyooConfig {
             self.font_options as u8,
             self.font_selection as u8,
             self.font_breaks as u8,
-            b(self.sound_enabled),
-            self.sound_volume,
             b(self.display_fps),
             b(self.display_telemetry),
             b(self.display_clock),
@@ -1444,7 +1456,8 @@ impl MenyooConfig {
             b(self.startup_toast),
             b(self.show_instructional),
             b(self.show_description_bar),
-            b(self.uptime_badge),
+            b(self.profiler),
+            b(self.profiler_on_screen),
             vk_name(self.freecam_fwd_vk),
             vk_name(self.freecam_back_vk),
             vk_name(self.freecam_left_vk),
@@ -1477,20 +1490,21 @@ impl MenyooConfig {
             self.freecam_mouse_sens.clamp(0.2, 3.0),
             if self.coop_player_name.trim().is_empty() { "Player" } else { self.coop_player_name.trim() },
             if self.coop_last_peer.trim().is_empty() { "[::1]:7788" } else { self.coop_last_peer.trim() },
+            self.coop_last_server.trim(),
             if self.coop_port < 1024 { 7788 } else { self.coop_port },
         )
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
-        let _ = std::fs::create_dir_all(dir.join("Sounds"));
-        let path = dir.join("menyooConfig.ini");
+        let path = dir.join(CONFIG_FILE_NAME);
         std::fs::write(&path, self.format_ini())?;
+        let _ = std::fs::remove_file(dir.join(LEGACY_CONFIG_FILE_NAME));
         Ok(path)
     }
 }
 
-/// Persisted startup preset (`menyooStuff/startup_preset.ini`) for one-click & automatic boot
+/// Persisted startup preset (`TidesTrainer/startup_preset.ini`) for one-click & automatic boot
 /// restoration of RAM/performance settings (LOD scale, population densities, weather/time locks,
 /// FOV/vision) and safe trainer cheats. Strictly excludes Chaos Randomizer, Zombie Mode, and FreeCam.
 #[derive(Clone, Debug, PartialEq)]
@@ -1717,7 +1731,7 @@ impl StartupPreset {
     pub fn format_ini(&self) -> String {
         let b = |v: bool| if v { "true" } else { "false" };
         format!(
-            "# Menyoo DX12 Startup Preset (auto-applied on boot when [startup_preset] auto_apply = true)\n\
+            "# Tide's Trainer Startup Preset (auto-applied on boot when [startup_preset] auto_apply = true)\n\
              # Chaos Randomizer, Zombie Mode, and FreeCam are intentionally excluded for boot safety.\n\n\
              [performance]\n\
              lod_scale = {:.2}\n\
@@ -1797,27 +1811,50 @@ use std::sync::OnceLock;
 
 static DEFAULT_STUFF_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Sets a fallback `menyooStuff` directory (e.g. beside a loaded proxy DLL) used when
+/// The trainer's data folder, beside `dxgi.dll`.
+pub const STUFF_DIR_NAME: &str = "TidesTrainer";
+/// The folder name used before the rename; moved to [`STUFF_DIR_NAME`] on first start.
+pub const LEGACY_STUFF_DIR_NAME: &str = "menyooStuff";
+/// The settings file inside the data folder.
+pub const CONFIG_FILE_NAME: &str = "TidesTrainer.ini";
+/// The settings file name used before the rename; read if the new one is missing.
+pub const LEGACY_CONFIG_FILE_NAME: &str = "menyooConfig.ini";
+
+/// The data folder inside `parent`. An old `TidesTrainer` folder is renamed to `TidesTrainer`
+/// the first time; if that rename fails, the old folder is used as it is.
+pub fn stuff_dir_in(parent: &Path) -> PathBuf {
+    let dir = parent.join(STUFF_DIR_NAME);
+    if dir.exists() {
+        return dir;
+    }
+    let legacy = parent.join(LEGACY_STUFF_DIR_NAME);
+    if legacy.is_dir() && std::fs::rename(&legacy, &dir).is_err() {
+        return legacy;
+    }
+    dir
+}
+
+/// Sets a fallback `TidesTrainer` directory (e.g. beside a loaded proxy DLL) used when
 /// `MENYOO_DX12_DIR` / `MENYOO_DX12_DATA_DIR` are unset.
 pub fn set_default_stuff_dir(dir: PathBuf) {
     let _ = DEFAULT_STUFF_DIR.set(dir);
 }
 
-/// Resolves the `menyooStuff` directory beside the configured data dir, proxy DLL, or exe.
+/// Resolves the `TidesTrainer` directory beside the configured data dir, proxy DLL, or exe.
 pub fn resolve_stuff_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MENYOO_DX12_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
     if let Some(data) = std::env::var_os("MENYOO_DX12_DATA_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(data).join("menyooStuff");
+        return stuff_dir_in(Path::new(&data));
     }
     if let Some(dir) = DEFAULT_STUFF_DIR.get() {
         return dir.clone();
     }
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("menyooStuff")))
-        .unwrap_or_else(|| PathBuf::from("menyooStuff"))
+        .and_then(|p| p.parent().map(stuff_dir_in))
+        .unwrap_or_else(|| PathBuf::from(STUFF_DIR_NAME))
 }
 
 #[cfg(test)]
@@ -1926,6 +1963,11 @@ mod tests {
         assert!(!parsed.keep_weapons_on_model_change);
         assert_eq!(parsed.coop_player_name, "Buddy");
         assert_eq!(parsed.coop_last_peer, "[2001:db8::1]:7788");
+        assert_eq!(parsed.coop_last_server, "", "no server until one is joined");
+        let mut with_server = parsed.clone();
+        with_server.coop_last_server = "myserver.example.com:7788".to_owned();
+        let again = MenyooConfig::parse_ini(&with_server.format_ini());
+        assert_eq!(again.coop_last_server, "myserver.example.com:7788");
         assert_eq!(parsed.coop_port, 8899);
 
         let dir = std::env::temp_dir().join("menyoo_startup_preset_test");
@@ -1988,7 +2030,7 @@ mod tests {
         assert!(!loaded_saved.cinematic_bars);
 
         std::fs::write(
-            dir.join("menyooConfig.ini"),
+            dir.join("TidesTrainer.ini"),
             "[settings]\ncinematic_bars = true\n[hud]\ncinematic_bars = true\n",
         )
         .expect("write legacy ini");

@@ -1,8 +1,8 @@
-//! Zero-dependency external language pack loader (`<menyooStuff>/languages/*.json`).
+//! Zero-dependency external language pack loader (`<TidesTrainer>/languages/*.json`).
 //!
 //! Built-in English (`"en"`) short-circuits on a single relaxed `AtomicBool` load
 //! (`0.00 ms` overhead, zero locks, zero heap allocations). Any installed JSON language
-//! pack under `<menyooStuff>/languages/*.json` can be switched live without restarting.
+//! pack under `<TidesTrainer>/languages/*.json` can be switched live without restarting.
 //!
 //! Expected JSON format:
 //! ```json

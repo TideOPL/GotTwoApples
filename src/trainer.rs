@@ -1,8 +1,8 @@
 //! Cleanroom hot-reloadable RVA trainer engine, `Favourites.ini` persistence,
-//! and bounded Live Memory Scanner for Menyoo DX12.
+//! and bounded Live Memory Scanner for Tide's Trainer.
 //!
 //! Zero game-specific RVAs or hashes are hardcoded in source: all addresses are
-//! dynamically loaded (and hot-reloaded on `Ctrl+F7`) from `<menyooStuff>/rvas.json`.
+//! dynamically loaded (and hot-reloaded on `Ctrl+F7`) from `<TidesTrainer>/rvas.json`.
 //! Every guest memory access is guarded by Win32 `VirtualQuery` protection checks.
 
 use std::path::Path;
@@ -56,7 +56,7 @@ pub struct WeatherCatalogEntry {
     pub short_name: String,
 }
 
-/// Persistent custom vehicle preset saved to `menyooStuff/Vehicles/<name>.json`.
+/// Persistent custom vehicle preset saved to `TidesTrainer/Vehicles/<name>.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedCustomVehicle {
     pub name: String,
@@ -85,7 +85,7 @@ pub struct SavedCustomVehicle {
     pub disable_tracker: bool,
 }
 
-/// Persistent Spooner entity entry inside `menyooStuff/Spooner/<name>.json`.
+/// Persistent Spooner entity entry inside `TidesTrainer/Spooner/<name>.json`.
 /// Supports full 6-DOF Menya-Car parent-child attachment persistence, bone selection, alpha & scale.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedSpoonerEntity {
@@ -131,14 +131,14 @@ pub struct OutfitCatalogEntry {
     pub is_extended: bool,
 }
 
-/// Persistent Object Spooner scene saved to `menyooStuff/Spooner/<name>.json`.
+/// Persistent Object Spooner scene saved to `TidesTrainer/Spooner/<name>.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedSpoonerScene {
     pub name: String,
     pub entities: Vec<SavedSpoonerEntity>,
 }
 
-/// Persistent Wardrobe outfit saved to `menyooStuff/Outfits/<name>.json`.
+/// Persistent Wardrobe outfit saved to `TidesTrainer/Outfits/<name>.json`.
 /// Captures base outfit handle, active MetaPed type, stacked clothing/accessory `(item_hash, var_hash)` pairs,
 /// body physique parameters, and granular body morphs with full backward compatibility.
 #[derive(Clone, Debug, PartialEq)]
@@ -155,7 +155,7 @@ pub struct SavedOutfit {
     pub granular_morphs: Vec<(u32, f32)>,
 }
 
-/// Persistent custom teleport bookmark stored in `menyooStuff/teleports.json`.
+/// Persistent custom teleport bookmark stored in `TidesTrainer/teleports.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TeleportBookmark {
     pub name: String,
@@ -196,7 +196,7 @@ pub const WEAPON_CATEGORIES: &[&str] = &[
     "Melee",
 ];
 
-/// Classifies any discovered weapon cleanly into a Menyoo arsenal category.
+/// Classifies any discovered weapon cleanly into a Tide's Trainer arsenal category.
 pub fn classify_weapon_category(name: &str, is_firearm: bool) -> &'static str {
     let lo = name.to_ascii_lowercase();
     if !is_firearm {
@@ -933,7 +933,7 @@ pub fn build_explosion_args(tag: i32, pos: [f32; 3], base: u64, rvas: &RvaTable)
     a
 }
 
-/// Runtime RVA table dynamically loaded from `<menyooStuff>/rvas.json`.
+/// Runtime RVA table dynamically loaded from `<TidesTrainer>/rvas.json`.
 #[derive(Clone, Debug, Default)]
 pub struct RvaTable {
     pub loaded: bool,
@@ -1115,6 +1115,22 @@ pub struct RvaTable {
     pub fn_cheat_cycle_weather: u64,
     pub fn_force_weather: u64,
     pub fn_cycle_weather: u64,
+    /// `(type: i32, transition: u8)`: what the game's own "set weather now" script command
+    /// calls. Ends any scripted weather and puts the natural cycle on `type`.
+    pub fn_weather_set_now: u64,
+    /// `(lock: u8)`: writes the `g_Weather` lock byte; script commands clear it before a set.
+    pub fn_weather_set_lock: u64,
+    /// `()`: clears the scripted weather that `force_weather` starts (it is re-applied every
+    /// frame until cleared, which is what snapped the cycle cheat back).
+    pub fn_weather_clear_scripted: u64,
+    /// `(type: i32, flags: u32)`: the game's "set weather now and keep it" (any type). Flag 2
+    /// re-reads the weather's settings block into the live rain/hail/fog values, which is the
+    /// step direct writes to the type never did.
+    pub fn_weather_set_persist: u64,
+    /// `()`: clears the kept weather and the override target (the game's clear command).
+    pub fn_weather_clear_persist: u64,
+    /// `()`: puts the current weather back on the natural cycle after a clear.
+    pub fn_weather_restore_cycle: u64,
     pub fn_set_wanted_level: u64,
     pub fn_clock_set_time: u64,
     pub fn_clock_set_ms_per_minute: u64,
@@ -1905,7 +1921,7 @@ impl RvaTable {
         if let Ok(exe) = std::env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {
-            candidates.push(exe_dir.join("menyooStuff").join("rvas.json"));
+            candidates.push(crate::config::stuff_dir_in(exe_dir).join("rvas.json"));
             candidates.push(exe_dir.join("config").join("rvas.json"));
             candidates.push(exe_dir.join("rvas.json"));
         }
@@ -2116,6 +2132,12 @@ impl RvaTable {
         t.fn_cheat_cycle_weather = parse_json_hex(&text, "cheat_cycle_weather").unwrap_or(0);
         t.fn_force_weather = parse_json_hex(&text, "force_weather").unwrap_or(0);
         t.fn_cycle_weather = parse_json_hex(&text, "cycle_weather").unwrap_or(0);
+        t.fn_weather_set_now = parse_json_hex(&text, "weather_set_now").unwrap_or(0);
+        t.fn_weather_set_lock = parse_json_hex(&text, "weather_set_lock").unwrap_or(0);
+        t.fn_weather_clear_scripted = parse_json_hex(&text, "weather_clear_scripted").unwrap_or(0);
+        t.fn_weather_set_persist = parse_json_hex(&text, "weather_set_persist").unwrap_or(0);
+        t.fn_weather_clear_persist = parse_json_hex(&text, "weather_clear_persist").unwrap_or(0);
+        t.fn_weather_restore_cycle = parse_json_hex(&text, "weather_restore_cycle").unwrap_or(0);
         t.fn_set_wanted_level = parse_json_hex(&text, "set_wanted_level").unwrap_or(0);
         t.fn_clock_set_time = parse_json_hex(&text, "clock_set_time").unwrap_or(0);
         t.fn_clock_set_ms_per_minute =
@@ -3263,6 +3285,12 @@ impl RvaTable {
             self.fn_commit_veh_color,
             self.fn_force_weather,
             self.fn_cycle_weather,
+            self.fn_weather_set_now,
+            self.fn_weather_set_lock,
+            self.fn_weather_clear_scripted,
+            self.fn_weather_set_persist,
+            self.fn_weather_clear_persist,
+            self.fn_weather_restore_cycle,
             self.fn_set_wanted_level,
             self.fn_clock_set_time,
             self.fn_clock_set_ms_per_minute,
@@ -4320,7 +4348,7 @@ fn extract_json_str(body: &str, key: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Persistent `menyooStuff/Favourites.ini`
+// Persistent `TidesTrainer/Favourites.ini`
 // ---------------------------------------------------------------------------
 
 pub fn load_favourites(stuff_dir: &Path) -> Vec<SavedCoord> {
@@ -4366,7 +4394,7 @@ pub fn load_favourites(stuff_dir: &Path) -> Vec<SavedCoord> {
 
 pub fn save_favourites(stuff_dir: &Path, favs: &[SavedCoord]) -> std::io::Result<()> {
     std::fs::create_dir_all(stuff_dir)?;
-    let mut text = String::from("; Menyoo PC — Saved Teleport Favourites\n[favourites]\n");
+    let mut text = String::from("; Tide's Trainer — Saved Teleport Favourites\n[favourites]\n");
     for fav in favs {
         let clean_name = fav.name.replace('=', "-").replace('\n', " ");
         text.push_str(&format!(
@@ -4378,7 +4406,7 @@ pub fn save_favourites(stuff_dir: &Path, favs: &[SavedCoord]) -> std::io::Result
 }
 
 // ---------------------------------------------------------------------------
-// Custom Theme Presets (`menyooStuff/Themes/*.ini`)
+// Custom Theme Presets (`TidesTrainer/Themes/*.ini`)
 // ---------------------------------------------------------------------------
 
 pub fn list_custom_themes(stuff_dir: &Path) -> Vec<String> {
@@ -4433,7 +4461,7 @@ pub fn load_custom_theme(stuff_dir: &Path, name: &str, cfg: &mut MenyooConfig) -
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         return false;
     }
-    if std::fs::write(tmp_dir.join("menyooConfig.ini"), text).is_err() {
+    if std::fs::write(tmp_dir.join(crate::config::CONFIG_FILE_NAME), text).is_err() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return false;
     }
@@ -4464,32 +4492,49 @@ pub fn load_custom_theme(stuff_dir: &Path, name: &str, cfg: &mut MenyooConfig) -
 // Safe Win32 `VirtualQuery`-guarded guest memory inspection & writes
 // ---------------------------------------------------------------------------
 
-fn is_readable_range(addr: usize, len: usize) -> bool {
-    if addr < 0x10000 || len == 0 {
-        return false;
+/// One memory region's access, as `VirtualQuery` reported it.
+#[derive(Clone, Copy)]
+struct RegionInfo {
+    start: usize,
+    end: usize,
+    readable: bool,
+    writable: bool,
+}
+
+/// Recent `VirtualQuery` answers, per thread. Under larp a `VirtualQuery` costs a fraction of a
+/// millisecond (measured: co-op's few hundred reads a frame took 25-45 ms), and the trainer reads
+/// the same few objects again and again, so each answer is reused for a short while.
+#[derive(Clone, Copy)]
+struct RegionCacheEntry {
+    info: RegionInfo,
+    at: std::time::Instant,
+}
+
+const REGION_CACHE_SLOTS: usize = 64;
+const REGION_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(50);
+
+thread_local! {
+    static REGION_CACHE: std::cell::RefCell<(Vec<RegionCacheEntry>, usize)> =
+        const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+
+fn query_region_uncached(addr: usize) -> Option<RegionInfo> {
+    let _prof = crate::profiler::scope(crate::profiler::Sect::MemoryChecks);
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `VirtualQuery` only inspects VM page metadata without dereferencing `addr`.
+    let n = unsafe { VirtualQuery(addr as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if n == 0 {
+        return None;
     }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    let mut cur = addr;
-    while cur < end {
-        let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: `VirtualQuery` only inspects VM page metadata without dereferencing `cur`.
-        let n = unsafe {
-            VirtualQuery(
-                cur as *const _,
-                &mut mbi,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if n == 0 || mbi.State != MEM_COMMIT {
-            return false;
-        }
-        let prot = mbi.Protect;
-        if prot & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
-            return false;
-        }
-        let ok = prot
+    let start = mbi.BaseAddress as usize;
+    let end = start.saturating_add(mbi.RegionSize);
+    if end <= addr {
+        return None;
+    }
+    let prot = mbi.Protect;
+    let usable = mbi.State == MEM_COMMIT && prot & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+    let readable = usable
+        && prot
             & (PAGE_READONLY
                 | PAGE_READWRITE
                 | PAGE_WRITECOPY
@@ -4497,19 +4542,42 @@ fn is_readable_range(addr: usize, len: usize) -> bool {
                 | PAGE_EXECUTE_READWRITE
                 | PAGE_EXECUTE_WRITECOPY)
             != 0;
-        if !ok {
-            return false;
-        }
-        let reg_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-        if reg_end <= cur {
-            return false;
-        }
-        cur = reg_end;
-    }
-    true
+    let writable = usable
+        && prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0;
+    Some(RegionInfo { start, end, readable, writable })
 }
 
-pub fn is_writable_range(addr: usize, len: usize) -> bool {
+/// The region holding `addr`, from the cache when it was asked about in the last 50 ms.
+fn query_region(addr: usize) -> Option<RegionInfo> {
+    let now = std::time::Instant::now();
+    let hit = REGION_CACHE.with(|c| {
+        let c = c.borrow();
+        c.0.iter()
+            .find(|e| e.info.start <= addr && addr < e.info.end && now.duration_since(e.at) < REGION_CACHE_TTL)
+            .map(|e| e.info)
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let info = query_region_uncached(addr)?;
+    // Only usable regions are remembered: an unusable one may become usable any moment.
+    if info.readable {
+        REGION_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            let (entries, next) = &mut *c;
+            let e = RegionCacheEntry { info, at: now };
+            if entries.len() < REGION_CACHE_SLOTS {
+                entries.push(e);
+            } else {
+                entries[*next] = e;
+                *next = (*next + 1) % REGION_CACHE_SLOTS;
+            }
+        });
+    }
+    Some(info)
+}
+
+fn region_range_ok(addr: usize, len: usize, need_write: bool) -> bool {
     if addr < 0x10000 || len == 0 {
         return false;
     }
@@ -4518,43 +4586,45 @@ pub fn is_writable_range(addr: usize, len: usize) -> bool {
     };
     let mut cur = addr;
     while cur < end {
-        let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: `VirtualQuery` inspects VM page metadata without dereferencing `cur`.
-        let n = unsafe {
-            VirtualQuery(
-                cur as *const _,
-                &mut mbi,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
+        let Some(r) = query_region(cur) else {
+            return false;
         };
-        if n == 0 || mbi.State != MEM_COMMIT {
+        if !(if need_write { r.writable } else { r.readable }) {
             return false;
         }
-        let prot = mbi.Protect;
-        if prot & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
-            return false;
-        }
-        let ok = prot
-            & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
-            != 0;
-        if !ok {
-            return false;
-        }
-        let reg_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-        if reg_end <= cur {
-            return false;
-        }
-        cur = reg_end;
+        cur = r.end;
     }
     true
 }
 
+fn is_readable_range(addr: usize, len: usize) -> bool {
+    region_range_ok(addr, len, false)
+}
+
+pub fn is_writable_range(addr: usize, len: usize) -> bool {
+    region_range_ok(addr, len, true)
+}
+
+/// Reads a `T` from the game's memory, or `None` if any of it is not readable.
+///
+/// The kernel copies it (`ReadProcessMemory` on our own process) and reports a bad address
+/// instead of faulting. This replaced asking `VirtualQuery` before each read: under larp a
+/// `VirtualQuery` took 0.1-2 ms (its cost grows with the size of the memory block, and the
+/// game's blocks are huge), which made co-op alone cost 30-45 ms a frame.
 pub fn safe_read<T: Copy>(addr: usize) -> Option<T> {
-    if !is_readable_range(addr, size_of::<T>()) {
+    let len = size_of::<T>();
+    if addr < 0x10000 || len == 0 || addr.checked_add(len).is_none() {
         return None;
     }
-    // SAFETY: verified committed + readable across `[addr, addr + size_of::<T>())`.
-    Some(unsafe { std::ptr::read_unaligned(addr as *const T) })
+    let _prof = crate::profiler::scope(crate::profiler::Sect::MemoryChecks);
+    let mut out = std::mem::MaybeUninit::<T>::uninit();
+    let mut got = 0usize;
+    // SAFETY: the kernel validates the source range; `out` is a writable buffer of `len` bytes.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), addr as *const _, out.as_mut_ptr() as *mut _, len, &mut got)
+    };
+    // SAFETY: fully written when the call reports all `len` bytes copied; `T: Copy` (plain data).
+    (ok != 0 && got == len).then(|| unsafe { out.assume_init() })
 }
 
 pub fn safe_write<T: Copy>(addr: usize, val: T) -> bool {
@@ -4568,12 +4638,16 @@ pub fn safe_write<T: Copy>(addr: usize, val: T) -> bool {
 
 /// Page-validated raw byte read (`VirtualQuery` across the entire slice; never faults on bad addresses).
 pub fn safe_read_bytes(addr: usize, dst: &mut [u8]) -> bool {
-    if dst.is_empty() || !is_readable_range(addr, dst.len()) {
+    if dst.is_empty() || addr < 0x10000 || addr.checked_add(dst.len()).is_none() {
         return false;
     }
-    // SAFETY: `[addr, addr + dst.len())` verified committed & readable.
-    unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len()) };
-    true
+    let _prof = crate::profiler::scope(crate::profiler::Sect::MemoryChecks);
+    let mut got = 0usize;
+    // SAFETY: the kernel validates the source range; `dst` is our own writable slice.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), addr as *const _, dst.as_mut_ptr() as *mut _, dst.len(), &mut got)
+    };
+    ok != 0 && got == dst.len()
 }
 
 /// Page-validated raw byte write (`VirtualQuery` across the entire slice; never faults on bad addresses).
@@ -4874,6 +4948,112 @@ pub fn direct_set_weather(
     } else {
         Err("Weather struct memory not writable")
     }
+}
+
+/// What some unnamed composite weathers turned out to be, in the retail Series master build
+/// (found in play on 2026-12-06, then grouped by shared components: each weather comes in
+/// three copies, one per region). #161-163 hold component values no other weather uses.
+pub fn composite_weather_label(idx: usize) -> Option<&'static str> {
+    Some(match idx {
+        44 | 118 | 147 => "rain + thunder",
+        45 | 148 => "hurricane storm",
+        161 => "rare, snow test",
+        162 | 163 => "rare",
+        _ => return None,
+    })
+}
+
+/// The weather type the game is heading to (`g_Weather` next type), if the table is live.
+pub fn current_weather_type(base: u64, rvas: &RvaTable) -> Option<i32> {
+    if base == 0 || !rvas.loaded || rvas.weather_struct == 0 {
+        return None;
+    }
+    let wb = base + rvas.weather_struct;
+    let count = safe_read::<u32>(wb as usize)?;
+    let next = safe_read::<i32>((wb + rvas.weather_next_type) as usize)?;
+    (next >= 0 && (next as u32) < count).then_some(next)
+}
+
+/// Snow Lab offsets in a weather settings block (the 0x170-byte block a `g_Weather` entry
+/// points at from `+0x28`). Read from all 25 blocks of the retail Series master build:
+/// `+0x18` is rain (Drizzle 0.4, Rain 0.6, Thunderstorm 1.0), `+0x1C` is set only on Hail,
+/// `+0x20` is fog; `+0x14` is 0 in every weather, where RAGE keeps snow beside rain.
+pub const SNOW_LAB_UNUSED: u64 = 0x14;
+pub const SNOW_LAB_HAIL: u64 = 0x1C;
+
+/// The settings blocks of the weathers the game is blending between right now (its previous
+/// and next type), deduplicated.
+pub fn current_weather_blocks(base: u64, rvas: &RvaTable) -> Vec<u64> {
+    if base == 0 || !rvas.loaded || rvas.weather_struct == 0 || rvas.weather_types_ptr_off == 0 {
+        return Vec::new();
+    }
+    let wb = base + rvas.weather_struct;
+    let (Some(count), Some(arr)) = (
+        safe_read::<u32>(wb as usize),
+        safe_read::<u64>((wb + rvas.weather_types_ptr_off) as usize),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for off in [rvas.weather_prev_type, rvas.weather_next_type] {
+        let Some(idx) = safe_read::<i32>((wb + off) as usize) else { continue };
+        if idx < 0 || idx as u32 >= count || arr < 0x10000 {
+            continue;
+        }
+        let Some(block) = safe_read::<u64>((arr + idx as u64 * 0x38 + 0x28) as usize) else {
+            continue;
+        };
+        if (0x10000..0x7FFF_FFFF_FFFF).contains(&block) && !out.contains(&block) {
+            out.push(block);
+        }
+    }
+    out
+}
+
+/// Writes `value` at `field` of each current weather's settings block, recording each address's
+/// original value in `originals` the first time it is touched (for [`snow_lab_reset`]).
+/// Returns how many blocks were written.
+pub fn snow_lab_set(
+    base: u64,
+    rvas: &RvaTable,
+    field: u64,
+    value: f32,
+    originals: &mut Vec<(usize, f32)>,
+) -> Result<usize, &'static str> {
+    if base == 0 {
+        return Err("Offline preview mode (launch game first)");
+    }
+    let blocks = current_weather_blocks(base, rvas);
+    if blocks.is_empty() {
+        return Err("No live weather settings block found");
+    }
+    let mut written = 0;
+    for b in blocks {
+        let addr = (b + field) as usize;
+        if !originals.iter().any(|&(a, _)| a == addr)
+            && let Some(old) = safe_read::<f32>(addr)
+        {
+            originals.push((addr, old));
+        }
+        if safe_write::<f32>(addr, value) {
+            written += 1;
+        }
+    }
+    if written == 0 {
+        Err("Weather settings block not writable")
+    } else {
+        Ok(written)
+    }
+}
+
+/// Puts back every value [`snow_lab_set`] changed.
+pub fn snow_lab_reset(originals: &mut Vec<(usize, f32)>) -> usize {
+    let n = originals
+        .iter()
+        .filter(|&&(addr, old)| safe_write::<f32>(addr, old))
+        .count();
+    originals.clear();
+    n
 }
 
 /// Detaches the last tracked spawned vehicle handle (alias kept for Inspector button).
@@ -8536,6 +8716,26 @@ pub fn scan_live_weather_catalog(base: u64, rvas: &RvaTable) -> Vec<WeatherCatal
         ("SLEET", "Sleet"),
         ("HAIL", "Hail"),
         ("GROUNDBLIZZARD", "Ground Blizzard"),
+        ("SNOWY", "Snowy"),
+        ("SNOWING", "Snowing"),
+        ("SNOWSTORM", "Snowstorm"),
+        ("SNOW_STORM", "Snowstorm"),
+        ("HEAVYSNOW", "Heavy Snow"),
+        ("HEAVY_SNOW", "Heavy Snow"),
+        ("LIGHT_SNOW", "Light Snow"),
+        ("SNOW_LIGHT", "Snowlight"),
+        ("FLURRIES", "Flurries"),
+        ("SNOWFLURRIES", "Snow Flurries"),
+        ("WINTER", "Winter"),
+        ("FROST", "Frost"),
+        ("FROSTY", "Frosty"),
+        ("FREEZING", "Freezing"),
+        ("FREEZINGRAIN", "Freezing Rain"),
+        ("ICE", "Ice"),
+        ("ICY", "Icy"),
+        ("ICESTORM", "Ice Storm"),
+        ("CHRISTMAS", "Christmas"),
+        ("XMAS_SNOW", "Xmas Snow"),
         ("WHITEOUT", "Whiteout"),
         ("UNDERWATER", "Underwater"),
         ("UNDERWATERDEEP", "Underwater Deep"),
@@ -8611,13 +8811,22 @@ pub fn scan_live_weather_catalog(base: u64, rvas: &RvaTable) -> Vec<WeatherCatal
     }
 
     let mut hashes = Vec::with_capacity(count as usize);
+    let mut raw: Vec<[u32; 14]> = Vec::with_capacity(count as usize);
     for i in 0..count as u64 {
         let entry = arr_ptr + i * 0x38;
-        let h = reader.read::<u32>(entry as usize).unwrap_or(0);
-        hashes.push(h);
+        let words = reader.read::<[u32; 14]>(entry as usize).unwrap_or([0; 14]);
+        hashes.push(words[0]);
+        raw.push(words);
     }
     let resolved_text = super::hook::resolve_text_hashes_blocking(&hashes);
 
+    // Every scan writes what the game's table holds, named or not, so a weather the
+    // vocabulary misses (snow under an unexpected name, say) can still be found and tried.
+    let mut listing = format!(
+        "Weather types in the game's live table ({count}), as of the last scan.\n\
+         Apply one from Tide's Trainer: Weather & Lighting > Live Sandbox Engine Weathers.\n\
+         index  hash        name  | the entry's 13 words after the hash, as floats where they look like one\n"
+    );
     let mut out = Vec::with_capacity(count as usize);
     for (idx, h) in hashes.into_iter().enumerate() {
         let (name, short_name) = if let Some(&(key, label)) = vocab_map.get(&h) {
@@ -8626,13 +8835,123 @@ pub fn scan_live_weather_catalog(base: u64, rvas: &RvaTable) -> Vec<WeatherCatal
             let clean = title_case_vehicle_name(txt);
             (clean, format!("W{idx}"))
         } else {
-            (format!("Weather #{idx}"), format!("W{idx}"))
+            match composite_weather_label(idx) {
+                Some(label) => (format!("Weather #{idx} ({label})"), format!("W{idx}")),
+                None => (format!("Weather #{idx}"), format!("W{idx}")),
+            }
         };
+        let fields: Vec<String> = raw[idx][1..]
+            .iter()
+            .map(|&w| {
+                let f = f32::from_bits(w);
+                if w == 0 {
+                    "0".into()
+                } else if f.is_finite() && f.abs() >= 1e-6 && f.abs() < 1e6 {
+                    format!("{f:.3}")
+                } else {
+                    format!("0x{w:08X}")
+                }
+            })
+            .collect();
+        listing.push_str(&format!("{idx:>5}  0x{h:08X}  {name}  | {}\n", fields.join(" ")));
         out.push(WeatherCatalogEntry {
             id: idx as i32,
             name,
             short_name,
         });
+    }
+    if !cfg!(test) {
+        let dir = crate::config::resolve_stuff_dir();
+        let _ = std::fs::write(dir.join("weathers_found.txt"), listing);
+        let _ = std::fs::write(
+            dir.join("weather_objects.txt"),
+            dump_weather_objects(&mut reader, &raw),
+        );
+    }
+    out
+}
+
+/// Dumps the objects the weather entries point at (words 10/11 and 12/13 of an entry, as
+/// 64-bit pointers): the per-weather settings blocks (0x170 bytes apart) and the second table
+/// (0x28 apart), as hex, floats and text, following any pointer in them that leads to text.
+fn dump_weather_objects(reader: &mut FastSafeReader, raw: &[[u32; 14]]) -> String {
+    use std::fmt::Write as _;
+    let ptr = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+    let mut out = String::new();
+    for (label, lo_word, len) in [("settings", 10usize, 0x170usize), ("second", 12usize, 0x28usize)] {
+        let mut users: std::collections::BTreeMap<u64, Vec<usize>> = std::collections::BTreeMap::new();
+        for (idx, w) in raw.iter().enumerate() {
+            let p = ptr(w[lo_word], w[lo_word + 1]);
+            if p >= 0x10000 && p < 0x7FFF_FFFF_FFFF {
+                users.entry(p).or_default().push(idx);
+            }
+        }
+        let _ = writeln!(out, "==== {label} objects: {} distinct", users.len());
+        for (n, (p, idxs)) in users.iter().enumerate() {
+            let _ = writeln!(out, "\n--- {label} #{n} at 0x{p:X}, used by weather entries {idxs:?}");
+            let mut bytes = vec![0u8; len];
+            let mut ok = true;
+            for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+                match reader.read::<[u8; 8]>(*p as usize + i * 8) {
+                    Some(b) => chunk.copy_from_slice(&b[..chunk.len()]),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                let _ = writeln!(out, "    (not readable)");
+                continue;
+            }
+            for (row, line) in bytes.chunks(16).enumerate() {
+                let words: Vec<u32> = line
+                    .chunks(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap_or([0; 4])))
+                    .collect();
+                let hex: Vec<String> = words.iter().map(|w| format!("{w:08X}")).collect();
+                let floats: Vec<String> = words
+                    .iter()
+                    .map(|&w| {
+                        let f = f32::from_bits(w);
+                        if w != 0 && f.is_finite() && f.abs() >= 1e-4 && f.abs() < 1e5 {
+                            format!("{f:.3}")
+                        } else {
+                            "-".into()
+                        }
+                    })
+                    .collect();
+                let text: String = line
+                    .iter()
+                    .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' })
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "  +{:03X}  {}  | {}  | {}",
+                    row * 16,
+                    hex.join(" "),
+                    floats.join(" "),
+                    text
+                );
+            }
+            for (i, q) in bytes.chunks(8).enumerate() {
+                let q = u64::from_le_bytes(q.try_into().unwrap_or([0; 8]));
+                if !(0x10000..0x7FFF_FFFF_FFFF).contains(&q) {
+                    continue;
+                }
+                if let Some(s) = reader.read::<[u8; 64]>(q as usize) {
+                    let end = s.iter().position(|&b| b == 0).unwrap_or(0);
+                    if end >= 3 && s[..end].iter().all(|b| (0x20..0x7F).contains(b)) {
+                        let _ = writeln!(
+                            out,
+                            "  +{:03X} -> 0x{q:X} \"{}\"",
+                            i * 8,
+                            String::from_utf8_lossy(&s[..end])
+                        );
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -9393,12 +9712,12 @@ fn parse_json_rgb(body: &str, key: &str) -> Option<[u8; 3]> {
     ])
 }
 
-/// Lists saved custom vehicle preset names in `menyooStuff/Vehicles/*.json`.
+/// Lists saved custom vehicle preset names in `TidesTrainer/Vehicles/*.json`.
 pub fn list_saved_vehicles(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Vehicles"))
 }
 
-/// Saves a custom vehicle preset cleanly to `menyooStuff/Vehicles/<name>.json`.
+/// Saves a custom vehicle preset cleanly to `TidesTrainer/Vehicles/<name>.json`.
 pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::io::Result<()> {
     let stem = sanitize_filename(&veh.name);
     if stem.is_empty() {
@@ -9462,7 +9781,7 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
-/// Deletes a saved custom vehicle preset from `menyooStuff/Vehicles/<name>.json`.
+/// Deletes a saved custom vehicle preset from `TidesTrainer/Vehicles/<name>.json`.
 pub fn delete_custom_vehicle(stuff_dir: &Path, name: &str) -> bool {
     let stem = sanitize_filename(name);
     if stem.is_empty() {
@@ -9526,7 +9845,7 @@ fn parse_u32_f32_pair_array(text: &str, key: &str, k1: &str, k2: &str) -> Vec<(u
     out
 }
 
-/// Loads a custom vehicle preset from `menyooStuff/Vehicles/<name>.json`.
+/// Loads a custom vehicle preset from `TidesTrainer/Vehicles/<name>.json`.
 pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVehicle> {
     let text = std::fs::read_to_string(stuff_dir.join("Vehicles").join(format!("{name}.json"))).ok()?;
     let neon_channels = parse_json_hex(&text, "neon_channels").unwrap_or(0x0F) as u8;
@@ -9542,7 +9861,7 @@ pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVe
         dirt_level: parse_json_f32(&text, "dirt_level").unwrap_or(0.0).clamp(0.0, 1.0),
         invincible: parse_json_bool(&text, "invincible").unwrap_or(false),
         power_mult: parse_json_f32(&text, "power_mult").unwrap_or(1.0).clamp(0.5, 10.0),
-        plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "MENYOO".into()),
+        plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "TIDE".into()),
         window_tint: parse_json_hex(&text, "window_tint").unwrap_or(0) as u8,
         neon_enabled: parse_json_bool(&text, "neon_enabled").unwrap_or(neon_channels != 0),
         neon_rgb: parse_json_rgb(&text, "neon_rgb").unwrap_or([0, 210, 255]),
@@ -9558,28 +9877,28 @@ pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVe
     })
 }
 
-/// Lists saved Object Spooner scene names in `menyooStuff/Spooner/*.json`.
+/// Lists saved Object Spooner scene names in `TidesTrainer/Spooner/*.json`.
 pub fn list_spooner_scenes(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Spooner"))
 }
 
-/// W10A: Lists saved Stunt/Spooner Maps stored in `menyooStuff/Maps/*.json`.
+/// W10A: Lists saved Stunt/Spooner Maps stored in `TidesTrainer/Maps/*.json`.
 pub fn list_spooner_maps(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Maps"))
 }
 
 /// W10A: Saves a Spooner/Stunt Map (full 6-DOF transforms, freeze/god/alpha/scale/collision &
-/// attachments) into `menyooStuff/Maps/<name>.json`.
+/// attachments) into `TidesTrainer/Maps/<name>.json`.
 pub fn save_spooner_map(stuff_dir: &Path, map: &SavedSpoonerScene) -> std::io::Result<()> {
     save_spooner_scene_in_folder(stuff_dir, "Maps", map)
 }
 
-/// W10A: Loads a saved Spooner/Stunt Map from `menyooStuff/Maps/<name>.json`.
+/// W10A: Loads a saved Spooner/Stunt Map from `TidesTrainer/Maps/<name>.json`.
 pub fn load_spooner_map(stuff_dir: &Path, name: &str) -> Option<SavedSpoonerScene> {
     load_spooner_scene_in_folder(stuff_dir, "Maps", name)
 }
 
-/// W10A: Deletes a saved Spooner/Stunt Map from `menyooStuff/Maps/<name>.json`.
+/// W10A: Deletes a saved Spooner/Stunt Map from `TidesTrainer/Maps/<name>.json`.
 pub fn delete_spooner_map(stuff_dir: &Path, name: &str) -> bool {
     let stem = sanitize_filename(name);
     if stem.is_empty() {
@@ -9588,7 +9907,7 @@ pub fn delete_spooner_map(stuff_dir: &Path, name: &str) -> bool {
     std::fs::remove_file(stuff_dir.join("Maps").join(format!("{stem}.json"))).is_ok()
 }
 
-/// Saves an Object Spooner scene (including 6-DOF Menya-Car attachments, bones, alpha & scale) to `menyooStuff/Spooner/<name>.json`.
+/// Saves an Object Spooner scene (including 6-DOF Menya-Car attachments, bones, alpha & scale) to `TidesTrainer/Spooner/<name>.json`.
 pub fn save_spooner_scene(stuff_dir: &Path, scene: &SavedSpoonerScene) -> std::io::Result<()> {
     save_spooner_scene_in_folder(stuff_dir, "Spooner", scene)
 }
@@ -9633,7 +9952,7 @@ fn save_spooner_scene_in_folder(
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
-/// Loads an Object Spooner scene (including 6-DOF Menya-Car attachments) from `menyooStuff/Spooner/<name>.json`.
+/// Loads an Object Spooner scene (including 6-DOF Menya-Car attachments) from `TidesTrainer/Spooner/<name>.json`.
 pub fn load_spooner_scene(stuff_dir: &Path, name: &str) -> Option<SavedSpoonerScene> {
     load_spooner_scene_in_folder(stuff_dir, "Spooner", name)
 }
@@ -9685,13 +10004,13 @@ fn load_spooner_scene_in_folder(
     })
 }
 
-/// Lists saved deterministic Wardrobe outfit names in `menyooStuff/Outfits/*.json`.
+/// Lists saved deterministic Wardrobe outfit names in `TidesTrainer/Outfits/*.json`.
 pub fn list_saved_outfits(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Outfits"))
 }
 
 /// Saves a full Wardrobe outfit preset (base outfit handle, stacked MetaPed items, physique & morphs)
-/// cleanly to `menyooStuff/Outfits/<name>.json`.
+/// cleanly to `TidesTrainer/Outfits/<name>.json`.
 pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()> {
     let stem = sanitize_filename(&outfit.name);
     if stem.is_empty() {
@@ -9739,7 +10058,7 @@ pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
-/// Deletes a saved Wardrobe outfit preset from `menyooStuff/Outfits/<name>.json`.
+/// Deletes a saved Wardrobe outfit preset from `TidesTrainer/Outfits/<name>.json`.
 pub fn delete_outfit(stuff_dir: &Path, name: &str) -> bool {
     let stem = sanitize_filename(name);
     if stem.is_empty() {
@@ -9749,7 +10068,7 @@ pub fn delete_outfit(stuff_dir: &Path, name: &str) -> bool {
     std::fs::remove_file(path).is_ok()
 }
 
-/// Loads a saved Wardrobe outfit preset from `menyooStuff/Outfits/<name>.json`.
+/// Loads a saved Wardrobe outfit preset from `TidesTrainer/Outfits/<name>.json`.
 pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
     let text = std::fs::read_to_string(stuff_dir.join("Outfits").join(format!("{name}.json"))).ok()?;
     let handle = parse_json_hex(&text, "base_outfit_hash")
@@ -9769,7 +10088,7 @@ pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
     })
 }
 
-/// Loads custom teleport bookmarks from `menyooStuff/teleports.json`.
+/// Loads custom teleport bookmarks from `TidesTrainer/teleports.json`.
 pub fn load_teleport_bookmarks(stuff_dir: &Path) -> Vec<TeleportBookmark> {
     let path = stuff_dir.join("teleports.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -9812,7 +10131,7 @@ pub fn load_teleport_bookmarks(stuff_dir: &Path) -> Vec<TeleportBookmark> {
     out
 }
 
-/// Persists custom teleport bookmarks cleanly to `menyooStuff/teleports.json`.
+/// Persists custom teleport bookmarks cleanly to `TidesTrainer/teleports.json`.
 pub fn save_teleport_bookmarks(
     stuff_dir: &Path,
     bookmarks: &[TeleportBookmark],
@@ -9834,7 +10153,7 @@ pub fn save_teleport_bookmarks(
     std::fs::write(stuff_dir.join("teleports.json"), json)
 }
 
-/// Appends or updates a custom teleport bookmark in `menyooStuff/teleports.json`.
+/// Appends or updates a custom teleport bookmark in `TidesTrainer/teleports.json`.
 pub fn add_teleport_bookmark(
     stuff_dir: &Path,
     bm: TeleportBookmark,
@@ -9852,7 +10171,7 @@ pub fn add_teleport_bookmark(
     Ok(list)
 }
 
-/// Deletes a custom teleport bookmark by index from `menyooStuff/teleports.json`.
+/// Deletes a custom teleport bookmark by index from `TidesTrainer/teleports.json`.
 pub fn delete_teleport_bookmark(
     stuff_dir: &Path,
     idx: usize,
@@ -10022,6 +10341,29 @@ pub fn save_part_preset(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_memory_checks_still_allow_good_reads_and_refuse_bad_ones() {
+        let data: Vec<u64> = (0..4096).collect();
+        let addr = data.as_ptr() as usize;
+        for _ in 0..3 {
+            assert_eq!(safe_read::<u64>(addr + 8 * 100), Some(100));
+        }
+        assert_eq!(safe_read::<u64>(0x20), None);
+        // Reserved but never committed: refused, and refused again (not remembered as usable).
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: plain reserve, released below.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert!(p != 0);
+        assert_eq!(safe_read::<u64>(p), None);
+        assert_eq!(safe_read::<u64>(p), None);
+        assert!(!safe_write::<u64>(p, 1));
+        // SAFETY: releasing our own reservation.
+        assert_ne!(unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) }, 0);
+        let mut w = 0u64;
+        assert!(safe_write::<u64>(&mut w as *mut u64 as usize, 7));
+        assert_eq!(w, 7);
+    }
+
     use super::*;
 
     #[test]
@@ -10090,7 +10432,7 @@ mod tests {
             dirt_level: 0.125,
             invincible: true,
             power_mult: 2.25,
-            plate_text: "MENYOO9".into(),
+            plate_text: "TIDE99".into(),
             window_tint: 2,
             neon_enabled: true,
             neon_rgb: [12, 220, 255],
@@ -10117,7 +10459,7 @@ mod tests {
         assert!((loaded_v.dirt_level - 0.125).abs() < 0.005);
         assert!(loaded_v.invincible);
         assert!((loaded_v.power_mult - 2.25).abs() < 0.01);
-        assert_eq!(loaded_v.plate_text, "MENYOO9");
+        assert_eq!(loaded_v.plate_text, "TIDE99");
         assert_eq!(loaded_v.window_tint, 2);
         assert!(loaded_v.neon_enabled);
         assert_eq!(loaded_v.neon_rgb, [12, 220, 255]);

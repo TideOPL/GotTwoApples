@@ -1,12 +1,12 @@
 //! Universal DirectX 12 `dxgi.dll` drop-in proxy for `menyoo-dx12`.
 //!
-//! Drop `dxgi.dll` + `menyooStuff/` next to any DirectX 12 Windows `.exe`:
+//! Drop `dxgi.dll` + `TidesTrainer/` next to any DirectX 12 Windows `.exe`:
 //! - Transparently forwards all 19 `System32\dxgi.dll` exports with zero ABI loss.
 //! - Intercepts DX12 swapchain creation via COM vtable hooking (`CreateSwapChain`,
 //!   `CreateSwapChainForHwnd`, `CreateSwapChainForCoreWindow`, and
 //!   `CreateSwapChainForComposition`) to capture the live `ID3D12CommandQueue` & `ID3D12Device`.
 //! - Leaves D3D11/D3D10/non-direct callers 100% untouched.
-//! - Composites Vision Hax Post-FX and the Menyoo DX12 overlay directly inside `Present` /
+//! - Composites Vision Hax Post-FX and the Tide's Trainer overlay directly inside `Present` /
 //!   `Present1` across SDR, sRGB, typeless, HDR10 (`R10G10B10A2`), and scRGB (`FP16`) swapchains
 //!   with ~0.00 ms GPU overhead whenever the menu & HUD are hidden.
 //! - Handles `ResizeBuffers` & `ResizeBuffers1`, skips `DXGI_PRESENT_TEST`, enforces the
@@ -89,7 +89,7 @@ static mut PASSTHRU_UPDATE_HMD: usize = 0;
 static CHAINED_BACKEND: OnceLock<String> = OnceLock::new();
 
 /// Exported sentinel so newer versions never accidentally chain-load an older backup copy
-/// of Menyoo's own `dxgi.dll` (`dxgi.dll.bak`).
+/// of Tide's Trainer's own `dxgi.dll` (`dxgi.dll.bak`).
 #[unsafe(no_mangle)]
 pub extern "system" fn MenyooDX12ProxyMarker() -> u32 {
     0x4D4E_5930
@@ -143,7 +143,7 @@ extern "system" fn init_real_dxgi_exports() {
                         .collect();
                     let ch = unsafe { LoadLibraryW(wide.as_ptr()) };
                     if !ch.is_null() && (ch as usize) != hmod {
-                        // Never chain-load another copy of Menyoo's own proxy DLL!
+                        // Never chain-load another copy of Tide's Trainer's own proxy DLL!
                         if unsafe { GetProcAddress(ch, b"MenyooDX12ProxyMarker\0".as_ptr()).is_some() } {
                             unsafe {
                                 let _ = FreeLibrary(ch);
@@ -197,7 +197,7 @@ extern "system" fn init_real_dxgi_exports() {
         // Write an early diagnostic line immediately on first DXGI call (safe outside DllMain)
         // so users can verify in 1 second whether `dxgi.dll` was loaded by the right `.exe`.
         proxy_log(&format!(
-            "[Menyoo DX12] Loaded dxgi.dll proxy v{} pid={} exe={} dll_dir={} chain={}",
+            "[Tide's Trainer] Loaded dxgi.dll proxy v{} pid={} exe={} dll_dir={} chain={}",
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             current_exe_name(),
@@ -811,7 +811,7 @@ impl SwapChainRegistry {
             if sc_dev_id == ctx_dev_id {
                 self.aliases.insert(ptr, sole_key);
                 if !WRAPPED_SC_LOGGED.swap(true, Ordering::Relaxed) {
-                    proxy_log("[Menyoo DX12] Matched wrapped IDXGISwapChain3 via D3D12 device identity.");
+                    proxy_log("[Tide's Trainer] Matched wrapped IDXGISwapChain3 via D3D12 device identity.");
                 }
                 return Some(sole_key);
             }
@@ -912,7 +912,7 @@ fn detect_loaded_graphics_layers() -> String {
 fn proxy_stuff_dir() -> PathBuf {
     DLL_DIR
         .get()
-        .map(|d| d.join("menyooStuff"))
+        .map(|d| menyoo_dx12::config::stuff_dir_in(d))
         .unwrap_or_else(menyoo_dx12::config::resolve_stuff_dir)
 }
 
@@ -921,7 +921,7 @@ fn proxy_log(line: &str) {
         return;
     }
     let stuff = proxy_stuff_dir();
-    let path = stuff.join("menyoo_proxy.log");
+    let path = stuff.join("TidesTrainer.log");
     let _ = std::fs::create_dir_all(&stuff);
     let mut fresh = false;
     PROXY_LOG_INIT.call_once(|| {
@@ -957,7 +957,7 @@ fn current_exe_name() -> String {
 
 fn boot_menyoo_proxy_once() {
     PROXY_BOOTED.call_once(|| {
-        let stuff_dir = DLL_DIR.get().map(|d| d.join("menyooStuff"));
+        let stuff_dir = DLL_DIR.get().map(|d| menyoo_dx12::config::stuff_dir_in(d));
         if !menyoo_dx12::enable_proxy_mode(stuff_dir) {
             return;
         }
@@ -966,7 +966,7 @@ fn boot_menyoo_proxy_once() {
         let stuff = menyoo_dx12::config::resolve_stuff_dir();
         let rvas_init = menyoo_dx12::trainer::RvaTable::load(&stuff);
         proxy_log(&format!(
-            "[Menyoo DX12] Attached pid={} exe={} stuff={} chain={} layers={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={} plugins_loaded={}",
+            "[Tide's Trainer] Attached pid={} exe={} stuff={} chain={} layers={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={} plugins_loaded={}",
             std::process::id(),
             current_exe_name(),
             stuff.display(),
@@ -983,7 +983,7 @@ fn boot_menyoo_proxy_once() {
             menyoo_dx12::set_proxy_scan_base(main_exe);
         }
         // Start a lightweight background thread to auto-detect a matching PE image base when
-        // a local `menyooStuff/rvas.json` has `main_tick_callsite` configured.
+        // a local `TidesTrainer/rvas.json` has `main_tick_callsite` configured.
         // Ramps cleanly 500 ms (5 s) -> 2 s (~55 s) -> 5 s -> 10 s to avoid VAD-lock contention!
         if !BASE_SCAN_STARTED.swap(true, Ordering::Relaxed) {
             let _ = std::thread::Builder::new()
@@ -992,7 +992,7 @@ fn boot_menyoo_proxy_once() {
                     let stuff = menyoo_dx12::config::resolve_stuff_dir();
                     let mut rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
                     if !rvas.loaded || rvas.main_tick_callsite == 0 {
-                        proxy_log("[Menyoo DX12] Universal DX12 Mode (no active rvas.json hook configured).");
+                        proxy_log("[Tide's Trainer] Universal DX12 Mode (no active rvas.json hook configured).");
                         maybe_run_proxy_verify(0);
                         return;
                     }
@@ -1011,7 +1011,7 @@ fn boot_menyoo_proxy_once() {
                         if let Some(base) = menyoo_dx12::auto_detect_title_image_base(&rvas) {
                             menyoo_dx12::set_title_image_base(base);
                             proxy_log(&format!(
-                                "[Menyoo DX12] Matched target PE base=0x{base:X} hook_installed={}",
+                                "[Tide's Trainer] Matched target PE base=0x{base:X} hook_installed={}",
                                 menyoo_dx12::hook::is_installed()
                             ));
                             maybe_run_proxy_verify(base);
@@ -1022,10 +1022,10 @@ fn boot_menyoo_proxy_once() {
                             verify_ran = true;
                             if let Some(diag) = menyoo_dx12::diagnose_title_image_base_mismatch(&rvas) {
                                 proxy_log(&format!(
-                                    "[Menyoo DX12] Target PE callsite mismatch after ~55s ({diag}); backing off scan to 5s -> 10s..."
+                                    "[Tide's Trainer] Target PE callsite mismatch after ~55s ({diag}); backing off scan to 5s -> 10s..."
                                 ));
                             } else {
-                                proxy_log("[Menyoo DX12] Target PE not mapped yet after ~55s; backing off scan to 5s -> 10s...");
+                                proxy_log("[Tide's Trainer] Target PE not mapped yet after ~55s; backing off scan to 5s -> 10s...");
                             }
                             maybe_run_proxy_verify(0);
                         }
@@ -1396,14 +1396,14 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     let unwrapped_q = try_unwrap_streamline_raw(device_or_queue);
     let q_src = unwrapped_q.unwrap_or(device_or_queue);
     if unwrapped_q.is_some() && !DIAG_SL_UNWRAP_LOGGED.swap(true, Ordering::Relaxed) {
-        proxy_log("[Menyoo DX12] Unwrapped Streamline proxy ID3D12CommandQueue via slGetNativeInterface.");
+        proxy_log("[Tide's Trainer] Unwrapped Streamline proxy ID3D12CommandQueue via slGetNativeInterface.");
     }
     let Some(dev_unk) = (unsafe { IUnknown::from_raw_borrowed(&q_src) }) else {
         return;
     };
     let Ok(queue) = dev_unk.cast::<ID3D12CommandQueue>() else {
         if !NON_DX12_LOGGED.swap(true, Ordering::Relaxed) {
-            proxy_log("[Menyoo DX12] Skipped non-DX12 swapchain (device is not ID3D12CommandQueue — e.g. D3D11/WebView2 GUI launcher). If this is a launcher UI, install dxgi.dll next to the actual DirectX 12 engine/game .exe instead.");
+            proxy_log("[Tide's Trainer] Skipped non-DX12 swapchain (device is not ID3D12CommandQueue — e.g. D3D11/WebView2 GUI launcher). If this is a launcher UI, install dxgi.dll next to the actual DirectX 12 engine/game .exe instead.");
         }
         return;
     };
@@ -1411,7 +1411,7 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     if q_type != D3D12_COMMAND_LIST_TYPE_DIRECT {
         if !NON_DIRECT_LOGGED.swap(true, Ordering::Relaxed) {
             proxy_log(&format!(
-                "[Menyoo DX12] Skipped non-DIRECT D3D12 command queue swapchain (type={}).",
+                "[Tide's Trainer] Skipped non-DIRECT D3D12 command queue swapchain (type={}).",
                 q_type.0
             ));
         }
@@ -1419,11 +1419,11 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     }
     let mut device_opt: Option<ID3D12Device> = None;
     if let Err(e) = unsafe { queue.GetDevice(&mut device_opt) } {
-        proxy_log(&format!("[Menyoo DX12] Failed queue.GetDevice(ID3D12Device): {e}"));
+        proxy_log(&format!("[Tide's Trainer] Failed queue.GetDevice(ID3D12Device): {e}"));
         return;
     }
     let Some(raw_device) = device_opt else {
-        proxy_log("[Menyoo DX12] queue.GetDevice returned null ID3D12Device.");
+        proxy_log("[Tide's Trainer] queue.GetDevice returned null ID3D12Device.");
         return;
     };
     let device = if let Some(nat_dev) = try_unwrap_streamline_raw(raw_device.as_raw())
@@ -1438,7 +1438,7 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
         return;
     };
     let Ok(swapchain3) = sc_unk.cast::<IDXGISwapChain3>() else {
-        proxy_log("[Menyoo DX12] SwapChain does not support IDXGISwapChain3; skipping overlay attach.");
+        proxy_log("[Tide's Trainer] SwapChain does not support IDXGISwapChain3; skipping overlay attach.");
         return;
     };
     let canon_key = sc_unk
@@ -1455,7 +1455,7 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
         } {
             Ok(a) => allocs_vec.push(a),
             Err(e) => {
-                proxy_log(&format!("[Menyoo DX12] Failed CreateCommandAllocator[{i}]: {e}"));
+                proxy_log(&format!("[Tide's Trainer] Failed CreateCommandAllocator[{i}]: {e}"));
                 return;
             }
         }
@@ -1473,7 +1473,7 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     } {
         Ok(cl) => cl,
         Err(e) => {
-            proxy_log(&format!("[Menyoo DX12] Failed CreateCommandList: {e}"));
+            proxy_log(&format!("[Tide's Trainer] Failed CreateCommandList: {e}"));
             return;
         }
     };
@@ -1481,13 +1481,13 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     let fence = match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
         Ok(f) => f,
         Err(e) => {
-            proxy_log(&format!("[Menyoo DX12] Failed CreateFence: {e}"));
+            proxy_log(&format!("[Tide's Trainer] Failed CreateFence: {e}"));
             return;
         }
     };
     let ev_raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
     if ev_raw.is_null() {
-        proxy_log("[Menyoo DX12] Failed CreateEventW for overlay fence.");
+        proxy_log("[Tide's Trainer] Failed CreateEventW for overlay fence.");
         return;
     }
 
@@ -1630,8 +1630,9 @@ fn transition_barrier(
 
 fn composite_on_swapchain(sc_raw: *mut c_void) {
     menyoo_dx12::note_present_frame();
+    menyoo_dx12::profiler::note_present();
     if !FIRST_PRESENT_LOGGED.swap(true, Ordering::Relaxed) {
-        proxy_log("[Menyoo DX12] SwapChain Present active — overlay ready! Press your open key (default F7) or RB + D-Pad Left.");
+        proxy_log("[Tide's Trainer] SwapChain Present active — overlay ready! Press your open key (default F7) or RB + D-Pad Left.");
     }
 
     let want_postfx = menyoo_dx12::live_postfx_params().is_some();
@@ -1649,7 +1650,7 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     let Some(key) = reg.resolve_key(sc_raw) else {
         if !DIAG_RESOLVE_MISS_LOGGED.swap(true, Ordering::Relaxed) {
             proxy_log(&format!(
-                "[Menyoo DX12] Present skipped: swapchain 0x{:X} not in registry (ctxs={}, layers={}).",
+                "[Tide's Trainer] Present skipped: swapchain 0x{:X} not in registry (ctxs={}, layers={}).",
                 sc_raw as usize,
                 reg.ctxs.len(),
                 detect_loaded_graphics_layers(),
@@ -1699,8 +1700,12 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         return;
     }
 
+    let _prof_overlay = menyoo_dx12::profiler::scope(menyoo_dx12::profiler::Sect::Overlay);
     let slot = ctx.frame_idx % NUM_ALLOCS;
-    ctx.wait_for(ctx.alloc_fence[slot]);
+    {
+        let _w = menyoo_dx12::profiler::scope(menyoo_dx12::profiler::Sect::OverlayGpuWait);
+        ctx.wait_for(ctx.alloc_fence[slot]);
+    }
 
     let Some(sc_unk) = (unsafe { IUnknown::from_raw_borrowed(&sc_raw) }) else {
         return;
@@ -1713,7 +1718,7 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         Ok(b) => b,
         Err(e) => {
             if !DIAG_GETBUF_ERR_LOGGED.swap(true, Ordering::Relaxed) {
-                proxy_log(&format!("[Menyoo DX12] swapchain3.GetBuffer({back_idx}) failed: {e}"));
+                proxy_log(&format!("[Tide's Trainer] swapchain3.GetBuffer({back_idx}) failed: {e}"));
             }
             return;
         }
@@ -1727,13 +1732,13 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
 
     if let Err(e) = unsafe { ctx.allocs[slot].Reset() } {
         if !DIAG_RESET_ERR_LOGGED.swap(true, Ordering::Relaxed) {
-            proxy_log(&format!("[Menyoo DX12] CommandAllocator.Reset failed: {e}"));
+            proxy_log(&format!("[Tide's Trainer] CommandAllocator.Reset failed: {e}"));
         }
         return;
     }
     if let Err(e) = unsafe { ctx.cmd_list.Reset(&ctx.allocs[slot], None) } {
         if !DIAG_RESET_ERR_LOGGED.swap(true, Ordering::Relaxed) {
-            proxy_log(&format!("[Menyoo DX12] CommandList.Reset failed: {e}"));
+            proxy_log(&format!("[Tide's Trainer] CommandList.Reset failed: {e}"));
         }
         return;
     }
@@ -1746,6 +1751,7 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         drew |= menyoo_dx12::record_present_postfx(&ctx.device, &ctx.cmd_list, &back, format);
     }
     if want_overlay {
+        let _d = menyoo_dx12::profiler::scope(menyoo_dx12::profiler::Sect::OverlayDraw);
         drew |= menyoo_dx12::record_present_overlay(&ctx.device, &ctx.cmd_list, &back, format, size);
     }
 
@@ -1762,7 +1768,7 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     }
 }
 
-/// Hybrid sleep + micro-spin frame pacer honoring Menyoo's universal Frame Rate Cap
+/// Hybrid sleep + micro-spin frame pacer honoring Tide's Trainer's universal Frame Rate Cap
 /// across every DirectX 12 title. Called after `Present` with zero locks held.
 fn pace_fps_cap() {
     let cap = menyoo_dx12::fps_cap();
@@ -2253,7 +2259,7 @@ unsafe extern "system" fn hook_xinput_get_state_ex_1_3(
 }
 
 /// Masks ONLY the HID D-Pad Hat Switch (`UsagePage 0x01 / Usage 0x39 -> 8` neutral) on native
-/// HID/DualSense/DS4 hosts while Menyoo is open or toggling, preserving sticks & triggers 100%!
+/// HID/DualSense/DS4 hosts while Tide's Trainer is open or toggling, preserving sticks & triggers 100%!
 unsafe extern "system" fn hook_hidp_get_usage_value(
     report_type: u32,
     usage_page: u16,
@@ -2566,22 +2572,22 @@ fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHoo
 }
 
 /// Parses the host executable (`GetModuleHandleW(NULL)`) PE32+ Import Directory and patches
-/// selected keyboard (`user32.dll`) and controller (`xinput*.dll`) IAT slots so Menyoo's
+/// selected keyboard (`user32.dll`) and controller (`xinput*.dll`) IAT slots so Tide's Trainer's
 /// Arrow-Key / D-Pad / text-prompt suppression applies cleanly even when the host polls
 /// Win32 / RawInput / XInput directly outside `WndProc`.
 fn install_host_input_iat_hooks() {
     INPUT_IAT_HOOKED.call_once(|| {
         let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
         if base < 0x10000 {
-            proxy_log("[Menyoo DX12] Input IAT hook skipped: null host module base.");
+            proxy_log("[Tide's Trainer] Input IAT hook skipped: null host module base.");
             return;
         }
         let hooked = hook_module_input_iat(base);
         if hooked.is_empty() {
-            proxy_log("[Menyoo DX12] Input IAT scan complete: 0 matching host input imports found.");
+            proxy_log("[Tide's Trainer] Input IAT scan complete: 0 matching host input imports found.");
         } else {
             proxy_log(&format!(
-                "[Menyoo DX12] Input IAT hooks installed ({}): {}",
+                "[Tide's Trainer] Input IAT hooks installed ({}): {}",
                 hooked.len(),
                 hooked.join(", ")
             ));
