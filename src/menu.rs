@@ -113,6 +113,9 @@ pub struct LiveBridge {
     pub display_telemetry: AtomicBool,
     /// Cinema FreeCam Roll input (`-1` = roll left Q/LB/L1, `0` = neutral, `+1` = roll right E/RB/R1).
     pub freecam_roll_input: AtomicI8,
+    /// Lock-free 1 Hz gameplay flags published by `hook.rs` for Discord Rich Presence.
+    pub player_spawned: AtomicBool,
+    pub player_in_vehicle: AtomicBool,
 }
 
 impl LiveBridge {
@@ -152,6 +155,8 @@ impl LiveBridge {
             proxy_log_enabled: AtomicBool::new(true),
             display_telemetry: AtomicBool::new(false),
             freecam_roll_input: AtomicI8::new(0),
+            player_spawned: AtomicBool::new(false),
+            player_in_vehicle: AtomicBool::new(false),
         }
     }
 }
@@ -1363,6 +1368,7 @@ pub enum Action {
     CycleOpenKey,
     ToggleSyncConfig,
     ToggleProxyLog,
+    ToggleDiscordRpc,
     SaveConfigNow,
     ResetMenuSettings,
     // Wave 6 (`v2.6.0`): Clone Key Bypass, Granular Body Morphs, Tattoo Studio, Pause Mission Controls, Exact RelTempMgr
@@ -2778,6 +2784,7 @@ impl MenyooState {
         state.sync_bridge();
         state.sync_hook_loops();
         crate::plugins::sync_rvas(&state.rvas);
+        crate::discord::sync_config(&state.cfg);
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (optional for zero frame-0 submits).
         if state.cfg.startup_toast {
             let key = state.cfg.open_key_short().to_owned();
@@ -2922,6 +2929,7 @@ impl MenyooState {
         self.teleport_bookmarks = trainer::load_teleport_bookmarks(&self.stuff_dir);
         self.sync_bridge();
         self.sync_hook_loops();
+        crate::discord::sync_config(&self.cfg);
         let n = self.rvas.populated_count();
         let (np, nv, nw, no) = crate::names::stats();
         let names_tot = np + nv + nw + no;
@@ -5500,6 +5508,7 @@ impl MenyooState {
                 | Action::ToggleMouseSupport
                 | Action::ToggleCategoryBanners
                 | Action::ToggleProxyLog
+                | Action::ToggleDiscordRpc
                 | Action::ToggleModernUi
                 | Action::ToggleGravityGunProps
                 | Action::ToggleCarLaunchRandom
@@ -10928,6 +10937,15 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Quick Hotkeys (Alt+H/V/T)", self.cfg.quick_hotkeys, Action::ToggleQuickHotkeys, "Alt+H Heal, Alt+V Screen Filter, Alt+T Warp Forward", true));
                 items.push(MenuItem::toggle("Sync Tide's Trainer With Config File", self.cfg.sync_with_config, Action::ToggleSyncConfig, "Auto-save settings to TidesTrainer/TidesTrainer.ini every 30s", true));
                 items.push(MenuItem::toggle("Proxy Diagnostic Log", self.cfg.proxy_log_enabled, Action::ToggleProxyLog, "Write startup & hook diagnostics to TidesTrainer/menyoo_proxy.log", true));
+                items.push(MenuItem::sep("---Discord Rich Presence---"));
+                let rpc_status = crate::discord::status_label();
+                items.push(MenuItem::toggle(
+                    "Discord Rich Presence",
+                    self.cfg.discord_rpc_enabled,
+                    Action::ToggleDiscordRpc,
+                    &format!("Show \"{}\" & live gameplay status on Discord ({rpc_status})", self.cfg.discord_app_title),
+                    true,
+                ));
                 items.push(MenuItem::option("Save Config Now", Action::SaveConfigNow, "Write TidesTrainer/TidesTrainer.ini immediately", true));
                 items.push(MenuItem::option("Reset Menu Settings", Action::ResetMenuSettings, "Restore exact 1:1 Tide's Trainer Classic Cyan defaults", true));
             }
@@ -17863,6 +17881,11 @@ impl MenyooState {
                 self.sync_bridge();
                 let _ = self.cfg.save(&self.stuff_dir);
             }
+            Action::ToggleDiscordRpc => {
+                self.cfg.discord_rpc_enabled = !self.cfg.discord_rpc_enabled;
+                crate::discord::sync_config(&self.cfg);
+                let _ = self.cfg.save(&self.stuff_dir);
+            }
             Action::SaveConfigNow => match self.cfg.save(&self.stuff_dir) {
                 Ok(_) => self.push_toast(
                     "",
@@ -17876,6 +17899,7 @@ impl MenyooState {
             Action::ResetMenuSettings => {
                 self.cfg = MenyooConfig::default();
                 self.sync_bridge();
+                crate::discord::sync_config(&self.cfg);
                 self.push_toast("", "", "Restored exact 1:1 Tide's Trainer Classic Cyan defaults.", Duration::from_secs(3), true);
             }
         }

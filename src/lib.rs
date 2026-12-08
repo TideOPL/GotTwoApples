@@ -15,6 +15,7 @@
 //! - DirectX 12 overlay features: Vision Hax screen filters and an FPS cap.
 
 pub mod config;
+pub mod discord;
 pub mod freecam;
 pub mod coop;
 pub mod d3d12_quad;
@@ -1701,9 +1702,10 @@ pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut MenyooState) -> R) -> R {
     out
 }
 
-/// Cleanly shuts down P2P Co-Op, scripts, Rainbomizer hooks, and all loaded native plugins
-/// (`menyoo_plugin_shutdown` + `FreeLibrary`).
+/// Cleanly shuts down Discord Rich Presence, P2P Co-Op, scripts, Rainbomizer hooks, and all
+/// loaded native plugins (`menyoo_plugin_shutdown` + `FreeLibrary`).
 pub fn shutdown() {
+    discord::shutdown();
     coop::shutdown();
     scripts::stop_all_scripts();
     hook::uninstall_rainbomizer_hooks();
