@@ -385,7 +385,9 @@ Consequences: (1) more deletions in one frame than the ring holds overwrite olde
 the pending bit and can never be queued again (a leak). Read the size once at runtime and stay well below it per
 frame; the current 32 + 32 per 18 ticks is fine, the follower sweep should do at most 8 per tick. (2) It does not
 handle occupants itself: delete a copy's driver ped first, then the car. (3) `apply_clear_area` declares it as
-`fn(u64, u8)`; the second argument is ignored.
+`fn(u64, u8)`; the second argument is ignored. (4) **The pending bit protects cars only**: the record it tests comes
+from `veh_delete_record`, which returns 0 for a person, so every request for a person is queued again, and asking
+for a person the game already tore down crashes the game (2.7).
 
 ### 2.6 Follower suppression recipe (recommended)
 
@@ -396,6 +398,137 @@ handle occupants itself: delete a copy's driver ped first, then the car. (3) `ap
 3. Sweep: 2 times a second, delete own ambient cars and peds within 150 m that pass the classifier, at most 8 per
    tick, driver before car.
 4. On exit: delete copies, restore caps (`*_set(saved)`), stop the per-frame calls.
+
+### 2.7 How the game finishes a delete, and the follower crash (code: high; cause: high)
+
+**The crash** (Tide once, Andy twice, 2026-12-08, each time seconds after a player became the other's traffic
+follower): `0xC0000005` writing 0x14 at 0x024A5EEE on a game thread, stack 0x024A5EEE, 0x0124D715, 0x0138BBCA,
+0x020789AA, 0x03B2077C, ... thread start; no trainer frame.
+
+**1. It is the drain of `destroy_entity`'s ring.** `entity_delete_drain_step` 0x02078990 passes the ring's struct
+(capacity 0x0A4A0408, entries 0x0A4A0410, write position 0x0A4A0418, read position +0x14) to `entity_delete_drain`
+0x0138BAF0:
+
+```asm
+0x0207899c: lea      rcx, [rip + 0x8427a65]   ; -> rva 0xa4a0408
+0x020789a3: mov      dl, 1
+0x020789a5: call     0x138baf0
+```
+
+The drain checks each id the way 1.1 describes (slot index; pool by the kind in bits 17-21 through 0x0ABBE7C0;
+generation in bits 22-31 against the slot flags' bits 17-26; live mask) and dispatches on `entity+0x30`, which is
+the pool kind, not a state: 2 (car) to `veh_remove` 0x02363D20, 3 (person) to `ped_remove_thunk` 0x0124D700, which
+calls `ped_remove_step1` 0x024A5ED0; anything else through the vtable (+0x278).
+
+```asm
+0x0138bb66: mov      ebx, 0x511
+0x0138bb6b: bextr    ebx, edi, ebx
+0x0138bb7d: mov      r15d, 0xa11
+0x0138bb83: shr      edi, 0x16
+0x0138bb8b: bextr    r15d, r13d, r15d
+0x0138bb90: cmp      r15d, edi
+0x0138bbb0: movzx    eax, byte ptr [rdi + 0x30]
+0x0138bbb4: cmp      eax, 2
+0x0138bbb9: cmp      eax, 3
+0x0138bbc5: call     0x124d700
+```
+
+**2. Step 1 for a person uses its delete record without checking it exists.** `ped_remove_step1` reads the id at
++0x9C, gets the person's **delete record** from `ped_delete_record` 0x04E59150 and marks it (`lock bts [rec+0x14],
+0`); when the bit was clear it queues the person in a second ring (capacity 0x0760E6E0, entries 0x0760E6E8, write
+0x0760E6F0, read 0x0760E6F4) for the teardown:
+
+```asm
+0x024a5ee3: mov      ecx, dword ptr [rsi + 0x9c]
+0x024a5ee9: call     0x4e59150
+0x024a5eee: lock bts dword ptr [rax + 0x14], 0
+0x024a5ef4: jb       0x24a5f75
+0x024a5f0d: lock cmpxchg dword ptr [rip + 0x51687db], edx   ; -> rva 0x760e6f0
+0x024a5f71: mov      dword ptr [r14 + rdi*4], edx
+```
+
+**3. The record is an entity-component lookup.** For a person's id (kind 0x60000) the record's slot is the u16 at
+`table[idx * stride + 0x12]` (stride 0x0ABBEECC, table 0x0ABBEED8); 0xFFFF means none and the function returns 0;
+else the record is `store[+0x120] + slot * store[+0x128]` (store 0x0ABBEEE8). `ped_teardown` uses an identical copy,
+0x00BB8540. The car's record, `veh_delete_record` 0x04DB6340, is the same with slot 0xD and kind 0x40000:
+
+```asm
+0x04e59152: and      eax, 0x3e0000
+0x04e59157: cmp      eax, 0x60000
+0x04e59164: imul     ecx, dword ptr [rip + 0x5d65d61]   ; -> rva 0xabbeecc
+0x04e59172: add      ecx, 0x12
+0x04e59175: movzx    eax, word ptr [rax + rcx*2]
+0x04e59179: cmp      rax, 0xffff
+0x04e59198: xor      eax, eax
+0x00bb8562: add      ecx, 0x12
+0x04db6347: cmp      eax, 0x40000
+0x04db6362: add      ecx, 0xd
+```
+
+The crash registers are exactly this "no record" path: rcx = slot x 308 + 0x12 in all three crashes (0x33CE, 0x3636,
+0x616: slots 43, 45 and 5), and in Andy's two the drain's r11 = slot x 0x400 (0xB400, 0x1400) and r15 = the slot's
+generation (3), equal to the id's. **A live person, under its own id, whose delete record was gone.**
+
+**4. `destroy_entity` refuses a second request for cars only** (its lookup is `veh_delete_record`; for a person it
+gets 0 and queues the request with no check, 2.5):
+
+```asm
+0x009ea7ee: call     0x4db6340
+0x009ea7f3: test     rax, rax
+0x009ea7f6: je       0x9ea80a
+```
+
+**5. Teardown.** `ped_teardown_drain` 0x024A5900 takes up to 12 people a call from the second ring (slot re-checked)
+and calls `ped_teardown` 0x024A5B10, which clears the queued bit, sets flag 4 in the record's byte +0x10 and hands
+the person on (0x0376F790; the slot is freed later, by a path not followed here):
+
+```asm
+0x024a5b35: call     0xbb8540
+0x024a5b3a: lock and dword ptr [rax + 0x14], 0xfffffffe
+0x024a5b42: or       byte ptr [rax + 0x10], 4
+```
+
+The two markers of step 1 (`ped_mark_removing_a` 0x00C572C0 and `ped_mark_removing_b` 0x02363EC0, chosen by its
+bool) skip a person whose record has flag 2; `veh_remove` skips a car whose record has 0xA at +0x6A0 and sets 2
+while it runs. None of them checks the record exists:
+
+```asm
+0x00c572d0: call     0x4e59150
+0x00c572d5: test     byte ptr [rax + 0x10], 2
+0x02363ed3: test     byte ptr [rax + 0x10], 2
+0x02363d47: call     0x4db6340
+0x02363d4c: mov      r15d, dword ptr [rax + 0x6a0]
+0x02363d53: test     r15b, 0xa
+0x02363d93: mov      dword ptr [rdi + 0x6a0], r15d
+```
+
+The game's own population code removes people with the step-1 thunk directly, not through `destroy_entity` (for
+example the people of a car it removes, 0x03106B10):
+
+```asm
+0x03106b90: xor      edx, edx
+0x03106b95: call     0x124d700
+```
+
+**Cause.** The follower's sweep (`sweep_own_traffic`, `src/hook.rs`) ran every tick for its first 3 s and twice a
+second after that, remembered nothing it had asked for, and `destroy_entity` re-queues people every time. A person
+stays live in its pool slot for a while after the game took it apart (record gone, slot not yet freed); the sweep
+asked for it again, and the game's drain used the missing record. Andy's run rules the population caps out: his
+rvas.json had no population keys (no hold at all), only the sweep ran, and he crashed seconds after "you show player
+#1's traffic here", with 0 copies to show. Confidence: high for the mechanism (every step quoted, registers match);
+medium-high that the re-asked person came from the sweep (the only path asking for the game's own people over and
+over; copies and co-op removals ask once per entity).
+
+**Guards** (`src/coop/removal.rs`, `destroy_entity_checked` in `src/hook.rs`; every co-op `destroy_entity` goes
+through it): (1) live in the car or ped pool this tick, and its id names that very slot (index, kind, generation: a
+slot used again is another entity); (2) its delete record exists (new keys `ped_delete_record`,
+`veh_delete_record`) and is neither queued (person +0x14 bit 0, car +0x6A4 bit 0) nor being removed (person byte
++0x10 & 6, car +0x6A0 & 0xA); (3) not asked for in the last 10 s. The follower sweeps a kind only while its
+population is held at 0 (the caps of 2.2/2.3; without them the game makes new traffic as fast as it goes) and only
+when its records can be checked; people in a car go with the car, and the car only after each of them could. Still
+at most 8 requests a tick. What is left: the game may start removing a person between our check and its drain
+(within a frame); the guards take away the repeated requests, not that window. Rate-limited log lines say what was
+asked and what was held back ("Co-op: traffic: removals: ...", and the first 8 "not removing ... no delete record").
 
 ## Q3. Recreating traffic on the follower
 
@@ -538,6 +671,8 @@ writes 0x0A4A7D18 (read by fn 0x03110A40); the follower does not need it once th
   before the reset, per-frame writes are lost. The persistent caps avoid this for vehicles; for peds the max density
   has an override (`vmaxss`, 2.3).
 * **Delete ring overflow** (2.5): keep deletions per frame low.
+* **Deleting what the game is deleting** (2.7): a person asked to go after the game tore it down crashes the game.
+  Every co-op removal checks the delete record first and is never repeated within 10 s.
 * **Blocking-sphere array overflow** (2.4) if that native is ever used: no capacity check.
 * **Followers lose their own traffic beyond the owner's population radius.** Acceptable inside ~120 m; that is why
   the follow distance is limited.
@@ -565,6 +700,9 @@ writes 0x0A4A7D18 (read by fn 0x03110A40); the follower does not need it once th
   look with it on (confirms the bug in 2.1).
 * **T8 two owners.** Two players approach from 300 m; check the hand-over (follower suppresses, copies appear,
   nothing doubled) and the release at 120 m (copies go, own traffic returns within ~10 s).
+* **T9 follower crash (2.7).** Two players walk and drive together for 10 minutes, part beyond 120 m and meet again
+  three times. No crash; the follower's log shows "traffic: removals: ..." lines every few seconds while it sweeps,
+  and any "not removing ... no delete record" line is a request the old code would have crashed on.
 
 ## Confidence summary
 
@@ -579,6 +717,8 @@ writes 0x0A4A7D18 (read by fn 0x03110A40); the follower does not need it once th
 | Ped per-frame density and max ambient ped density (2.3) | high (code), medium (effect, T3) |
 | Area natives (2.4) | medium (code), low (effect) |
 | destroy_entity is a deferred ring buffer (2.5) | high |
+| The game's delete steps; a person's record is not null-checked; destroy_entity re-queues people (2.7) | high |
+| The follower crash came from the sweep re-asking for torn-down people (2.7) | medium-high |
 | Option B for copies (3.1) | high (reasoning), medium (looks, T5) |
 | Pop value for copies (3.3) | open (T2) |
 | Counts/bandwidth (4) | medium (estimates; T6) |

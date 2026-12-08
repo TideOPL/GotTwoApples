@@ -1937,8 +1937,73 @@ fn full_keyboard_capture_active() -> bool {
 }
 
 /// Returns whether `TidesTrainer/menyoo_proxy.log` diagnostic logging is enabled in config.
+///
+/// The first call in a process also keeps the previous run's log (see [`keep_previous_log`]):
+/// `dxgi.dll` asks this before each line it writes, and starts `TidesTrainer.log` afresh with its
+/// first line, so this runs before that.
 pub fn proxy_log_enabled() -> bool {
+    PREVIOUS_LOG_KEPT.call_once(|| {
+        let _ = keep_previous_log(&log_dir_at_start());
+    });
     BRIDGE.proxy_log_enabled.load(Ordering::Relaxed)
+}
+
+static PREVIOUS_LOG_KEPT: std::sync::Once = std::sync::Once::new();
+
+/// The log of this run, and the previous run's kept beside it.
+pub const LOG_FILE: &str = "TidesTrainer.log";
+pub const PREV_LOG_FILE: &str = "TidesTrainer.prev.log";
+
+/// Whether a log's first bytes show a run in which the trainer attached to the game ("Attached
+/// pid=" line). A run that never got that far (a launcher loading `dxgi.dll` too) does not push the
+/// last game run's log out.
+fn log_is_from_a_run(head: &[u8]) -> bool {
+    const MARK: &[u8] = b"] Attached pid=";
+    head.windows(MARK.len()).any(|w| w == MARK)
+}
+
+/// Renames `dir/TidesTrainer.log` to `TidesTrainer.prev.log` (replacing an older one) when it is a
+/// game run's log, so the log of a run that crashed survives the restart. True when it was kept.
+pub fn keep_previous_log(dir: &std::path::Path) -> bool {
+    use std::io::Read;
+    let log = dir.join(LOG_FILE);
+    let mut head = Vec::new();
+    let read = std::fs::File::open(&log).and_then(|f| f.take(64 * 1024).read_to_end(&mut head));
+    if read.is_err() || !log_is_from_a_run(&head) {
+        return false;
+    }
+    std::fs::rename(&log, dir.join(PREV_LOG_FILE)).is_ok()
+}
+
+/// The `TidesTrainer` folder `dxgi.dll` logs to: beside the module holding this code (the proxy
+/// DLL), else the usual resolution.
+fn log_dir_at_start() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+            GetModuleHandleExW,
+        };
+        let mut module = std::ptr::null_mut();
+        let here = log_dir_at_start as fn() -> std::path::PathBuf as *const u16;
+        // SAFETY: FROM_ADDRESS takes any address inside a loaded module (this function's own);
+        // UNCHANGED_REFCOUNT leaves nothing to release. `module` is written only on success.
+        let ok = unsafe {
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, here, &mut module)
+        };
+        if ok != 0 && !module.is_null() {
+            let mut buf = [0u16; 1024];
+            // SAFETY: `buf` is writable for `buf.len()` u16s; the call writes at most that many.
+            let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n > 0 && n < buf.len() {
+                let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+                if let Some(parent) = path.parent() {
+                    return config::stuff_dir_in(parent);
+                }
+            }
+        }
+    }
+    config::resolve_stuff_dir()
 }
 
 /// Lock-free gate for per-frame FPS/frametime sampling in `dxgi.dll`:
@@ -2385,6 +2450,28 @@ pub(crate) static TEST_INPUT_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_previous_runs_log_is_kept_and_a_launchers_is_not() {
+        let dir = std::env::temp_dir().join(format!("tides-log-keep-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, prev) = (dir.join(LOG_FILE), dir.join(PREV_LOG_FILE));
+        // No log yet: nothing to keep.
+        assert!(!keep_previous_log(&dir));
+        // A game run's log replaces an older kept one.
+        std::fs::write(&prev, "older run").unwrap();
+        std::fs::write(&log, "[Tide's Trainer] Loaded dxgi.dll proxy\n[Tide's Trainer] Attached pid=28544 exe=larp.exe\nCo-op: crash run\n").unwrap();
+        assert!(keep_previous_log(&dir));
+        assert!(!log.exists());
+        assert!(std::fs::read_to_string(&prev).unwrap().contains("crash run"));
+        // A run that never attached (a launcher loading dxgi.dll): the kept log stays.
+        std::fs::write(&log, "[Tide's Trainer] Loaded dxgi.dll proxy\n[Tide's Trainer] Skipped non-DX12 swapchain\n").unwrap();
+        assert!(!keep_previous_log(&dir));
+        assert!(log.exists());
+        assert!(std::fs::read_to_string(&prev).unwrap().contains("crash run"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn renders_menyoo_main_postfx_banners_and_mouse_cleanly() {

@@ -4191,11 +4191,9 @@ fn destroy_coop_leaders(base: u64, rvas: &RvaTable, leaders: impl IntoIterator<I
     if rvas.fn_destroy_entity == 0 {
         return;
     }
-    let destroy: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
     for l in leaders {
         if l > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, l) {
-            destroy(l, 0);
+            let _ = destroy_entity_checked(base, rvas, l, false, "player's hidden copy");
         }
     }
 }
@@ -6792,16 +6790,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if !coop_despawn.is_empty() && h.rvas.fn_destroy_entity != 0 {
         let local_ped = read_local_ped(h.base, &h.rvas).unwrap_or(0);
         let local_veh = read_current_vehicle(h.base, &h.rvas).unwrap_or(0);
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((h.base + h.rvas.fn_destroy_entity) as usize) };
         for ptr in coop_despawn {
-            if ptr > 0x10000
-                && ptr != local_ped
-                && ptr != local_veh
-                && (trainer::is_entity_live_in_pool(h.base, &h.rvas, h.rvas.ped_pool, ptr)
-                    || trainer::is_entity_live_in_pool(h.base, &h.rvas, h.rvas.vehicle_pool, ptr))
-            {
-                destroy(ptr, 0);
+            if ptr > 0x10000 && ptr != local_ped && ptr != local_veh {
+                let _ = destroy_entity_checked(h.base, &h.rvas, ptr, false, "co-op copy, unload");
             }
         }
     }
@@ -30689,16 +30680,9 @@ fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
     }
     let local_ped = read_local_ped(base, rvas).unwrap_or(0);
     let local_veh = read_current_vehicle(base, rvas).unwrap_or(0);
-    let destroy: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
     for ptr in to_despawn {
-        if ptr > 0x10000
-            && ptr != local_ped
-            && ptr != local_veh
-            && (trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr)
-                || trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr))
-        {
-            destroy(ptr, 0);
+        if ptr > 0x10000 && ptr != local_ped && ptr != local_veh {
+            let _ = destroy_entity_checked(base, rvas, ptr, false, "co-op copy, leaving");
         }
     }
 }
@@ -30851,7 +30835,9 @@ fn spawn_coop_peer_ped(
 // players' cars (`drive_coop_car`) with a cosmetic driver, people walked with a go-straight
 // order at their speed. Copies are never this game's own traffic: every reader here skips them.
 // Every removal goes through the queue in `crate::coop` (at most 8 a tick, drivers first): the
-// game deletes through a ring buffer that must not overflow (NOTES 2.5).
+// game deletes through a ring buffer that must not overflow (NOTES 2.5). Every request goes
+// through `destroy_entity_checked` (`crate::coop::removal`, NOTES 2.7): asking the game to remove
+// a person it is already tearing down crashes it on its own thread.
 
 /// Following another player's traffic: this game's own is held at 0 and swept.
 static TRAFFIC_FOLLOWER: AtomicBool = AtomicBool::new(false);
@@ -31049,6 +31035,125 @@ fn coop_peer_peds() -> Vec<u64> {
         .try_lock()
         .map(|side| side.iter().flat_map(|st| [st.ped, st.leader, st.aim_target]).filter(|&e| e > 0x10000).collect())
         .unwrap_or_default()
+}
+
+/// Co-op removals through the game's deferred delete, guarded (`crate::coop::removal`): what was
+/// asked lately, and the counts for the "traffic: removals" line.
+static REMOVALS: Mutex<crate::coop::removal::RemovalBook> = Mutex::new(crate::coop::removal::RemovalBook::new());
+/// What the follower's sweep may remove, as last said in the log (bit 0 cars, bit 1 people;
+/// 0xFF: nothing said yet).
+static SWEEP_KINDS_SAID: AtomicU8 = AtomicU8::new(0xFF);
+
+/// The slot of `ent` in pool `pool_rva` while it is live there: (index, slot flags). The checks of
+/// `trainer::is_entity_live_in_pool`, keeping the flags for the id check.
+fn entity_pool_slot(base: u64, rvas: &RvaTable, pool_rva: u64, ent: u64) -> Option<(u32, u32)> {
+    if base == 0 || !rvas.loaded || pool_rva == 0 || ent < 0x10000 {
+        return None;
+    }
+    let pool = trainer::safe_read::<u64>((base + pool_rva) as usize).filter(|&p| p >= 0x10000)?;
+    let storage = trainer::safe_read::<u64>((pool + rvas.pool_storage) as usize)?;
+    let elem = u64::from(trainer::safe_read::<u32>((pool + rvas.pool_elem_size) as usize)?);
+    let max_count = u64::from(trainer::safe_read::<u32>((pool + rvas.pool_max_count) as usize)?);
+    let flags_ptr = trainer::safe_read::<u64>((pool + rvas.pool_flags) as usize)?;
+    if storage < 0x10000 || flags_ptr < 0x10000 || !(64..=32_768).contains(&elem) || max_count == 0 || max_count > 32_768 || ent < storage {
+        return None;
+    }
+    let off = ent - storage;
+    if off % elem != 0 || off / elem >= max_count {
+        return None;
+    }
+    let idx = off / elem;
+    let mask = trainer::safe_read::<u32>((pool + 0x30) as usize).unwrap_or(0);
+    let fl = trainer::safe_read::<u32>((flags_ptr + idx * 4) as usize)?;
+    let live = if mask != 0 { fl & mask == mask } else { fl != 0 };
+    let vtable_ok = trainer::safe_read::<u64>(ent as usize).is_some_and(|vt| vt > 0x10000 && vt < 0x0000_8000_0000_0000);
+    (live && vtable_ok).then_some((idx as u32, fl))
+}
+
+/// What the game says about `ent` (entity id `id`) right before a removal request, and whether it
+/// is a car: live in the car or ped pool with `id` naming its slot, and its delete record
+/// (NOTES 2.7).
+fn probe_removal(base: u64, rvas: &RvaTable, ent: u64, id: u32) -> (crate::coop::removal::Probe, bool) {
+    use crate::coop::removal::{self, Probe, Record};
+    let slot = entity_pool_slot(base, rvas, rvas.vehicle_pool, ent)
+        .map(|s| (s, removal::KIND_CAR))
+        .or_else(|| entity_pool_slot(base, rvas, rvas.ped_pool, ent).map(|s| (s, removal::KIND_PERSON)));
+    let Some(((idx, flags), kind)) = slot else {
+        return (Probe { live: false, record: Record::Unknown }, false);
+    };
+    let car = kind == removal::KIND_CAR;
+    let live = removal::id_names_slot(id, idx, flags, kind);
+    let fn_rva = if car { rvas.fn_veh_delete_record } else { rvas.fn_ped_delete_record };
+    if !live || fn_rva == 0 {
+        return (Probe { live, record: Record::Unknown }, car);
+    }
+    // SAFETY: verified leaf lookups `(u32 entity id) -> record or 0` (NOTES 2.7: they check the
+    // id's kind and the record slot, and only read the game's tables); called only for an entity
+    // live in its pool whose id names that slot.
+    let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+    let rec = get(id);
+    let read32 = |off: u64| trainer::safe_read::<u32>((rec + off) as usize);
+    let record = if rec <= 0x10000 {
+        Record::Missing
+    } else if car {
+        match (read32(removal::VEH_REC_FLAGS_OFF), read32(removal::VEH_REC_QUEUED_OFF)) {
+            (Some(f), Some(q)) => Record::car(f, q),
+            // Unreadable: taken as no record (left alone).
+            _ => Record::Missing,
+        }
+    } else {
+        match (trainer::safe_read::<u8>((rec + removal::PED_REC_FLAGS_OFF) as usize), read32(removal::PED_REC_QUEUED_OFF)) {
+            (Some(f), Some(q)) => Record::person(f, q),
+            _ => Record::Missing,
+        }
+    };
+    (Probe { live, record }, car)
+}
+
+/// Asks the game to remove `ent` when that is safe now (`crate::coop::removal`): live in its pool
+/// this tick under its own id, its delete record there and not marked queued or being removed,
+/// and not asked for in the last seconds. `need_record`: the game's own traffic, removed only when
+/// its delete record can be checked. `why` names the caller in the log.
+fn destroy_entity_checked(base: u64, rvas: &RvaTable, ent: u64, need_record: bool, why: &str) -> crate::coop::removal::Verdict {
+    use crate::coop::removal::{self, Probe, Record, Verdict};
+    if rvas.fn_destroy_entity == 0 || ent <= 0x10000 {
+        return Verdict::Gone;
+    }
+    let now = Instant::now();
+    let id = coop_entity_id(rvas, ent).unwrap_or(0);
+    let asked = REMOVALS.lock().unwrap_or_else(|e| e.into_inner()).asked_lately(ent, id, now);
+    let (probe, car) = if asked { (Probe { live: true, record: Record::Unknown }, false) } else { probe_removal(base, rvas, ent, id) };
+    let v = removal::decide(probe, asked, need_record);
+    let mut book = REMOVALS.lock().unwrap_or_else(|e| e.into_inner());
+    book.tally.add(v, car);
+    let say = (v == Verdict::NoRecord && book.no_record_said < 8).then(|| {
+        book.no_record_said += 1;
+        format!(
+            "traffic: not removing {} {ent:#x} (id {id:#x}, {why}): the game has no delete record for it any more (torn down already; asking again is what crashed the game)",
+            if car { "car" } else { "person" }
+        )
+    });
+    if v == Verdict::Remove {
+        book.note_asked(ent, id, now);
+    }
+    drop(book);
+    if let Some(line) = say {
+        crate::coop::coop_log(&line);
+    }
+    if v == Verdict::Remove {
+        // SAFETY: verified `destroy_entity(entity, _)` (deferred; NOTES 2.5).
+        let destroy: extern "system" fn(u64, u8) = unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(ent, 0);
+    }
+    v
+}
+
+/// The removal summary (at most every 5 s, when anything was asked or held back).
+fn report_removals() {
+    let line = REMOVALS.lock().unwrap_or_else(|e| e.into_inner()).take_report(Instant::now());
+    if let Some(l) = line {
+        crate::coop::coop_log(&format!("traffic: removals: {l}"));
+    }
 }
 
 /// What is never this game's own traffic: the player, its car (now and last) and whoever sits in
@@ -31257,14 +31362,41 @@ fn scan_own_traffic(
 }
 
 /// For a follower: removes this game's own leftover traffic near the player, at most
-/// `SWEEP_PER_TICK` entities, whoever sits in a car before the car. Returns how many it removed.
+/// `SWEEP_PER_TICK` requests a tick, whoever sits in a car before the car. Every request goes
+/// through `destroy_entity_checked` (live this tick under its own id, delete record checked, never
+/// twice), and a kind is swept only while its population is held at 0 (`removal::sweep_kinds`):
+/// without the hold the game makes new traffic as fast as it goes. People in cars go with their
+/// car, never alone. Returns how many it asked to go.
 fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option<u64>, pos: [f32; 3], copies: &[u64]) -> usize {
+    use crate::coop::removal::{self, Verdict};
     use crate::coop::traffic::{SWEEP_PER_TICK, SWEEP_RADIUS_M};
     if rvas.fn_destroy_entity == 0 {
         return 0;
     }
-    // SAFETY: verified `destroy_entity(entity, _)` (deferred; NOTES 2.5).
-    let destroy: extern "system" fn(u64, u8) = unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    let records = (rvas.fn_veh_delete_record != 0, rvas.fn_ped_delete_record != 0);
+    // What the keys allow at all (said once when it is not everything), and what is held now (the
+    // hold starts on the tick after following starts: nothing is swept before).
+    let hold_keys = (rvas.fn_veh_density_cap_random_set != 0 && rvas.fn_veh_density_cap_parked_set != 0, rvas.fn_max_ambient_ped_density_set != 0);
+    let possible = removal::sweep_kinds(hold_keys.0, hold_keys.1, records.0, records.1);
+    let kinds = u8::from(possible.0) | (u8::from(possible.1) << 1);
+    if SWEEP_KINDS_SAID.swap(kinds, Ordering::Relaxed) != kinds && kinds != 3 {
+        let why = |hold: bool, keys: &str| {
+            if hold {
+                format!("{keys} missing from rvas.json: they cannot be checked before removal")
+            } else {
+                "the population keys are missing from rvas.json, so the game is not held at 0 and would make new ones as fast as they go".to_owned()
+            }
+        };
+        let cars = if possible.0 { "removed".to_owned() } else { format!("left alone ({})", why(hold_keys.0, "veh_delete_record / ped_delete_record")) };
+        let people = if possible.1 { "removed".to_owned() } else { format!("left alone ({})", why(hold_keys.1, "ped_delete_record")) };
+        crate::coop::coop_log(&format!("traffic: as a follower, your own leftover cars are {cars}; your own leftover people are {people}"));
+    }
+    let cars_held = VEH_HOLD.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let people_held = PED_HOLD.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let (do_cars, do_people) = removal::sweep_kinds(cars_held, people_held, records.0, records.1);
+    if !do_cars && !do_people {
+        return 0;
+    }
     // Never delete while other players' copies cannot be listed: they would look like traffic.
     let Some(peers) = coop_peer_peds_checked() else {
         return 0;
@@ -31276,38 +31408,46 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
     exclude.dedup();
     let skip = crate::coop::traffic_skip_pop();
     let skipped = |e: u64| read_entity_pop(rvas, e).is_some_and(|(p, _)| skip & (1 << p) != 0);
-    let mut done: Vec<u64> = Vec::new();
-    for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, SWEEP_RADIUS_M, &exclude, 16) {
-        if skipped(v) {
+    let mut done = 0usize;
+    // Everyone sitting in a car near here: they go with their car, or not at all.
+    let mut in_cars: Vec<u64> = Vec::new();
+    for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, SWEEP_RADIUS_M, &exclude, 48) {
+        let occupants = read_vehicle_seats(base, rvas, v).1;
+        in_cars.extend(&occupants);
+        if !do_cars || done >= SWEEP_PER_TICK || skipped(v) {
             continue;
         }
-        let occupants = read_vehicle_seats(base, rvas, v).1;
         if occupants.iter().any(|&o| o == local_ped || peers.contains(&o) || exclude.binary_search(&o).is_ok() || is_player_ped(base, rvas, o)) {
             continue;
         }
-        if done.len() + occupants.len() + 1 > SWEEP_PER_TICK {
-            break;
+        if done + occupants.len() + 1 > SWEEP_PER_TICK {
+            continue;
         }
-        for o in occupants {
-            destroy(o, 0);
-            done.push(o);
+        let verdicts: Vec<Verdict> = occupants.iter().map(|&o| destroy_entity_checked(base, rvas, o, true, "sweep, in a car")).collect();
+        done += verdicts.iter().filter(|&&v| v == Verdict::Remove).count();
+        if removal::car_may_follow(&verdicts) {
+            if destroy_entity_checked(base, rvas, v, true, "sweep") == Verdict::Remove {
+                done += 1;
+            }
+        } else {
+            let mut book = REMOVALS.lock().unwrap_or_else(|e| e.into_inner());
+            book.tally.cars_kept = book.tally.cars_kept.saturating_add(1);
         }
-        destroy(v, 0);
-        done.push(v);
     }
-    if done.len() < SWEEP_PER_TICK {
-        for (_, q) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, SWEEP_RADIUS_M, &exclude, 16) {
-            if done.len() >= SWEEP_PER_TICK {
+    if do_people && done < SWEEP_PER_TICK {
+        for (_, q) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, SWEEP_RADIUS_M, &exclude, 48) {
+            if done >= SWEEP_PER_TICK {
                 break;
             }
-            if done.contains(&q) || skipped(q) || is_player_ped(base, rvas, q) {
+            if in_cars.contains(&q) || skipped(q) || is_player_ped(base, rvas, q) {
                 continue;
             }
-            destroy(q, 0);
-            done.push(q);
+            if destroy_entity_checked(base, rvas, q, true, "sweep") == Verdict::Remove {
+                done += 1;
+            }
         }
     }
-    done.len()
+    done
 }
 
 /// Asks the game to load a model for a traffic copy (again after 5 s): false until it is loaded.
@@ -31765,19 +31905,15 @@ fn step_traffic_world(base: u64, rvas: &RvaTable, loops_ex: u64, has_coop: bool)
     if !queued.is_empty() && rvas.fn_destroy_entity != 0 {
         let local_ped = read_local_ped(base, rvas).unwrap_or(0);
         let cur_veh = read_current_vehicle(base, rvas).unwrap_or(0);
-        // SAFETY: verified `destroy_entity(entity, _)` (deferred; NOTES 2.5).
-        let destroy: extern "system" fn(u64, u8) = unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         for e in queued {
-            if e > 0x10000
-                && e != local_ped
-                && e != cur_veh
-                && (trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, e)
-                    || trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, e))
-            {
-                destroy(e, 0);
+            if e > 0x10000 && e != local_ped && e != cur_veh {
+                // Live this tick under its own id, delete record checked, never twice; one the
+                // game is removing already is left to it.
+                let _ = destroy_entity_checked(base, rvas, e, false, "traffic copy");
             }
         }
     }
+    report_removals();
     if !has_coop
         && !crate::coop::traffic_left().is_empty()
         && let Some(ped) = read_local_ped(base, rvas)
@@ -31968,16 +32104,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     drop(prof_world);
     let local_veh = cur_veh.unwrap_or(0);
     if !actions.despawn_entities.is_empty() && rvas.fn_destroy_entity != 0 {
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         for &ptr in &actions.despawn_entities {
-            if ptr > 0x10000
-                && ptr != ped
-                && ptr != local_veh
-                && (trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr)
-                    || trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr))
-            {
-                destroy(ptr, 0);
+            if ptr > 0x10000 && ptr != ped && ptr != local_veh {
+                let _ = destroy_entity_checked(base, rvas, ptr, false, "co-op copy");
             }
         }
     }
@@ -32115,9 +32244,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         let life = apply_coop_peer_life(base, rvas, st, p_ptr, &peer, now);
         if life == CoopLife::Replace {
             if rvas.fn_destroy_entity != 0 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p_ptr) {
-                let destroy: extern "system" fn(u64, u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-                destroy(p_ptr, 0);
+                let _ = destroy_entity_checked(base, rvas, p_ptr, false, "player's copy, replaced");
                 crate::coop::set_peer_ped_ptr(peer.peer_id, 0);
             } else {
                 crate::coop::coop_log("cannot replace the copy: destroy_entity is missing from rvas.json");
@@ -35962,9 +36089,8 @@ fn destroy_vehicle_if_live(base: u64, rvas: &RvaTable, veh: u64) {
         && read_current_vehicle(base, rvas) != Some(veh)
         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
     {
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        destroy(veh, 0);
+        // Live this tick under its own id, delete record checked, never twice.
+        let _ = destroy_entity_checked(base, rvas, veh, false, "car");
     }
 }
 
