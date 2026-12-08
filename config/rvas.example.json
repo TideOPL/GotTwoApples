@@ -314,6 +314,7 @@
     "veh_seat_mgr_flags10_off": "0x0",
     "veh_seat_mgr_flags14_off": "0x0",
     "veh_seat_mgr_block_entry_off": "0x0",
+    "veh_seat_list_off": "0x0",
     "veh_var_comp_flags_off": "0x0",
     "veh_tracker_arr_count_off": "0x0",
     "veh_tracker_arr_ptr_off": "0x0",

@@ -2623,6 +2623,61 @@ fn drive_coop_car(base: u64, rvas: &RvaTable, car: &crate::coop::CoopCarRender) 
     set_entity_velocity_native(base, rvas, car.entity, v);
 }
 
+/// The seat `ped` sits in in car `veh`, as the game has it: 0 = driver, 1 and up passengers (the
+/// game's own seat query, rva 0x2146820 in 1.0.2.1, returns this minus one). Read the way that
+/// query does it, with safe reads and the null check it lacks: the car's seat manager
+/// (`get_veh_seat_mgr` of the car's id), its seat list at `veh_seat_list_off` (last seat index byte
+/// at +2, occupant ids at +0x44 + 4 x seat, 0x1FFFF = empty), each id looked up in the ped pool
+/// (slot flags must hold the pool's mask and the id's generation). None when a key is missing or
+/// the ped is in no seat of it (getting in or out): co-op then works the seat out itself.
+fn read_ped_seat_in(base: u64, rvas: &RvaTable, veh: u64, ped: u64) -> Option<u8> {
+    if rvas.veh_seat_list_off == 0
+        || rvas.fn_get_veh_seat_mgr == 0
+        || rvas.ped_entity_id == 0
+        || rvas.ped_pool == 0
+        || rvas.pool_flags == 0
+        || veh < 0x10000
+        || ped < 0x10000
+    {
+        return None;
+    }
+    let veh_id = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)?;
+    let get_sm: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_seat_mgr) as usize) };
+    let sm = get_sm(veh_id);
+    if sm < 0x10000 {
+        return None;
+    }
+    let list = sm + rvas.veh_seat_list_off;
+    let last = trainer::safe_read::<i8>((list + 2) as usize)?;
+    if last < 0 {
+        return None;
+    }
+    let pool = trainer::safe_read::<u64>((base + rvas.ped_pool) as usize).filter(|&p| p > 0x10000)?;
+    let storage = trainer::safe_read::<u64>((pool + rvas.pool_storage) as usize)?;
+    let elem = u64::from(trainer::safe_read::<u32>((pool + rvas.pool_elem_size) as usize)?);
+    let flags = trainer::safe_read::<u64>((pool + rvas.pool_flags) as usize)?;
+    let mask = trainer::safe_read::<u32>((pool + 0x30) as usize)?;
+    if storage < 0x10000 || flags < 0x10000 || !(64..=32_768).contains(&elem) {
+        return None;
+    }
+    for seat in 0..=(last as u8).min(15) {
+        let id = trainer::safe_read::<u32>((list + 0x44 + 4 * u64::from(seat)) as usize)?;
+        if id == 0x1_FFFF {
+            continue;
+        }
+        let idx = u64::from(id & 0x1_FFFF);
+        let Some(fl) = trainer::safe_read::<u32>((flags + idx * 4) as usize) else { continue };
+        if (mask & !fl) != 0 || (fl & 0x07FE_0000) != (id & 0xFFFE_0000) {
+            continue;
+        }
+        if storage + idx * elem == ped {
+            return Some(seat);
+        }
+    }
+    None
+}
+
 /// Per car you report: where it was and when, and its smoothed velocity (from how it moves).
 static COOP_CAR_MOTION: Mutex<Vec<(u64, [f32; 3], Instant, [f32; 3])>> = Mutex::new(Vec::new());
 
@@ -2646,7 +2701,7 @@ fn read_coop_car_states(
     for &veh in ents {
         let mine = Some(veh) == cur_veh;
         if !mine && !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
-            crate::coop::car_entity_gone(veh);
+            crate::coop::car_entity_gone(veh, false);
             continue;
         }
         let Some((r, f, u, p)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
@@ -3690,7 +3745,7 @@ fn coop_aim_target(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, local_ped:
         return 0;
     }
     st.aim_target_try = Some(now);
-    let t = spawn_coop_peer_ped(base, rvas, local_ped, model, pos, 0.0);
+    let t = spawn_coop_peer_ped(base, rvas, local_ped, model, pos, 0.0, "making the hidden target for a player's shots");
     if t > 0x10000 {
         hide_coop_leader(base, rvas, t);
         st.aim_target = t;
@@ -4220,6 +4275,9 @@ static COOP_CAR_SIDE: Mutex<Vec<CoopCarSide>> = Mutex::new(Vec::new());
 static COOP_VEH_INFLIGHT: Mutex<Option<(u16, u64, Instant)>> = Mutex::new(None);
 /// Cars asked for lately (vehicle id, when): one that will not spawn does not hold up the others.
 static COOP_VEH_ASKED: Mutex<Vec<(u16, Instant)>> = Mutex::new(Vec::new());
+/// What the game's "last spawned car" slot held before a copy was asked for (your own trainer
+/// car, if any), given back once the copy is in.
+static COOP_SLOT_BEFORE: Mutex<Option<u32>> = Mutex::new(None);
 
 /// Starts spawning a copy of a co-op car (one at a time, and never while your own spawn runs).
 fn request_coop_car(base: u64, rvas: &RvaTable, wants: &[crate::coop::CoopCarSpawn]) {
@@ -4245,6 +4303,8 @@ fn request_coop_car(base: u64, rvas: &RvaTable, wants: &[crate::coop::CoopCarSpa
     asked.push((want.vehicle_id, Instant::now()));
     *inflight = Some((want.vehicle_id, want.model, Instant::now()));
     drop(inflight);
+    *COOP_SLOT_BEFORE.lock().unwrap_or_else(|e| e.into_inner()) =
+        trainer::safe_read::<u32>((base + rvas.cheat_vehicle_handle) as usize);
     crate::coop::coop_log(&format!("spawning a copy of car #{} (model {:#x})", want.vehicle_id, want.model));
     crate::profiler::count(crate::profiler::Count::CarSpawned);
     start_vehicle_spawn_ex(base, rvas, want.model, true, false, Some(VehPostSpawn::CoopCar(want.vehicle_id, want.model)));
@@ -4253,8 +4313,7 @@ fn request_coop_car(base: u64, rvas: &RvaTable, wants: &[crate::coop::CoopCarSpa
 /// A copy of a co-op car has spawned: put it where the car is, or remove it if it is no longer
 /// wanted (gone, or a copy is already there).
 fn apply_coop_car_spawned(base: u64, rvas: &RvaTable, veh: u64, vehicle_id: u16, hash64: u64) {
-    // Release the game's "last spawned car" slot so your own next spawn never deletes it.
-    let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+    give_back_cheat_slot(base, rvas, veh);
     *COOP_VEH_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let Some((pos, rot)) = crate::coop::car_spawned(vehicle_id, hash64, veh) else {
         destroy_vehicle_if_live(base, rvas, veh);
@@ -4264,6 +4323,35 @@ fn apply_coop_car_spawned(base: u64, rvas: &RvaTable, veh: u64, vehicle_id: u16,
     let _ = teleport_entity_native(base, rvas, veh, pos, Some((r, f)), false);
     let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
     let _ = call_damage_proof(base, rvas, veh, true);
+}
+
+/// After a copy spawned: the game's "last spawned car" slot holds the copy. Give the slot back to
+/// the car it held before (your own trainer car), so the copy never takes its place: a car let go
+/// of from that slot is one the game cleans up once you are away from it, which is how your own car
+/// went in the first two-player test, right after the first copy spawned. With nothing before,
+/// the slot is let go of (your own next spawn never deletes the copy). Only while the slot still
+/// holds this copy.
+fn give_back_cheat_slot(base: u64, rvas: &RvaTable, copy: u64) {
+    let before = COOP_SLOT_BEFORE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let addr = (base + rvas.cheat_vehicle_handle) as usize;
+    let holds_copy = rvas.fn_get_entity_from_handle != 0
+        && trainer::safe_read::<u32>(addr).is_some_and(|h| {
+            let get_ent: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
+            (h & 0x1_FFFF) != 0x1_FFFF && get_ent(h) == copy
+        });
+    match before {
+        Some(h) if holds_copy && (h & 0x1_FFFF) != 0x1_FFFF => {
+            if !trainer::safe_write::<u32>(addr, h) {
+                let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+            }
+        }
+        _ => {
+            if holds_copy || rvas.fn_get_entity_from_handle == 0 {
+                let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+            }
+        }
+    }
 }
 
 /// Logs why another player could not be shown, at most every 10 seconds.
@@ -30238,6 +30326,7 @@ fn spawn_coop_peer_ped(
     requested_model_hash64: u64,
     pos: [f32; 3],
     heading_deg: f32,
+    what: &str,
 ) -> u64 {
     if rvas.fn_ped_params_ctor == 0
         || rvas.fn_create_ped_direct == 0
@@ -30332,7 +30421,7 @@ fn spawn_coop_peer_ped(
         reset_alpha(new_ped);
     }
     crate::coop::coop_log(&format!(
-        "showing a player as model {mid:#x} at {:.0}, {:.0}, {:.0} (added to world: {}, outfit {dressed:#x})",
+        "{what} as model {mid:#x} at {:.0}, {:.0}, {:.0} (added to world: {}, outfit {dressed:#x})",
         pos[0], pos[1], pos[2], rvas.fn_add_ped_to_world != 0
     ));
     call_damage_proof(base, rvas, new_ped, true);
@@ -30409,6 +30498,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         s.map(|(_, seat)| seat)
     };
+    // The seat the game says you sit in (None: not readable; co-op works it out).
+    let game_seat = cur_veh.and_then(|v| read_ped_seat_in(base, rvas, v, ped));
+    // At the wheel: as the game says, else unless F / Y put you in a passenger seat.
+    let at_wheel = cur_veh.is_some() && game_seat.map_or(local_seat.is_none(), |s| s == 0);
     let weapon_hash = get_active_weapon_mgr_and_cur(base, rvas)
         .and_then(|(_, cur)| {
             (cur > 0x10000 && rvas.item_info_hash != 0)
@@ -30445,13 +30538,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         ped,
         up[2],
         cur_veh.is_none(),
-        cur_veh.filter(|_| local_seat.is_none()),
+        cur_veh.filter(|_| at_wheel),
         weapon_hash,
         vel,
         cam_mat.map(|(_, cf, _, cp)| (cf, cp)),
     );
     // The cars you simulate for everyone, read only when their states are due (20 times a second).
-    let driver_ped = cur_veh.filter(|_| local_seat.is_none()).map(|_| ped);
+    let driver_ped = cur_veh.filter(|_| at_wheel).map(|_| ped);
     let car_states = crate::coop::cars_to_report()
         .map_or_else(Vec::new, |ents| read_coop_car_states(base, rvas, &ents, cur_veh, driver_ped, vel, now));
     let local_frame = crate::coop::LocalCoopFrame {
@@ -30462,6 +30555,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         vehicle: cur_veh.unwrap_or(0),
         vehicle_model: veh_model,
         seat: local_seat,
+        game_seat,
         weapon_hash,
         weather_id,
         hour,
@@ -30543,7 +30637,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         car_side.retain(|c| actions.cars.iter().any(|r| r.entity == c.entity));
         for car in &actions.cars {
             if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, car.entity) {
-                crate::coop::car_entity_gone(car.entity);
+                // The car you sit in is never taken for gone (co-op logs the failed check).
+                crate::coop::car_entity_gone(car.entity, Some(car.entity) == cur_veh);
                 continue;
             }
             drive_coop_car(base, rvas, car);
@@ -30583,7 +30678,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         side.retain(|st| actions.peers.iter().any(|p| p.peer_id == st.peer_id));
     }
     // Your own seat, which nobody else is put in.
-    let my_seat = cur_veh.map(|v| (v, local_seat.unwrap_or(0)));
+    let my_seat = cur_veh.map(|v| (v, game_seat.or(local_seat).unwrap_or(0)));
     let due = |t: Option<Instant>, secs: f32| t.is_none_or(|t| now.duration_since(t).as_secs_f32() >= secs);
     for peer in actions.peers {
         let target_pos = peer.interp_pos;
@@ -30594,6 +30689,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p_ptr);
         if !is_live {
             if tick % 10 == 0 {
+                // One copy per player: the spawn is done when it returns, and the copy is stored
+                // before the next tick asks again. A copy shown before is gone from the game (or
+                // was never made): say so when it is replaced.
+                if p_ptr > 0x10000 {
+                    crate::coop::coop_log(&format!(
+                        "the copy of player '{}' (#{}) is gone from your game ({p_ptr:#x}): showing them again",
+                        peer.name, peer.peer_id
+                    ));
+                }
                 p_ptr = spawn_coop_peer_ped(
                     base,
                     rvas,
@@ -30601,6 +30705,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     peer.ped_model,
                     target_pos,
                     target_heading,
+                    "showing a player",
                 );
                 crate::coop::set_peer_ped_ptr(peer.peer_id, p_ptr);
             } else {
@@ -30687,7 +30792,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
             if leader == 0 && !st.follow_broken && rvas.fn_task_follow_to_offset != 0 && due(st.leader_try, 2.0) {
                 st.leader_try = Some(now);
-                leader = spawn_coop_peer_ped(base, rvas, ped, peer.ped_model, target_pos, target_heading);
+                leader = spawn_coop_peer_ped(base, rvas, ped, peer.ped_model, target_pos, target_heading, "making the hidden leader a player's copy follows");
                 if leader > 0x10000 {
                     hide_coop_leader(base, rvas, leader);
                     st.leader = leader;

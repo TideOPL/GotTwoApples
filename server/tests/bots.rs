@@ -69,3 +69,78 @@ fn six_bots_over_a_lossy_network_stay_in_sync() {
     assert!(lost > 100, "only {lost} packets lost\n{summary}");
     assert!(report.bots.iter().any(|b| b.stats.rtt.n > 0), "{summary}");
 }
+
+/// Two bots at the same spot, over the same bad network: one drives all run, the other rides
+/// beside it. The passenger first parked a car of its own 200 m away, so an empty car stands far
+/// from two players who are always about as far from it as each other (what passed a car back and
+/// forth every second in the first two-player test). The passenger reports its seat the way the
+/// trainer does, from a "game" that often cannot say which seat it is in, now and then says it is
+/// in no car, and misses that the driver drives: it never claims the wheel, the driver keeps
+/// control all run, and the empty car is not passed back and forth.
+#[test]
+fn a_passenger_rides_along_over_a_lossy_network() {
+    let server = start(Config { port: port(3).unwrap_or(0), name: "Ride test".into(), ..Config::default() }).expect("start a server");
+    let cfg = BotsConfig {
+        server: SocketAddr::from(([127, 0, 0, 1], server.port())),
+        count: 2,
+        loss_percent: 10.0,
+        jitter_ms: 30,
+        seconds: 8.0,
+        drive_percent: 50.0,
+        passengers: 1,
+        seed: 20_261_209,
+        local_port: port(4),
+        ..BotsConfig::default()
+    };
+    let mut lines = Vec::new();
+    let report = run(&cfg, &mut |l| lines.push(l.to_owned())).expect("open the bots' sockets");
+    let summary = report.summary();
+    println!("{}
+{summary}", lines.join("
+"));
+    drop(server);
+
+    assert!(report.ok(), "the bots found problems:
+{summary}");
+    assert_eq!((report.drivers, report.passengers), (1, 1), "{summary}");
+    // Both cars got an id (the driver's, and the one the passenger left 200 m away).
+    assert_eq!(report.cars_registered, 2, "{summary}");
+    // The passenger rode for most of the run, and the driven car was checked all along.
+    assert!(report.ride_ticks > 60, "only {} ticks riding
+{summary}", report.ride_ticks);
+    assert!(report.driven_checks > 50, "only {} driven-car entries checked
+{summary}", report.driven_checks);
+    let lost: u64 = report.bots.iter().map(|b| b.lost.0 + b.lost.1).sum();
+    assert!(lost > 20, "only {lost} packets lost
+{summary}");
+}
+
+/// The same ride with the trainer's old passenger rule (a passenger only while someone else is
+/// seen driving and the car is drawn, else the wheel): the run must fail on it.
+#[test]
+fn the_bots_catch_a_passenger_that_claims_the_wheel() {
+    let server = start(Config { port: port(6).unwrap_or(0), name: "Ride test".into(), ..Config::default() }).expect("start a server");
+    let cfg = BotsConfig {
+        server: SocketAddr::from(([127, 0, 0, 1], server.port())),
+        count: 2,
+        loss_percent: 10.0,
+        jitter_ms: 30,
+        seconds: 6.0,
+        drive_percent: 50.0,
+        passengers: 1,
+        naive_passengers: true,
+        seed: 20_261_209,
+        local_port: port(7),
+        status_every: None,
+        ..BotsConfig::default()
+    };
+    let report = run(&cfg, &mut |_| {}).expect("open the bots' sockets");
+    let summary = report.summary();
+    drop(server);
+    println!("{summary}");
+    assert!(!report.ok(), "the old rule went unnoticed:
+{summary}");
+    assert!(report.problems.iter().any(|p| p.contains("claimed its driver's seat")), "{summary}");
+    // The server turned every such claim down: the driver kept the car.
+    assert!(!report.problems.iter().any(|p| p.contains("lost-control") || p.contains("when the server gave it to")), "{summary}");
+}

@@ -33,6 +33,7 @@ use tides_coop_proto::client::{Client, ClientEvent, Closed, quat_from_heading};
 
 use cars::{CarBook, LocalSeat};
 use interp::Track;
+use tides_coop_proto::seat::{SeatInput, SeatKeeper};
 
 /// Co-op mode: off, hosting (a server in this game, joined), or joined to another server.
 pub const COOP_MODE_OFF: u8 = 0;
@@ -65,8 +66,11 @@ pub struct LocalCoopFrame {
     pub vehicle: u64,
     pub vehicle_model: u64,
     /// The seat the trainer put the player in (F / pad Y by another player's car), while they
-    /// are still in that car. None: the driver's seat, unless another player drives the car.
+    /// are still in that car.
     pub seat: Option<u8>,
+    /// The seat the game says the player sits in (0 = driver), when it could be read. With
+    /// neither, the seat is worked out ([`tides_coop_proto::seat`]): a passenger stays one.
+    pub game_seat: Option<u8>,
     pub weapon_hash: u32,
     pub weather_id: i32,
     pub hour: u8,
@@ -296,7 +300,14 @@ struct Session {
     render_delay_ms: u32,
     last_rx: Instant,
     started: Instant,
+    /// Where the local player sits, kept from tick to tick.
+    seat_keeper: SeatKeeper,
+    /// Seat lines logged in the current 10 s, and how many were left out.
+    seat_log: (Instant, u32, u32),
 }
+
+/// Seat lines ("you sit in car #N ...") logged at most this many times per 10 s.
+const SEAT_LOG_MAX: u32 = 6;
 
 impl Drop for Session {
     fn drop(&mut self) {
@@ -600,6 +611,8 @@ impl Session {
             render_delay_ms: 0,
             last_rx: now,
             started: now,
+            seat_keeper: SeatKeeper::default(),
+            seat_log: (now, 0, 0),
         })
     }
 
@@ -659,6 +672,8 @@ impl Session {
             return None;
         }
         out.despawn_entities.extend(self.book.drop_missing());
+        self.book.set_local_pos(local.pos);
+        out.despawn_entities.extend(self.book.drop_far());
         self.drop_missing_players(out);
         let clock_now = self.client.clock.now(now).map(|v| v as f64);
         if self.send_due(now) {
@@ -823,25 +838,60 @@ impl Session {
         self.players.iter().any(|p| p.latest.is_driving() && p.latest.vehicle_id == vehicle_id)
     }
 
-    /// Where the local player sits: the car and the seat number they claim.
-    fn local_seat(&self, local: &LocalCoopFrame) -> Option<(LocalSeat, u8)> {
-        if local.vehicle == 0 {
-            return None;
-        }
-        let seat = match local.seat {
-            Some(s) => s,
-            None => match self.book.car_by_entity(local.vehicle) {
-                // In a car another player drives: a passenger.
-                Some(c) if self.driven_by_other(c.id) && c.role == cars::Role::Draw => self.free_seat(c.id),
-                _ => 0,
-            },
+    /// Where the local player sits: the car and the seat number they claim. The game's word
+    /// first, then the seat they were put in, then the sticky rules of [`tides_coop_proto::seat`]:
+    /// never the driver's seat of a car another player drives unless the game says so. Each
+    /// change is logged (at most [`SEAT_LOG_MAX`] lines per 10 s).
+    fn local_seat(&mut self, now: Instant, local: &LocalCoopFrame) -> Option<(LocalSeat, u8)> {
+        let car = self.book.car_by_entity(local.vehicle).map(|c| c.id);
+        let input = SeatInput {
+            car: local.vehicle,
+            game_seat: local.game_seat,
+            placed_seat: local.seat,
+            other_driver: car.is_some_and(|id| self.driven_by_other(id)),
+            free_seat: car.map_or(1, |id| self.free_seat(id)),
         };
-        Some((LocalSeat { entity: local.vehicle, model: local.vehicle_model, driver: seat == 0 }, seat))
+        let t = now.duration_since(self.started).as_secs_f64() * 1000.0;
+        let (choice, changed) = self.seat_keeper.decide(t, input);
+        if changed {
+            let line = match choice {
+                None => "you are out of the car: on foot".to_owned(),
+                Some(c) => {
+                    let which = car.map_or_else(|| "a car the server does not know yet".to_owned(), |id| format!("car #{id}"));
+                    if c.is_driver() {
+                        format!("you drive {which} (seat 0: {})", c.why.describe())
+                    } else {
+                        format!("you ride in {which}, seat {} (a passenger: {})", c.seat, c.why.describe())
+                    }
+                }
+            };
+            self.log_seat(now, &line);
+        }
+        let c = choice?;
+        Some((LocalSeat { entity: local.vehicle, model: local.vehicle_model, driver: c.is_driver() }, c.seat))
+    }
+
+    fn log_seat(&mut self, now: Instant, line: &str) {
+        let (since, n, skipped) = &mut self.seat_log;
+        if now.duration_since(*since) >= Duration::from_secs(10) {
+            if *skipped > 0 {
+                coop_log(&format!("({skipped} more seat changes in 10 s were not logged)"));
+            }
+            *since = now;
+            *n = 0;
+            *skipped = 0;
+        }
+        if *n < SEAT_LOG_MAX {
+            *n += 1;
+            coop_log(line);
+        } else {
+            *skipped += 1;
+        }
     }
 
     fn send_states(&mut self, now: Instant, clock_now: Option<f64>, local: &LocalCoopFrame) {
         let now_ms = clock_now.unwrap_or(self.newest_ms);
-        let seat = self.local_seat(local);
+        let seat = self.local_seat(now, local);
         let vehicle_id = self.book.local_tick(now_ms, seat.map(|s| s.0));
         for l in self.book.take_forget() {
             self.client.forget_vehicle(l);
@@ -1355,11 +1405,12 @@ pub fn is_session_car(entity: u64) -> bool {
     rt.session.as_ref().is_some_and(|s| s.book.car_by_entity(entity).is_some() || s.book.pending.iter().any(|p| p.entity == entity))
 }
 
-/// A car of the session disappeared from this game.
-pub fn car_entity_gone(entity: u64) {
+/// A car of the session looked gone from this game (its pool check failed). `seated`: the game
+/// says the player sits in it right now, so it is not gone (logged, at most every 10 s).
+pub fn car_entity_gone(entity: u64, seated: bool) {
     let mut rt = runtime();
     if let Some(s) = rt.session.as_mut() {
-        s.book.entity_gone(entity);
+        s.book.entity_gone_while(entity, seated);
         for l in s.book.take_log() {
             coop_log(&l);
         }
@@ -1567,6 +1618,67 @@ mod tests {
     /// A port from the range set aside for this machine's tests (`HANGAR_PORT_BASE`), else 0 (any).
     fn test_port(offset: u16) -> u16 {
         std::env::var("HANGAR_PORT_BASE").ok().and_then(|b| b.parse::<u16>().ok()).map_or(0, |b| b + offset)
+    }
+
+    /// Diagnosis 1 of the first two-player test: riding in a car someone else drives, with the
+    /// car handed to you by the server (you simulate it) and the seat you were put in forgotten,
+    /// the old rule claimed the driver's seat. Now you stay a passenger until the game says you
+    /// moved to the wheel or you leave the car.
+    #[test]
+    fn a_passenger_in_a_car_handed_to_them_never_claims_the_wheel() {
+        let sock = UdpSocket::bind(("127.0.0.1", test_port(9))).expect("test socket");
+        let server = SocketAddr::from(([127, 0, 0, 1], test_port(10).max(1)));
+        let mut s = Session::new(sock, server, "Tester").expect("session");
+        const ME: u16 = 1;
+        const ANN: u16 = 2;
+        const CAR: u16 = 5;
+        const COPY: u64 = 0xC0C0_0000;
+        let model = 0xFA57;
+        s.book = CarBook::new(ME);
+        // The server says you simulate car 5 (the hand-over the old server made every second),
+        // and its copy is the car you sit in.
+        let entry = VehicleEntry { id: CAR, controller: ME, seq: 1, state: VehicleState { model, ..VehicleState::default() }, ext: Vec::new() };
+        s.book.on_snapshot(0.0, None, &[entry]);
+        assert!(s.book.bind_spawned(CAR, model, COPY));
+        let ann_state = |driving: bool| PlayerState {
+            flags: if driving { pflag::IN_VEHICLE } else { 0 },
+            vehicle_id: if driving { CAR } else { 0 },
+            ..PlayerState::default()
+        };
+        s.players.push(RemotePlayer {
+            id: ANN,
+            name: "Ann".into(),
+            seq: Some(1),
+            track: Track::default(),
+            latest: ann_state(true),
+            drawn: PlayerState::default(),
+            last_ms: 0.0,
+            ped_ptr: 0,
+            actions: None,
+            ped_status: None,
+            ped_looks: None,
+        });
+        let frame = |seat: Option<u8>, game_seat: Option<u8>| LocalCoopFrame { vehicle: COPY, vehicle_model: model, seat, game_seat, ..LocalCoopFrame::default() };
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Ann drives, the game cannot say: a passenger (seat 1), although you simulate the car.
+        let (seat, n) = s.local_seat(at(0), &frame(None, None)).unwrap();
+        assert_eq!((seat.driver, n), (false, 1));
+        // Ann's state flickers (not driving in the newest snapshot): still a passenger.
+        s.players[0].latest = ann_state(false);
+        for i in 1..100 {
+            let (seat, n) = s.local_seat(at(i * 50), &frame(None, None)).unwrap();
+            assert_eq!((seat.driver, n), (false, 1), "tick {i}");
+        }
+        // The game says you moved to the wheel: the driver.
+        let (seat, n) = s.local_seat(at(6000), &frame(None, Some(0))).unwrap();
+        assert_eq!((seat.driver, n), (true, 0));
+        // Out of the car for good, then into a car nobody drives: the driver (as before).
+        assert!(s.local_seat(at(6050), &LocalCoopFrame::default()).is_none());
+        assert!(s.local_seat(at(9000), &LocalCoopFrame::default()).is_none());
+        let other = LocalCoopFrame { vehicle: 0xB0B0, vehicle_model: model, ..LocalCoopFrame::default() };
+        let (seat, n) = s.local_seat(at(9050), &other).unwrap();
+        assert_eq!((seat.driver, n), (true, 0));
     }
 
     #[test]

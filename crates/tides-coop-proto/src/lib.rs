@@ -76,9 +76,13 @@
 //!   Vehicle seqs are per car and start over when the controller changes. A `STATE` in the driver's
 //!   seat (vehicle id, seat 0) claims the car: the first claim of a free seat wins and the driver
 //!   controls the car. A claim of a taken seat, or of a car the server does not know, is relayed as
-//!   on foot. An empty car stays with its controller while they are within 150 m of it, then goes
-//!   to the nearest player within the stream radius, else to nobody. A car nobody has been within
-//!   the stream radius of for 60 s is removed.
+//!   on foot; a connected driver keeps their seat whatever anyone else claims, and for 1 s after
+//!   they leave it (a driver whose game said "on foot" for a moment gets it back). An empty car stays
+//!   with its controller while they are within 150 m of it; out to 250 m it goes to someone else
+//!   only if they are within 150 m and at least 50 m nearer; further, to the nearest player within
+//!   150 m, else to nobody (it stands where it was left). So two players at the same spot never
+//!   pass a car back and forth. A car nobody has been within the stream radius of for 60 s is
+//!   removed.
 //! - Every tick (20 Hz) each player gets a snapshot: the server time (ms since the server started),
 //!   the world (time and weather, when theirs is to be set), the other players within the stream
 //!   radius (500 m by default) and the cars within it, plus every car they control.
@@ -98,6 +102,9 @@
 //!   [`DisconnectReason::VersionMismatch`] is a newer server turning the probe away: ignore it.
 //! - [`Packet::decode`] returns [`DecodeError::Version`] for a packet of another version: before
 //!   joining, that is the server's version, to show the player.
+//! - Report the seat the player really sits in; when the game cannot say, follow [`seat`]: a
+//!   passenger stays a passenger until they leave the car, and never claims seat 0 of a car
+//!   another player drives.
 //! - Send `STATE` every tick with a seq one higher each time, and a `VEHICLE_STATE` for every car
 //!   the snapshots say you control (and for a car you got into as driver, with vehicle id 0 until it
 //!   is assigned). Don't spawn a copy of a car you registered: `VEHICLE_ASSIGN` says which id it is.
@@ -113,6 +120,7 @@
 //!   server after 10 s without a packet. Send `BYE` when leaving.
 
 pub mod client;
+pub mod seat;
 pub mod v1;
 
 /// Packet magic (`MYCP`), the same in every protocol version.

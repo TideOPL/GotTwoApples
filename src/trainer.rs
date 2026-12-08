@@ -1730,6 +1730,10 @@ pub struct RvaTable {
     pub veh_seat_mgr_flags10_off: u64,
     pub veh_seat_mgr_flags14_off: u64,
     pub veh_seat_mgr_block_entry_off: u64,
+    /// The seat list in a car's seat manager (`get_veh_seat_mgr`): last seat index byte at +2,
+    /// occupant ids at +0x44 + 4 × seat. Co-op reads the local player's real seat from it
+    /// (0 = feature off: co-op works the seat out).
+    pub veh_seat_list_off: u64,
     pub veh_var_comp_flags_off: u64,
     pub veh_tracker_arr_count_off: u64,
     pub veh_tracker_arr_ptr_off: u64,
@@ -2825,6 +2829,7 @@ impl RvaTable {
             parse_json_hex(&text, "veh_seat_mgr_flags14_off").unwrap_or(0);
         t.veh_seat_mgr_block_entry_off =
             parse_json_hex(&text, "veh_seat_mgr_block_entry_off").unwrap_or(0);
+        t.veh_seat_list_off = parse_json_hex(&text, "veh_seat_list_off").unwrap_or(0);
         t.veh_var_comp_flags_off = parse_json_hex(&text, "veh_var_comp_flags_off").unwrap_or(0);
         t.veh_tracker_arr_count_off =
             parse_json_hex(&text, "veh_tracker_arr_count_off").unwrap_or(0);
@@ -3722,6 +3727,7 @@ impl RvaTable {
             self.veh_seat_mgr_flags10_off,
             self.veh_seat_mgr_flags14_off,
             self.veh_seat_mgr_block_entry_off,
+            self.veh_seat_list_off,
             self.veh_var_comp_flags_off,
             self.veh_tracker_arr_count_off,
             self.veh_tracker_arr_ptr_off,

@@ -13,8 +13,10 @@
 //! for the `--drive` share of them), sends its actions and looks, and builds its view of the
 //! others from snapshots the way the trainer does (a buffer per player and car, drawn 100 ms in
 //! the past on the estimated server clock). Drivers register a car, drive laps, park and get out;
-//! another driver then gets in and the server hands the car over. `--loss` and `--jitter`
-//! simulate a bad network on every bot's packets, both ways.
+//! another driver then gets in and the server hands the car over. `--passengers N` has N of the
+//! bots that do not drive ride along with a driver each (at the same spot, after parking a car of
+//! their own 200 m away), reporting their seat as the trainer does from a flaky "game". `--loss`
+//! and `--jitter` simulate a bad network on every bot's packets, both ways.
 //!
 //! Every second a status line shows how many bots are in, the players/cars each one sees, the
 //! snapshots it gets and misses (`late` = arrived after a newer one), the round trip of its own
@@ -24,8 +26,9 @@
 //!
 //! The exit code is 0 when sync held up and 1 when it did not: a bot never joined or was dropped,
 //! a bot never saw one of the others, a car had two controllers in one tick or someone in a
-//! driver's seat was not the one simulating that car, a car showed up twice, or actions and looks
-//! did not arrive intact. Bad options give 2. Leave a few seconds between runs against the same
+//! driver's seat was not the one simulating that car, a car showed up twice, an empty car was
+//! passed back and forth between players, a passenger claimed (or was shown in) the driver's
+//! seat, or actions and looks did not arrive intact. Bad options give 2. Leave a few seconds between runs against the same
 //! server: it keeps a player's slot for 10 s after they vanish (the bots say `BYE`, so normally
 //! the slots are freed at once).
 //!
@@ -46,8 +49,8 @@ const USAGE: &str = "\
 tides-bots: fake co-op players that walk, drive and report sync quality
 
   tides-bots [--server ADDR:PORT] [--count N] [--loss PERCENT] [--jitter MS]
-             [--seconds S] [--drive PERCENT] [--seed N] [--name PREFIX] [--local-port N]
-             [--quiet]
+             [--seconds S] [--drive PERCENT] [--passengers N] [--seed N] [--name PREFIX]
+             [--local-port N] [--quiet]
 
   --server      the tides-server to join (default 127.0.0.1:7788)
   --count       how many bots (default 4; the server takes 8 players by default)
@@ -55,6 +58,7 @@ tides-bots: fake co-op players that walk, drive and report sync quality
   --jitter      packets are held back up to this many ms each way (default 0)
   --seconds     how long to run (default 30)
   --drive       share of bots that get in a car, in percent (default 50)
+  --passengers  how many of the others ride along with a driver each (default 0)
   --seed        repeat a run's movements and network losses (default random)
   --name        bot names are this and a number (default Bot)
   --local-port  the first bot's UDP port, the others count up (default any free port)
@@ -100,6 +104,7 @@ fn parse_args() -> BotsConfig {
             "--jitter" => cfg.jitter_ms = num("a number of ms", 0.0, 5000.0) as u32,
             "--seconds" | "-t" => cfg.seconds = num("a number of seconds", 1.0, 86_400.0) as f32,
             "--drive" => cfg.drive_percent = num("a percentage", 0.0, 100.0) as f32,
+            "--passengers" => cfg.passengers = num("a whole number", 0.0, 255.0) as usize,
             "--seed" => cfg.seed = v.parse().unwrap_or_else(|_| fail("--seed must be a whole number")),
             "--name" => {
                 if v.is_empty() || v.len() > 9 || !v.chars().all(|c| c.is_ascii_graphic()) {

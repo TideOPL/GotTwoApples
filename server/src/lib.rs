@@ -36,8 +36,18 @@ use tides_coop_proto::{
 pub const PLAYER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time between ticks (snapshots).
 pub const TICK: Duration = Duration::from_millis(1000 / TICK_RATE as u64);
-/// An empty car stays with its controller while they are this close to it (m).
+/// An empty car stays with its controller while they are this close to it (m), and only a player
+/// this close takes over an empty car.
 pub const VEHICLE_HANDOVER_M: f32 = 150.0;
+/// Out to this far (m) an empty car stays with its controller unless someone within
+/// [`VEHICLE_HANDOVER_M`] is [`VEHICLE_HANDOVER_MARGIN_M`] nearer; further, it goes to the nearest
+/// player within [`VEHICLE_HANDOVER_M`], else to nobody (it stands where it was left). The trainer
+/// keeps copies of cars out to 300 m, so the controller still has the car in their game.
+pub const VEHICLE_KEEP_M: f32 = 250.0;
+/// How much nearer (m) someone must be to take an empty car from a controller who is further than
+/// [`VEHICLE_HANDOVER_M`]: two players at the same spot (a passenger and their driver) never pass
+/// a car back and forth.
+pub const VEHICLE_HANDOVER_MARGIN_M: f32 = 50.0;
 /// A car nobody has been within the stream radius of for this long is removed.
 pub const VEHICLE_IDLE: Duration = Duration::from_secs(60);
 /// Packets of another protocol version are answered at most this often per address.
@@ -45,6 +55,10 @@ pub const REFUSAL_EVERY: Duration = Duration::from_secs(1);
 /// A session's packets from a new address are taken once the old one has been silent this long
 /// (a home router that moved the player to another port).
 pub const ADDRESS_MOVE_AFTER: Duration = Duration::from_secs(3);
+/// After a driver leaves the driver's seat, it stays theirs this long: nobody else's claim is
+/// taken (a driver whose game said "on foot" for a moment gets the wheel straight back, and a
+/// passenger never takes the car from under them).
+pub const DRIVER_SEAT_HOLD: Duration = Duration::from_secs(1);
 const HELLOS_PER_SECOND_PER_IP: u32 = 5;
 /// Clients send at the tick rate; this leaves room for bursts.
 const STATES_PER_SECOND: u32 = 90;
@@ -126,6 +140,8 @@ pub struct Vehicle {
     pub seq: Option<u16>,
     /// The last time a player was within the stream radius of it.
     pub last_near: Instant,
+    /// The driver who last left its driver's seat, and when ([`DRIVER_SEAT_HOLD`]).
+    pub left_by: Option<(u16, Instant)>,
 }
 
 /// What a console command did.
@@ -167,6 +183,26 @@ fn clean_name(s: &str) -> String {
 
 fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum()
+}
+
+/// Who simulates an empty car (nobody in its driver's seat) next: its `controller` (0 = nobody),
+/// given where it is and where the players are (id, position). See [`VEHICLE_KEEP_M`].
+pub fn empty_car_controller(controller: u16, car: [f32; 3], players: &[(u16, [f32; 3])]) -> u16 {
+    let dist = |p: [f32; 3]| dist2(p, car).sqrt();
+    let nearest = players
+        .iter()
+        .map(|&(id, p)| (id, dist(p)))
+        .filter(|&(_, d)| d <= VEHICLE_HANDOVER_M)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let held = (controller != 0).then(|| players.iter().find(|&&(id, _)| id == controller).map(|&(_, p)| dist(p))).flatten();
+    match held {
+        Some(d) if d <= VEHICLE_HANDOVER_M => controller,
+        Some(d) if d <= VEHICLE_KEEP_M => match nearest {
+            Some((id, dn)) if id != controller && dn + VEHICLE_HANDOVER_MARGIN_M <= d => id,
+            _ => controller,
+        },
+        _ => nearest.map_or(0, |(id, _)| id),
+    }
 }
 
 /// Drops every extension record but those with the given tags.
@@ -430,17 +466,17 @@ impl Server {
         if p.seq.is_some_and(|last| !seq_newer(s.seq, last)) {
             return;
         }
-        let state = self.check_seat(i, s.state);
+        let state = self.check_seat(i, s.state, now);
         let p = &mut self.players[i];
         p.seq = Some(s.seq);
         p.state = Some(state);
         p.world = Some(s.world);
         ext::merge(&mut p.ext, ext::fit(&s.ext, MAX_EXT));
-        self.update_driver(i);
+        self.update_driver(i, now);
     }
 
     /// The state to keep: as reported, or on foot when the seat it claims cannot be had.
-    fn check_seat(&self, i: usize, state: PlayerState) -> PlayerState {
+    fn check_seat(&self, i: usize, state: PlayerState, now: Instant) -> PlayerState {
         if !state.in_vehicle() || state.vehicle_id == 0 {
             return state;
         }
@@ -452,6 +488,20 @@ impl Server {
         if state.seat == 0 && v.driver != 0 && v.driver != me && self.player(v.driver).is_some() {
             return state.on_foot();
         }
+        if state.seat == 0
+            && v.driver == 0
+            && let Some((left, at)) = v.left_by
+            && left != me
+            && now.duration_since(at) < DRIVER_SEAT_HOLD
+            && self.player(left).is_some()
+        {
+            return state.on_foot();
+        }
+        // The driver keeps the wheel whatever anyone else's last state says (a passenger's claim
+        // that got through while the seat was free must not put the driver on foot).
+        if state.seat == 0 && v.driver == me {
+            return state;
+        }
         let taken = self.players.iter().any(|o| {
             o.id != me && o.state.is_some_and(|s| s.in_vehicle() && s.vehicle_id == state.vehicle_id && s.seat == state.seat)
         });
@@ -459,7 +509,7 @@ impl Server {
     }
 
     /// Seat 0 is the driver's: the first to claim a free one gets it, and with it the car.
-    fn update_driver(&mut self, i: usize) {
+    fn update_driver(&mut self, i: usize, now: Instant) {
         let me = self.players[i].id;
         let driving = self.players[i].state.filter(PlayerState::is_driving).map_or(0, |s| s.vehicle_id);
         let before = self.players[i].driving;
@@ -469,6 +519,7 @@ impl Server {
             && v.driver == me
         {
             v.driver = 0;
+            v.left_by = Some((me, now));
         }
         if driving != 0
             && let Some(v) = self.vehicles.iter_mut().find(|v| v.id == driving)
@@ -553,6 +604,7 @@ impl Server {
             driver: 0,
             seq: None,
             last_near: now,
+            left_by: None,
         });
         self.players[i].local_vehicles.insert(m.local_id, id);
         Some(id)
@@ -561,19 +613,13 @@ impl Server {
     /// Decides who simulates each car, and removes cars nobody has been near.
     fn assign_vehicles(&mut self, now: Instant) {
         let r2 = f32::from(self.cfg.stream_radius).powi(2);
-        let h2 = VEHICLE_HANDOVER_M * VEHICLE_HANDOVER_M;
         let live: Vec<(u16, [f32; 3])> = self.players.iter().filter_map(|p| Some((p.id, p.pos()?))).collect();
         let connected: HashSet<u16> = self.players.iter().map(|p| p.id).collect();
         self.vehicles.retain_mut(|v| {
             if v.driver != 0 && !connected.contains(&v.driver) {
                 v.driver = 0;
             }
-            let nearest = live
-                .iter()
-                .map(|&(id, pos)| (id, dist2(pos, v.state.pos)))
-                .filter(|&(_, d)| d <= r2)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if nearest.is_some() {
+            if live.iter().any(|&(_, pos)| dist2(pos, v.state.pos) <= r2) {
                 v.last_near = now;
             }
             if now.duration_since(v.last_near) > VEHICLE_IDLE {
@@ -583,10 +629,7 @@ impl Server {
                 set_controller(v, v.driver);
                 return true;
             }
-            let keep = v.controller != 0 && live.iter().any(|&(id, pos)| id == v.controller && dist2(pos, v.state.pos) <= h2);
-            if !keep {
-                set_controller(v, nearest.map_or(0, |(id, _)| id));
-            }
+            set_controller(v, empty_car_controller(v.controller, v.state.pos, &live));
             true
         });
         let alive: HashSet<u16> = self.vehicles.iter().map(|v| v.id).collect();
@@ -1381,9 +1424,15 @@ mod tests {
         assert_eq!(s.player(bob.id).unwrap().state.unwrap().seat, 1);
         cat.at(&mut s, seated(20.0, 999, 0), t);
         assert!(!s.player(cat.id).unwrap().state.unwrap().in_vehicle());
-        // Ann gets out, Bob slides over: Bob drives and controls it, with his own sequence.
+        // Ann gets out: for a moment the seat stays hers (her game may have said "on foot" for a
+        // frame), and Bob's claim is turned down.
         ann.at(&mut s, on_foot(3.0), t);
         assert_eq!(s.vehicle(id).unwrap().driver, 0);
+        bob.at(&mut s, seated(1.0, id, 0), t);
+        assert!(!s.player(bob.id).unwrap().state.unwrap().in_vehicle());
+        assert_eq!(s.vehicle(id).unwrap().controller, ann.id);
+        // Then Bob slides over: Bob drives and controls it, with his own sequence.
+        let t = t + DRIVER_SEAT_HOLD;
         bob.at(&mut s, seated(1.0, id, 0), t);
         let v = s.vehicle(id).unwrap();
         assert_eq!((v.driver, v.controller, v.seq), (bob.id, bob.id, None));
@@ -1393,12 +1442,111 @@ mod tests {
         assert_eq!(s.vehicle(id).unwrap().state.pos, [7.0, 0.0, 0.0], "Ann's no longer do");
         let snap = snapshot(&s.tick(t), addr(2));
         assert_eq!(snap.controlled_by(bob.id).count(), 1);
-        // The driver leaves the server: the car goes to whoever is nearest.
+        // The driver leaves the server: the car goes to whoever is nearest, at once.
         let bye = Packet::Bye { session: bob.session }.encode();
         s.on_datagram(addr(2), &bye, t);
         s.tick(t);
         let v = s.vehicle(id).unwrap();
         assert_eq!((v.driver, v.controller), (0, ann.id));
+        ann.at(&mut s, seated(3.0, id, 0), t);
+        assert_eq!(s.vehicle(id).unwrap().driver, ann.id, "a driver who left the server holds no seat");
+    }
+
+    #[test]
+    fn a_passenger_never_takes_the_car_from_a_connected_driver() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        // Both far from where the cars were made, at the same spot: Ann drives, Bob rides along.
+        ann.at(&mut s, seated(1000.0, 0, 0), t);
+        let id = ann.register(&mut s, 1, car(1000.0, 0xAA), t);
+        ann.at(&mut s, seated(1000.0, id, 0), t);
+        bob.at(&mut s, seated(1000.5, id, 1), t);
+        let who = |s: &Server| {
+            let v = s.vehicle(id).unwrap();
+            (v.driver, v.controller)
+        };
+        let mut at = t;
+        for step in 0..200u32 {
+            at += Duration::from_millis(50);
+            // Bob's game hiccups now and then and claims the wheel; Ann's says "on foot" for one
+            // state now and then; snapshots go out all the while.
+            bob.at(&mut s, seated(1000.5, id, if step % 7 == 3 { 0 } else { 1 }), at);
+            ann.at(&mut s, if step % 23 == 11 { on_foot(1000.0) } else { seated(1000.0, id, 0) }, at);
+            s.tick(at);
+            assert_eq!(who(&s).1, ann.id, "step {step}: Ann keeps control");
+            if step % 23 != 11 {
+                assert_eq!(who(&s).0, ann.id, "step {step}: Ann drives");
+            }
+            let bob_shown = s.player(bob.id).unwrap().state.unwrap();
+            assert!(!bob_shown.is_driving(), "step {step}: Bob is never shown at the wheel");
+        }
+        // Ann gets out for good and Bob moves over once the seat is free.
+        ann.at(&mut s, on_foot(1003.0), at);
+        at += DRIVER_SEAT_HOLD + Duration::from_millis(50);
+        bob.at(&mut s, seated(1000.5, id, 0), at);
+        s.tick(at);
+        assert_eq!(who(&s), (bob.id, bob.id));
+        // Ann's late claim of the seat Bob now holds is turned down; he keeps it.
+        ann.at(&mut s, seated(1000.0, id, 0), at);
+        bob.at(&mut s, seated(1000.5, id, 0), at);
+        s.tick(at);
+        assert_eq!(who(&s), (bob.id, bob.id));
+        assert!(!s.player(ann.id).unwrap().state.unwrap().in_vehicle());
+    }
+
+    #[test]
+    fn players_at_the_same_spot_never_pass_an_empty_car_back_and_forth() {
+        // The car is 200 m from where both stand (beyond the 150 m hand-over distance).
+        let car_at = [0.0, 0.0, 0.0];
+        let (ann, bob) = (1, 2);
+        let mut c = empty_car_controller(0, car_at, &[(ann, [200.0, 0.0, 0.0]), (bob, [200.5, 0.0, 0.0])]);
+        assert_eq!(c, 0, "nobody within 150 m: nobody takes it");
+        c = ann;
+        for i in 0..1000u32 {
+            // They jitter around each other, either one nearer at times.
+            let wobble = if i % 2 == 0 { 0.7 } else { -0.7 };
+            let players = [(ann, [200.0 + wobble, 0.0, 0.0]), (bob, [200.0 - wobble, 0.0, 0.0])];
+            c = empty_car_controller(c, car_at, &players);
+            assert_eq!(c, ann, "step {i}");
+        }
+        // Near the car the nearest takes it only when the controller is beyond 150 m, and only if
+        // clearly nearer.
+        assert_eq!(empty_car_controller(ann, car_at, &[(ann, [149.0, 0.0, 0.0]), (bob, [1.0, 0.0, 0.0])]), ann);
+        assert_eq!(empty_car_controller(ann, car_at, &[(ann, [180.0, 0.0, 0.0]), (bob, [140.0, 0.0, 0.0])]), ann);
+        assert_eq!(empty_car_controller(ann, car_at, &[(ann, [180.0, 0.0, 0.0]), (bob, [120.0, 0.0, 0.0])]), bob);
+        assert_eq!(empty_car_controller(ann, car_at, &[(ann, [260.0, 0.0, 0.0]), (bob, [149.0, 0.0, 0.0])]), bob);
+        assert_eq!(empty_car_controller(ann, car_at, &[(ann, [260.0, 0.0, 0.0]), (bob, [151.0, 0.0, 0.0])]), 0);
+        // A controller who left (not among the players): the nearest within 150 m.
+        assert_eq!(empty_car_controller(ann, car_at, &[(bob, [100.0, 0.0, 0.0])]), bob);
+
+        // The same through the server: a car parked 200 m away from two players standing together.
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut a = Tc::join(&mut s, 1, "Ann", t);
+        let mut b = Tc::join(&mut s, 2, "Bob", t);
+        a.at(&mut s, on_foot(0.0), t);
+        b.at(&mut s, on_foot(0.5), t);
+        let id = a.register(&mut s, 1, car(0.0, 0xAA), t);
+        let mut at = t;
+        let mut changes = 0;
+        let mut last = a.id;
+        for i in 0..400u32 {
+            at += Duration::from_millis(50);
+            // Walk away together, then stand 200 m off, Bob a little nearer every other state.
+            let x = (i as f32 * 2.0).min(200.0);
+            let wobble = if i % 2 == 0 { 0.6 } else { -0.6 };
+            a.at(&mut s, on_foot(x + wobble), at);
+            b.at(&mut s, on_foot(x - wobble), at);
+            s.tick(at);
+            let c = s.vehicle(id).unwrap().controller;
+            if c != last {
+                changes += 1;
+                last = c;
+            }
+        }
+        assert_eq!((changes, last), (0, a.id), "the car stayed with Ann");
     }
 
     #[test]

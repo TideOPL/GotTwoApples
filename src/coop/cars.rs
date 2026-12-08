@@ -14,6 +14,13 @@
 //! A car you drive that the server does not know yet is registered under a local id of your own
 //! ([`Pending`]) until `VEHICLE_ASSIGN` says which vehicle id it got. Nothing here touches the
 //! game: hook.rs spawns, moves and reads the entities.
+//!
+//! Copies are spawned like the trainer's own cars and then let go of, so the game removes them
+//! when the player is far from them (the first two-player test lost every copy that way, again and
+//! again, while the players rode together hundreds of metres from a parked car). So a copy is
+//! spawned only within [`COPY_SPAWN_M`] of the player and removed beyond [`COPY_KEEP_M`]; one that
+//! vanishes anyway is spawned again only after a growing wait, with its distance in the log; and
+//! the car the player sits in is never taken for gone.
 
 use tides_coop_proto::{VehKit, VehLooks, VehStatus, VehicleEntry, VehicleState, ext, seq_newer};
 
@@ -32,6 +39,23 @@ pub const PENDING_FORGET_MS: f64 = 3000.0;
 pub const REGISTER_GRACE_MS: f64 = 2000.0;
 /// Cars you got out of before the server answered are remembered this long to be found again.
 const ORPHAN_KEEP_MS: f64 = 10_000.0;
+/// A copy of a car is spawned only this close to the player (m).
+pub const COPY_SPAWN_M: f32 = 150.0;
+/// A copy of a drawn car this far from the player (m) is removed (spawned again within
+/// [`COPY_SPAWN_M`]). Beyond the server's 250 m an empty car is no longer kept with its controller.
+pub const COPY_KEEP_M: f32 = 250.0;
+/// After a copy vanished from the game, the next is spawned only after this long (ms), doubled for
+/// each vanish in a row up to [`VANISH_WAIT_MAX_MS`].
+pub const VANISH_WAIT_MS: f64 = 2000.0;
+pub const VANISH_WAIT_MAX_MS: f64 = 30_000.0;
+/// A copy that lasted this long (ms) ends a run of vanishes.
+const COPY_STABLE_MS: f64 = 10_000.0;
+/// "Looked gone but you sit in it" is logged at most this often per car (ms).
+const SEATED_GONE_LOG_MS: f64 = 10_000.0;
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -74,6 +98,12 @@ pub struct Car {
     last_ms: f64,
     claim_since: Option<f64>,
     no_claim_until: f64,
+    /// When the copy was spawned (server time).
+    spawned_ms: f64,
+    /// Copies that vanished in a row, and no new copy before this (server time).
+    vanished: u32,
+    respawn_at_ms: f64,
+    seated_gone_logged_ms: f64,
 }
 
 impl Car {
@@ -96,6 +126,10 @@ impl Car {
             last_ms: now_ms,
             claim_since: None,
             no_claim_until: f64::MIN,
+            spawned_ms: now_ms,
+            vanished: 0,
+            respawn_at_ms: f64::MIN,
+            seated_gone_logged_ms: f64::MIN,
         }
     }
 }
@@ -151,6 +185,8 @@ pub struct CarBook {
     /// Cars you got out of while their registration was unanswered: (entity, model, local id, when).
     orphans: Vec<(u64, u64, u16, f64)>,
     seat: Option<LocalSeat>,
+    /// Where the local player is (None: not known, no distance limits).
+    local_pos: Option<[f32; 3]>,
     newest_ms: f64,
     /// What happened, for the log ("Co-op: ..."), taken with [`CarBook::take_log`].
     log: Vec<String>,
@@ -193,6 +229,21 @@ impl CarBook {
 
     pub fn take_log(&mut self) -> Vec<String> {
         std::mem::take(&mut self.log)
+    }
+
+    /// Where the local player is now (copies are spawned and kept by distance from here).
+    pub fn set_local_pos(&mut self, pos: [f32; 3]) {
+        self.local_pos = Some(pos).filter(|p| p.iter().all(|v| v.is_finite()));
+    }
+
+    /// How far car `c` (its newest state) is from the local player, if both are known.
+    fn dist_to_me(&self, c: &Car) -> Option<f32> {
+        Some(dist(self.local_pos?, c.track.latest()?.pos))
+    }
+
+    /// Whether the local player sits in `entity`.
+    pub fn sitting_in(&self, entity: u64) -> bool {
+        entity != 0 && self.seat.is_some_and(|s| s.entity == entity)
     }
 
     /// Local ids the client must forget before they are used again.
@@ -457,18 +508,47 @@ impl CarBook {
 
     /// Cars that need an entity in this game: drawn cars not spawned yet, and cars you are to
     /// simulate that are not here (after [`REGISTER_GRACE_MS`], and never while a registration
-    /// is unanswered, as it may be that very car). With where to put them.
+    /// is unanswered, as it may be that very car). Only within [`COPY_SPAWN_M`] of the player,
+    /// and not while waiting after a vanished copy. Nearest first, with where to put them.
     pub fn spawn_wants(&self) -> Vec<(u16, u64, VehicleState)> {
-        self.cars
+        let mut out: Vec<(f32, (u16, u64, VehicleState))> = self
+            .cars
             .iter()
-            .filter(|c| c.entity == 0 && !c.lost)
+            .filter(|c| c.entity == 0 && !c.lost && self.newest_ms >= c.respawn_at_ms)
             .filter(|c| match c.role {
                 Role::Draw => true,
                 Role::Claiming => false,
                 Role::Control => self.pending.is_empty() && self.newest_ms - c.first_ms >= REGISTER_GRACE_MS,
             })
-            .filter_map(|c| Some((c.id, c.model, *c.track.latest()?)))
-            .collect()
+            .filter_map(|c| {
+                let d = self.dist_to_me(c).unwrap_or(0.0);
+                (d <= COPY_SPAWN_M).then_some((d, (c.id, c.model, *c.track.latest()?)))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.into_iter().map(|(_, w)| w).collect()
+    }
+
+    /// Removes the copies of drawn cars further than [`COPY_KEEP_M`] from the player (never the
+    /// car they sit in). Returns the entities to remove.
+    pub fn drop_far(&mut self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for i in 0..self.cars.len() {
+            let c = &self.cars[i];
+            if c.role != Role::Draw || !c.spawned_here || c.entity == 0 || self.sitting_in(c.entity) {
+                continue;
+            }
+            let Some(d) = self.dist_to_me(c).filter(|&d| d > COPY_KEEP_M) else { continue };
+            let c = &mut self.cars[i];
+            out.push(c.entity);
+            c.entity = 0;
+            c.spawned_here = false;
+            self.log.push(format!(
+                "car #{} is {d:.0} m from you: removing its copy (shown again within {COPY_SPAWN_M:.0} m)",
+                c.id
+            ));
+        }
+        out
     }
 
     fn entity_free(&self, entity: u64) -> bool {
@@ -484,6 +564,7 @@ impl CarBook {
             Some(c) if c.entity == 0 && c.model == model && !c.lost => {
                 c.entity = entity;
                 c.spawned_here = true;
+                c.spawned_ms = self.newest_ms;
                 true
             }
             _ => false,
@@ -506,19 +587,55 @@ impl CarBook {
         }
     }
 
-    /// The entity of a car disappeared from this game.
+    /// The entity of a car disappeared from this game. Never the car the player sits in: that one
+    /// the game has, whatever the check said (logged, at most every 10 s).
     pub fn entity_gone(&mut self, entity: u64) {
+        self.entity_gone_while(entity, false);
+    }
+
+    /// [`CarBook::entity_gone`], where `seated` says the game has the player in that car right now
+    /// (newer than the seat of the last tick).
+    pub fn entity_gone_while(&mut self, entity: u64, seated: bool) {
+        if entity == 0 {
+            return;
+        }
+        let now = self.newest_ms;
+        if seated || self.sitting_in(entity) {
+            if let Some(c) = self.cars.iter_mut().find(|c| c.entity == entity)
+                && now - c.seated_gone_logged_ms >= SEATED_GONE_LOG_MS
+            {
+                c.seated_gone_logged_ms = now;
+                self.log.push(format!("car #{} looked gone from your game, but you sit in it: keeping it", c.id));
+            }
+            return;
+        }
         let mut log = None;
-        if let Some(c) = self.cars.iter_mut().find(|c| c.entity == entity && entity != 0) {
+        if let Some(i) = self.cars.iter().position(|c| c.entity == entity) {
+            let far = self.dist_to_me(&self.cars[i]).map_or_else(|| "distance not known".to_owned(), |d| format!("{d:.0} m from you"));
+            let c = &mut self.cars[i];
             if !c.spawned_here && c.local_id != 0 && c.role == Role::Control {
                 // Your own car left your game (replaced, cleaned up): the next car you register
                 // takes its local id, which tells the server.
                 c.lost = true;
                 self.free_local.push(c.local_id);
                 self.forget.push(c.local_id);
-                log = Some(format!("your car #{} is gone from your game", c.id));
+                log = Some(format!("your car #{} is gone from your game ({far})", c.id));
             } else {
-                log = Some(format!("car #{} vanished from your game: it will be shown again", c.id));
+                let age_ms = now - c.spawned_ms;
+                if !c.spawned_here || age_ms >= COPY_STABLE_MS {
+                    c.vanished = 0;
+                }
+                c.vanished += 1;
+                let wait = (VANISH_WAIT_MS * 2f64.powi(c.vanished.min(16) as i32 - 1)).min(VANISH_WAIT_MAX_MS);
+                c.respawn_at_ms = now + wait;
+                let what = if c.spawned_here { format!("its copy was {:.1} s old", age_ms.max(0.0) / 1000.0) } else { "not a copy".to_owned() };
+                log = Some(format!(
+                    "car #{} vanished from your game ({far}, {:?}, {what}, {} in a row): shown again in {:.0} s if within {COPY_SPAWN_M:.0} m",
+                    c.id,
+                    c.role,
+                    c.vanished,
+                    wait / 1000.0
+                ));
                 c.spawned_here = false;
             }
             c.entity = 0;
@@ -944,6 +1061,98 @@ mod tests {
         assert!(book.bind_spawned(13, MODEL, 0x9900));
         assert!(!book.bind_spawned(13, MODEL, 0x9A00), "a second copy is refused");
         assert_eq!(book.reports().len(), 1, "then simulated and reported");
+    }
+
+    #[test]
+    fn copies_are_spawned_near_you_and_removed_far_away() {
+        let mut book = CarBook::new(ME);
+        let mut ent = 0x2_0000u64;
+        book.set_local_pos([0.0, 0.0, 0.0]);
+        // Two parked cars: one 120 m away, one 400 m away (in the server's 500 m, not in ours).
+        book.on_snapshot(0.0, None, &[entry(20, ANN, 1, 400.0), entry(21, ANN, 1, 120.0)]);
+        let wants: Vec<u16> = book.spawn_wants().iter().map(|w| w.0).collect();
+        assert_eq!(wants, [21], "only the near one");
+        assert_eq!(spawn_wanted(&mut book, &mut ent), 1);
+        // You walk towards the far one: it comes within 150 m and is spawned, nearest first.
+        book.set_local_pos([260.0, 0.0, 0.0]);
+        assert_eq!(book.spawn_wants().iter().map(|w| w.0).collect::<Vec<_>>(), [20]);
+        assert_eq!(spawn_wanted(&mut book, &mut ent), 1);
+        // The near one is now 140 m behind you: kept (it goes beyond 250 m).
+        assert!(book.drop_far().is_empty());
+        book.set_local_pos([380.0, 0.0, 0.0]);
+        let far = book.car(21).unwrap().entity;
+        assert_eq!(book.drop_far(), vec![far]);
+        assert_eq!(book.car(21).unwrap().entity, 0);
+        assert!(book.take_log().iter().any(|l| l.contains("car #21 is 260 m from you: removing its copy")));
+        assert!(book.spawn_wants().is_empty(), "not spawned again until you come back");
+        // A car that drives off with you inside is never removed, however far it gets.
+        let e20 = book.car(20).unwrap().entity;
+        book.local_tick(100.0, Some(LocalSeat { entity: e20, model: MODEL, driver: false }));
+        book.set_local_pos([5000.0, 0.0, 0.0]);
+        assert!(book.drop_far().is_empty());
+        assert_eq!(book.car(20).unwrap().entity, e20);
+        // Your own car is never a copy and never removed for being far.
+        let mut b2 = CarBook::new(ME);
+        b2.local_tick(0.0, Some(LocalSeat { entity: 0xB0B0, model: MODEL, driver: true }));
+        let l = b2.reports()[0].local_id;
+        b2.on_assign(l, 22);
+        b2.on_snapshot(50.0, None, &[entry(22, ANN, 1, 0.0)]);
+        b2.local_tick(60.0, None);
+        b2.set_local_pos([9000.0, 0.0, 0.0]);
+        assert!(b2.drop_far().is_empty());
+    }
+
+    #[test]
+    fn a_vanished_copy_waits_longer_each_time_and_the_car_you_sit_in_is_never_gone() {
+        let mut book = CarBook::new(ME);
+        let mut ent = 0x3_0000u64;
+        book.set_local_pos([0.0, 0.0, 0.0]);
+        let mut t = 0.0;
+        let mut seq = 1u16;
+        let mut snap = |book: &mut CarBook, t: f64| {
+            seq += 1;
+            book.on_snapshot(t, None, &[entry(30, ANN, seq, 100.0)]);
+        };
+        snap(&mut book, t);
+        assert_eq!(spawn_wanted(&mut book, &mut ent), 1);
+        // The game removes the copy at once, again and again: 2 s, 4 s, 8 s... up to 30 s between.
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            let e = book.car(30).unwrap().entity;
+            book.entity_gone(e);
+            let since = t;
+            loop {
+                t += 50.0;
+                snap(&mut book, t);
+                if !book.spawn_wants().is_empty() {
+                    break;
+                }
+            }
+            waits.push(((t - since) / 1000.0).round() as u32);
+            assert_eq!(spawn_wanted(&mut book, &mut ent), 1);
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30]);
+        let log = book.take_log();
+        assert!(log.iter().any(|l| l.contains("car #30 vanished from your game (100 m from you, Draw, its copy was 0.0 s old, 1 in a row): shown again in 2 s")), "{log:?}");
+        // A copy that lasted ends the run.
+        t += COPY_STABLE_MS + 50.0;
+        snap(&mut book, t);
+        book.entity_gone(book.car(30).unwrap().entity);
+        assert!(book.take_log().iter().any(|l| l.contains("1 in a row")));
+        t += VANISH_WAIT_MS + 50.0;
+        snap(&mut book, t);
+        assert_eq!(spawn_wanted(&mut book, &mut ent), 1);
+
+        // You ride in it: a check that says it is gone is wrong, and it stays (logged once in 10 s).
+        let e = book.car(30).unwrap().entity;
+        book.local_tick(t, Some(LocalSeat { entity: e, model: MODEL, driver: false }));
+        for _ in 0..50 {
+            book.entity_gone(e);
+        }
+        assert_eq!(book.car(30).unwrap().entity, e);
+        assert_eq!(book.take_log().iter().filter(|l| l.contains("you sit in it: keeping it")).count(), 1);
+        assert!(book.spawn_wants().is_empty());
+        assert!(book.entities_unique());
     }
 
     const KIT: u32 = 0x4B17;

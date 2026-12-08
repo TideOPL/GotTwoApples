@@ -15,10 +15,19 @@
 //! of parked cars; a driver on foot takes a car off the board (someone else's first), sits in its
 //! driver's seat and drives it once the server makes them its controller: a hand-over.
 //!
+//! Passengers (`passengers`, taken from the bots that do not drive) each ride with a driver of
+//! their own, who then drives all run: the passenger first parks a car of its own
+//! [`PASSENGER_CAR_AWAY_M`] from the area (so an empty car stands far from two players at the same
+//! spot), then gets in beside its driver and rides along. It reports its seat the way the trainer
+//! does ([`tides_coop_proto::seat::SeatKeeper`]) from a flaky "game" that often cannot say which
+//! seat it is in, says now and then it is in no car, and misses that the driver drives.
+//!
 //! The bots share one process, so they can check each other: who saw whom, that what a bot sent
 //! arrived unchanged (actions, looks), how long a state took from one bot to another, that every
 //! car has one controller in each tick, that whoever is in a driver's seat is the one simulating
-//! that car, and that no car shows up twice.
+//! that car, that no car shows up twice, that an empty car is not passed back and forth
+//! ([`PING_PONG_CHANGES`] changes of controller within [`PING_PONG_TICKS`] with nobody at the wheel)
+//! and that a passenger never claims, nor is shown in, the driver's seat of the car it rides in.
 
 mod bot;
 pub mod mover;
@@ -34,6 +43,14 @@ use tides_coop_proto::{ActionState, DEFAULT_COOP_PORT, PedStatus, PlayerState};
 
 pub use bot::{Bot, BotStats};
 use net::{Impairment, Rng};
+
+/// How far from the area's centre a passenger parks its own car (m): beyond the server's 150 m
+/// hand-over distance from where the riders are, within its stream radius.
+pub const PASSENGER_CAR_AWAY_M: f32 = 200.0;
+/// An empty car changing controller this many times within [`PING_PONG_TICKS`] snapshot ticks
+/// (5 s) is being passed back and forth.
+pub const PING_PONG_CHANGES: usize = 3;
+pub const PING_PONG_TICKS: u32 = 100;
 
 /// Settings for a run.
 #[derive(Clone, Debug)]
@@ -60,6 +77,10 @@ pub struct BotsConfig {
     pub walk_secs: (f32, f32),
     /// Time between two bots starting to join (the server takes 5 `HELLO`s a second from one address).
     pub join_gap: Duration,
+    /// Bots (of those that do not drive) that ride along with a driver as passengers.
+    pub passengers: usize,
+    /// Passengers work their seat out with the trainer's old rule (to check the checks catch it).
+    pub naive_passengers: bool,
     /// Print a status line this often (None = no status lines).
     pub status_every: Option<Duration>,
 }
@@ -83,6 +104,8 @@ impl Default for BotsConfig {
             walk_secs: (1.0, 2.0),
             join_gap: Duration::from_millis(300),
             status_every: Some(Duration::from_secs(1)),
+            passengers: 0,
+            naive_passengers: false,
         }
     }
 }
@@ -168,6 +191,13 @@ pub struct Shared {
     pub controller_checks: u64,
     pub handovers_done: u64,
     problems: Vec<(String, u64, String)>,
+    /// Player names and the passengers' player ids.
+    pub names: HashMap<u16, String>,
+    pub passenger_pids: HashSet<u16>,
+    /// Each car's newest (tick, controller), and the ticks it changed controller with nobody at
+    /// the wheel lately.
+    car_last: HashMap<u16, (u32, u16)>,
+    empty_changes: HashMap<u16, VecDeque<u32>>,
 }
 
 impl Shared {
@@ -195,6 +225,16 @@ impl Shared {
         self.sent.get(bot)?.iter().rev().find(|s| s.seq == seq).copied()
     }
 
+    /// The newest `STATE` bot `bot` sent.
+    pub fn last_sent(&self, bot: usize) -> Option<SentState> {
+        self.sent.get(bot)?.back().copied()
+    }
+
+    /// Bot `bot`'s player id, once it joined.
+    pub fn pid_of(&self, bot: usize) -> Option<u16> {
+        self.pid_bot.iter().find(|&(_, &b)| b == bot).map(|(&p, _)| p)
+    }
+
     /// Another bot's state `seq` reached a viewer: how long it took, and whether a seat claim in
     /// it was refused.
     pub fn on_new_state(&mut self, bot: usize, seq: u16, relayed: PlayerState, now: Instant, viewer: &mut BotStats) {
@@ -207,7 +247,8 @@ impl Shared {
     }
 
     /// Car `vid` had `controller` in `tick`, as one bot saw it: every bot must see the same one.
-    pub fn on_car_in_tick(&mut self, tick: u32, vid: u16, controller: u16, viewer: &str) {
+    /// `driven`: someone sat at its wheel in that tick.
+    pub fn on_car_in_tick(&mut self, tick: u32, vid: u16, controller: u16, driven: bool, viewer: &str) {
         self.controller_checks += 1;
         match self.car_ticks.get(&(tick, vid)) {
             Some((c, first)) if *c != controller => {
@@ -217,7 +258,34 @@ impl Shared {
             Some(_) => {}
             None => {
                 self.car_ticks.insert((tick, vid), (controller, viewer.to_owned()));
+                self.on_controller(tick, vid, controller, driven);
             }
+        }
+    }
+
+    /// The first sighting of car `vid` in `tick`: an empty car that keeps changing controller is
+    /// a problem (two players at the same spot passing it back and forth).
+    fn on_controller(&mut self, tick: u32, vid: u16, controller: u16, driven: bool) {
+        let before = match self.car_last.get(&vid) {
+            Some(&(t, _)) if t >= tick => return,
+            last => last.map(|&(_, c)| c),
+        };
+        self.car_last.insert(vid, (tick, controller));
+        if driven || before.is_none_or(|c| c == controller) {
+            return;
+        }
+        let q = self.empty_changes.entry(vid).or_default();
+        q.push_back(tick);
+        while q.front().is_some_and(|&t| t + PING_PONG_TICKS < tick) {
+            q.pop_front();
+        }
+        if q.len() >= PING_PONG_CHANGES {
+            let span = f64::from(tick - q[0]) / 20.0;
+            let n = q.len();
+            self.problem(
+                "empty-car-ping-pong",
+                format!("car {vid} changed controller {n} times in {span:.1} s with nobody at the wheel (now player {controller}, tick {tick})"),
+            );
         }
     }
 
@@ -271,6 +339,9 @@ pub struct Report {
     pub controller_checks: u64,
     pub handovers_done: u64,
     pub cars_registered: usize,
+    /// Passengers, and the ticks they rode in a driver's car.
+    pub passengers: usize,
+    pub ride_ticks: u64,
 }
 
 impl Report {
@@ -327,6 +398,13 @@ impl Report {
             "Checks: {} driven-car entries (driver = controller), {} car-in-tick entries (one controller each), {} cars registered, {} hand-overs",
             self.driven_checks, self.controller_checks, self.cars_registered, self.handovers_done
         );
+        if self.passengers > 0 {
+            let _ = writeln!(
+                s,
+                "Passengers: {} riding along with a driver each, {} ticks in all",
+                self.passengers, self.ride_ticks
+            );
+        }
         for w in &self.warnings {
             let _ = writeln!(s, "Warning: {w}");
         }
@@ -423,15 +501,32 @@ pub fn run(cfg: &BotsConfig, out: &mut dyn FnMut(&str)) -> std::io::Result<Repor
         // Drivers spread evenly through the bots.
         let driver = drivers > 0 && (i + 1) * drivers / n > i * drivers / n;
         let model = 0x7B07_0000_0000 | run_tag | i as u64;
-        if driver {
-            sh.bot_models.insert(model);
-        }
         let join_at = start + cfg.join_gap * i as u32;
         bots.push(Bot::new(i, driver, model, sock, cfg, imp, rng.next_u64(), join_at, start));
     }
+    // Passengers: the first bots that do not drive, each with a driver of its own.
+    let driver_idx: Vec<usize> = bots.iter().filter(|b| b.driver).map(|b| b.idx).collect();
+    let riders: Vec<usize> = bots.iter().filter(|b| !b.driver).map(|b| b.idx).take(cfg.passengers.min(driver_idx.len())).collect();
+    for (k, &r) in riders.iter().enumerate() {
+        let d = driver_idx[k];
+        bots[d].carries = true;
+        let b = &mut bots[r];
+        b.ride_with = Some(d);
+        b.naive_seat = cfg.naive_passengers;
+        b.far_car_at = [cfg.centre[0] + PASSENGER_CAR_AWAY_M, cfg.centre[1] + 20.0 * k as f32, cfg.centre[2]];
+    }
+    for b in &bots {
+        if b.driver || b.ride_with.is_some() {
+            sh.bot_models.insert(b.car_model);
+        }
+    }
     out(&format!(
-        "tides-bots: {n} bots ({drivers} driving) joining {} with {}% loss and up to {} ms jitter each way, for {} s",
-        cfg.server, cfg.loss_percent, cfg.jitter_ms, cfg.seconds
+        "tides-bots: {n} bots ({drivers} driving, {} riding along) joining {} with {}% loss and up to {} ms jitter each way, for {} s",
+        riders.len(),
+        cfg.server,
+        cfg.loss_percent,
+        cfg.jitter_ms,
+        cfg.seconds
     ));
 
     let deadline = start + Duration::from_secs_f32(cfg.seconds.max(0.0));
@@ -523,8 +618,15 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
     for (_, count, msg) in &sh.problems {
         problems.push(if *count > 1 { format!("{msg} (and {} more like it)", count - 1) } else { msg.clone() });
     }
-    if drivers > 0 && sh.car_origin.len() < drivers {
-        problems.push(format!("only {} of {drivers} drivers got an id for their car", sh.car_origin.len()));
+    let passengers = bots.iter().filter(|b| b.ride_with.is_some()).count();
+    let owners = drivers + passengers;
+    if owners > 0 && sh.car_origin.len() < owners {
+        problems.push(format!("only {} of {owners} bots with a car of their own got an id for it", sh.car_origin.len()));
+    }
+    for b in bots.iter().filter(|b| b.ride_with.is_some()) {
+        if b.stats.player_id.is_some() && elapsed >= Duration::from_secs(4) && b.stats.ride_ticks == 0 {
+            problems.push(format!("{} never got to ride along with its driver", b.name));
+        }
     }
     if drivers > 0 && sh.driven_checks == 0 && joined.len() > 1 {
         warnings.push("no bot ever saw another one driving: nothing checked the controller of a driven car".into());
@@ -551,5 +653,41 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
         controller_checks: sh.controller_checks,
         handovers_done: sh.handovers_done,
         cars_registered: sh.car_origin.len(),
+        passengers,
+        ride_ticks: bots.iter().map(|b| b.stats.ride_ticks).sum(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn problems(sh: &Shared) -> Vec<&str> {
+        sh.problems.iter().map(|(k, _, _)| k.as_str()).collect()
+    }
+
+    #[test]
+    fn an_empty_car_passed_back_and_forth_is_a_problem() {
+        // Every few ticks the empty car 5 goes to the other player: caught.
+        let mut sh = Shared::new(2);
+        for (i, tick) in (100..200u32).step_by(5).enumerate() {
+            let controller = if i % 2 == 0 { 1 } else { 2 };
+            sh.on_car_in_tick(tick, 5, controller, false, "Bot1");
+            // Other viewers of the same tick change nothing.
+            sh.on_car_in_tick(tick, 5, controller, false, "Bot2");
+        }
+        assert_eq!(problems(&sh), ["empty-car-ping-pong"]);
+
+        // A car handed from driver to driver (someone at the wheel each time), or an empty car
+        // that changes hands now and then, is fine; so are late ticks.
+        let mut sh = Shared::new(2);
+        for (i, tick) in (100..400u32).step_by(5).enumerate() {
+            sh.on_car_in_tick(tick, 6, if i % 2 == 0 { 1 } else { 2 }, true, "Bot1");
+        }
+        for (i, tick) in (100..2000u32).step_by(60).enumerate() {
+            sh.on_car_in_tick(tick, 7, if i % 2 == 0 { 1 } else { 0 }, false, "Bot1");
+            sh.on_car_in_tick(tick - 30, 7, 9, false, "Bot2");
+        }
+        assert!(problems(&sh).is_empty(), "{:?}", sh.problems);
     }
 }

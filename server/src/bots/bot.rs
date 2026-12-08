@@ -8,6 +8,7 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use tides_coop_proto::client::{Client, ClientEvent, Closed, ENTITY_TIMEOUT, Interpolator, RENDER_DELAY_MS};
+use tides_coop_proto::seat::{SeatInput, SeatKeeper};
 use tides_coop_proto::{
     ActionState, Packet, PedLooks, PedStatus, PlayerState, Snapshot, TICK_RATE, VehLooks, VehStatus, VehicleState, World, act, ext, pflag, seq_newer,
 };
@@ -25,6 +26,14 @@ const LOOKS_EVERY: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(1000 / TICK_RATE as u64);
 /// How often the bot "draws a frame" (samples every interpolator).
 const FRAME: Duration = Duration::from_millis(16);
+/// A passenger's flaky "game": the share of ticks it cannot say which seat the passenger is in,
+/// says they are in no car (a seat warp finishing), and the newest snapshots miss that the driver
+/// drives. The seat they were put in is remembered for [`PLACED_FOR`] only, as the trainer forgets
+/// it when the car's copy changes.
+const GAME_SEAT_UNKNOWN: f32 = 0.4;
+const NO_CAR_FOR_A_TICK: f32 = 0.03;
+const DRIVER_NOT_SEEN: f32 = 0.25;
+const PLACED_FOR: Duration = Duration::from_secs(1);
 
 /// What one bot counted.
 #[derive(Clone, Debug, Default)]
@@ -59,6 +68,8 @@ pub struct BotStats {
     pub handovers_seen: u64,
     /// Cars this bot took over from another bot by getting in.
     pub handovers_done: u64,
+    /// Ticks this bot rode in another bot's car as a passenger.
+    pub ride_ticks: u64,
     pub claims: u64,
     /// Claims given up because the car never became ours.
     pub claims_refused: u64,
@@ -92,11 +103,16 @@ enum Phase {
     /// In the driver's seat of a parked car, waiting for the server to make it ours.
     Claiming { spot: Parked, since: Instant },
     Driving { vid: u16, car: VehicleState, drive: Drive, until: Instant, from_tick: u32 },
+    /// A passenger: waiting for its driver to drive (`vid` 0), then riding in car `vid` with them,
+    /// at the same spot, from `since`.
+    Riding { vid: u16, since: Option<Instant> },
 }
 
 /// A player as this bot sees them.
 struct SeenPlayer {
     interp: Interpolator<PlayerState>,
+    /// Their newest state.
+    latest: PlayerState,
     seq: u16,
     last_seen: Instant,
     last_push: i64,
@@ -210,6 +226,19 @@ pub struct Bot {
     pub registered: Option<u16>,
     pub stats: BotStats,
     started_at: Instant,
+    /// The driver bot this bot rides with (None: not a passenger). A passenger first parks a car
+    /// of its own at `far_car_at`, then rides with its driver for the rest of the run.
+    pub ride_with: Option<usize>,
+    pub far_car_at: [f32; 3],
+    /// A driver carrying a passenger: drives all run.
+    pub carries: bool,
+    /// Work the passenger's seat out with the trainer's old rule, not [`SeatKeeper`] (to check
+    /// that the checks catch it).
+    pub naive_seat: bool,
+    seat_keeper: SeatKeeper,
+    /// The seat a riding passenger reports this tick (None: on foot), and where it is.
+    ride_seat: Option<u8>,
+    ride_pos: [f32; 3],
 }
 
 impl Bot {
@@ -249,6 +278,13 @@ impl Bot {
             registered: None,
             stats: BotStats::default(),
             started_at: now,
+            ride_with: None,
+            far_car_at: cfg.centre,
+            carries: false,
+            naive_seat: false,
+            seat_keeper: SeatKeeper::default(),
+            ride_seat: None,
+            ride_pos: cfg.centre,
         }
     }
 
@@ -311,7 +347,14 @@ impl Bot {
                 sh.pid_bot.insert(w.player_id, self.idx);
                 self.next_tick = now;
                 self.last_tick = now;
-                self.phase = if self.driver {
+                sh.names.insert(w.player_id, self.name.clone());
+                if self.ride_with.is_some() {
+                    sh.passenger_pids.insert(w.player_id);
+                }
+                self.phase = if self.ride_with.is_some() {
+                    let heading = self.rng.range(0.0, 360.0);
+                    Phase::Registering { car: mover::spawn_car(self.car_model, self.far_car_at, heading) }
+                } else if self.driver {
                     let heading = self.rng.range(0.0, 360.0);
                     Phase::Registering { car: mover::spawn_car(self.car_model, self.walker.pos, heading) }
                 } else {
@@ -373,10 +416,23 @@ impl Bot {
             }
         }
 
+        // The cars someone drives in this tick (ourselves included: we are not in our snapshots).
+        let mut driven: HashSet<u16> = s.players.iter().filter(|e| e.state.is_driving()).map(|e| e.state.vehicle_id).collect();
+        let (_, own_claim) = self.body();
+        if own_claim != 0 {
+            driven.insert(own_claim);
+        }
         for e in &s.players {
             self.stats.seen_players.insert(e.id);
+            if e.state.is_driving() && sh.passenger_pids.contains(&e.id) {
+                sh.problem(
+                    "passenger-shown-driving",
+                    format!("{} sees passenger {} at the wheel of car {} (tick {})", self.name, e.name, e.state.vehicle_id, s.tick),
+                );
+            }
             let p = self.players.entry(e.id).or_insert_with(|| SeenPlayer {
                 interp: Interpolator::default(),
+                latest: e.state,
                 seq: e.seq.wrapping_sub(1),
                 last_seen: now,
                 last_push: i64::MIN,
@@ -385,6 +441,7 @@ impl Bot {
             let new_seq = seq_newer(e.seq, p.seq);
             if new_seq {
                 p.seq = e.seq;
+                p.latest = e.state;
                 p.interp.push(ms, e.state);
                 p.last_push = p.last_push.max(ms);
             }
@@ -437,7 +494,7 @@ impl Bot {
 
         for v in &s.vehicles {
             self.stats.seen_cars.insert(v.id);
-            sh.on_car_in_tick(s.tick, v.id, v.controller, &self.name);
+            sh.on_car_in_tick(s.tick, v.id, v.controller, driven.contains(&v.id), &self.name);
             // A car's status goes with the state it was sent with (the server keeps the newest of
             // both): it must match that state.
             if let Some(b) = ext::find(&v.ext, ext::TAG_VEH_STATUS) {
@@ -580,6 +637,15 @@ impl Bot {
 
         // STATE.
         let (state, claim) = self.body();
+        if let Phase::Riding { vid, .. } = self.phase
+            && vid != 0
+            && claim == vid
+            && let Some(d) = self.ride_with
+            && sh.last_sent(d).is_some_and(|s| s.claim == vid)
+        {
+            let driver = sh.pid_of(d).and_then(|p| sh.names.get(&p).cloned()).unwrap_or_else(|| format!("bot {}", d + 1));
+            sh.problem("passenger-claimed-wheel", format!("{} rode in car {vid} as a passenger and claimed its driver's seat while {driver} drove it", self.name));
+        }
         let elapsed = now.duration_since(self.started_at).as_secs_f32();
         let actions = ActionState {
             flags: if (elapsed as u32) % 4 == 3 { act::AIMING } else { 0 },
@@ -614,10 +680,11 @@ impl Bot {
         let mine: Vec<u16> = self.cars.iter().filter(|(_, c)| me != 0 && c.controller == me).map(|(id, _)| *id).collect();
         self.parked.retain(|id, _| mine.contains(id));
         for vid in mine {
-            let (car, driving) = self.car_state(vid);
+            let (car, _) = self.car_state(vid);
             let mut e = Vec::new();
             ext::push(&mut e, ext::TAG_VEH_STATUS, &mover::veh_status_for(&car).to_bytes());
-            if driving && looks_due {
+            // Looks about once a second for every car we simulate (as the trainer does), parked too.
+            if looks_due {
                 ext::push(&mut e, ext::TAG_VEH_LOOKS, &mover::veh_looks_for(car.model).to_bytes());
             }
             let local = if self.registered == Some(vid) { LOCAL_CAR } else { 0 };
@@ -682,7 +749,49 @@ impl Bot {
             Phase::Registering { car } => (seated(car.pos, car.vel, tides_coop_proto::client::heading_from_quat(car.rot), 0), 0),
             Phase::Claiming { spot, .. } => (seated(spot.pos, [0.0; 3], spot.heading, spot.vid), spot.vid),
             Phase::Driving { vid, car, .. } => (seated(car.pos, car.vel, tides_coop_proto::client::heading_from_quat(car.rot), *vid), *vid),
+            Phase::Riding { vid, .. } => match self.ride_seat {
+                Some(seat) if *vid != 0 => (
+                    PlayerState { pos: self.ride_pos, flags: pflag::IN_VEHICLE, vehicle_id: *vid, seat, ..base },
+                    if seat == 0 { *vid } else { 0 },
+                ),
+                _ => (PlayerState { pos: self.ride_pos, ..base }, 0),
+            },
         }
+    }
+
+    /// A riding passenger's seat this tick, from a flaky "game" (see [`GAME_SEAT_UNKNOWN`]): with
+    /// [`SeatKeeper`] as the trainer does, or with the trainer's old rule (`naive_seat`).
+    fn ride_tick(&mut self, now: Instant, vid: u16, boarded: Instant, driver: Option<u16>) {
+        let Some(car) = self.cars.get(&vid).map(|c| c.state) else {
+            self.ride_seat = None;
+            return;
+        };
+        // In the seat beside the driver, a little behind where the snapshots last had the car.
+        let f = mover::forward(tides_coop_proto::client::heading_from_quat(car.rot) - 90.0);
+        self.ride_pos = [car.pos[0] + f[0] * 0.8, car.pos[1] + f[1] * 0.8, car.pos[2]];
+        let entity = if self.rng.chance(NO_CAR_FOR_A_TICK) { 0 } else { 0x1_0000 + u64::from(vid) };
+        let drives = driver.and_then(|d| self.players.get(&d)).is_some_and(|p| p.latest.is_driving() && p.latest.vehicle_id == vid);
+        let input = SeatInput {
+            car: entity,
+            game_seat: (!self.rng.chance(GAME_SEAT_UNKNOWN)).then_some(1),
+            placed_seat: (now.duration_since(boarded) < PLACED_FOR).then_some(1),
+            other_driver: drives && !self.rng.chance(DRIVER_NOT_SEEN),
+            free_seat: 1,
+        };
+        self.ride_seat = if self.naive_seat {
+            // Before the fix: the seat it was put in, else a passenger only while someone else
+            // is seen driving and the car is drawn (not handed to us), else the wheel.
+            match (input.car, input.placed_seat) {
+                (0, _) => None,
+                (_, Some(s)) => Some(s),
+                _ if input.other_driver && !self.controls_car(vid) => Some(input.free_seat),
+                _ => Some(0),
+            }
+        } else {
+            let t = now.duration_since(self.started_at).as_secs_f64() * 1000.0;
+            self.seat_keeper.decide(t, input).0.map(|c| c.seat)
+        };
+        self.stats.ride_ticks += 1;
     }
 
     fn step_phase(&mut self, now: Instant, dt: f32, sh: &mut Shared) {
@@ -701,9 +810,31 @@ impl Bot {
                 }
             }
             Phase::Registering { car } => match self.registered {
+                // A passenger leaves its own car parked where it is, and goes to its driver.
+                Some(vid) if self.controls_car(vid) && self.ride_with.is_some() => {
+                    self.parked.insert(vid, mover::parked(&car));
+                    self.ride_pos = self.walker.pos;
+                    Phase::Riding { vid: 0, since: None }
+                }
                 Some(vid) if self.controls_car(vid) => self.start_driving(vid, car, now),
                 _ => Phase::Registering { car },
             },
+            Phase::Riding { mut vid, mut since } => {
+                let driver = self.ride_with.and_then(|b| sh.pid_of(b));
+                if vid == 0
+                    && let Some(p) = driver.and_then(|d| self.players.get(&d))
+                    && p.latest.is_driving()
+                {
+                    // Gets in beside them (once in, stays in).
+                    vid = p.latest.vehicle_id;
+                    since = Some(now);
+                }
+                match since {
+                    Some(boarded) if vid != 0 => self.ride_tick(now, vid, boarded, driver),
+                    _ => self.ride_seat = None,
+                }
+                Phase::Riding { vid, since }
+            }
             Phase::Claiming { spot, since } => {
                 if self.controls_car(spot.vid) {
                     if spot.by != self.idx {
@@ -750,7 +881,8 @@ impl Bot {
 
     fn start_driving(&mut self, vid: u16, car: VehicleState, now: Instant) -> Phase {
         let drive = Drive::through(&car, self.area, &mut self.rng);
-        let secs = self.rand_secs(self.drive_secs);
+        // A driver carrying a passenger drives all run.
+        let secs = if self.carries { Duration::from_secs(86_400) } else { self.rand_secs(self.drive_secs) };
         let from_tick = self.cars.get(&vid).map_or(0, |c| c.tick);
         Phase::Driving { vid, car, drive, until: now + secs, from_tick }
     }
