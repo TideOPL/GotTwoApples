@@ -140,6 +140,7 @@ pub const LOOP_EX_DISABLE_CLONE_KEY: u64 = 1 << 42;
 pub const LOOP_EX_LOCK_RELATIONSHIP: u64 = 1 << 43;
 pub const LOOP_EX_LOCK_TEMPERAMENT: u64 = 1 << 44;
 pub const LOOP_EX_DISABLE_TRACKER: u64 = 1 << 45;
+pub const LOOP_EX_PLAYER_NOCLIP: u64 = 1 << 46;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -5769,6 +5770,7 @@ pub fn uninstall() -> Result<(), &'static str> {
     CAM_ROLL_DEG_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     FREECAM_LOOK_SEEDED.store(false, Ordering::Release);
     FREECAM_CURSOR_ARMED.store(false, Ordering::Relaxed);
+    PLAYER_NOCLIP_ENT.store(0, Ordering::Relaxed);
     ANIMAL_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
     ANIMAL_JUMP_LAST_MS.store(0, Ordering::Relaxed);
     ANIMAL_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
@@ -6302,6 +6304,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_ex_teardown = FP_PED_HIDDEN.load(Ordering::Relaxed)
         || DETACHED_CAM_SEEDED.load(Ordering::Relaxed)
         || FREECAM_LOOK_SEEDED.load(Ordering::Relaxed)
+        || PLAYER_NOCLIP_ENT.load(Ordering::Relaxed) != 0
         || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed)
         || GRAV_GUN_HELD_PTR.load(Ordering::Relaxed) != 0
@@ -6605,8 +6608,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         step_meteor_shower(base, &rvas, tick);
     }
 
-    // 5c. First-Person ped visibility hygiene, Detached Photo/Drone Cam, & Extra Chaos/Powers/Photo Freeze.
+    // 5c. First-Person ped visibility hygiene, Grapple FreeCam / Player No-Clip, Detached Cam & Extra Powers.
     step_first_person_and_detached_cam(base, &rvas, loops, loops_ex, tick, menu_open);
+    step_grapple_freecam(base, &rvas, loops_ex, menu_open);
     step_extra_powers_and_photo_freeze(base, &rvas, loops_ex, tick, menu_open);
 
     // 5d. Schema v11.0 Extended Loops (Player Powers, Eagle Eye, Animal Ride, Carry, Tow, Slam, Triggerbot,
@@ -7636,13 +7640,6 @@ fn step_extra_powers_and_photo_freeze(
             apply_hulk_ground_slam(base, rvas);
         }
     }
-
-    // 4. Grapple / Web Pull Loop (Hold `G` or `LB + RB` to zip along crosshair vector)!
-    if (loops_ex & LOOP_EX_GRAPPLE_PULL) != 0
-        && (key_down(0x47) || (pad_btn(PAD_LB) && pad_btn(PAD_RB)))
-    {
-        apply_grapple_pull_step(base, rvas);
-    }
 }
 
 fn apply_looked_at_vehicle_action(base: u64, rvas: &RvaTable, explode: bool) {
@@ -7692,7 +7689,84 @@ fn apply_hulk_ground_slam(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn apply_grapple_pull_step(base: u64, rvas: &RvaTable) {
+/// Entity (`CPed*` or `CVehicle*`) currently held in Player No-Clip (collision disabled + frozen).
+static PLAYER_NOCLIP_ENT: AtomicU64 = AtomicU64::new(0);
+
+fn set_entity_noclip_state(base: u64, rvas: &RvaTable, ent: u64, noclip_on: bool) {
+    if ent <= 0x10000 {
+        return;
+    }
+    if rvas.fn_set_entity_collision != 0 {
+        // SAFETY: verified 4-arg `CEntity::SetCollision(entity, toggle, keep_physics=1, record=1)` on main thread.
+        let set_col: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set_col(ent, u8::from(!noclip_on), 1, 1);
+    }
+    let freeze_rva = if noclip_on {
+        rvas.fn_phys_freeze
+    } else {
+        rvas.fn_phys_unfreeze
+    };
+    if freeze_rva != 0 {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + freeze_rva) as usize) };
+        f(ent);
+    }
+}
+
+fn restore_player_noclip_entity(base: u64, rvas: &RvaTable) {
+    let prev = PLAYER_NOCLIP_ENT.swap(0, Ordering::AcqRel);
+    if prev > 0x10000 {
+        set_entity_noclip_state(base, rvas, prev, false);
+    }
+}
+
+fn step_grapple_freecam(base: u64, rvas: &RvaTable, loops_ex: u64, menu_open: bool) {
+    let grapple_on = (loops_ex & LOOP_EX_GRAPPLE_PULL) != 0;
+    let noclip_on = grapple_on && (loops_ex & LOOP_EX_PLAYER_NOCLIP) != 0;
+
+    if noclip_on {
+        let target = read_current_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas));
+        if let Some(ent) = target {
+            let prev = PLAYER_NOCLIP_ENT.load(Ordering::Acquire);
+            if prev != ent {
+                if prev > 0x10000 {
+                    set_entity_noclip_state(base, rvas, prev, false);
+                }
+                set_entity_noclip_state(base, rvas, ent, true);
+                PLAYER_NOCLIP_ENT.store(ent, Ordering::Release);
+            }
+            // Hold zero velocity every tick so releasing G / LB+RB hovers cleanly in mid-air.
+            set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+        }
+    } else if PLAYER_NOCLIP_ENT.load(Ordering::Acquire) != 0 {
+        restore_player_noclip_entity(base, rvas);
+    }
+
+    if !grapple_on || hotkeys_held_by_menu(menu_open) {
+        return;
+    }
+
+    let grapple_vk = BRIDGE.fc_grapple_vk.load(Ordering::Relaxed);
+    let key_held = grapple_vk != 0 && key_down(grapple_vk as i32);
+    let pad_held = pad_btn(PAD_LB) && pad_btn(PAD_RB);
+    if !key_held && !pad_held {
+        return;
+    }
+
+    let turbo_vk = BRIDGE.fc_turbo_vk.load(Ordering::Relaxed);
+    let fast = (turbo_vk != 0 && key_down(turbo_vk as i32)) || pad_btn(PAD_L3);
+    let slow = (grapple_vk != 0x11 && turbo_vk != 0x11 && key_down(0x11)) || pad_btn(PAD_R3);
+    apply_grapple_pull_step(base, rvas, noclip_on, fast, slow);
+}
+
+fn apply_grapple_pull_step(
+    base: u64,
+    rvas: &RvaTable,
+    noclip: bool,
+    fast: bool,
+    slow: bool,
+) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -7706,19 +7780,21 @@ fn apply_grapple_pull_step(base: u64, rvas: &RvaTable) {
             unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
         clr(ped);
     }
+    let speed = f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
+    let (delta, vel) = freecam::compute_grapple_step(cf, speed, fast, slow, cur_veh.is_some(), noclip);
     if let Some((_r, _f, _u, mut pos)) = trainer::read_entity_basis_and_pos(target, rvas) {
-        let step = if cur_veh.is_some() { 1.15f32 } else { 0.85f32 };
-        pos[0] += cf[0] * step;
-        pos[1] += cf[1] * step;
-        pos[2] += (cf[2] * step + 0.18).clamp(-0.6, 1.2);
-        let _ = teleport_entity_native(base, rvas, target, pos, None, false);
+        pos[0] += delta[0];
+        pos[1] += delta[1];
+        pos[2] += delta[2];
+        let _ = teleport_entity_native(base, rvas, target, pos, None, noclip);
     }
-    set_entity_velocity_native(
-        base,
-        rvas,
-        target,
-        [cf[0] * 26.0, cf[1] * 26.0, (cf[2] * 26.0 + 5.5).clamp(-12.0, 28.0)],
-    );
+    if noclip {
+        // Re-enforce collision-off + freeze after teleport so CPed::TeleportInner never drops hover/noclip.
+        set_entity_noclip_state(base, rvas, target, true);
+        set_entity_velocity_native(base, rvas, target, [0.0, 0.0, 0.0]);
+    } else {
+        set_entity_velocity_native(base, rvas, target, vel);
+    }
 }
 
 fn apply_orbital_strike_at_crosshair(base: u64, rvas: &RvaTable) {
@@ -8832,7 +8908,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::ExplodeLookedAtVehicle => apply_looked_at_vehicle_action(base, rvas, true),
         MainThreadCmd::StealNearestVehicle => apply_teleport_into_nearest_vehicle(base, rvas),
         MainThreadCmd::HulkGroundSlam => apply_hulk_ground_slam(base, rvas),
-        MainThreadCmd::GrapplePullNow => apply_grapple_pull_step(base, rvas),
+        MainThreadCmd::GrapplePullNow => apply_grapple_pull_step(base, rvas, false, false, false),
         MainThreadCmd::OrbitalStrikeAtCrosshair => apply_orbital_strike_at_crosshair(base, rvas),
         MainThreadCmd::SetLodScale(scale) => {
             let v = scale.clamp(0.10, 3.00);
