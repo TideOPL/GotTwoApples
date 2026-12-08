@@ -2529,6 +2529,20 @@ struct CoopPeerSide {
     looks_ver: u32,
     looks_try: Option<Instant>,
     looks_items_at: Option<Instant>,
+    /// Dressing round of this look (0, then 1 for what did not show), items queued in it, and
+    /// when to look at what the copy wears (`dress_settled`: the queue is through, waiting for
+    /// the game to draw them).
+    dress_round: u8,
+    dress_queued: usize,
+    dress_check_at: Option<Instant>,
+    dress_wait_since: Option<Instant>,
+    dress_settled: bool,
+    /// Of this look: their items the copy wore before any was put on, and how many the game
+    /// took (over both rounds).
+    dress_worn_first: usize,
+    dress_applied: usize,
+    /// Item by item does not show on this copy: it gets their outfit only from now on.
+    items_off: bool,
 }
 
 /// What has been done to a car shown for co-op (its look), per car.
@@ -2572,6 +2586,14 @@ impl CoopPeerSide {
             looks_ver: 0,
             looks_try: None,
             looks_items_at: None,
+            dress_round: 0,
+            dress_queued: 0,
+            dress_check_at: None,
+            dress_wait_since: None,
+            dress_settled: false,
+            dress_worn_first: 0,
+            dress_applied: 0,
+            items_off: false,
         }
     }
 }
@@ -2822,8 +2844,29 @@ fn coop_local_actions_and_looks(
 
     if s.looks_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2)) {
         s.looks_at = Some(now);
-        s.ped_looks = read_ped_looks(base, rvas, ped);
-        s.veh_looks = driving.and_then(|v| read_vehicle_looks(base, rvas, v));
+        let ped_looks = read_ped_looks(base, rvas, ped);
+        let veh_looks = driving.and_then(|v| read_vehicle_looks(base, rvas, v));
+        // What is sent, logged when it changes (so a test session shows what the other side got).
+        if let Some(l) = &ped_looks
+            && s.ped_looks.as_ref().is_none_or(|o| o.version != l.version)
+        {
+            crate::coop::coop_log(&format!("my look: outfit {:#x}, {} items (version {:#x})", l.outfit, l.items.len(), l.version));
+        }
+        if let Some(l) = &veh_looks
+            && s.veh_looks.as_ref().is_none_or(|o| o.version != l.version)
+        {
+            let [p1, p2, p3, trim, livery] = crate::coop::cars::colours_of(l);
+            let kit = match l.kit {
+                Some(k) => format!("kit {:#x} preset {:#x}", k.kit, k.preset),
+                None => "no kit (get_veh_mod_comp is not in rvas.json)".to_owned(),
+            };
+            crate::coop::coop_log(&format!(
+                "my car {kit} parts {}: paint {p1:#x}/{p2:#x}/{p3:#x}, trim {trim:#x}, livery {livery:#x}",
+                l.mods.len()
+            ));
+        }
+        s.ped_looks = ped_looks;
+        s.veh_looks = veh_looks;
     }
     if driving.is_none() {
         s.veh_looks = None;
@@ -2838,15 +2881,14 @@ fn read_ped_looks(base: u64, rvas: &RvaTable, ped: u64) -> Option<crate::coop::P
     }
     let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).filter(|&e| e != 0)?;
     let (_, outfit) = read_active_ped_outfit_state(base, rvas, ent_id);
-    let items: Vec<u64> = read_equipped_metaped_parts(base, rvas, ped)
-        .map(|(_, parts)| {
-            parts
-                .iter()
-                .map(|p| (u64::from(p.item_hash) << 32) | u64::from(p.var_hash))
-                .take(crate::coop::PedLooks::MAX_ITEMS)
-                .collect()
-        })
+    let mut items: Vec<u64> = read_equipped_metaped_parts(base, rvas, ped)
+        .map(|(_, parts)| parts.iter().map(|p| (u64::from(p.item_hash) << 32) | u64::from(p.var_hash)).collect())
         .unwrap_or_default();
+    // Sorted, so the same clothes always give the same version (the game reorders its list when
+    // something is put on), then cut to what a record holds.
+    items.sort_unstable();
+    items.dedup();
+    items.truncate(crate::coop::PedLooks::MAX_ITEMS);
     if outfit == 0 && items.is_empty() {
         return None;
     }
@@ -2854,8 +2896,75 @@ fn read_ped_looks(base: u64, rvas: &RvaTable, ped: u64) -> Option<crate::coop::P
     Some(crate::coop::PedLooks { version, outfit, items })
 }
 
-/// A car's livery and every fitted part (paint included).
+/// A car's mod component as read from memory: kit, factory preset and every fitted part as
+/// (slot, item). Paint and livery are parts too (docs/research/looks/NOTES.md, Q2).
+#[derive(Clone, Debug, Default)]
+struct VehModComp {
+    kit: u32,
+    preset: u32,
+    parts: Vec<(u32, u32)>,
+}
+
+/// A car's mod component, or 0 when it has none (or `get_veh_mod_comp` is not in rvas.json).
+/// The mod and preset natives use the component without a null check (NOTES E4, E5, E15): never
+/// call them on a car this says 0 for.
+fn veh_mod_comp_ptr(base: u64, rvas: &RvaTable, veh: u64) -> u64 {
+    if rvas.fn_get_veh_mod_comp == 0 || veh < 0x10000 {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).filter(|&e| e != 0) else {
+        return 0;
+    };
+    // SAFETY: verified 1-arg `get_veh_mod_comp(ecs_id) -> *mut ModComp`, a leaf ECS column
+    // lookup that returns null when the car has no component (NOTES E6).
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp > 0x10000 { comp } else { 0 }
+}
+
+/// Reads kit, preset and fitted parts from a mod component: memory reads only, no game call.
+/// Main thread only (the game changes the list there). `None` when the layout looks wrong.
+fn read_veh_mod_comp(rvas: &RvaTable, comp: u64) -> Option<VehModComp> {
+    let rd32 = |a: u64| trainer::safe_read::<u32>(a as usize);
+    let rd64 = |a: u64| trainer::safe_read::<u64>(a as usize).filter(|&p| p > 0x10000);
+    let kit = rd32(comp + rvas.veh_mod_comp_kit_hash_off)?;
+    let preset = rd32(comp + rvas.veh_mod_comp_preset_off)?;
+    let n = rd32(comp + rvas.veh_mod_comp_installed_count_off)?;
+    if n > 256 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(n.min(64) as usize);
+    if n > 0 {
+        let arr = rd64(comp + rvas.veh_mod_comp_installed_arr_off)?;
+        for i in 0..u64::from(n.min(64)) {
+            let Some(item) = rd64(arr + i * 8) else {
+                continue;
+            };
+            let Some(hash) = rd32(item + rvas.veh_mod_item_hash_off).filter(|&h| h != 0) else {
+                continue;
+            };
+            let slot = rd64(item + rvas.veh_mod_item_def_off).and_then(|d| rd32(d + rvas.veh_mod_def_slot_off)).unwrap_or(0);
+            parts.push((slot, hash));
+        }
+    }
+    Some(VehModComp { kit, preset, parts })
+}
+
+/// A car's look: kit, factory preset and every fitted part (paint and livery included), read
+/// from its mod component. `None` for a car without one (nothing to show). Without
+/// `get_veh_mod_comp` in rvas.json, the parts are read slot by slot as before, with no kit (a copy
+/// then only gets parts added). The old livery byte is no longer read: it is not the livery.
 fn read_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64) -> Option<crate::coop::VehLooks> {
+    use crate::coop::cars::car_looks;
+    if rvas.fn_get_veh_mod_comp != 0 {
+        let comp = veh_mod_comp_ptr(base, rvas, veh);
+        if comp == 0 {
+            return None;
+        }
+        let m = read_veh_mod_comp(rvas, comp)?;
+        return Some(car_looks(Some(crate::coop::VehKit { kit: m.kit, preset: m.preset }), m.parts));
+    }
     if rvas.fn_veh_get_available_categories == 0 || rvas.fn_get_veh_mod_by_cat == 0 {
         return None;
     }
@@ -2869,7 +2978,7 @@ fn read_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64) -> Option<crate::coo
     get_cats(ent_id, &mut cat_arr);
     let mut mods = Vec::new();
     for cat in copy_and_free_engine_u32_array(base, rvas, &mut cat_arr) {
-        if cat == 0 || mods.len() >= crate::coop::VehLooks::MAX_MODS {
+        if cat == 0 {
             continue;
         }
         let mut cur = 0u32;
@@ -2878,68 +2987,103 @@ fn read_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64) -> Option<crate::coo
             mods.push((cat, cur));
         }
     }
-    let livery = match get_entity_script_handle(base, rvas, veh) {
-        Some(h) if rvas.fn_veh_get_livery_byte != 0 => {
-            let get_liv: extern "system" fn(*const trainer::ScriptHandle) -> u8 =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_get_livery_byte) as usize) };
-            i16::from(get_liv(&h))
-        }
-        _ => -1,
-    };
-    let version = crate::coop::looks_version(
-        std::iter::once(livery as u16 as u64).chain(mods.iter().map(|&(c, i)| (u64::from(c) << 32) | u64::from(i))),
-    );
-    Some(crate::coop::VehLooks { version, livery, mods })
+    Some(car_looks(None, mods))
 }
 
-/// Fits a car with a look. True when it already had it all (nothing left to do).
-fn apply_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64, l: &crate::coop::VehLooks) -> bool {
-    if rvas.fn_veh_add_mod_item_native == 0 || rvas.fn_get_veh_mod_by_cat == 0 {
-        return true;
+/// What one try at fitting a copy found and did.
+#[derive(Clone, Copy, Debug, Default)]
+struct CarFitTry {
+    /// The copy's mod component (0 = none yet: nothing was done).
+    comp: u64,
+    kit_here: u32,
+    preset_before: u32,
+    preset_now: u32,
+    /// The preset was applied this try.
+    preset_applied: bool,
+    /// A preset was wanted but `veh_apply_preset_native` is not in rvas.json.
+    preset_key_missing: bool,
+    /// Parts fitted this try (the copy lacked them).
+    missing: usize,
+    /// Parts taken off this try (the car does not have them).
+    extra: usize,
+    /// Parts that should come off but `veh_remove_mod_item_native` is not in rvas.json.
+    extra_kept: usize,
+    /// The copy already had the look: nothing to do.
+    done: bool,
+}
+
+/// One try at fitting a car shown for co-op with a look: the preset first (it sets the kit, so
+/// parts outside the copy's kit fit), then the parts it lacks, then off with the parts the car
+/// does not have. `Err` says why nothing can be done for this look.
+fn apply_vehicle_looks(base: u64, rvas: &RvaTable, veh: u64, l: &crate::coop::VehLooks) -> Result<CarFitTry, &'static str> {
+    use crate::coop::cars::plan_fit;
+    if rvas.fn_get_veh_mod_comp == 0 {
+        // Without it the copy's component cannot be checked, and the mod natives crash on a car
+        // without one.
+        return Err("get_veh_mod_comp is not in rvas.json, so car looks are off");
+    }
+    if rvas.fn_veh_add_mod_item_native == 0 {
+        return Err("veh_add_mod_item_native is not in rvas.json");
     }
     if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
-        return false;
+        return Err("the copy is gone");
     }
-    let (Some(ent_id), Some(h)) = (
-        trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).filter(|&e| e != 0),
-        get_entity_script_handle(base, rvas, veh),
-    ) else {
-        return false;
+    let comp = veh_mod_comp_ptr(base, rvas, veh);
+    if comp == 0 {
+        return Ok(CarFitTry::default());
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return Err("the copy has no script handle");
     };
-    let get_cur: extern "system" fn(*mut u32, u32, u32) -> *mut u32 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_by_cat) as usize) };
+    let mut have = read_veh_mod_comp(rvas, comp).ok_or("the copy's mod component could not be read")?;
+    let mut out = CarFitTry { comp, kit_here: have.kit, preset_before: have.preset, preset_now: have.preset, ..CarFitTry::default() };
+    let mut plan = plan_fit(l, have.preset, &have.parts);
+    if plan.done() {
+        out.done = true;
+        return Ok(out);
+    }
+    if let Some(preset) = plan.preset {
+        if rvas.fn_veh_apply_preset_native == 0 {
+            out.preset_key_missing = true;
+        } else {
+            // SAFETY: verified 2-arg `_APPLY_VEHICLE_PRESET_BY_HASH` inner `(&ScriptHandle16, preset)`;
+            // the component was checked just above, this tick (NOTES E14, E15). A preset of
+            // another model is ignored by the game.
+            let apply_preset: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_apply_preset_native) as usize) };
+            apply_preset(&h, preset);
+            out.preset_applied = true;
+            // The preset changed the parts: read them again.
+            let comp = veh_mod_comp_ptr(base, rvas, veh);
+            if comp == 0 {
+                return Ok(CarFitTry { comp: 0, ..out });
+            }
+            have = read_veh_mod_comp(rvas, comp).ok_or("the copy's mod component could not be read after the preset")?;
+            out.comp = comp;
+            out.kit_here = have.kit;
+            out.preset_now = have.preset;
+            plan = plan_fit(l, have.preset, &have.parts);
+        }
+    }
+    // SAFETY: verified 2-arg mod item natives `(&ScriptHandle16, item) -> u8`; component checked.
     let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
-    let mut all_there = true;
-    for &(cat, item) in &l.mods {
-        let mut cur = 0u32;
-        let _ = get_cur(&mut cur, ent_id, cat);
-        if cur != item && item != 0 {
-            all_there = false;
-            let _ = add_mod(&h, item);
-        }
+    for &item in &plan.add {
+        let _ = add_mod(&h, item);
     }
-    if l.livery >= 0 && rvas.fn_veh_get_livery_byte != 0 && rvas.fn_veh_set_livery_byte != 0 {
-        let get_liv: extern "system" fn(*const trainer::ScriptHandle) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_get_livery_byte) as usize) };
-        if i16::from(get_liv(&h)) != l.livery {
-            all_there = false;
-            let set_liv: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_livery_byte) as usize) };
-            set_liv(&h, l.livery as u32);
-            // Commit it, without re-painting your own car the way `safe_veh_apply_variation` does.
-            let var_comp = read_veh_variation_comp_any(base, rvas, veh);
-            if rvas.fn_veh_apply_variation != 0
-                && var_comp > 0x10000
-                && trainer::safe_read::<u64>((var_comp + 0x700) as usize).is_some_and(|p| p > 0x10000)
-            {
-                let apply_var: extern "system" fn(u64, u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_veh_apply_variation) as usize) };
-                apply_var(var_comp, 1);
-            }
+    out.missing = plan.add.len();
+    if rvas.fn_veh_remove_mod_item_native != 0 {
+        let rem_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
+        for &item in &plan.remove {
+            let _ = rem_mod(&h, item);
         }
+        out.extra = plan.remove.len();
+    } else {
+        out.extra_kept = plan.remove.len();
     }
-    all_there
+    out.done = plan.done();
+    Ok(out)
 }
 
 /// Puts one clothing item on a given person (through the trainer's streaming queue).
@@ -2953,9 +3097,100 @@ fn enqueue_metaped_item_for_ped(ped: u64, item_hash: u32, var_hash: u32) {
     {
         return;
     }
-    q.push_back(QueuedMetaPedItem { item_hash, var_hash, nearest_npc: true, target_ped: ped, force_stack: false });
+    q.push_back(QueuedMetaPedItem { item_hash, var_hash, nearest_npc: true, target_ped: ped, force_stack: false, coop: true });
     METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
     HAS_METAPED_WORK.store(true, Ordering::Release);
+}
+
+/// What became of one clothing item queued for a co-op player's copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DressOutcome {
+    /// `apply_metaped_item_direct` took it (queued in the game; drawn a moment later).
+    Applied,
+    /// `apply_metaped_item_direct` said no.
+    Refused,
+    /// The copy was gone before its turn.
+    PedGone,
+    /// The copy has no MetaPed data (not drawable yet).
+    NoMetaPed,
+    /// Not an item of the copy's body type.
+    NotInCatalogue,
+    /// Not a colour of that item for this body type.
+    BadVariation,
+    /// The game would not make a handle for it.
+    NoHandle,
+    /// Did not finish loading in 90 ticks.
+    StreamTimedOut,
+}
+
+/// Results of co-op items, as (copy, item, outcome): read and emptied by the co-op code.
+static COOP_DRESS_OUTCOMES: Mutex<Vec<(u64, u32, DressOutcome)>> = Mutex::new(Vec::new());
+
+fn note_coop_dress(coop: bool, ped: u64, item: u32, outcome: DressOutcome) {
+    if !coop {
+        return;
+    }
+    let mut v = COOP_DRESS_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner());
+    if v.len() >= 512 {
+        v.drain(..256);
+    }
+    v.push((ped, item, outcome));
+}
+
+/// The results noted for one copy since the last call, oldest first.
+fn take_coop_dress_outcomes(ped: u64) -> Vec<(u32, DressOutcome)> {
+    let mut v = COOP_DRESS_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = v.iter().filter(|e| e.0 == ped).map(|e| (e.1, e.2)).collect();
+    v.retain(|e| e.0 != ped);
+    mine
+}
+
+/// A co-op item for this copy is still queued or loading.
+fn coop_items_pending_for(ped: u64) -> bool {
+    let queued = METAPED_ITEM_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|q| q.coop && q.target_ped == ped);
+    queued || ACTIVE_METAPED_STREAM.try_lock().map_or(true, |g| g.is_some_and(|a| a.coop && a.ped == ped))
+}
+
+/// The first rvas.json key the item-by-item clothing path lacks (`None` = it can run).
+fn metaped_item_path_missing(rvas: &RvaTable) -> Option<&'static str> {
+    if rvas.fn_apply_metaped_item_direct == 0 && rvas.fn_apply_metaped_outfit_direct == 0 {
+        Some("apply_metaped_item_direct")
+    } else if rvas.fn_build_metaped_item_handle_12b == 0 {
+        Some("build_metaped_item_handle_12b")
+    } else if rvas.fn_request_metaped_handle_stream == 0 {
+        Some("request_metaped_handle_stream")
+    } else if rvas.fn_is_metaped_handle_loaded == 0 {
+        Some("is_metaped_handle_loaded")
+    } else if rvas.fn_get_ped_metaped_data == 0 {
+        Some("get_ped_metaped_data")
+    } else {
+        None
+    }
+}
+
+/// What a person wears, as (category, item, variation), base body parts left out (the same
+/// reading the sender makes). `None` when it cannot be read (no MetaPed data yet).
+fn read_worn_metaped(base: u64, rvas: &RvaTable, ped: u64) -> Option<Vec<(u32, u32, u32)>> {
+    read_equipped_metaped_parts(base, rvas, ped)
+        .map(|(_, parts)| parts.iter().map(|p| (p.category_hash, p.item_hash, p.var_hash)).collect())
+}
+
+/// Empties clothing categories on any person (`metaped_remove_categories`, NOTES P6).
+fn remove_metaped_categories_on(base: u64, rvas: &RvaTable, ped: u64, cats: &[u32]) -> bool {
+    if cats.is_empty() || rvas.fn_metaped_remove_categories == 0 || !ped_has_metaped(base, rvas, ped) {
+        return false;
+    }
+    let slice = trainer::MetaPedCatSlice { ptr: cats.as_ptr(), count: cats.len() as u32, _pad: 0 };
+    // SAFETY: verified 4-arg `metaped_remove_categories(ped, &MetaPedCatSlice, removed_out=NULL, flags=1)`,
+    // as the tattoo remover calls it.
+    let remove_cats: extern "system" fn(u64, *const trainer::MetaPedCatSlice, *mut u8, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
+    remove_cats(ped, &slice, std::ptr::null_mut(), 1u8);
+    true
 }
 
 fn clear_ped_tasks_now(base: u64, rvas: &RvaTable, ped: u64) {
@@ -3177,7 +3412,10 @@ fn apply_coop_peer_actions(
 }
 
 /// Dresses the person shown for a co-op player like them: the outfit now, the items on top
-/// a moment later (once the outfit has gone on), so the outfit does not cover them.
+/// a moment later (once the outfit has gone on, so it does not cover them), then a look at what
+/// the copy really wears. Items go on through the trainer's MetaPed queue
+/// (`apply_metaped_item_direct`, no player check: docs/research/looks/NOTES.md, Q1); if none of
+/// them shows on the copy after two rounds, it gets their outfit only from then on.
 fn apply_coop_peer_looks(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, p_ptr: u64, peer: &crate::coop::RemotePeerRenderState, now: Instant) {
     let Some(l) = &peer.ped_looks else {
         return;
@@ -3185,43 +3423,226 @@ fn apply_coop_peer_looks(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, p_pt
     if l.version != st.looks_ver && st.looks_try.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3)) {
         st.looks_try = Some(now);
         st.looks_ver = l.version;
-        if l.outfit != 0 {
-            let (_, applied) = apply_metaped_outfit_for_ped(base, rvas, p_ptr, l.outfit);
-            if applied == 0 {
-                coop_log_fail("could not put a player's outfit on them");
-            }
-        }
+        st.dress_round = 0;
+        st.dress_queued = 0;
+        st.dress_check_at = None;
+        st.dress_wait_since = None;
+        st.dress_settled = false;
+        st.dress_applied = 0;
+        st.dress_worn_first = usize::MAX;
+        let _ = take_coop_dress_outcomes(p_ptr);
+        let outfit = if l.outfit == 0 {
+            "none"
+        } else if apply_metaped_outfit_for_ped(base, rvas, p_ptr, l.outfit).1 == 0 {
+            "could not be put on"
+        } else {
+            "put on"
+        };
+        let items = if l.items.is_empty() {
+            "no items".to_owned()
+        } else if st.items_off {
+            format!("{} items left off (item by item does not show on this copy: outfit only)", l.items.len())
+        } else {
+            format!("{} items to follow", l.items.len())
+        };
+        crate::coop::coop_log(&format!("dressing a player (look {:#x}): outfit {:#x} {outfit}, {items}", l.version, l.outfit));
         st.looks_items_at = Some(now + Duration::from_millis(if l.outfit != 0 { 1500 } else { 0 }));
     }
     if st.looks_items_at.is_some_and(|t| now >= t) {
         st.looks_items_at = None;
-        for &it in &l.items {
-            enqueue_metaped_item_for_ped(p_ptr, (it >> 32) as u32, it as u32);
+        coop_dress_items(base, rvas, st, p_ptr, l, now);
+    }
+    if st.dress_check_at.is_some_and(|t| now >= t) {
+        coop_check_dress(base, rvas, st, p_ptr, l, now);
+    }
+}
+
+/// One dressing round: takes off what the player does not wear, queues what the copy lacks.
+fn coop_dress_items(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, p_ptr: u64, l: &crate::coop::PedLooks, now: Instant) {
+    if l.items.is_empty() || st.items_off {
+        return;
+    }
+    if let Some(key) = metaped_item_path_missing(rvas) {
+        st.items_off = true;
+        crate::coop::coop_log(&format!("dressing a player: outfit only, item by item cannot run ({key} is not in rvas.json)"));
+        return;
+    }
+    let round = st.dress_round;
+    let Some(worn) = read_worn_metaped(base, rvas, p_ptr) else {
+        // Not drawable yet: another go in 2 s, counted as a round.
+        crate::coop::coop_log(&format!("dressing a player, round {}: their copy has no MetaPed data yet", round + 1));
+        if round == 0 {
+            st.dress_round = 1;
+            st.looks_items_at = Some(now + Duration::from_secs(2));
         }
+        return;
+    };
+    let plan = crate::coop::plan_dress(l, &worn);
+    if st.dress_worn_first == usize::MAX {
+        st.dress_worn_first = plan.worn;
+    }
+    let took_off = if plan.take_off.is_empty() {
+        "nothing to take off".to_owned()
+    } else if remove_metaped_categories_on(base, rvas, p_ptr, &plan.take_off) {
+        format!("took off {} categories they leave empty ({} pieces)", plan.take_off.len(), plan.extra)
+    } else {
+        format!("could not take off {} pieces they do not wear (metaped_remove_categories is not in rvas.json)", plan.extra)
+    };
+    for &(item, var) in &plan.put_on {
+        enqueue_metaped_item_for_ped(p_ptr, item, var);
+    }
+    crate::coop::coop_log(&format!(
+        "dressing a player, round {}: the copy wears {} of their {} items; queued {} through apply_metaped_item_direct; {took_off}",
+        round + 1,
+        plan.worn,
+        l.items.len(),
+        plan.put_on.len()
+    ));
+    st.dress_queued = plan.put_on.len();
+    st.dress_settled = false;
+    st.dress_wait_since = Some(now);
+    st.dress_check_at = Some(now + Duration::from_millis(500));
+}
+
+/// After a round: once the queue is through and the game has had a moment to draw, logs what
+/// became of each item and what the copy wears, then does a second round for what did not show,
+/// or, when item by item did nothing at all, falls back to the outfit only.
+fn coop_check_dress(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, p_ptr: u64, l: &crate::coop::PedLooks, now: Instant) {
+    let waited = st.dress_wait_since.map_or(Duration::ZERO, |t| now.duration_since(t));
+    if !st.dress_settled {
+        if coop_items_pending_for(p_ptr) && waited < Duration::from_secs(30) {
+            st.dress_check_at = Some(now + Duration::from_millis(500));
+            return;
+        }
+        st.dress_settled = true;
+        st.dress_check_at = Some(now + Duration::from_millis(1500));
+        return;
+    }
+    st.dress_check_at = None;
+    let round = st.dress_round;
+    let outcomes = take_coop_dress_outcomes(p_ptr);
+    let count = |o: DressOutcome| outcomes.iter().filter(|e| e.1 == o).count();
+    let applied = count(DressOutcome::Applied);
+    st.dress_applied += applied;
+    let mut tally = format!("applied {applied}");
+    for (o, what) in [
+        (DressOutcome::Refused, "refused"),
+        (DressOutcome::NotInCatalogue, "not of this body type"),
+        (DressOutcome::BadVariation, "colour unknown here"),
+        (DressOutcome::StreamTimedOut, "never loaded"),
+        (DressOutcome::NoHandle, "no handle"),
+        (DressOutcome::NoMetaPed, "copy not drawable"),
+        (DressOutcome::PedGone, "copy gone"),
+    ] {
+        let n = count(o);
+        if n > 0 {
+            tally.push_str(&format!(", {what} {n}"));
+        }
+    }
+    if waited >= Duration::from_secs(30) {
+        tally.push_str(", still queued after 30 s");
+    }
+    let Some(worn) = read_worn_metaped(base, rvas, p_ptr) else {
+        crate::coop::coop_log(&format!("dressed a player, round {}: {tally}; the copy's clothes cannot be read", round + 1));
+        return;
+    };
+    let plan = crate::coop::plan_dress(l, &worn);
+    crate::coop::coop_log(&format!(
+        "dressed a player, round {}: queued {}: {tally}; the copy now wears {} of their {} items, {} pieces they do not",
+        round + 1,
+        st.dress_queued,
+        plan.worn,
+        l.items.len(),
+        plan.extra
+    ));
+    if plan.put_on.is_empty() && plan.take_off.is_empty() {
+        crate::coop::coop_log("dressed a player: the copy wears what they wear");
+    } else if round == 0 {
+        // The outfit may have finished loading after the items and covered them: once more.
+        st.dress_round = 1;
+        st.looks_items_at = Some(now);
+    } else if st.dress_applied > 0 && plan.worn <= st.dress_worn_first {
+        st.items_off = true;
         crate::coop::coop_log(&format!(
-            "dressing a player (outfit {:#x}, {} items)",
-            l.outfit,
-            l.items.len()
+            "dressing a player: the game took {} items for their copy but none shows, so item by item does not work on a co-op copy here; it gets their outfit only from now on",
+            st.dress_applied
+        ));
+    } else {
+        let missing: Vec<String> = plan.put_on.iter().take(8).map(|&(i, v)| format!("{i:#x}/{v:#x}")).collect();
+        crate::coop::coop_log(&format!(
+            "dressing a player: {} of their items are still not on the copy (item/colour: {}), and {} pieces they do not wear are still on; leaving it there",
+            plan.put_on.len(),
+            missing.join(" "),
+            plan.extra
         ));
     }
 }
 
-/// Fits a car shown for co-op with its look (tries a few times: parts may need loading first).
+/// Tries at fitting one look on a car before giving up on it (2 s apart).
+const COOP_CAR_LOOKS_TRIES: u8 = 5;
+
+/// Fits a car shown for co-op with its look: a few tries, 2 s apart (its parts may need loading
+/// first), one log line each, until a try finds nothing left to do.
 fn apply_coop_car_looks(base: u64, rvas: &RvaTable, st: &mut CoopCarSide, l: &crate::coop::VehLooks, now: Instant) {
     if st.looks_ver != l.version {
         st.looks_ver = l.version;
         st.looks_tries = 0;
         st.looks_done = false;
     }
-    if st.looks_done || st.looks_tries >= 5 || st.looks_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+    if st.looks_done
+        || st.looks_tries >= COOP_CAR_LOOKS_TRIES
+        || st.looks_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
+    {
         return;
     }
     st.looks_at = Some(now);
     st.looks_tries += 1;
-    if apply_vehicle_looks(base, rvas, st.entity, l) {
-        st.looks_done = true;
-    } else if st.looks_tries == 1 {
-        crate::coop::coop_log(&format!("fitting a car's look ({} parts, livery {})", l.mods.len(), l.livery));
+    let kit = match l.kit {
+        Some(k) => format!("kit {:#x}, preset {:#x}", k.kit, k.preset),
+        None => "no kit or preset: an older build".to_owned(),
+    };
+    let [p1, p2, p3, trim, livery] = crate::coop::cars::colours_of(l);
+    let what = format!(
+        "{kit}, parts {}, paint {p1:#x}/{p2:#x}/{p3:#x}, trim {trim:#x}, livery {livery:#x}",
+        l.mods.len()
+    );
+    match apply_vehicle_looks(base, rvas, st.entity, l) {
+        Err(why) => {
+            st.looks_done = true;
+            crate::coop::coop_log(&format!("could not fit a player's car ({what}): {why}"));
+        }
+        Ok(r) if r.comp == 0 => {
+            crate::coop::coop_log(&format!(
+                "fitting a player's car ({what}): component 0x0, the copy has no mod component (try {} of {COOP_CAR_LOOKS_TRIES})",
+                st.looks_tries
+            ));
+        }
+        Ok(r) => {
+            st.looks_done = r.done;
+            let preset = if r.preset_applied {
+                "applied"
+            } else if r.preset_key_missing {
+                "not applied: veh_apply_preset_native is not in rvas.json"
+            } else {
+                "not needed"
+            };
+            let kept = if r.extra_kept > 0 {
+                format!(", {} extra kept: veh_remove_mod_item_native is not in rvas.json", r.extra_kept)
+            } else {
+                String::new()
+            };
+            let end = if r.done {
+                ": it looks like theirs"
+            } else if st.looks_tries >= COOP_CAR_LOOKS_TRIES {
+                ": giving up on this look (parts that do not fit this car's kit stay off)"
+            } else {
+                ""
+            };
+            crate::coop::coop_log(&format!(
+                "fitting a player's car ({what}): component {:#x}, kit here {:#x}, preset {:#x} -> {:#x} ({preset}), missing {}, extra {}{kept} (try {} of {COOP_CAR_LOOKS_TRIES}){end}",
+                r.comp, r.kit_here, r.preset_before, r.preset_now, r.missing, r.extra, st.looks_tries
+            ));
+        }
     }
 }
 
@@ -21530,6 +21951,8 @@ struct QueuedMetaPedItem {
     nearest_npc: bool,
     target_ped: u64,
     force_stack: bool,
+    /// Queued for a co-op player's copy: its result goes to `COOP_DRESS_OUTCOMES`.
+    coop: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -21539,6 +21962,7 @@ struct ActiveMetaPedStream {
     handle12b: [u8; 12],
     ticks_left: u16,
     force_stack: bool,
+    coop: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -22203,6 +22627,7 @@ fn enqueue_metaped_item_on_main_ex(
                     .back()
                     .filter(|prev| {
                         prev.nearest_npc
+                            && !prev.coop
                             && prev.target_ped > 0x10000
                             && trainer::is_entity_live_in_pool(
                                 base,
@@ -22231,6 +22656,7 @@ fn enqueue_metaped_item_on_main_ex(
                 nearest_npc,
                 target_ped,
                 force_stack,
+                coop: false,
             });
             METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
             HAS_METAPED_WORK.store(true, Ordering::Release);
@@ -22326,8 +22752,10 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 if crate::names::lookup_tattoo(act.item_hash).is_some() {
                     DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
                 }
+                note_coop_dress(act.coop, act.ped, act.item_hash, DressOutcome::Applied);
             } else {
                 METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+                note_coop_dress(act.coop, act.ped, act.item_hash, DressOutcome::Refused);
             }
             return;
         } else if ped_alive && act.ticks_left > 1 {
@@ -22338,6 +22766,8 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             return;
         } else {
             METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            let why = if ped_alive { DressOutcome::StreamTimedOut } else { DressOutcome::PedGone };
+            note_coop_dress(act.coop, act.ped, act.item_hash, why);
         }
     }
 
@@ -22363,12 +22793,14 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     };
     let Some(ped) = ped_opt else {
         METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        note_coop_dress(item.coop, item.target_ped, item.item_hash, DressOutcome::PedGone);
         return;
     };
     if (read_local_ped(base, rvas) == Some(ped) && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
         || !ped_has_metaped(base, rvas, ped)
     {
         METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        note_coop_dress(item.coop, ped, item.item_hash, DressOutcome::NoMetaPed);
         return;
     }
     let is_local_player = read_local_ped(base, rvas) == Some(ped);
@@ -22394,6 +22826,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             unsafe { std::mem::transmute((base + rvas.fn_metaped_lookup_item) as usize) };
         if lookup(mp_type, item.item_hash) <= 0x10000 {
             METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            note_coop_dress(item.coop, ped, item.item_hash, DressOutcome::NotInCatalogue);
             return;
         }
     }
@@ -22412,6 +22845,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 var_hash = 0;
             } else {
                 METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+                note_coop_dress(item.coop, ped, item.item_hash, DressOutcome::BadVariation);
                 return;
             }
         }
@@ -22423,6 +22857,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     let _ = build_h(&mut handle12b, item.item_hash, mp_type, var_hash);
     if u32::from_le_bytes([handle12b[0], handle12b[1], handle12b[2], handle12b[3]]) == 0 {
         METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        note_coop_dress(item.coop, ped, item.item_hash, DressOutcome::NoHandle);
         return;
     }
 
@@ -22469,8 +22904,10 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             if crate::names::lookup_tattoo(item.item_hash).is_some() {
                 DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
             }
+            note_coop_dress(item.coop, ped, item.item_hash, DressOutcome::Applied);
         } else {
             METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            note_coop_dress(item.coop, ped, item.item_hash, DressOutcome::Refused);
         }
         return;
     }
@@ -22494,6 +22931,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             handle12b,
             ticks_left: 90,
             force_stack: item.force_stack,
+            coop: item.coop,
         });
     }
 }

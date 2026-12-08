@@ -85,7 +85,7 @@ fn two_players_meet_on_a_real_server_then_one_is_kicked() {
     let tester_looks = PedLooks { version: 9, outfit: 0x55, items: vec![(7 << 32) | 8] };
     let buddy_actions = ActionState { flags: act::AIMING, aim_at: [1.0, 2.0, 3.0], shots: 4, ..ActionState::default() };
     let buddy_looks = PedLooks { version: 1, outfit: 0x77, items: vec![5, 6] };
-    let car_looks = VehLooks { version: 4, livery: 2, mods: vec![(10, 11)] };
+    let car_looks = VehLooks { version: 4, livery: 2, mods: vec![(10, 11)], kit: Some(tides_coop_proto::VehKit { kit: 12, preset: 13 }) };
     const CAR: u64 = 0xC0FFEE;
 
     let (mut saw_buddy, mut saw_buddy_looks, mut saw_car, mut saw_car_looks, mut world_ok, mut info_ok) = (false, false, false, false, false, false);

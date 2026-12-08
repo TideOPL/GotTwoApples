@@ -15,7 +15,7 @@
 //! ([`Pending`]) until `VEHICLE_ASSIGN` says which vehicle id it got. Nothing here touches the
 //! game: hook.rs spawns, moves and reads the entities.
 
-use tides_coop_proto::{VehLooks, VehicleEntry, VehicleState, ext, seq_newer};
+use tides_coop_proto::{VehKit, VehLooks, VehicleEntry, VehicleState, ext, seq_newer};
 
 use super::interp::{Sampled, Track};
 
@@ -585,6 +585,108 @@ impl CarBook {
     }
 }
 
+// ---- Looks ----------------------------------------------------------------------------------
+//
+// A car's whole look lives in its mod component (docs/research/looks/NOTES.md, Q2): the kit, the
+// factory preset, and the fitted parts, paint and livery included (each is the part fitted in its
+// slot). The sender reads those and sends them; the copy gets the preset first, then the parts it
+// lacks, then loses the parts the car does not have. hook.rs reads and calls the game; what to
+// send and what to change is worked out here.
+
+/// Slot of the primary paint.
+pub const SLOT_PAINT_PRIMARY: u32 = 0xFDB5_08CB;
+/// Slot of the secondary paint.
+pub const SLOT_PAINT_SECONDARY: u32 = 0x9685_3611;
+/// Slot of the tertiary paint.
+pub const SLOT_PAINT_TERTIARY: u32 = 0x5A3D_8325;
+/// Slot of the trim colour.
+pub const SLOT_PAINT_TRIM: u32 = 0x32A8_7BF6;
+/// Slot of the livery.
+pub const SLOT_LIVERY: u32 = 0x805D_8F10;
+/// The colour slots, sent first so a car with more parts than fit never loses its colours.
+pub const COLOUR_SLOTS: [u32; 5] = [SLOT_PAINT_PRIMARY, SLOT_PAINT_SECONDARY, SLOT_PAINT_TERTIARY, SLOT_PAINT_TRIM, SLOT_LIVERY];
+
+/// The parts as they are sent: no empty or repeated items, the colour slots first (in
+/// [`COLOUR_SLOTS`] order), then the rest by slot and item (so the same car always gives the same
+/// list, and the same version), at most [`VehLooks::MAX_MODS`].
+pub fn order_parts(parts: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
+    let mut all: Vec<(u32, u32)> = Vec::new();
+    for (slot, item) in parts {
+        if item != 0 && !all.iter().any(|&(_, i)| i == item) {
+            all.push((slot, item));
+        }
+    }
+    let rank = |slot: u32| COLOUR_SLOTS.iter().position(|&s| s == slot).unwrap_or(COLOUR_SLOTS.len());
+    all.sort_by_key(|&(slot, item)| (rank(slot), slot, item));
+    all.truncate(VehLooks::MAX_MODS);
+    all
+}
+
+/// A car's look as read from its mod component (`kit` `None` when it has none).
+pub fn car_looks(kit: Option<VehKit>, parts: impl IntoIterator<Item = (u32, u32)>) -> VehLooks {
+    let mods = order_parts(parts);
+    let head = kit.map_or(0, |k| (u64::from(k.kit) << 32) | u64::from(k.preset));
+    let version = tides_coop_proto::looks_version(
+        std::iter::once(head).chain(mods.iter().map(|&(s, i)| (u64::from(s) << 32) | u64::from(i))),
+    );
+    // The livery travels as the part in its slot; the old livery byte is not sent.
+    VehLooks { version, livery: -1, mods, kit }
+}
+
+/// The paint and livery items of a look, for the log: primary, secondary, tertiary, trim, livery
+/// (0 = none sent).
+pub fn colours_of(l: &VehLooks) -> [u32; 5] {
+    COLOUR_SLOTS.map(|s| l.mods.iter().find(|&&(slot, _)| slot == s).map_or(0, |&(_, i)| i))
+}
+
+/// What to change on a copy so it looks like the car.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FitPlan {
+    /// Preset to apply first (it sets the kit, so parts outside the copy's kit fit).
+    pub preset: Option<u32>,
+    /// Parts to fit (each replaces whatever is in its slot).
+    pub add: Vec<u32>,
+    /// Parts to take off: on the copy, not on the car, in a slot the car has nothing in.
+    pub remove: Vec<u32>,
+}
+
+impl FitPlan {
+    /// The copy has every part the car has, and no other.
+    pub fn done(&self) -> bool {
+        self.add.is_empty() && self.remove.is_empty()
+    }
+}
+
+/// What to do to a copy whose preset is `have_preset` and whose fitted parts are `have` (slot,
+/// item), so it looks like `want`.
+///
+/// - The preset is applied only when parts differ (the same parts are the same look) and only a
+///   look sent with its kit has one.
+/// - Parts are taken off only when `want` is every part on the car
+///   ([`VehLooks::parts_complete`]): an older build's list, or one cut short, only adds.
+pub fn plan_fit(want: &VehLooks, have_preset: u32, have: &[(u32, u32)]) -> FitPlan {
+    let mut add: Vec<u32> = Vec::new();
+    for &(_, item) in &want.mods {
+        if item != 0 && !have.iter().any(|&(_, i)| i == item) && !add.contains(&item) {
+            add.push(item);
+        }
+    }
+    let mut remove: Vec<u32> = Vec::new();
+    if want.parts_complete() {
+        for &(slot, item) in have {
+            let car_has_it = want.mods.iter().any(|&(s, i)| i == item || (slot != 0 && s == slot));
+            if item != 0 && !car_has_it && !remove.contains(&item) {
+                remove.push(item);
+            }
+        }
+    }
+    let preset = match want.kit {
+        Some(k) if k.preset != 0 && k.preset != have_preset && !(add.is_empty() && remove.is_empty()) => Some(k.preset),
+        _ => None,
+    };
+    FitPlan { preset, add, remove }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +928,75 @@ mod tests {
         assert!(book.bind_spawned(13, MODEL, 0x9900));
         assert!(!book.bind_spawned(13, MODEL, 0x9A00), "a second copy is refused");
         assert_eq!(book.reports().len(), 1, "then simulated and reported");
+    }
+
+    const KIT: u32 = 0x4B17;
+    const PRESET_RED: u32 = 0x9E51;
+    const RED: u32 = 0x00EE_0001;
+    const BLUE: u32 = 0x00EE_0002;
+    const STRIPES: u32 = 0x00EE_0010;
+    const SPOILER: u32 = 0x00EE_0020;
+    const SLOT_SPOILER: u32 = 0x5B01;
+    const SLOT_EXHAUST: u32 = 0x5B02;
+    const EXHAUST: u32 = 0x00EE_0030;
+
+    #[test]
+    fn a_cars_look_sends_its_colours_first_in_a_stable_order() {
+        let kit = Some(VehKit { kit: KIT, preset: PRESET_RED });
+        // Read in whatever order the component lists them, with an empty slot and a repeat.
+        let read = [(SLOT_SPOILER, SPOILER), (SLOT_LIVERY, STRIPES), (0x1, 0), (SLOT_PAINT_PRIMARY, RED), (SLOT_SPOILER, SPOILER)];
+        let l = car_looks(kit, read);
+        assert_eq!(l.mods, [(SLOT_PAINT_PRIMARY, RED), (SLOT_LIVERY, STRIPES), (SLOT_SPOILER, SPOILER)]);
+        assert_eq!((l.kit, l.livery), (kit, -1), "the old livery byte is never sent");
+        assert_eq!(colours_of(&l), [RED, 0, 0, 0, STRIPES]);
+        // Same parts in another order: same look, same version. A change: a new version.
+        let again = car_looks(kit, read.iter().rev().copied());
+        assert_eq!(again, l);
+        assert_ne!(car_looks(kit, [(SLOT_PAINT_PRIMARY, BLUE)]).version, car_looks(kit, [(SLOT_PAINT_PRIMARY, RED)]).version);
+        assert_ne!(car_looks(Some(VehKit { kit: KIT, preset: 0 }), read).version, l.version, "the preset counts");
+        // More parts than fit: the colours are kept, the last of the rest is cut.
+        let many = (0..40u32).map(|i| (0x7000 + i, 0x8000 + i)).chain([(SLOT_PAINT_TRIM, 0xC0), (SLOT_PAINT_SECONDARY, 0xC1)]);
+        let cut = car_looks(kit, many);
+        assert_eq!(cut.mods.len(), VehLooks::MAX_MODS);
+        assert_eq!(&cut.mods[..2], &[(SLOT_PAINT_SECONDARY, 0xC1), (SLOT_PAINT_TRIM, 0xC0)]);
+        assert!(!cut.parts_complete());
+        // The record a look makes reads back the same.
+        assert_eq!(VehLooks::from_bytes(&l.to_bytes()), Some(l));
+    }
+
+    #[test]
+    fn a_copy_gets_the_preset_then_the_parts_it_lacks_and_loses_the_others() {
+        let want = car_looks(Some(VehKit { kit: KIT, preset: PRESET_RED }), [(SLOT_PAINT_PRIMARY, RED), (SLOT_SPOILER, SPOILER)]);
+        // A fresh copy: another preset, blue paint, an exhaust the car does not have.
+        let have = [(SLOT_PAINT_PRIMARY, BLUE), (SLOT_EXHAUST, EXHAUST)];
+        let p = plan_fit(&want, 0x0123, &have);
+        assert_eq!(p.preset, Some(PRESET_RED));
+        assert_eq!(p.add, [RED, SPOILER]);
+        // Blue goes when red is fitted in its slot; the exhaust has to be taken off.
+        assert_eq!(p.remove, [EXHAUST]);
+        assert!(!p.done());
+        // After the preset: the copy has the preset's parts; only the difference is left.
+        let p = plan_fit(&want, PRESET_RED, &[(SLOT_PAINT_PRIMARY, RED), (SLOT_EXHAUST, EXHAUST)]);
+        assert_eq!(p, FitPlan { preset: None, add: vec![SPOILER], remove: vec![EXHAUST] });
+        // Same parts: done, whatever the copy's preset says (the parts are the look).
+        let p = plan_fit(&want, 0x0123, &[(SLOT_SPOILER, SPOILER), (SLOT_PAINT_PRIMARY, RED)]);
+        assert!(p.done());
+        assert_eq!(p.preset, None);
+    }
+
+    #[test]
+    fn a_partial_or_old_look_only_adds_parts() {
+        let have = [(SLOT_PAINT_PRIMARY, BLUE), (SLOT_EXHAUST, EXHAUST)];
+        // From a build before the kit: no preset, nothing taken off.
+        let old = VehLooks { version: 1, livery: 3, mods: vec![(SLOT_PAINT_PRIMARY, RED)], kit: None };
+        assert_eq!(plan_fit(&old, 0, &have), FitPlan { preset: None, add: vec![RED], remove: vec![] });
+        // Cut at MAX_MODS: the parts not sent may be on the car, so nothing is taken off.
+        let full = car_looks(Some(VehKit { kit: KIT, preset: PRESET_RED }), (0..40u32).map(|i| (0x7000 + i, 0x8000 + i)));
+        let p = plan_fit(&full, PRESET_RED, &have);
+        assert!(p.remove.is_empty());
+        assert_eq!(p.add.len(), VehLooks::MAX_MODS);
+        // No preset on the car: none applied, parts still fitted and taken off.
+        let plain = car_looks(Some(VehKit { kit: KIT, preset: 0 }), [(SLOT_PAINT_PRIMARY, RED)]);
+        assert_eq!(plan_fit(&plain, PRESET_RED, &have), FitPlan { preset: None, add: vec![RED], remove: vec![EXHAUST] });
     }
 }

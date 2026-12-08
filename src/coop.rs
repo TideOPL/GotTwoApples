@@ -1408,9 +1408,87 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     out
 }
 
+// ---- Clothes on a player's copy -------------------------------------------------------------
+//
+// The copy first gets the player's outfit, then each item on top of it through the trainer's
+// MetaPed item queue (`apply_metaped_item_direct`, which has no player check:
+// docs/research/looks/NOTES.md, Q1). What to put on and take off is worked out here; hook.rs
+// reads what the copy wears and calls the game.
+
+/// What to change on a player's copy so it wears what they wear.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DressPlan {
+    /// Items to put on, as (item, variation).
+    pub put_on: Vec<(u32, u32)>,
+    /// Categories to empty: the copy wears something there that the player does not wear.
+    pub take_off: Vec<u32>,
+    /// How many of the player's items the copy wears (whatever the colour).
+    pub worn: usize,
+    /// How many items the copy wears that the player does not.
+    pub extra: usize,
+}
+
+/// What to do to a copy that wears `worn` (category, item, variation; base body parts left out,
+/// as the sender leaves them out) so it wears `want`.
+///
+/// Items are put on unless the copy wears the same item in the same variation (an unknown
+/// variation, 0, matches any). Categories are emptied only when `want` lists every item the
+/// player wears: it has some, and was not cut at [`PedLooks::MAX_ITEMS`] (an empty list may be a
+/// failed read on their side, and must never undress the copy).
+pub fn plan_dress(want: &PedLooks, worn: &[(u32, u32, u32)]) -> DressPlan {
+    let want_items: Vec<(u32, u32)> = want.items.iter().map(|&it| ((it >> 32) as u32, it as u32)).filter(|&(i, _)| i != 0).collect();
+    let mut plan = DressPlan::default();
+    for &(item, var) in &want_items {
+        let mut same_item = worn.iter().filter(|&&(_, i, _)| i == item).peekable();
+        if same_item.peek().is_some() {
+            plan.worn += 1;
+        }
+        let on = same_item.any(|&(_, _, v)| v == var || v == 0 || var == 0);
+        if !on && !plan.put_on.contains(&(item, var)) {
+            plan.put_on.push((item, var));
+        }
+    }
+    let complete = !want_items.is_empty() && want.items.len() < PedLooks::MAX_ITEMS;
+    for &(cat, item, _) in worn {
+        if item == 0 || want_items.iter().any(|&(i, _)| i == item) {
+            continue;
+        }
+        plan.extra += 1;
+        if complete && cat != 0 && !plan.take_off.contains(&cat) {
+            plan.take_off.push(cat);
+        }
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_is_dressed_with_what_it_lacks_and_never_undressed_by_a_partial_list() {
+        let item = |i: u32, v: u32| (u64::from(i) << 32) | u64::from(v);
+        let want = PedLooks { version: 1, outfit: 0x0F, items: vec![item(0xA1, 0x11), item(0xB2, 0x22), item(0xC3, 0)] };
+        // The copy wears the outfit's hat (category 7) and the jacket in another colour.
+        let worn = [(5, 0xA1, 0x99), (7, 0x7A7, 0x1), (8, 0xC3, 0x5)];
+        let p = plan_dress(&want, &worn);
+        assert_eq!(p.put_on, [(0xA1, 0x11), (0xB2, 0x22)], "the jacket's colour, and the item it lacks");
+        assert_eq!((p.worn, p.extra), (2, 1));
+        assert_eq!(p.take_off, [7], "the hat they do not wear");
+        // Dressed: nothing left to do.
+        let dressed = [(5, 0xA1, 0x11), (6, 0xB2, 0x22), (8, 0xC3, 0x5)];
+        assert_eq!(plan_dress(&want, &dressed), DressPlan { put_on: vec![], take_off: vec![], worn: 3, extra: 0 });
+        // An unknown colour on either side counts as the same.
+        assert!(plan_dress(&want, &[(5, 0xA1, 0), (6, 0xB2, 0x22), (8, 0xC3, 0x5)]).put_on.is_empty());
+        // No items from them (maybe a failed read): put nothing on, take nothing off.
+        let none = PedLooks { version: 2, outfit: 0x0F, items: vec![] };
+        let p = plan_dress(&none, &worn);
+        assert_eq!((p.put_on.len(), p.take_off.len(), p.extra), (0, 0, 3));
+        // A list cut at MAX_ITEMS: put on, but take nothing off.
+        let cut = PedLooks { version: 3, outfit: 0, items: (1..=PedLooks::MAX_ITEMS as u32).map(|i| item(0x100 + i, 1)).collect() };
+        let p = plan_dress(&cut, &worn);
+        assert_eq!((p.put_on.len(), p.take_off.len()), (PedLooks::MAX_ITEMS, 0));
+    }
 
     /// A port from the range set aside for this machine's tests (`HANGAR_PORT_BASE`), else 0 (any).
     fn test_port(offset: u16) -> u16 {

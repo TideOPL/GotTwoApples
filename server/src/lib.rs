@@ -1502,13 +1502,15 @@ mod tests {
         ann.send(&mut s, on_foot(1.0), NOON, &e, t);
         let id = ann.register(&mut s, 1, car(1.0, 0xAA), t);
         let mut ce = Vec::new();
-        ext::push(&mut ce, ext::TAG_VEH_LOOKS, &VehLooks { version: 4, livery: 2, mods: vec![(1, 2)] }.to_bytes());
+        let kit = Some(tides_coop_proto::VehKit { kit: 0x0BAD_C0DE, preset: 0x5EED });
+        ext::push(&mut ce, ext::TAG_VEH_LOOKS, &VehLooks { version: 4, livery: 2, mods: vec![(1, 2)], kit }.to_bytes());
         ann.car(&mut s, id, 1, car(1.0, 0xAA), &ce, t);
         let first = snapshot(&s.tick(t), addr(2));
         let p = &first.players[0];
         assert_eq!(ActionState::from_bytes(ext::find(&p.ext, ext::TAG_ACTIONS).unwrap()).unwrap().jumps, 3);
         assert_eq!(PedLooks::from_bytes(ext::find(&p.ext, ext::TAG_PED_LOOKS).unwrap()).unwrap().outfit, 0x55);
-        assert_eq!(VehLooks::from_bytes(ext::find(&first.vehicles[0].ext, ext::TAG_VEH_LOOKS).unwrap()).unwrap().livery, 2);
+        let car_looks = VehLooks::from_bytes(ext::find(&first.vehicles[0].ext, ext::TAG_VEH_LOOKS).unwrap()).unwrap();
+        assert_eq!((car_looks.livery, car_looks.kit), (2, kit), "the kit and preset pass through");
         let second = snapshot(&s.tick(t), addr(2));
         assert!(ext::find(&second.players[0].ext, ext::TAG_ACTIONS).is_some(), "actions repeat");
         assert!(ext::find(&second.players[0].ext, ext::TAG_PED_LOOKS).is_none(), "looks once");

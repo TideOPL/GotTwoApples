@@ -52,9 +52,19 @@ fn ped_looks_ext() -> Vec<u8> {
     e
 }
 
+/// A car look with more parts than fit, and a kit: the biggest record there is (255 bytes).
+fn car_looks() -> VehLooks {
+    VehLooks {
+        version: 5,
+        livery: -1,
+        mods: (0..40).map(|i| (i, i * 2)).collect(),
+        kit: Some(VehKit { kit: 0x1234_5678, preset: 0x9ABC_DEF0 }),
+    }
+}
+
 fn veh_looks_ext() -> Vec<u8> {
     let mut e = Vec::new();
-    ext::push(&mut e, ext::TAG_VEH_LOOKS, &VehLooks { version: 5, livery: -1, mods: (0..40).map(|i| (i, i * 2)).collect() }.to_bytes());
+    ext::push(&mut e, ext::TAG_VEH_LOOKS, &car_looks().to_bytes());
     e
 }
 
@@ -117,7 +127,7 @@ fn every_packet_kind_roundtrips() {
 #[test]
 fn records_keep_their_encoding_and_unknown_ones_are_skipped() {
     let looks = PedLooks { version: 3, outfit: 0xABC, items: (1..=40).collect() };
-    let car_looks = VehLooks { version: 5, livery: -1, mods: (0..40).map(|i| (i, i * 2)).collect() };
+    let car_looks = car_looks();
     let mut e = Vec::new();
     ext::push(&mut e, ext::TAG_ACTIONS, &actions().to_bytes());
     ext::push(&mut e, 99, b"from the future");
@@ -133,7 +143,7 @@ fn records_keep_their_encoding_and_unknown_ones_are_skipped() {
     let got = PedLooks::from_bytes(ext::find(&d.ext, ext::TAG_PED_LOOKS).unwrap()).unwrap();
     assert_eq!(got.items, looks.items[..PedLooks::MAX_ITEMS]);
     let got = VehLooks::from_bytes(ext::find(&d.ext, ext::TAG_VEH_LOOKS).unwrap()).unwrap();
-    assert_eq!((got.livery, &got.mods[..]), (-1, &car_looks.mods[..VehLooks::MAX_MODS]));
+    assert_eq!((got.livery, &got.mods[..], got.kit), (-1, &car_looks.mods[..VehLooks::MAX_MODS], car_looks.kit));
     assert_ne!(looks_version([1, 2]), looks_version([2, 1]));
     // A cut-off record is ignored, not misread.
     assert!(ext::records(&e[..e.len() - 1]).all(|(t, _)| t != ext::TAG_VEH_LOOKS));
@@ -427,4 +437,62 @@ impl PlayerState {
         use client::Interpolate;
         self.blend(to, 0.5).heading_deg
     }
+}
+
+/// How builds before the kit read a car look (the decoder as it was): it must keep reading new
+/// records, and new builds must keep reading its records.
+fn car_looks_as_read_before_the_kit(b: &[u8]) -> Option<(u32, i16, Vec<(u32, u32)>)> {
+    let mut r = R(b, 0);
+    let version = r.u32()?;
+    let livery = r.u16()? as i16;
+    let n = usize::from(r.u8()?);
+    let mods = (0..n).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<Vec<_>>>()?;
+    Some((version, livery, mods))
+}
+
+#[test]
+fn a_car_looks_kit_and_preset_are_an_optional_tail_both_build_generations_read() {
+    let with_kit = VehLooks {
+        version: 77,
+        livery: -1,
+        mods: vec![(0xFDB5_08CB, 0x1111), (0x805D_8F10, 0x2222), (7, 8)],
+        kit: Some(VehKit { kit: 0xAAAA_0001, preset: 0xBBBB_0002 }),
+    };
+    let without = VehLooks { kit: None, ..with_kit.clone() };
+    let new_bytes = with_kit.to_bytes();
+    let old_bytes = without.to_bytes();
+    // The kit is 8 bytes after the parts; everything before it is laid out as it always was.
+    assert_eq!(new_bytes.len(), old_bytes.len() + 8);
+    assert_eq!(&new_bytes[..old_bytes.len()], &old_bytes[..]);
+    assert_eq!(&new_bytes[old_bytes.len()..], &[1, 0, 0xAA, 0xAA, 2, 0, 0xBB, 0xBB]);
+    // Builds before it read the new record as before and never see the kit.
+    assert_eq!(car_looks_as_read_before_the_kit(&new_bytes), Some((77, -1, with_kit.mods.clone())));
+    // This build reads both.
+    assert_eq!(VehLooks::from_bytes(&new_bytes), Some(with_kit.clone()));
+    assert_eq!(VehLooks::from_bytes(&old_bytes), Some(without.clone()));
+    // A cut-off kit is no kit (the parts still count); cut-off parts are no record.
+    let cut = VehLooks::from_bytes(&new_bytes[..new_bytes.len() - 4]).unwrap();
+    assert_eq!((cut.kit, &cut.mods), (None, &with_kit.mods));
+    assert_eq!(VehLooks::from_bytes(&old_bytes[..old_bytes.len() - 1]), None);
+    // Only a list sent with the kit, and not cut, says it is every part on the car.
+    assert!(with_kit.parts_complete());
+    assert!(!without.parts_complete());
+    let full = car_looks();
+    assert!(!full.parts_complete(), "cut at MAX_MODS");
+    // The biggest record (30 parts and the kit) is exactly a record's 255 bytes, and survives
+    // the trip through extension records and a snapshot.
+    assert_eq!(full.to_bytes().len(), 255);
+    let mut e = Vec::new();
+    ext::push(&mut e, ext::TAG_VEH_LOOKS, &full.to_bytes());
+    let got = VehLooks::from_bytes(ext::find(&e, ext::TAG_VEH_LOOKS).unwrap()).unwrap();
+    assert_eq!((got.kit, got.mods.len()), (full.kit, VehLooks::MAX_MODS));
+    let snap = Packet::Snapshot(Snapshot {
+        tick: 3,
+        parts: 1,
+        vehicles: vec![VehicleEntry { id: 9, controller: 1, seq: 2, state: car(9), ext: e }],
+        ..Snapshot::default()
+    });
+    let Ok(Packet::Snapshot(s)) = Packet::decode(&snap.encode()) else { panic!() };
+    let got = VehLooks::from_bytes(ext::find(&s.vehicles[0].ext, ext::TAG_VEH_LOOKS).unwrap()).unwrap();
+    assert_eq!(got.kit, Some(VehKit { kit: 0x1234_5678, preset: 0x9ABC_DEF0 }));
 }

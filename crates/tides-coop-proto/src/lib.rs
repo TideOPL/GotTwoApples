@@ -42,7 +42,8 @@
 //!   extension records (u16 length + bytes).
 //! - Extension records ([`ext`]): `[tag u8][len u8][len bytes]`, unknown tags skipped. Tags:
 //!   [`ActionState`] (every `STATE`), [`PedLooks`] (about once a second, on `STATE`), [`VehLooks`]
-//!   (about once a second, on `VEHICLE_STATE`). At most [`MAX_EXT`] bytes per state, cut at a record.
+//!   (about once a second, on `VEHICLE_STATE`; its optional kit and preset at the end are read only
+//!   by builds that know them). At most [`MAX_EXT`] bytes per state, cut at a record.
 //!
 //! A snapshot too big for one packet is split into `parts` packets with the same tick, each a
 //! complete packet with some of the entries ([`Snapshot::encode_split`]); every part can be used on
@@ -983,18 +984,37 @@ impl PedLooks {
     }
 }
 
-/// How a car looks: its livery and every fitted part (paint included), as `(category, item)` pairs.
+/// How a car looks: every fitted part as `(slot, item)` pairs (paint and livery are parts too, in
+/// their own slots), and, from builds that read the car's mod component, its mod kit and factory
+/// preset.
+///
+/// Layout: version u32, livery i16, part count u8, the parts (slot u32, item u32 each), then
+/// optionally [`VehKit`] (kit u32, preset u32). Readers from before the kit stop after the parts
+/// and never see it, so the record stays readable by every v2 build both ways.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VehLooks {
     /// Changes whenever the look changes.
     pub version: u32,
-    /// -1 = leave it alone.
+    /// -1 = leave it alone. Builds that send [`VehLooks::kit`] always send -1: the byte older
+    /// builds sent here turned out not to be the livery (the livery is the part in its slot).
     pub livery: i16,
     pub mods: Vec<(u32, u32)>,
+    /// The car's mod kit and factory preset. `None` from builds before it (or for a car without
+    /// a mod component). When it is set, `mods` is every part fitted to the car (up to
+    /// [`VehLooks::MAX_MODS`]), so parts missing from it can be taken off a copy.
+    pub kit: Option<VehKit>,
+}
+
+/// A car's mod kit and factory preset (a preset is a kit, parts and paint the game ships).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehKit {
+    pub kit: u32,
+    /// 0 = no preset.
+    pub preset: u32,
 }
 
 impl VehLooks {
-    /// Parts beyond this many are not sent (a record holds 255 bytes).
+    /// Parts beyond this many are not sent (a record holds 255 bytes: 7 + 30 × 8 + 8).
     pub const MAX_MODS: usize = 30;
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1003,6 +1023,9 @@ impl VehLooks {
         w.u32(self.version).u16(self.livery as u16).u8(n as u8);
         for &(c, i) in &self.mods[..n] {
             w.u32(c).u32(i);
+        }
+        if let Some(k) = self.kit {
+            w.u32(k.kit).u32(k.preset);
         }
         w.0
     }
@@ -1013,7 +1036,18 @@ impl VehLooks {
         let livery = r.u16()? as i16;
         let n = usize::from(r.u8()?);
         let mods = (0..n).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<Vec<_>>>()?;
-        Some(Self { version, livery, mods })
+        // Optional, and only whole: a cut-off kit is no kit.
+        let kit = match (r.u32(), r.u32()) {
+            (Some(kit), Some(preset)) => Some(VehKit { kit, preset }),
+            _ => None,
+        };
+        Some(Self { version, livery, mods, kit })
+    }
+
+    /// True when `mods` is known to be every part on the car: sent with the kit, and not cut at
+    /// [`VehLooks::MAX_MODS`].
+    pub fn parts_complete(&self) -> bool {
+        self.kit.is_some() && self.mods.len() < Self::MAX_MODS
     }
 }
 

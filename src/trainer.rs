@@ -1436,6 +1436,21 @@ pub struct RvaTable {
     pub veh_paint_cat_trim: u32,
     pub fn_veh_add_mod_item_native: u64,
     pub fn_veh_remove_mod_item_native: u64,
+    /// `get_veh_mod_comp(ecs_id) -> *mut ModComp` (null when the car has none). The mod natives
+    /// use the component without a null check: call this first (docs/research/looks, E6).
+    pub fn_get_veh_mod_comp: u64,
+    /// `_APPLY_VEHICLE_PRESET_BY_HASH` inner: `fn(&ScriptHandle16, preset_hash)` (E14, E15).
+    pub fn_veh_apply_preset_native: u64,
+    /// Mod component fields: kit (u32), current preset (u32), fitted item count (u32), fitted
+    /// item pointers; in a fitted item: its hash (u32) and its definition, whose slot hash (u32)
+    /// is at `veh_mod_def_slot_off` (E9, E11, E12, E16). Built-in defaults for 1.0.2.1.
+    pub veh_mod_comp_kit_hash_off: u64,
+    pub veh_mod_comp_preset_off: u64,
+    pub veh_mod_comp_installed_count_off: u64,
+    pub veh_mod_comp_installed_arr_off: u64,
+    pub veh_mod_item_hash_off: u64,
+    pub veh_mod_item_def_off: u64,
+    pub veh_mod_def_slot_off: u64,
     pub fn_veh_get_paint_item_rgb_native: u64,
     pub fn_veh_get_items_for_category: u64,
     pub fn_veh_get_available_categories: u64,
@@ -2507,6 +2522,17 @@ impl RvaTable {
             parse_json_hex(&text, "veh_add_mod_item_native").unwrap_or(0);
         t.fn_veh_remove_mod_item_native =
             parse_json_hex(&text, "veh_remove_mod_item_native").unwrap_or(0);
+        t.fn_get_veh_mod_comp = parse_json_hex(&text, "get_veh_mod_comp").unwrap_or(0);
+        t.fn_veh_apply_preset_native = parse_json_hex(&text, "veh_apply_preset_native").unwrap_or(0);
+        // Offsets: a missing key, or the template's "0x0", keeps the verified 1.0.2.1 value.
+        let off = |key: &str, default: u64| parse_json_hex(&text, key).filter(|&v| v != 0).unwrap_or(default);
+        t.veh_mod_comp_kit_hash_off = off("veh_mod_comp_kit_hash_off", 0x2E0);
+        t.veh_mod_comp_preset_off = off("veh_mod_comp_preset_off", 0x2E4);
+        t.veh_mod_comp_installed_count_off = off("veh_mod_comp_installed_count_off", 0x304);
+        t.veh_mod_comp_installed_arr_off = off("veh_mod_comp_installed_arr_off", 0x308);
+        t.veh_mod_item_hash_off = off("veh_mod_item_hash_off", 0x20);
+        t.veh_mod_item_def_off = off("veh_mod_item_def_off", 0x10);
+        t.veh_mod_def_slot_off = off("veh_mod_def_slot_off", 0x0C);
         t.fn_veh_get_paint_item_rgb_native =
             parse_json_hex(&text, "veh_get_paint_item_rgb_native").unwrap_or(0);
         t.fn_veh_get_items_for_category =
@@ -3581,6 +3607,8 @@ impl RvaTable {
             u64::from(self.veh_paint_cat_trim),
             self.fn_veh_add_mod_item_native,
             self.fn_veh_remove_mod_item_native,
+            self.fn_get_veh_mod_comp,
+            self.fn_veh_apply_preset_native,
             self.fn_veh_get_paint_item_rgb_native,
             self.fn_veh_get_items_for_category,
             self.fn_veh_get_available_categories,

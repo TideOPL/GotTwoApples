@@ -2,7 +2,7 @@
 //! Headings are degrees, 0 = north (+y), turning counter-clockwise, as the game has them.
 
 use tides_coop_proto::client::{heading_from_quat, quat_from_heading};
-use tides_coop_proto::{PedLooks, VehLooks, VehicleState, looks_version, vflag};
+use tides_coop_proto::{PedLooks, VehKit, VehLooks, VehicleState, looks_version, vflag};
 
 use super::net::Rng;
 
@@ -163,8 +163,10 @@ pub fn ped_looks_for(bot: usize) -> PedLooks {
 pub fn veh_looks_for(model: u64) -> VehLooks {
     let mods = vec![(0, (model & 0xF) as u32), (11, 3), (48, (model % 7) as u32)];
     let livery = (model % 4) as i16;
+    // Kit and preset ride at the end of the record: the server must pass them through too.
+    let kit = Some(VehKit { kit: 0x4B00_0000 | (model & 0xFF) as u32, preset: (model % 3) as u32 });
     let version = looks_version([model, livery as u64]);
-    VehLooks { version, livery, mods }
+    VehLooks { version, livery, mods, kit }
 }
 
 #[cfg(test)]
