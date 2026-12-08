@@ -136,6 +136,7 @@ pub struct LiveBridge {
     pub fc_down_vk: AtomicU32,
     pub fc_turbo_vk: AtomicU32,
     pub fc_toggle_vk: AtomicU32,
+    pub fc_grapple_vk: AtomicU32,
     /// True while `<Press Key...>` FreeCam rebind capture is active (swallows all keys from game!).
     pub awaiting_rebind: AtomicBool,
     /// True while an in-menu keyboard text prompt (Search / Hash / Coords / Name) is open.
@@ -206,6 +207,7 @@ impl LiveBridge {
             fc_down_vk: AtomicU32::new(0x11),
             fc_turbo_vk: AtomicU32::new(0x10),
             fc_toggle_vk: AtomicU32::new(0x00),
+            fc_grapple_vk: AtomicU32::new(0x47),
             awaiting_rebind: AtomicBool::new(false),
             text_prompt_active: AtomicBool::new(false),
             proxy_log_enabled: AtomicBool::new(true),
@@ -633,6 +635,7 @@ pub enum Action {
     ToggleAutoClean,
     ToggleIgnored,
     ToggleFreeCam,
+    TogglePlayerNoclip,
     AdjustNoclipSpeed,
     ToggleBuiltInCheatFlag(usize),
     TogglePlayerProof(u32),
@@ -1882,6 +1885,7 @@ pub struct MenyooState {
     pub player_drunk_mode: bool,
     pub player_super_swim: bool,
     pub freecam_enabled: bool,
+    pub player_noclip: bool,
     pub noclip_speed: f32,
 
     pub veh_invincible: bool,
@@ -2417,6 +2421,7 @@ impl MenyooState {
             player_drunk_mode: false,
             player_super_swim: false,
             freecam_enabled: false,
+            player_noclip: false,
             noclip_speed: 1.0,
             veh_invincible: false,
             veh_invisible: false,
@@ -2817,6 +2822,7 @@ impl MenyooState {
         BRIDGE.fc_down_vk.store(u32::from(self.cfg.freecam_down_vk), Ordering::Relaxed);
         BRIDGE.fc_turbo_vk.store(u32::from(self.cfg.freecam_turbo_vk), Ordering::Relaxed);
         BRIDGE.fc_toggle_vk.store(u32::from(self.cfg.freecam_toggle_vk), Ordering::Relaxed);
+        BRIDGE.fc_grapple_vk.store(u32::from(self.cfg.freecam_grapple_vk), Ordering::Relaxed);
         BRIDGE.awaiting_rebind.store(self.pending_rebind.is_some(), Ordering::Relaxed);
         BRIDGE.text_prompt_active.store(self.text_prompt.is_some(), Ordering::Release);
         BRIDGE.proxy_log_enabled.store(self.cfg.proxy_log_enabled, Ordering::Relaxed);
@@ -3026,7 +3032,6 @@ impl MenyooState {
         if self.wep_explosive_melee { mask |= hook::LOOP_EXPLOSIVE_MELEE; }
         if self.player_super_jump { mask |= hook::LOOP_SUPER_JUMP; }
         if self.player_no_ragdoll { mask |= hook::LOOP_NO_RAGDOLL; }
-        if self.freecam_enabled { mask |= hook::LOOP_FREECAM_NOCLIP; }
         if self.player_super_run { mask |= hook::LOOP_SUPER_RUN; }
         if self.veh_horn_boost { mask |= hook::LOOP_VEH_HORN_BOOST; }
         if self.veh_fly { mask |= hook::LOOP_VEH_FLY; }
@@ -3104,7 +3109,8 @@ impl MenyooState {
         if self.detached_cam_mode { mask_ex |= hook::LOOP_EX_DETACHED_CAM; }
         if self.mayhem_traffic { mask_ex |= hook::LOOP_EX_MAYHEM_TRAFFIC; }
         if self.hulk_slam_loop { mask_ex |= hook::LOOP_EX_HULK_SLAM; }
-        if self.grapple_pull_mode { mask_ex |= hook::LOOP_EX_GRAPPLE_PULL; }
+        if self.freecam_enabled || self.grapple_pull_mode { mask_ex |= hook::LOOP_EX_GRAPPLE_PULL; }
+        if self.freecam_enabled && self.player_noclip { mask_ex |= hook::LOOP_EX_PLAYER_NOCLIP; }
         if self.freeze_world_photo { mask_ex |= hook::LOOP_EX_FREEZE_WORLD; }
         if self.disable_all_npcs { mask_ex |= hook::LOOP_EX_DISABLE_NPCS; }
         if self.disable_all_traffic { mask_ex |= hook::LOOP_EX_DISABLE_TRAFFIC; }
@@ -5822,15 +5828,15 @@ impl MenyooState {
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)", true));
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty", true));
                 items.push(MenuItem::toggle("First-Person Mode", self.first_person_mode, Action::ToggleFirstPerson, "True First-Person POV on foot & inside vehicles (tune height/FOV in First-Person & Camera)", true));
-                items.push(MenuItem::toggle("FreeCam", self.detached_cam_mode, Action::ToggleDetachedCam, "Fly the camera on its own while you stay put. Pad: left stick moves, right stick looks, RT up, LT down, L3 fast, R3 slow. Keys: WASD, mouse, E up, Q down, Shift fast, Ctrl slow.", true));
-                items.push(MenuItem::toggle("No-Clip", self.freecam_enabled, Action::ToggleFreeCam, "Fly your character through walls, with the FreeCam controls.", true));
-                items.push(MenuItem::slider("Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "How fast FreeCam and No-Clip fly", true));
-                items.push(MenuItem::submenu("FreeCam Keys", SubmenuId::SettingsFreeCamBinds, "Change the FreeCam keyboard keys", true));
+                let fly_key = vk_name(self.cfg.freecam_grapple_vk);
+                items.push(MenuItem::toggle("FreeCam", self.freecam_enabled, Action::ToggleFreeCam, &format!("Hold {fly_key} or LB+RB to fly along where you look. Shift/L3 fast, Ctrl/R3 slow."), true));
+                items.push(MenuItem::toggle("Player No-Clip", self.player_noclip, Action::TogglePlayerNoclip, "Disable player collision and hover in place while FreeCam is ON (fly through walls & floors).", true));
+                items.push(MenuItem::slider("Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "How fast FreeCam flies (0.25x - 5.00x; Shift/L3 fast, Ctrl/R3 slow)", true));
+                items.push(MenuItem::submenu("FreeCam Keys", SubmenuId::SettingsFreeCamBinds, "Change the FreeCam fly key (default G), fast key and quick toggle", true));
                 items.push(MenuItem::sep("---Superpowers & Scale---"));
                 items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Drops a 5-stage sky-to-ground orbital beam directly on your crosshair target", true));
                 items.push(MenuItem::option("Hulk Ground Slam Now", Action::HulkGroundSlamNow, "Blasts a 44m radial shockwave + perimeter impact ring launching cars & NPCs skyward", true));
                 items.push(MenuItem::toggle("Hulk Slam Hotkey (Space+E / LB+X)", self.hulk_slam_loop, Action::ToggleHulkSlamLoop, "Press Space+E or LB+X on foot anytime to unleash a Hulk Ground Slam", true));
-                items.push(MenuItem::toggle("Grapple / Web Pull (Hold G / LB+RB)", self.grapple_pull_mode, Action::ToggleGrapplePull, "Hold G or LB+RB to zip/swing rapidly along your crosshair vector", true));
                 items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic Tide's Trainer dragon breath: hold F or Gamepad RB on foot to breathe flame streams", true));
                 items.push(MenuItem::toggle("Ghost Rider Mode", self.player_ghost_rider, Action::ToggleGhostRider, "Flaming player aura & blazing rear wheel trail when driving", true));
                 items.push(MenuItem::toggle("Player Forcefield Aura", self.player_forcefield, Action::TogglePlayerForcefield, "Continuously repels nearby NPCs & vehicles radially outward", true));
@@ -7917,14 +7923,13 @@ impl MenyooState {
                 items.push(MenuItem::slider("FP Forward Offset", format!("{:+.2} m", self.fp_fwd_off), Action::AdjustFpFwdOff, "Forward eye/lens offset (-0.35m to +0.85m, default +0.14m)", true));
                 items.push(MenuItem::toggle("Auto-Hide Body In FP", self.fp_hide_ped, Action::ToggleFpHidePed, "Hides local player ped while in First-Person so hair/head never clips into lens", true));
                 items.push(MenuItem::option("Reset First-Person Settings", Action::ResetFirstPersonSettings, "Restore default FP FOV (82 deg), Eye Height (+0.66m) & Driver Seat POV", true));
+                let fly_key = vk_name(self.cfg.freecam_grapple_vk);
                 items.push(MenuItem::sep("FreeCam"));
-                items.push(MenuItem::toggle("FreeCam", self.detached_cam_mode, Action::ToggleDetachedCam, "Fly the camera on its own while you stay put. Pad: left stick moves, right stick looks, RT up, LT down, L3 fast, R3 slow. Keys: WASD, mouse, E up, Q down, Shift fast, Ctrl slow.", true));
-                items.push(MenuItem::toggle("Mouse Look", self.cfg.freecam_mouse_look, Action::ToggleFreeCamMouseLook, "Look around with the mouse in FreeCam and No-Clip (the right stick always works)", true));
-                items.push(MenuItem::slider("Look Sensitivity", format!("{:.1}x", self.cfg.freecam_mouse_sens), Action::AdjustFreeCamMouseSens, "How fast the mouse and right stick turn the view", true));
+                items.push(MenuItem::toggle("FreeCam", self.freecam_enabled, Action::ToggleFreeCam, &format!("Hold {fly_key} or LB+RB to fly along where you look. Shift/L3 fast, Ctrl/R3 slow."), true));
+                items.push(MenuItem::toggle("Player No-Clip", self.player_noclip, Action::TogglePlayerNoclip, "Disable player collision and hover in place while FreeCam is ON (fly through walls & floors).", true));
+                items.push(MenuItem::slider("Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "How fast FreeCam flies (0.25x - 5.00x; Shift/L3 fast, Ctrl/R3 slow)", true));
                 items.push(MenuItem::toggle("Freeze World", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby people, traffic and the clock, for photos", true));
-                items.push(MenuItem::slider("Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "How fast FreeCam and No-Clip fly", true));
-                items.push(MenuItem::option("Teleport Here", Action::TeleportPlayerToPhotoCam, "Moves you (or your vehicle) to where the FreeCam is", true));
-                items.push(MenuItem::submenu("FreeCam Keys", SubmenuId::SettingsFreeCamBinds, "Change the FreeCam keyboard keys", true));
+                items.push(MenuItem::submenu("FreeCam Keys", SubmenuId::SettingsFreeCamBinds, "Change the FreeCam fly key (default G), fast key and quick toggle", true));
                 let w9 = hook::wave9_status();
                 let live_roll = if w9.cam_roll_deg.abs() > 0.05 {
                     w9.cam_roll_deg
@@ -10862,21 +10867,10 @@ impl MenyooState {
                         vk_name(vk)
                     }
                 };
-                items.push(MenuItem::slider("Forward", row_lbl(0, self.cfg.freecam_fwd_vk), Action::RebindFreeCam(0), "Press Enter, then the key you want (Esc cancels). Left/Right cycles keys.", true));
-                items.push(MenuItem::slider("Back", row_lbl(1, self.cfg.freecam_back_vk), Action::RebindFreeCam(1), "Press Enter, then the key you want (Esc cancels). Left/Right cycles keys.", true));
-                items.push(MenuItem::slider("Left", row_lbl(2, self.cfg.freecam_left_vk), Action::RebindFreeCam(2), "Press Enter, then the key you want (Esc cancels). Left/Right cycles keys.", true));
-                items.push(MenuItem::slider("Right", row_lbl(3, self.cfg.freecam_right_vk), Action::RebindFreeCam(3), "Press Enter, then the key you want (Esc cancels). Left/Right cycles keys.", true));
-                items.push(MenuItem::slider("Up", row_lbl(4, self.cfg.freecam_up_vk), Action::RebindFreeCam(4), "Press Enter, then the key you want (Esc cancels). Left/Right cycles keys.", true));
-                items.push(MenuItem::slider("Down", row_lbl(5, self.cfg.freecam_down_vk), Action::RebindFreeCam(5), "Press Enter, then the key you want (Esc cancels). Left/Right cycles keys.", true));
-                items.push(MenuItem::slider("Fast (hold)", row_lbl(6, self.cfg.freecam_turbo_vk), Action::RebindFreeCam(6), "Hold to fly 5x faster. Ctrl always flies slower.", true));
+                items.push(MenuItem::slider("Fly / Grapple (hold)", row_lbl(8, self.cfg.freecam_grapple_vk), Action::RebindFreeCam(8), "Hold this key (or LB+RB on pad) to fly where you look. Enter to capture, Left/Right cycles.", true));
+                items.push(MenuItem::slider("Fast (hold)", row_lbl(6, self.cfg.freecam_turbo_vk), Action::RebindFreeCam(6), "Hold while flying to boost speed 2.5x. Ctrl (or R3) flies slower.", true));
                 items.push(MenuItem::slider("Toggle FreeCam", row_lbl(7, self.cfg.freecam_toggle_vk), Action::RebindFreeCam(7), "One key that turns FreeCam on and off with the menu closed. Backspace = none.", true));
-                items.push(MenuItem::sep("Presets"));
-                items.push(MenuItem::option("WASD + E / Q", Action::ApplyFreeCamPreset(0), "The default: E up, Q down, Shift fast", true));
-                items.push(MenuItem::option("ZQSD (AZERTY)", Action::ApplyFreeCamPreset(1), "For French keyboards: E up, A down", true));
-                items.push(MenuItem::option("WASD + Space / Ctrl", Action::ApplyFreeCamPreset(2), "Space up, Ctrl down (Ctrl no longer slows)", true));
-                items.push(MenuItem::option("Arrow Keys", Action::ApplyFreeCamPreset(3), "Arrows move, Page Up / Page Down", true));
-                items.push(MenuItem::option("Number Pad", Action::ApplyFreeCamPreset(4), "8/2/4/6 move, 9/3 up/down, + fast", true));
-                items.push(MenuItem::option("Reset Keys", Action::ResetFreeCamBinds, "Back to WASD, E up, Q down, Shift fast", true));
+                items.push(MenuItem::option("Reset Keys", Action::ResetFreeCamBinds, "Reset to G fly, Shift fast, no quick toggle", true));
             }
         }
         items
@@ -10890,8 +10884,9 @@ impl MenyooState {
             3 => "Strafe Right",
             4 => "Move Up",
             5 => "Move Down",
-            6 => "Turbo Boost",
+            6 => "Fast (hold)",
             7 => "Quick Toggle",
+            8 => "Fly / Grapple",
             _ => "FreeCam",
         }
     }
@@ -10906,6 +10901,7 @@ impl MenyooState {
             5 => self.cfg.freecam_down_vk,
             6 => self.cfg.freecam_turbo_vk,
             7 => self.cfg.freecam_toggle_vk,
+            8 => self.cfg.freecam_grapple_vk,
             _ => 0,
         }
     }
@@ -10920,6 +10916,7 @@ impl MenyooState {
             5 => self.cfg.freecam_down_vk = vk,
             6 => self.cfg.freecam_turbo_vk = vk,
             7 => self.cfg.freecam_toggle_vk = vk,
+            8 => self.cfg.freecam_grapple_vk = vk,
             _ => {}
         }
     }
@@ -11396,22 +11393,49 @@ impl MenyooState {
             }
             Action::ToggleFreeCam => {
                 self.freecam_enabled = !self.freecam_enabled;
+                self.grapple_pull_mode = self.freecam_enabled;
                 if self.freecam_enabled {
                     self.detached_cam_mode = false;
-                    hook::reset_freecam_look_seed();
                 }
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetEntityFrozen(self.freecam_enabled));
-                self.push_toast(
-                    "",
-                    "",
-                    if self.freecam_enabled {
-                        "No-Clip on. Close the menu to fly."
+                let fly_key = vk_name(self.cfg.freecam_grapple_vk);
+                let msg = if self.freecam_enabled {
+                    if self.player_noclip {
+                        format!("FreeCam + No-Clip ON — hold {fly_key} or LB+RB to fly through walls.")
                     } else {
-                        "No-Clip off."
-                    },
-                    Duration::from_secs(5),
-                    true,
+                        format!("FreeCam ON — hold {fly_key} or LB+RB to fly along crosshair.")
+                    }
+                } else {
+                    "FreeCam OFF — collision & physics restored.".into()
+                };
+                self.push_toast(
+                    "FreeCam",
+                    if self.freecam_enabled { "ON" } else { "OFF" },
+                    &msg,
+                    Duration::from_secs(4),
+                    self.freecam_enabled,
+                );
+            }
+            Action::TogglePlayerNoclip => {
+                self.player_noclip = !self.player_noclip;
+                if self.player_noclip && !self.freecam_enabled {
+                    self.freecam_enabled = true;
+                    self.grapple_pull_mode = true;
+                    self.detached_cam_mode = false;
+                }
+                self.sync_hook_loops();
+                let fly_key = vk_name(self.cfg.freecam_grapple_vk);
+                let msg = if self.player_noclip {
+                    format!("Collision OFF & mid-air hover ON — hold {fly_key} or LB+RB to fly.")
+                } else {
+                    "Player collision & gravity restored.".into()
+                };
+                self.push_toast(
+                    "Player No-Clip",
+                    if self.player_noclip { "ON" } else { "OFF" },
+                    &msg,
+                    Duration::from_secs(4),
+                    self.player_noclip,
                 );
             }
             Action::AdjustNoclipSpeed => {
@@ -17952,6 +17976,7 @@ impl MenyooState {
                 self.cfg.freecam_down_vk = 0x51;
                 self.cfg.freecam_turbo_vk = 0x10;
                 self.cfg.freecam_toggle_vk = 0x00;
+                self.cfg.freecam_grapple_vk = 0x47;
                 self.pending_rebind = None;
                 self.sync_bridge();
                 if self.cfg.sync_with_config {
@@ -17960,7 +17985,7 @@ impl MenyooState {
                 self.push_toast(
                     "FreeCam Keys",
                     "Reset",
-                    "Back to WASD, E up, Q down, Shift fast.",
+                    "Back to G fly, Shift fast.",
                     Duration::from_secs(3),
                     true,
                 );
@@ -18104,15 +18129,7 @@ impl MenyooState {
                 );
             }
             Action::ToggleGrapplePull => {
-                self.grapple_pull_mode = !self.grapple_pull_mode;
-                self.sync_hook_loops();
-                self.push_toast(
-                    "Superpowers",
-                    if self.grapple_pull_mode { "Grapple ON" } else { "Grapple OFF" },
-                    if self.grapple_pull_mode { "Hold G or LB+RB to zip along crosshair" } else { "Disabled Grapple Pull." },
-                    Duration::from_secs(3),
-                    self.grapple_pull_mode,
-                );
+                self.execute(Action::ToggleFreeCam, 0);
             }
             Action::OrbitalStrikeAtCrosshair => {
                 hook::enqueue(MainThreadCmd::OrbitalStrikeAtCrosshair);
@@ -19110,8 +19127,10 @@ mod tests {
         assert!(hook::animal_jump_enabled());
 
         s.enter_sub(SubmenuId::PlayerControls);
-        assert!(s.build_items().iter().any(|it| it.label == "Mouse Look"));
-        assert!(s.build_items().iter().any(|it| it.label == "Look Sensitivity"));
+        assert!(s.build_items().iter().any(|it| it.label == "FreeCam"));
+        assert!(s.build_items().iter().any(|it| it.label == "Player No-Clip"));
+        assert!(s.build_items().iter().any(|it| it.label == "Fly Speed"));
+        assert!(s.build_items().iter().any(|it| it.label == "FreeCam Keys"));
         assert!(s.cfg.freecam_mouse_look);
         assert!((s.cfg.freecam_mouse_sens - 1.0).abs() < 1e-5);
         s.execute(Action::AdjustFreeCamMouseSens, 1);
@@ -19123,6 +19142,37 @@ mod tests {
         s.execute(Action::ToggleFreeCamMouseLook, 1);
         assert!(s.cfg.freecam_mouse_look);
         assert!(hook::freecam_mouse_look_enabled());
+
+        // Grapple FreeCam + Player No-Clip + Rebind slot 8 verification
+        s.enter_sub(SubmenuId::PlayerOptions);
+        let po_items = s.build_items();
+        assert!(po_items.iter().any(|it| it.label == "FreeCam"));
+        assert!(po_items.iter().any(|it| it.label == "Player No-Clip"));
+        assert!(!po_items.iter().any(|it| it.label.contains("Grapple / Web Pull")));
+
+        // Turning Player No-Clip ON auto-enables FreeCam & sets both loop bits.
+        assert!(!s.freecam_enabled && !s.player_noclip);
+        s.execute(Action::TogglePlayerNoclip, 1);
+        assert!(s.freecam_enabled && s.player_noclip);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_GRAPPLE_PULL, 0);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_PLAYER_NOCLIP, 0);
+        assert_eq!(hook::active_loop_mask() & hook::LOOP_FREECAM_NOCLIP, 0);
+
+        // Turning FreeCam OFF clears both loop bits cleanly.
+        s.execute(Action::ToggleFreeCam, 1);
+        assert!(!s.freecam_enabled);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_GRAPPLE_PULL, 0);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_PLAYER_NOCLIP, 0);
+
+        // Rebinding Fly / Grapple key (slot 8) updates config and BRIDGE.
+        assert_eq!(s.cfg.freecam_grapple_vk, 0x47);
+        s.pending_rebind = Some(8);
+        s.finish_rebind(0x56); // V
+        assert_eq!(s.cfg.freecam_grapple_vk, 0x56);
+        assert_eq!(BRIDGE.fc_grapple_vk.load(Ordering::Relaxed), 0x56);
+        s.execute(Action::ResetFreeCamBinds, 0);
+        assert_eq!(s.cfg.freecam_grapple_vk, 0x47);
+        assert_eq!(BRIDGE.fc_grapple_vk.load(Ordering::Relaxed), 0x47);
 
         // v3.1.0 Part 2: Wear Character Appearance Mode UI & Variant cycling
         s.enter_sub(SubmenuId::PlayerModelChanger);

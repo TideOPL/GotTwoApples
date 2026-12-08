@@ -504,6 +504,7 @@ pub struct MenyooConfig {
     pub freecam_down_vk: u8,
     pub freecam_turbo_vk: u8,
     pub freecam_toggle_vk: u8,
+    pub freecam_grapple_vk: u8,
 
     // Persisted world population & proxy diagnostic settings.
     pub disable_all_npcs: bool,
@@ -570,6 +571,7 @@ pub const FREECAM_CYCLE_KEYS: &[u8] = &[
     0x43, // C (Descend)
     0x52, // R
     0x46, // F
+    0x47, // G (Grapple FreeCam default)
     0x49, // I
     0x4B, // K
     0x4A, // J
@@ -778,6 +780,7 @@ impl Default for MenyooConfig {
             freecam_down_vk: 0x51,   // Q
             freecam_turbo_vk: 0x10,  // Shift
             freecam_toggle_vk: 0x00, // None
+            freecam_grapple_vk: 0x47, // G
             disable_all_npcs: false,
             disable_all_traffic: false,
             ped_density: 1.0,
@@ -1076,6 +1079,11 @@ impl MenyooConfig {
                 ("freecam", "down") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_down_vk = vk; },
                 ("freecam", "turbo") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_turbo_vk = vk; },
                 ("freecam", "toggle") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_toggle_vk = vk; },
+                ("freecam", "grapple") | ("freecam", "fly") => {
+                    if let Some(vk) = parse_vk_any(v) {
+                        cfg.freecam_grapple_vk = vk;
+                    }
+                }
                 ("freecam", "layout") => freecam_layout = v.parse().unwrap_or(1),
                 ("settings", "proxy_log_enabled")
                 | ("settings", "proxy_log")
@@ -1345,6 +1353,7 @@ impl MenyooConfig {
              down = {}\n\
              turbo = {}\n\
              toggle = {}\n\
+             grapple = {}\n\
              layout = 2\n\n\
              [world]\n\
              disable_all_npcs = {}\n\
@@ -1466,6 +1475,7 @@ impl MenyooConfig {
             vk_name(self.freecam_down_vk),
             vk_name(self.freecam_turbo_vk),
             vk_name(self.freecam_toggle_vk),
+            vk_name(self.freecam_grapple_vk),
             b(self.disable_all_npcs),
             b(self.disable_all_traffic),
             self.ped_density.clamp(0.0, 3.0),
@@ -2066,5 +2076,19 @@ mod tests {
         assert!((lo.freecam_mouse_sens - 0.2).abs() < 1e-6);
         let nan = MenyooConfig::parse_ini("[camera]\nfreecam_mouse_sens = NaN\n");
         assert!((nan.freecam_mouse_sens - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn freecam_grapple_key_defaults_and_round_trips() {
+        let mut cfg = MenyooConfig::default();
+        assert_eq!(cfg.freecam_grapple_vk, 0x47); // G
+        assert!(FREECAM_CYCLE_KEYS.contains(&0x47));
+        assert_eq!(MenyooConfig::parse_ini("[freecam]\nforward = W\n").freecam_grapple_vk, 0x47);
+
+        cfg.freecam_grapple_vk = 0x56; // V
+        let ini = cfg.format_ini();
+        assert!(ini.contains("grapple = V"));
+        assert_eq!(MenyooConfig::parse_ini(&ini).freecam_grapple_vk, 0x56);
+        assert_eq!(MenyooConfig::parse_ini("[freecam]\nfly = F\n").freecam_grapple_vk, 0x46);
     }
 }
