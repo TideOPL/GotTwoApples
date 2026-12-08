@@ -1,0 +1,515 @@
+{
+  "schema_note": "Proposed keys for co-op traffic sync, NOT loaded by the trainer. Layout follows rvas.json v28 (functions / offsets / globals) plus research-only sections (natives, constants, data checks, corrections) that tools/check_notes.py re-verifies against the exe. Every function is dumped in disasm/ and quoted in NOTES.md. '_h' = first argument is *const ScriptHandle (16 bytes). Game thread only.",
+  "exe": {
+    "file": "game_scarlett_master.exe",
+    "version": "1.0.2.1",
+    "sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
+  },
+  "functions": {
+    "get_entity_pop_type_h": "0x03C2FD10",
+    "pop_internal_to_script": "0x03C2FD60",
+    "is_entity_a_mission_entity_h": "0x020843F0",
+    "pop_is_random_not_scripted": "0x0059FC40",
+    "entity_set_pop_from_params": "0x00F3DEB0",
+    "veh_create_from_params": "0x00F3DE40",
+    "is_vehicle_parked_h": "0x04AB1810",
+    "veh_parked_comp": "0x04EB34D0",
+    "get_driver_of_vehicle_h": "0x0213CC40",
+    "veh_seat_list": "0x04EB3750",
+    "seat_list_driver_ped": "0x04EB37F0",
+    "is_ped_a_player_by_id": "0x04E52860",
+    "ped_pool_free_slots": "0x04E4BC50",
+    "ped_pool_budget": "0x04E4BC80",
+    "veh_density_reset_frame": "0x0095C700",
+    "veh_density_set_random_this_frame": "0x0095C720",
+    "veh_density_set_parked_this_frame": "0x0095C760",
+    "veh_density_cap_random_set": "0x03109200",
+    "veh_density_cap_parked_set": "0x03109210",
+    "ped_density_reset_frame": "0x0062F310",
+    "ped_density_set_this_frame": "0x03B6D4F0",
+    "max_ambient_ped_density_set": "0x03B6E490",
+    "ambient_blocking_sphere_add": "0x0451D020",
+    "ambient_blocking_sphere_remove_near": "0x04513720",
+    "ambient_blocking_sphere_remove_all": "0x04513740",
+    "pop_blocking_area_add": "0x05C20280",
+    "clear_area_impl": "0x05A9A300",
+    "clear_ambient_vehicle_population": "0x03CEA980",
+    "task_vehicle_drive_wander_h": "0x01B7E0E0",
+    "task_wander_standard_h": "0x05E52770",
+    "task_go_straight_to_coord_h": "0x044E7260",
+    "set_ped_desired_move_blend_ratio": "0x044EDB50",
+    "set_ped_keep_task": "0x02144690",
+    "set_blocking_of_non_temporary_events_h": "0x013CE0A0",
+    "set_ped_into_vehicle": "0x04C03010"
+  },
+  "function_signatures": {
+    "get_entity_pop_type_h": "extern \"system\" fn(*const ScriptHandle) -> u32  (script pop value; 0 when the handle does not resolve)",
+    "is_entity_a_mission_entity_h": "extern \"system\" fn(*const ScriptHandle) -> bool  (internal pop 6 or 7)",
+    "pop_is_random_not_scripted": "extern \"system\" fn(*const CEntity) -> bool  (internal pop not 6/7 and not 4)",
+    "entity_set_pop_from_params": "internal; (CEntity*, CVehicleCreateParams*) - documentation only, do not call",
+    "veh_parked_comp": "extern \"system\" fn(u32 veh_id) -> *const u8  (null when the car has no such component); parked = (u32[comp+0x10] & 0xA) != 0",
+    "seat_list_driver_ped": "extern \"system\" fn(*const SeatList) -> *const CPed  (null = no driver); SeatList = veh_seat_list(veh_id)",
+    "veh_seat_list": "extern \"system\" fn(u32 veh_id) -> *const SeatList  (= get_veh_seat_mgr(veh_id) + 0x40, null if none)",
+    "is_ped_a_player_by_id": "extern \"system\" fn(u32 ped_id) -> bool",
+    "ped_pool_free_slots": "extern \"system\" fn() -> u32",
+    "veh_density_set_random_this_frame": "extern \"system\" fn(f32)  (per frame; min with what is already set this frame)",
+    "veh_density_set_parked_this_frame": "extern \"system\" fn(f32)  (per frame; min with what is already set this frame)",
+    "veh_density_cap_random_set": "extern \"system\" fn(f32)  (persistent until set again)",
+    "veh_density_cap_parked_set": "extern \"system\" fn(f32)  (persistent until set again)",
+    "ped_density_set_this_frame": "extern \"system\" fn(f32)  (per frame, no clamp)",
+    "max_ambient_ped_density_set": "extern \"system\" fn(f32)  (persistent, ignored unless 0.0 <= v <= 1.0)",
+    "ambient_blocking_sphere_add": "extern \"system\" fn(*const Vec4A, f32 radius)  (takes its own lock; no capacity check - see NOTES)",
+    "ambient_blocking_sphere_remove_near": "extern \"system\" fn(*const Vec4A, f32 radius)",
+    "ambient_blocking_sphere_remove_all": "extern \"system\" fn()",
+    "clear_area_impl": "extern \"system\" fn(*const Vec4A, f32 radius, u64 flags)",
+    "task_wander_standard_h": "extern \"system\" fn(*const ScriptHandle ped, f32 heading, i32 flags)",
+    "set_ped_keep_task": "extern \"system\" fn(*const CPed, bool)",
+    "set_blocking_of_non_temporary_events_h": "extern \"system\" fn(*const ScriptHandle ped, bool)",
+    "set_ped_desired_move_blend_ratio": "extern \"system\" fn(*const CPed, f32)"
+  },
+  "offsets": {
+    "entity_pop_flags_off": "0xe8",
+    "entity_pop_shift": "0x12",
+    "entity_pop_mask": "0x3c0000",
+    "entity_prev_pop_mask": "0x3c00000",
+    "entity_pool_kind_off": "0x30",
+    "veh_create_pop_type_param_off": "0x638",
+    "veh_create_param_634_off": "0x634",
+    "veh_parked_comp_flags_off": "0x10",
+    "seat_list_occupant_ids_off": "0x44",
+    "pool_live_mask_off": "0x30",
+    "pool_id_generation_mask": "0x7fe0000",
+    "blocking_sphere_stride": "0x20"
+  },
+  "offset_evidence": {
+    "entity_pop_flags_off": [
+      "0x03C2FD3E",
+      "0x0208441E",
+      "0x00F3DEEB"
+    ],
+    "entity_pop_shift": [
+      "0x00F3DED6"
+    ],
+    "entity_pop_mask": [
+      "0x0059FC57"
+    ],
+    "entity_prev_pop_mask": [
+      "0x00F3DEDB"
+    ],
+    "entity_pool_kind_off": [
+      "0x009EA83B"
+    ],
+    "veh_create_pop_type_param_off": [
+      "0x00F3DEB6"
+    ],
+    "veh_create_param_634_off": [
+      "0x00F3DE4F"
+    ],
+    "veh_parked_comp_flags_off": [
+      "0x04AB1849"
+    ],
+    "seat_list_occupant_ids_off": [
+      "0x04EB37F9"
+    ],
+    "pool_live_mask_off": [
+      "0x04EB3825"
+    ],
+    "pool_id_generation_mask": [
+      "0x04EB382B"
+    ],
+    "blocking_sphere_stride": [
+      "0x02D08AFD"
+    ]
+  },
+  "globals": {
+    "veh_density_random_frame": "0x0A4A7D14",
+    "veh_density_on_roads_frame": "0x0A4A7D18",
+    "veh_density_cap_random": "0x0A4A7D1C",
+    "veh_density_parked_frame": "0x0A4A7D20",
+    "veh_density_cap_parked": "0x0A4A7D24",
+    "ped_density_frame": "0x06DD5880",
+    "max_ambient_ped_density": "0x06D31B58",
+    "script_render_scale_limit": "0x06DC9B8C",
+    "calmed_wave_height_scaler": "0x06DC9B98",
+    "ambient_blocking_sphere_count": "0x09E439A4",
+    "ambient_blocking_spheres": "0x09E439B0",
+    "clear_ambient_veh_pop_flag": "0x092DFAC0",
+    "entity_delete_queue": "0x0A4A0410",
+    "entity_delete_queue_cap": "0x0A4A0408",
+    "entity_delete_queue_pos": "0x0A4A0418",
+    "pool_by_entity_kind": "0x0ABBE7C0",
+    "pop_internal_to_script_table": "0x06536C64"
+  },
+  "global_refs": {
+    "veh_density_random_frame": [
+      "0x0095C700",
+      "0x0095C720"
+    ],
+    "veh_density_on_roads_frame": [
+      "0x03110A40"
+    ],
+    "veh_density_cap_random": [
+      "0x03109200",
+      "0x0513F330"
+    ],
+    "veh_density_parked_frame": [
+      "0x0095C700",
+      "0x0095C760",
+      "0x04F566A0"
+    ],
+    "veh_density_cap_parked": [
+      "0x03109210",
+      "0x04F566A0"
+    ],
+    "ped_density_frame": [
+      "0x0062F310",
+      "0x03B6D4F0",
+      "0x04ED4F00"
+    ],
+    "max_ambient_ped_density": [
+      "0x03B6E490",
+      "0x00040580"
+    ],
+    "script_render_scale_limit": [
+      "0x04A97E20"
+    ],
+    "calmed_wave_height_scaler": [
+      "0x04AA3740"
+    ],
+    "ambient_blocking_sphere_count": [
+      "0x02D08830",
+      "0x02D08970",
+      "0x02D08AB0",
+      "0x02D080B0"
+    ],
+    "ambient_blocking_spheres": [
+      "0x02D080B0"
+    ],
+    "clear_ambient_veh_pop_flag": [
+      "0x03CEA980",
+      "0x002E3F10"
+    ],
+    "entity_delete_queue": [
+      "0x009EA7E0"
+    ],
+    "entity_delete_queue_cap": [
+      "0x009EA7E0"
+    ],
+    "entity_delete_queue_pos": [
+      "0x009EA7E0"
+    ],
+    "pool_by_entity_kind": [
+      "0x009EA7E0"
+    ],
+    "pop_internal_to_script_table": [
+      "0x03C2FD60"
+    ]
+  },
+  "corrections": {
+    "veh_density_mult_1": "rvas.json 0x6dc9b8c is GRAPHICS::_SET_SCRIPT_RENDER_SCALE_LIMIT's float, not a vehicle density (see NOTES Q2). Replace with veh_density_cap_random / veh_density_cap_parked.",
+    "veh_density_mult_2": "rvas.json 0x6dc9b98 is WATER::SET_CALMED_WAVE_HEIGHT_SCALER's float, not a vehicle density (see NOTES Q2).",
+    "veh_create_pop_type_off": "rvas.json 0x634 is not the population type: the game copies params+0x638 (low 4 bits) into the entity's pop bits (entity_set_pop_from_params). Use veh_create_pop_type_param_off = 0x638."
+  },
+  "natives": {
+    "ADD_AMBIENT_BLOCKING_SPHERE": {
+      "native": "PLAYER::_ADD_AMBIENT_BLOCKING_SPHERE",
+      "hash": "0xB3396977EDBC959E",
+      "handler": "0x044FBC10",
+      "impl": "0x0451D020"
+    },
+    "ADD_AMBIENT_SPAWN_RESTRICTION": {
+      "native": "POPULATION::ADD_AMBIENT_SPAWN_RESTRICTION",
+      "hash": "0x041DB127F268CA75",
+      "handler": "0x044FBC70",
+      "impl": "0x01C29100"
+    },
+    "ADD_POPULATION_BLOCKING_AREA": {
+      "native": "PED::_ADD_POPULATION_BLOCKING_AREA",
+      "hash": "0xA9B6118CA4C44E16",
+      "handler": "0x04BC6630",
+      "impl": "0x04BEF750"
+    },
+    "CLEAR_AMBIENT_VEHICLE_POPULATION": {
+      "native": "VEHICLE::_CLEAR_AMBIENT_VEHICLE_POPULATION",
+      "hash": "0xDDC1721536129101",
+      "handler": "0x03CCE090",
+      "impl": "0x03CEA980"
+    },
+    "CLEAR_AREA": {
+      "native": "MISC::CLEAR_AREA",
+      "hash": "0x15882A4EC477D569",
+      "handler": "0x03E82F40",
+      "impl": "0x05A9A300"
+    },
+    "CLEAR_AREA_OF_PEDS": {
+      "native": "MISC::CLEAR_AREA_OF_PEDS",
+      "hash": "0x13EF4B1E67AE2185",
+      "handler": "0x04BC77D0",
+      "impl": "0x05B84430"
+    },
+    "DELETE_ENTITY": {
+      "native": "ENTITY::DELETE_ENTITY",
+      "hash": "0x42E65B68B32C7387",
+      "handler": "0x03C06FF0",
+      "impl": "0x03C353C0"
+    },
+    "GET_DRIVER_OF_VEHICLE": {
+      "native": "VEHICLE::GET_DRIVER_OF_VEHICLE",
+      "hash": "0x9C8175D8D69C4A3E",
+      "handler": "0x04A82E70",
+      "impl": "0x0213CC40"
+    },
+    "GET_ENTITY_POPULATION_TYPE": {
+      "native": "ENTITY::GET_ENTITY_POPULATION_TYPE",
+      "hash": "0x492847A4521D779D",
+      "handler": "0x03C0A5A0",
+      "impl": "0x03C2FD10"
+    },
+    "GET_IS_VEHICLE_PARKED": {
+      "native": "VEHICLE::_GET_IS_VEHICLE_PARKED",
+      "hash": "0x37092468DD860B52",
+      "handler": "0x04A83AE0",
+      "impl": "0x04AB1810"
+    },
+    "GET_NUM_FREE_SLOTS_IN_PED_POOL": {
+      "native": "PED::_GET_NUM_FREE_SLOTS_IN_PED_POOL",
+      "hash": "0x356EA71DCEC88712",
+      "handler": "0x04BCB700",
+      "impl": "0x0057A860"
+    },
+    "IS_ENTITY_A_MISSION_ENTITY": {
+      "native": "ENTITY::IS_ENTITY_A_MISSION_ENTITY",
+      "hash": "0xB24B442EEC7E6F09",
+      "handler": "0x03C0D820",
+      "impl": "0x020843F0"
+    },
+    "IS_PED_A_PLAYER": {
+      "native": "PED::IS_PED_A_PLAYER",
+      "hash": "0x73934974EDACB3CB",
+      "handler": "0x04BCFB50",
+      "impl": "0x02145070"
+    },
+    "REMOVE_ALL_AMBIENT_BLOCKING_SPHERES": {
+      "native": "PLAYER::_REMOVE_ALL_AMBIENT_BLOCKING_SPHERES",
+      "hash": "0xC450180DA3DD9F1F",
+      "handler": "0x045053B0",
+      "impl": "0x04513740"
+    },
+    "REMOVE_ALL_AMBIENT_NEARBY_BLOCKING_SPHERES": {
+      "native": "PLAYER::_REMOVE_ALL_AMBIENT_NEARBY_BLOCKING_SPHERES",
+      "hash": "0x0BEF45D465F8523F",
+      "handler": "0x045053F0",
+      "impl": "0x04513720"
+    },
+    "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS": {
+      "native": "PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS",
+      "hash": "0x9268240B607556B2",
+      "handler": "0x04BD5CB0",
+      "impl": "0x013CE0A0"
+    },
+    "SET_CALMED_WAVE_HEIGHT_SCALER": {
+      "native": "WATER::SET_CALMED_WAVE_HEIGHT_SCALER",
+      "hash": "0x72311B09CC69CACF",
+      "handler": "0x04A8E870",
+      "impl": "0x04AA3740"
+    },
+    "SET_ENTITY_AS_MISSION_ENTITY": {
+      "native": "ENTITY::SET_ENTITY_AS_MISSION_ENTITY",
+      "hash": "0xF7D1A79123E63D77",
+      "handler": "0x03C12F00",
+      "impl": "0x01852B70"
+    },
+    "SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER": {
+      "native": "POPULATION::_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER",
+      "hash": "0x370CEFE995818886",
+      "handler": "0x04506C90",
+      "impl": "0x04512260"
+    },
+    "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME": {
+      "native": "VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+      "hash": "0xC729E2B501205689",
+      "handler": "0x04A908C0",
+      "impl": "0x04AA0E80"
+    },
+    "SET_PED_DENSITY_MULTIPLIER_THIS_FRAME": {
+      "native": "PED::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+      "hash": "0x20E10293D13ADD21",
+      "handler": "0x04BD8960",
+      "impl": "0x04BE15A0"
+    },
+    "SET_PED_DESIRED_MOVE_BLEND_RATIO": {
+      "native": "TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO",
+      "hash": "0x8E96ED3AE167D537",
+      "handler": "0x044C3900",
+      "impl": "0x044EDB50"
+    },
+    "SET_PED_INTO_VEHICLE": {
+      "native": "PED::SET_PED_INTO_VEHICLE",
+      "hash": "0x61E3F9C208A4F29D",
+      "handler": "0x04BF8EA0",
+      "impl": "0x04C03010"
+    },
+    "SET_PED_KEEP_TASK": {
+      "native": "PED::SET_PED_KEEP_TASK",
+      "hash": "0xF043FD1068E2C789",
+      "handler": "0x04BD95E0",
+      "impl": "0x02144690"
+    },
+    "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME": {
+      "native": "VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+      "hash": "0x6F1E15F3E06E2BBB",
+      "handler": "0x04A90FD0",
+      "impl": "0x04AA0520"
+    },
+    "SET_RANDOM_VEHICLE_WANDER_ENABLED": {
+      "native": "VEHICLE::_SET_RANDOM_VEHICLE_WANDER_ENABLED",
+      "hash": "0x92D2F165D48A28BA",
+      "handler": "0x04A91020",
+      "impl": "0x04AA0470"
+    },
+    "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME": {
+      "native": "PED::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+      "hash": "0x5E3FC76785AA9EBC",
+      "handler": "0x04BDB5E0",
+      "impl": "0x04BDF5B0"
+    },
+    "SET_SCRIPT_RENDER_SCALE_LIMIT": {
+      "native": "GRAPHICS::_SET_SCRIPT_RENDER_SCALE_LIMIT",
+      "hash": "0x263FB676CF507EBB",
+      "handler": "0x04A97C20",
+      "impl": "0x04A97E20"
+    },
+    "SET_VEHICLE_DENSITY_MULTIPLIER_CAP": {
+      "native": "VEHICLE::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP",
+      "hash": "0x5500241FDEFFE663",
+      "handler": "0x04A928F0",
+      "impl": "0x04A9E3A0"
+    },
+    "SET_VEHICLE_DENSITY_MULTIPLIER_ON_ROADS_THIS_FRAME": {
+      "native": "VEHICLE::_SET_VEHICLE_DENSITY_MULTIPLIER_ON_ROADS_THIS_FRAME",
+      "hash": "0x48E24B3273B0167D",
+      "handler": "0x04A92940",
+      "impl": "0x04A9E390"
+    },
+    "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME": {
+      "native": "VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+      "hash": "0x03D84ECC9F9C8B14",
+      "handler": "0x04A92990",
+      "impl": "0x04A9E360"
+    },
+    "SET_VEHICLE_POPULATION_BUDGET": {
+      "native": "VEHICLE::SET_VEHICLE_POPULATION_BUDGET",
+      "hash": "0x9A7EE6A1D6661AD0",
+      "handler": "0x03CD8BC0",
+      "impl": "0x03CDC750"
+    },
+    "SET_WANDERING_PED_DENSITY_MULTIPLIER_THIS_FRAME": {
+      "native": "PED::_SET_WANDERING_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+      "hash": "0x1DF591DA54F2AAC0",
+      "handler": "0x04BDBD40",
+      "impl": "0x04BDF080"
+    },
+    "TASK_GO_STRAIGHT_TO_COORD": {
+      "native": "TASK::TASK_GO_STRAIGHT_TO_COORD",
+      "hash": "0xB0E190742894A84B",
+      "handler": "0x044C5BE0",
+      "impl": "0x044E7260"
+    },
+    "TASK_VEHICLE_DRIVE_TO_COORD": {
+      "native": "TASK::TASK_VEHICLE_DRIVE_TO_COORD",
+      "hash": "0x9A6288581D5D55D0",
+      "handler": "0x044C9120",
+      "impl": "0x044DA7D0"
+    },
+    "TASK_VEHICLE_DRIVE_WANDER": {
+      "native": "TASK::TASK_VEHICLE_DRIVE_WANDER",
+      "hash": "0x62CC82FFB7FEBD6A",
+      "handler": "0x044C9430",
+      "impl": "0x01B7E0E0"
+    },
+    "TASK_WANDER_STANDARD": {
+      "native": "TASK::TASK_WANDER_STANDARD",
+      "hash": "0xD8B095E444631F88",
+      "handler": "0x044CA780",
+      "impl": "0x05E52770"
+    }
+  },
+  "data_u32": {
+    "0x06536C64": [
+      1,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ]
+  },
+  "data_f32": {
+    "0x05FC6ED8": 1.0,
+    "0x05FC6F48": -1.0,
+    "0x05FC6F00": 1e-06
+  },
+  "poptype_parenum": {
+    "rva": "0x0652C770",
+    "entry_size": 12,
+    "entries": [
+      [
+        "POPTYPE_UNKNOWN",
+        "0xAD60073D",
+        0
+      ],
+      [
+        "POPTYPE_RANDOM_PERMANENT",
+        "0x3C6B8733",
+        1
+      ],
+      [
+        "POPTYPE_RANDOM_PATROL",
+        "0x4EB97F4C",
+        2
+      ],
+      [
+        "POPTYPE_RANDOM_SCENARIO",
+        "0x09768FBE",
+        3
+      ],
+      [
+        "POPTYPE_RANDOM_PERSCHAR",
+        "0xA31BFFA9",
+        4
+      ],
+      [
+        null,
+        "0xF52FE1BF",
+        5
+      ],
+      [
+        "POPTYPE_PERMANENT",
+        "0x04C8BBA1",
+        6
+      ],
+      [
+        "POPTYPE_MISSION",
+        "0xDE6F1879",
+        7
+      ],
+      [
+        "POPTYPE_REPLAY",
+        "0x530C78C7",
+        8
+      ],
+      [
+        "POPTYPE_TOOL",
+        "0xE4F32312",
+        9
+      ],
+      [
+        "NUM_POPTYPES",
+        "0x28822597",
+        10
+      ]
+    ]
+  }
+}

@@ -1,0 +1,170 @@
+==== GET_IS_VEHICLE_PARKED_impl @ 0x4ab1810
+0x04ab1810: sub      rsp, 0x38
+0x04ab1814: mov      rax, qword ptr [rcx]
+0x04ab1817: mov      rcx, qword ptr [rcx + 8]
+0x04ab181b: mov      qword ptr [rsp + 0x28], rax
+0x04ab1820: mov      qword ptr [rsp + 0x30], rcx
+0x04ab1825: test     rax, rax
+0x04ab1828: je       0x4ab185d
+0x04ab182a: lea      rcx, [rsp + 0x28]
+0x04ab182f: call     0xd35050
+0x04ab1834: test     rax, rax
+0x04ab1837: je       0x4ab185d
+0x04ab1839: mov      ecx, dword ptr [rax + 0x9c]
+0x04ab183f: call     0x4eb34d0
+0x04ab1844: test     rax, rax
+0x04ab1847: je       0x4ab185d
+0x04ab1849: mov      ecx, dword ptr [rax + 0x10]
+0x04ab184c: mov      al, 1
+0x04ab184e: test     cl, 2
+0x04ab1851: jne      0x4ab185f
+0x04ab1853: and      ecx, 8
+0x04ab1856: shr      ecx, 3
+0x04ab1859: mov      eax, ecx
+0x04ab185b: jmp      0x4ab185f
+0x04ab185d: xor      eax, eax
+0x04ab185f: add      rsp, 0x38
+0x04ab1863: ret
+
+==== veh_parked_comp @ 0x4eb34d0
+0x04eb34d0: mov      eax, ecx
+0x04eb34d2: and      eax, 0x3e0000
+0x04eb34d7: cmp      eax, 0x40000
+0x04eb34dc: jne      0x4eb3501
+0x04eb34de: and      ecx, 0x1ffff
+0x04eb34e4: imul     ecx, dword ptr [rip + 0x5d0aaf9]   ; -> rva 0xabbdfe4
+0x04eb34eb: mov      rax, qword ptr [rip + 0x5d0aafe]   ; -> rva 0xabbdff0
+0x04eb34f2: add      ecx, 0x23
+0x04eb34f5: movzx    eax, word ptr [rax + rcx*2]
+0x04eb34f9: cmp      rax, 0xffff
+0x04eb34ff: jne      0x4eb3504
+0x04eb3501: xor      eax, eax
+0x04eb3503: ret
+0x04eb3504: mov      rcx, qword ptr [rip + 0x5d0aaf5]   ; -> rva 0xabbe000
+0x04eb350b: imul     rax, qword ptr [rcx + 0x238]
+0x04eb3513: add      rax, qword ptr [rcx + 0x230]
+0x04eb351a: ret
+
+==== GET_DRIVER_OF_VEHICLE_impl @ 0x213cc40
+0x0213cc40: push     rsi
+0x0213cc41: sub      rsp, 0x30
+0x0213cc45: mov      rsi, rcx
+0x0213cc48: mov      rax, qword ptr [rdx]
+0x0213cc4b: mov      rcx, qword ptr [rdx + 8]
+0x0213cc4f: mov      qword ptr [rsp + 0x20], rax
+0x0213cc54: mov      qword ptr [rsp + 0x28], rcx
+0x0213cc59: test     rax, rax
+0x0213cc5c: je       0x213cc9b
+0x0213cc5e: lea      rcx, [rsp + 0x20]
+0x0213cc63: call     0xd35050
+0x0213cc68: vxorps   xmm0, xmm0, xmm0
+0x0213cc6c: vmovups  xmmword ptr [rsi], xmm0
+0x0213cc70: test     rax, rax
+0x0213cc73: je       0x213cca3
+0x0213cc75: mov      ecx, dword ptr [rax + 0x9c]
+0x0213cc7b: call     0x4eb3750
+0x0213cc80: test     rax, rax
+0x0213cc83: je       0x213cca3
+0x0213cc85: mov      rcx, rax
+0x0213cc88: mov      rdx, rsi
+0x0213cc8b: mov      r8d, 2
+0x0213cc91: add      rsp, 0x30
+0x0213cc95: pop      rsi
+0x0213cc96: jmp      0x2a6520
+0x0213cc9b: vxorps   xmm0, xmm0, xmm0
+0x0213cc9f: vmovups  xmmword ptr [rsi], xmm0
+0x0213cca3: add      rsp, 0x30
+0x0213cca7: pop      rsi
+0x0213cca8: ret
+
+==== veh_seat_list @ 0x4eb3750
+0x04eb3750: sub      rsp, 0x28
+0x04eb3754: call     0x4eb3780
+0x04eb3759: test     rax, rax
+0x04eb375c: je       0x4eb376e
+0x04eb375e: add      rax, 0x40
+0x04eb3762: mov      rcx, rax
+0x04eb3765: add      rsp, 0x28
+0x04eb3769: jmp      0x4eb37f0
+0x04eb376e: xor      eax, eax
+0x04eb3770: add      rsp, 0x28
+0x04eb3774: ret
+
+==== seat_list_driver_ped @ 0x4eb37f0
+0x04eb37f0: movzx    eax, byte ptr [rcx]
+0x04eb37f3: cmp      rax, 0xf
+0x04eb37f7: ja       0x4eb3856
+0x04eb37f9: mov      edx, dword ptr [rcx + rax*4 + 0x44]
+0x04eb37fd: cmp      rdx, 0x1ffff
+0x04eb3804: jne      0x4eb3809
+0x04eb3806: xor      eax, eax
+0x04eb3808: ret
+0x04eb3809: mov      rcx, qword ptr [rip + 0x5d03108]   ; -> rva 0xabb6918
+0x04eb3810: mov      eax, edx
+0x04eb3812: and      edx, 0xfffe0000
+0x04eb3818: and      eax, 0x1ffff
+0x04eb381d: mov      r8, qword ptr [rcx + 0x28]
+0x04eb3821: mov      r8d, dword ptr [r8 + rax*4]
+0x04eb3825: andn     r9d, r8d, dword ptr [rcx + 0x30]
+0x04eb382b: and      r8d, 0x7fe0000
+0x04eb3832: cmp      r8d, edx
+0x04eb3835: sete     dl
+0x04eb3838: test     r9d, r9d
+0x04eb383b: sete     r8b
+0x04eb383f: jne      0x4eb384d
+0x04eb3841: test     dl, dl
+0x04eb3843: je       0x4eb384d
+0x04eb3845: imul     eax, dword ptr [rcx + 8]
+0x04eb3849: add      rax, qword ptr [rcx]
+0x04eb384c: ret
+0x04eb384d: and      r8b, dl
+0x04eb3850: cmp      r8b, 1
+0x04eb3854: je       0x4eb3845
+0x04eb3856: xor      eax, eax
+0x04eb3858: ret
+
+==== is_ped_a_player_by_id @ 0x4e52860
+0x04e52860: mov      eax, ecx
+0x04e52862: and      eax, 0x3e0000
+0x04e52867: cmp      eax, 0x60000
+0x04e5286c: jne      0x4e5288c
+0x04e5286e: and      ecx, 0x1ffff
+0x04e52874: imul     ecx, dword ptr [rip + 0x5d6c651]   ; -> rva 0xabbeecc
+0x04e5287b: mov      rax, qword ptr [rip + 0x5d6c656]   ; -> rva 0xabbeed8
+0x04e52882: add      ecx, 0x33
+0x04e52885: cmp      word ptr [rax + rcx*2], -1
+0x04e5288a: jne      0x4e5288f
+0x04e5288c: xor      eax, eax
+0x04e5288e: ret
+0x04e5288f: mov      rax, qword ptr [rip + 0x5d6c652]   ; -> rva 0xabbeee8
+0x04e52896: cmp      qword ptr [rax + 0x330], 0
+0x04e5289e: setne    al
+0x04e528a1: ret
+
+==== ped_pool_free_slots @ 0x4e4bc50
+0x04e4bc50: sub      rsp, 0x28
+0x04e4bc54: call     0x4e4bc80
+0x04e4bc59: mov      rcx, qword ptr [rip + 0x5d6acb8]   ; -> rva 0xabb6918
+0x04e4bc60: sub      eax, dword ptr [rcx + 0x10]
+0x04e4bc63: mov      ecx, eax
+0x04e4bc65: sar      ecx, 0x1f
+0x04e4bc68: andn     eax, ecx, eax
+0x04e4bc6d: add      rsp, 0x28
+0x04e4bc71: ret
+
+==== ped_pool_budget @ 0x4e4bc80
+0x04e4bc80: sub      rsp, 0x28
+0x04e4bc84: mov      rax, qword ptr [rip + 0x5d73265]   ; -> rva 0xabbeef0
+0x04e4bc8b: mov      rax, qword ptr [rax + 0x20]
+0x04e4bc8f: mov      edx, dword ptr [rax + 0x58]
+0x04e4bc92: mov      ecx, dword ptr [rax + 0x5c]
+0x04e4bc95: call     0x4e4bcc0
+0x04e4bc9a: mov      ecx, eax
+0x04e4bc9c: call     0x3afa0
+0x04e4bca1: mov      rcx, qword ptr [rip + 0x5d6ac70]   ; -> rva 0xabb6918
+0x04e4bca8: mov      ecx, dword ptr [rcx + 0xc]
+0x04e4bcab: cmp      ecx, eax
+0x04e4bcad: cmovb    eax, ecx
+0x04e4bcb0: add      rsp, 0x28
+0x04e4bcb4: ret
+

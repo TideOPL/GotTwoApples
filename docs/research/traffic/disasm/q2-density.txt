@@ -1,0 +1,228 @@
+==== SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME @ 0x4a92990
+0x04a92990: push     rsi
+0x04a92991: push     rdi
+0x04a92992: sub      rsp, 0x28
+0x04a92996: cmp      dword ptr [rcx + 0x10], 0
+0x04a9299a: mov      rsi, rcx
+0x04a9299d: js       0x4a929c8
+0x04a9299f: lea      rdi, [rip + 0x6041b3a]   ; -> rva 0xaad44e0
+0x04a929a6: mov      rcx, rdi
+0x04a929a9: call     0x4b40
+0x04a929ae: mov      rax, qword ptr [rsi]
+0x04a929b1: vmovss   xmm0, dword ptr [rax]
+0x04a929b5: call     0x4a9e360
+0x04a929ba: mov      rcx, rdi
+0x04a929bd: add      rsp, 0x28
+0x04a929c1: pop      rdi
+0x04a929c2: pop      rsi
+0x04a929c3: jmp      0x4d9dab0
+0x04a929c8: mov      rax, qword ptr [rsi]
+0x04a929cb: movabs   rcx, 0x3d84ecc9f9c8b14
+0x04a929d5: mov      qword ptr [rax], rcx
+0x04a929d8: jmp      0x4a9299f
+
+==== veh_density_this_frame_impl @ 0x4a9e360
+0x04a9e360: sub      rsp, 0x38
+0x04a9e364: vmovaps  xmmword ptr [rsp + 0x20], xmm6
+0x04a9e36a: vmovaps  xmm6, xmm0
+0x04a9e36e: call     0x95c720
+0x04a9e373: vmovaps  xmm0, xmm6
+0x04a9e377: vmovaps  xmm6, xmmword ptr [rsp + 0x20]
+0x04a9e37d: add      rsp, 0x38
+0x04a9e381: jmp      0x95c760
+
+==== veh_density_cap_impl @ 0x4a9e3a0
+0x04a9e3a0: sub      rsp, 0x38
+0x04a9e3a4: vmovaps  xmmword ptr [rsp + 0x20], xmm6
+0x04a9e3aa: vmovaps  xmm6, xmm0
+0x04a9e3ae: call     0x3109200
+0x04a9e3b3: vmovaps  xmm0, xmm6
+0x04a9e3b7: vmovaps  xmm6, xmmword ptr [rsp + 0x20]
+0x04a9e3bd: add      rsp, 0x38
+0x04a9e3c1: jmp      0x3109210
+
+==== veh_density_reset_frame @ 0x95c700
+0x0095c700: vbroadcastss xmm0, dword ptr [rip + 0x566a7cf]   ; -> rva 0x5fc6ed8
+0x0095c709: mov      dword ptr [rip + 0x9b4b60d], 0x3f800000   ; -> rva 0xa4a7d20
+0x0095c713: vmovlps  qword ptr [rip + 0x9b4b5f9], xmm0   ; -> rva 0xa4a7d14
+0x0095c71b: ret
+
+==== veh_density_set_random @ 0x95c720
+0x0095c720: vmovss   xmm1, dword ptr [rip + 0x9b4b5ec]   ; -> rva 0xa4a7d14
+0x0095c728: vbroadcastss xmm3, dword ptr [rip + 0x566a7df]   ; -> rva 0x5fc6f10
+0x0095c731: vaddss   xmm2, xmm1, dword ptr [rip + 0x566a80f]   ; -> rva 0x5fc6f48
+0x0095c739: vminss   xmm1, xmm1, xmm0
+0x0095c73d: vxorps   xmm3, xmm2, xmm3
+0x0095c741: vmaxss   xmm2, xmm3, xmm2
+0x0095c745: vcmpless xmm2, xmm2, dword ptr [rip + 0x566a7b2]   ; -> rva 0x5fc6f00
+0x0095c74e: vblendvps xmm0, xmm1, xmm0, xmm2
+0x0095c754: vmovss   dword ptr [rip + 0x9b4b5b8], xmm0   ; -> rva 0xa4a7d14
+0x0095c75c: ret
+
+==== veh_density_set_parked @ 0x95c760
+0x0095c760: vmovss   xmm1, dword ptr [rip + 0x9b4b5b8]   ; -> rva 0xa4a7d20
+0x0095c768: vbroadcastss xmm3, dword ptr [rip + 0x566a79f]   ; -> rva 0x5fc6f10
+0x0095c771: vaddss   xmm2, xmm1, dword ptr [rip + 0x566a7cf]   ; -> rva 0x5fc6f48
+0x0095c779: vminss   xmm1, xmm1, xmm0
+0x0095c77d: vxorps   xmm3, xmm2, xmm3
+0x0095c781: vmaxss   xmm2, xmm3, xmm2
+0x0095c785: vcmpless xmm2, xmm2, dword ptr [rip + 0x566a772]   ; -> rva 0x5fc6f00
+0x0095c78e: vblendvps xmm0, xmm1, xmm0, xmm2
+0x0095c794: vmovss   dword ptr [rip + 0x9b4b584], xmm0   ; -> rva 0xa4a7d20
+0x0095c79c: ret
+
+==== veh_density_cap_random_set @ 0x3109200
+0x03109200: vmovss   dword ptr [rip + 0x739eb14], xmm0   ; -> rva 0xa4a7d1c
+0x03109208: ret
+
+==== veh_density_cap_parked_set @ 0x3109210
+0x03109210: vmovss   dword ptr [rip + 0x739eb0c], xmm0   ; -> rva 0xa4a7d24
+0x03109218: ret
+
+==== SET_RANDOM_VEHICLE_DENSITY_impl @ 0x4aa0520
+0x04aa0520: jmp      0x95c720
+
+==== SET_PARKED_VEHICLE_DENSITY_impl @ 0x4aa0e80
+0x04aa0e80: jmp      0x95c760
+
+==== veh_density_consumer_a @ 0x513f330..0x513f360
+0x0513f330: vmulss   xmm0, xmm0, dword ptr [rip + 0x53689d0]   ; -> rva 0xa4a7d08
+0x0513f338: vmulss   xmm0, xmm0, dword ptr [rip + 0x53689f8]   ; -> rva 0xa4a7d38
+0x0513f340: vmulss   xmm0, xmm0, dword ptr [rip + 0x53689f8]   ; -> rva 0xa4a7d40
+0x0513f348: vminss   xmm0, xmm0, dword ptr [rip + 0x53689cc]   ; -> rva 0xa4a7d1c
+0x0513f350: ret
+0x0513f351: int3
+0x0513f352: int3
+0x0513f353: int3
+0x0513f354: int3
+0x0513f355: int3
+0x0513f356: int3
+0x0513f357: int3
+0x0513f358: int3
+0x0513f359: int3
+0x0513f35a: int3
+0x0513f35b: int3
+0x0513f35c: int3
+0x0513f35d: int3
+0x0513f35e: int3
+0x0513f35f: int3
+
+==== veh_density_consumer_b @ 0x4f566a0..0x4f566d0
+0x04f566a0: vmovss   xmm0, dword ptr [rip + 0x5551678]   ; -> rva 0xa4a7d20
+0x04f566a8: vmulss   xmm0, xmm0, dword ptr [rip + 0x5551680]   ; -> rva 0xa4a7d30
+0x04f566b0: vmulss   xmm0, xmm0, dword ptr [rip + 0x5551658]   ; -> rva 0xa4a7d10
+0x04f566b8: vminss   xmm0, xmm0, dword ptr [rip + 0x5551664]   ; -> rva 0xa4a7d24
+0x04f566c0: vmulss   xmm0, xmm0, dword ptr [rip + 0x5551674]   ; -> rva 0xa4a7d3c
+0x04f566c8: ret
+0x04f566c9: int3
+0x04f566ca: int3
+0x04f566cb: int3
+0x04f566cc: int3
+0x04f566cd: int3
+0x04f566ce: int3
+0x04f566cf: int3
+
+==== SET_SCRIPT_RENDER_SCALE_LIMIT @ 0x4a97c20
+0x04a97c20: push     rsi
+0x04a97c21: push     rdi
+0x04a97c22: sub      rsp, 0x28
+0x04a97c26: cmp      dword ptr [rcx + 0x10], 0
+0x04a97c2a: mov      rsi, rcx
+0x04a97c2d: js       0x4a97c58
+0x04a97c2f: lea      rdi, [rip + 0x603c8aa]   ; -> rva 0xaad44e0
+0x04a97c36: mov      rcx, rdi
+0x04a97c39: call     0x4b40
+0x04a97c3e: mov      rax, qword ptr [rsi]
+0x04a97c41: vmovss   xmm0, dword ptr [rax]
+0x04a97c45: call     0x4a97e20
+0x04a97c4a: mov      rcx, rdi
+0x04a97c4d: add      rsp, 0x28
+0x04a97c51: pop      rdi
+0x04a97c52: pop      rsi
+0x04a97c53: jmp      0x4d9dab0
+0x04a97c58: mov      rax, qword ptr [rsi]
+0x04a97c5b: movabs   rcx, 0x263fb676cf507ebb
+0x04a97c65: mov      qword ptr [rax], rcx
+0x04a97c68: jmp      0x4a97c2f
+
+==== trainer_veh_density_mult_1_writer @ 0x4a97e20
+0x04a97e20: vmovss   dword ptr [rip + 0x2331d64], xmm0   ; -> rva 0x6dc9b8c
+0x04a97e28: ret
+
+==== SET_CALMED_WAVE_HEIGHT_SCALER @ 0x4a8e870
+0x04a8e870: push     rsi
+0x04a8e871: push     rdi
+0x04a8e872: sub      rsp, 0x28
+0x04a8e876: cmp      dword ptr [rcx + 0x10], 0
+0x04a8e87a: mov      rsi, rcx
+0x04a8e87d: js       0x4a8e8a8
+0x04a8e87f: lea      rdi, [rip + 0x6045c5a]   ; -> rva 0xaad44e0
+0x04a8e886: mov      rcx, rdi
+0x04a8e889: call     0x4b40
+0x04a8e88e: mov      rax, qword ptr [rsi]
+0x04a8e891: vmovss   xmm0, dword ptr [rax]
+0x04a8e895: call     0x4aa3740
+0x04a8e89a: mov      rcx, rdi
+0x04a8e89d: add      rsp, 0x28
+0x04a8e8a1: pop      rdi
+0x04a8e8a2: pop      rsi
+0x04a8e8a3: jmp      0x4d9dab0
+0x04a8e8a8: mov      rax, qword ptr [rsi]
+0x04a8e8ab: movabs   rcx, 0x72311b09cc69cacf
+0x04a8e8b5: mov      qword ptr [rax], rcx
+0x04a8e8b8: jmp      0x4a8e87f
+
+==== trainer_veh_density_mult_2_writer @ 0x4aa3740
+0x04aa3740: vxorps   xmm1, xmm1, xmm1
+0x04aa3744: vucomiss xmm0, xmm1
+0x04aa3748: jbe      0x4aa3752
+0x04aa374a: vmovss   dword ptr [rip + 0x2326446], xmm0   ; -> rva 0x6dc9b98
+0x04aa3752: ret
+
+==== ped_density_reset_frame @ 0x62f310
+0x0062f310: vbroadcastss ymm0, dword ptr [rip + 0x5997bbf]   ; -> rva 0x5fc6ed8
+0x0062f319: vmovups  ymmword ptr [rip + 0x67a655f], ymm0   ; -> rva 0x6dd5880
+0x0062f321: vzeroupper
+0x0062f324: ret
+
+==== ped_density_set @ 0x3b6d4f0
+0x03b6d4f0: vmovss   dword ptr [rip + 0x3268388], xmm0   ; -> rva 0x6dd5880
+0x03b6d4f8: ret
+
+==== SET_PED_DENSITY_impl @ 0x4be15a0
+0x04be15a0: jmp      0x3b6d4f0
+
+==== ped_density_read @ 0x4ed4f00
+0x04ed4f00: vmovss   xmm0, dword ptr [rip + 0x1f00978]   ; -> rva 0x6dd5880
+0x04ed4f08: vmulss   xmm0, xmm0, dword ptr [rip + 0x1f00960]   ; -> rva 0x6dd5870
+0x04ed4f10: ret
+
+==== SET_MAX_AMBIENT_PED_DENSITY_impl @ 0x4512260
+0x04512260: jmp      0x3b6e490
+
+==== max_ambient_ped_density_set @ 0x3b6e490
+0x03b6e490: vxorps   xmm1, xmm1, xmm1
+0x03b6e494: vucomiss xmm0, xmm1
+0x03b6e498: jb       0x3b6e4b0
+0x03b6e49a: vmovss   xmm1, dword ptr [rip + 0x2458a36]   ; -> rva 0x5fc6ed8
+0x03b6e4a2: vucomiss xmm1, xmm0
+0x03b6e4a6: jb       0x3b6e4b0
+0x03b6e4a8: vmovss   dword ptr [rip + 0x31c36a8], xmm0   ; -> rva 0x6d31b58
+0x03b6e4b0: ret
+
+==== max_ambient_ped_density_use @ 0x405b0..0x405f7
+0x000405b0: vmovss   xmm7, dword ptr [rax + 0x10]
+0x000405b5: cmp      dword ptr [rip + 0x9de50a4], 0   ; -> rva 0x9e25660
+0x000405bc: je       0x405c3
+0x000405be: vmulss   xmm7, xmm7, dword ptr [rax + 0x14]
+0x000405c3: vmovss   xmm0, dword ptr [rip + 0x6cf158d]   ; -> rva 0x6d31b58
+0x000405cb: vmovss   xmm1, dword ptr [rip + 0x6bcbb75]   ; -> rva 0x6c0c148
+0x000405d3: vminss   xmm0, xmm0, xmm7
+0x000405d7: vminss   xmm6, xmm1, xmm0
+0x000405db: call     0x55c4c20
+0x000405e0: test     al, al
+0x000405e2: je       0x405f3
+0x000405e4: mov      rax, qword ptr [rip + 0x923f1bd]   ; -> rva 0x927f7a8
+0x000405eb: vmaxss   xmm6, xmm6, dword ptr [rax + 0xc0]
+0x000405f3: vmovaps  xmm0, xmm6
+

@@ -1,0 +1,253 @@
+==== GET_ENTITY_POPULATION_TYPE @ 0x3c0a5a0
+0x03c0a5a0: push     rsi
+0x03c0a5a1: push     rdi
+0x03c0a5a2: sub      rsp, 0x38
+0x03c0a5a6: cmp      dword ptr [rcx + 0x10], 0
+0x03c0a5aa: mov      rsi, rcx
+0x03c0a5ad: js       0x3c0a5ea
+0x03c0a5af: lea      rdi, [rip + 0x6ec9f2a]   ; -> rva 0xaad44e0
+0x03c0a5b6: mov      rcx, rdi
+0x03c0a5b9: call     0x4b40
+0x03c0a5be: mov      rax, qword ptr [rsi]
+0x03c0a5c1: lea      rcx, [rsp + 0x20]
+0x03c0a5c6: vmovups  xmm0, xmmword ptr [rax]
+0x03c0a5ca: vmovaps  xmmword ptr [rcx], xmm0
+0x03c0a5ce: call     0x3c2fd10
+0x03c0a5d3: mov      rcx, qword ptr [rsi + 8]
+0x03c0a5d7: mov      eax, eax
+0x03c0a5d9: mov      qword ptr [rcx], rax
+0x03c0a5dc: mov      rcx, rdi
+0x03c0a5df: add      rsp, 0x38
+0x03c0a5e3: pop      rdi
+0x03c0a5e4: pop      rsi
+0x03c0a5e5: jmp      0x4d9dab0
+0x03c0a5ea: mov      rax, qword ptr [rsi]
+0x03c0a5ed: movabs   rcx, 0x492847a4521d779d
+0x03c0a5f7: mov      qword ptr [rax], rcx
+0x03c0a5fa: jmp      0x3c0a5af
+
+==== get_entity_pop_type_impl @ 0x3c2fd10
+0x03c2fd10: sub      rsp, 0x38
+0x03c2fd14: mov      rax, qword ptr [rcx]
+0x03c2fd17: mov      rcx, qword ptr [rcx + 8]
+0x03c2fd1b: mov      qword ptr [rsp + 0x28], rax
+0x03c2fd20: mov      qword ptr [rsp + 0x30], rcx
+0x03c2fd25: test     rax, rax
+0x03c2fd28: je       0x3c2fd50
+0x03c2fd2a: lea      rcx, [rsp + 0x28]
+0x03c2fd2f: call     0x7ba630
+0x03c2fd34: test     rax, rax
+0x03c2fd37: je       0x3c2fd50
+0x03c2fd39: mov      ecx, 0x412
+0x03c2fd3e: bextr    ecx, dword ptr [rax + 0xe8], ecx
+0x03c2fd47: add      rsp, 0x38
+0x03c2fd4b: jmp      0x3c2fd60
+0x03c2fd50: xor      eax, eax
+0x03c2fd52: add      rsp, 0x38
+0x03c2fd56: ret
+
+==== pop_internal_to_script @ 0x3c2fd60
+0x03c2fd60: dec      ecx
+0x03c2fd62: xor      eax, eax
+0x03c2fd64: cmp      ecx, 7
+0x03c2fd67: ja       0x3c2fd75
+0x03c2fd69: mov      eax, ecx
+0x03c2fd6b: lea      rdx, [rip + 0x2906ef2]   ; -> rva 0x6536c64
+0x03c2fd72: mov      eax, dword ptr [rdx + rax*4]
+0x03c2fd75: ret
+
+==== is_entity_a_mission_entity_impl @ 0x20843f0
+0x020843f0: sub      rsp, 0x38
+0x020843f4: mov      rax, qword ptr [rcx]
+0x020843f7: mov      rcx, qword ptr [rcx + 8]
+0x020843fb: mov      qword ptr [rsp + 0x28], rax
+0x02084400: mov      qword ptr [rsp + 0x30], rcx
+0x02084405: test     rax, rax
+0x02084408: je       0x2084432
+0x0208440a: lea      rcx, [rsp + 0x28]
+0x0208440f: call     0x7ba630
+0x02084414: test     rax, rax
+0x02084417: je       0x2084432
+0x02084419: mov      ecx, 0x380000
+0x0208441e: and      ecx, dword ptr [rax + 0xe8]
+0x02084424: cmp      ecx, 0x180000
+0x0208442a: sete     al
+0x0208442d: add      rsp, 0x38
+0x02084431: ret
+0x02084432: xor      eax, eax
+0x02084434: jmp      0x208442d
+
+==== pop_is_random_not_scripted @ 0x59fc40
+0x0059fc40: mov      eax, dword ptr [rcx + 0xe8]
+0x0059fc46: mov      ecx, eax
+0x0059fc48: and      ecx, 0x380000
+0x0059fc4e: cmp      ecx, 0x180000
+0x0059fc54: setne    cl
+0x0059fc57: and      eax, 0x3c0000
+0x0059fc5c: cmp      eax, 0x100000
+0x0059fc61: setne    al
+0x0059fc64: and      al, cl
+0x0059fc66: ret
+
+==== SET_ENTITY_AS_MISSION_ENTITY_impl @ 0x1852b70
+0x01852b70: push     rsi
+0x01852b71: push     rdi
+0x01852b72: push     rbx
+0x01852b73: sub      rsp, 0x30
+0x01852b77: mov      ebx, r8d
+0x01852b7a: mov      esi, edx
+0x01852b7c: mov      rdi, rcx
+0x01852b7f: call     0xa54d90
+0x01852b84: vmovups  xmm0, xmmword ptr [rdi]
+0x01852b88: lea      rcx, [rsp + 0x20]
+0x01852b8d: mov      edx, esi
+0x01852b8f: mov      r8d, ebx
+0x01852b92: mov      r9, rax
+0x01852b95: vmovaps  xmmword ptr [rcx], xmm0
+0x01852b99: call     0x1852bb0
+0x01852b9e: nop
+0x01852b9f: add      rsp, 0x30
+0x01852ba3: pop      rbx
+0x01852ba4: pop      rdi
+0x01852ba5: pop      rsi
+0x01852ba6: ret
+
+==== entity_make_mission @ 0x1852bb0
+0x01852bb0: push     r15
+0x01852bb2: push     r14
+0x01852bb4: push     r12
+0x01852bb6: push     rsi
+0x01852bb7: push     rdi
+0x01852bb8: push     rbp
+0x01852bb9: push     rbx
+0x01852bba: sub      rsp, 0x50
+0x01852bbe: mov      rax, qword ptr [rcx]
+0x01852bc1: mov      rcx, qword ptr [rcx + 8]
+0x01852bc5: mov      qword ptr [rsp + 0x38], rax
+0x01852bca: mov      qword ptr [rsp + 0x40], rcx
+0x01852bcf: test     rax, rax
+0x01852bd2: je       0x1852cce
+0x01852bd8: lea      rcx, [rsp + 0x38]
+0x01852bdd: mov      r14, r9
+0x01852be0: mov      ebp, r8d
+0x01852be3: mov      ebx, edx
+0x01852be5: call     0x7ba630
+0x01852bea: test     rax, rax
+0x01852bed: je       0x1852cce
+0x01852bf3: mov      ecx, dword ptr [rax + 0xb4]
+0x01852bf9: mov      edx, dword ptr [rax + 0xcc]
+0x01852bff: mov      rsi, rax
+0x01852c02: call     0x4fbbe40
+0x01852c07: test     al, al
+0x01852c09: je       0x1852c15
+0x01852c0b: cmp      byte ptr [rsi + 0x30], 2
+0x01852c0f: jne      0x1852cce
+0x01852c15: mov      rcx, rsi
+0x01852c18: call     0x4ef4040
+0x01852c1d: test     al, al
+0x01852c1f: jne      0x1852cce
+0x01852c25: mov      rcx, rsi
+0x01852c28: call     0x4ef3fe0
+0x01852c2d: test     al, al
+0x01852c2f: jne      0x1852cce
+0x01852c35: mov      rcx, rsi
+0x01852c38: call     0x4e3bfa0
+0x01852c3d: mov      edx, dword ptr [rip + 0x9290bf9]   ; -> rva 0xaae383c
+
+==== veh_create_from_params @ 0xf3de40
+0x00f3de40: push     rsi
+0x00f3de41: push     rdi
+0x00f3de42: sub      rsp, 0x38
+0x00f3de46: mov      rsi, rcx
+0x00f3de49: mov      ecx, dword ptr [rcx + 0x630]
+0x00f3de4f: mov      edx, dword ptr [rsi + 0x634]
+0x00f3de55: call     0xf3e640
+0x00f3de5a: mov      rdi, rax
+0x00f3de5d: test     rax, rax
+0x00f3de60: je       0xf3de98
+0x00f3de62: mov      rcx, qword ptr [rip + 0x8a6cec7]   ; -> rva 0x99aad30
+0x00f3de69: mov      rdx, rdi
+0x00f3de6c: call     0xf3dfb0
+0x00f3de71: cmp      byte ptr [rsi + 0x690], 1
+0x00f3de78: jne      0xf3de8d
+0x00f3de7a: lea      rdx, [rsp + 0x28]
+0x00f3de7f: mov      rcx, rdi
+0x00f3de82: mov      r8d, 2
+0x00f3de88: call     0x2a6520
+0x00f3de8d: mov      rcx, rdi
+0x00f3de90: mov      rdx, rsi
+0x00f3de93: call     0xf3deb0
+0x00f3de98: mov      rax, rdi
+0x00f3de9b: add      rsp, 0x38
+0x00f3de9f: pop      rdi
+0x00f3dea0: pop      rsi
+0x00f3dea1: ret
+
+==== entity_set_pop_from_params @ 0xf3deb0
+0x00f3deb0: push     rsi
+0x00f3deb1: push     rdi
+0x00f3deb2: sub      rsp, 0x28
+0x00f3deb6: mov      eax, dword ptr [rdx + 0x638]
+0x00f3debc: mov      rsi, rcx
+0x00f3debf: mov      ecx, dword ptr [rcx + 0xe8]
+0x00f3dec5: mov      rdi, rdx
+0x00f3dec8: mov      edx, ecx
+0x00f3deca: and      eax, 0xf
+0x00f3decd: and      ecx, 0xfc03ffff
+0x00f3ded3: shl      edx, 4
+0x00f3ded6: shl      eax, 0x12
+0x00f3ded9: or       eax, ecx
+0x00f3dedb: and      edx, 0x3c00000
+0x00f3dee1: mov      rcx, rsi
+0x00f3dee4: or       eax, edx
+0x00f3dee6: mov      edx, 0x14
+0x00f3deeb: mov      dword ptr [rsi + 0xe8], eax
+0x00f3def1: movzx    eax, word ptr [rsi + 0x96]
+0x00f3def8: and      eax, 0xffffff8f
+0x00f3defb: or       eax, 0x20
+0x00f3defe: mov      word ptr [rsi + 0x96], ax
+0x00f3df05: mov      word ptr [rsi + 0x9a], 4
+0x00f3df0e: call     0x5071240
+0x00f3df13: and      byte ptr [rsi + 0x34], 0xfe
+0x00f3df17: mov      rcx, rsi
+0x00f3df1a: call     0xf3df40
+0x00f3df1f: mov      rcx, rax
+0x00f3df22: mov      rdx, rdi
+0x00f3df25: call     0xf3ec60
+0x00f3df2a: movzx    eax, word ptr [rdi + 0x644]
+0x00f3df31: mov      word ptr [rsi + 0xc2], ax
+0x00f3df38: add      rsp, 0x28
+0x00f3df3c: pop      rdi
+0x00f3df3d: pop      rsi
+0x00f3df3e: ret
+
+==== spawn_cheat_vehicle_params @ 0x3011e17..0x3011e48
+0x03011e17: movabs   rdx, 0x500000004
+0x03011e21: mov      ecx, 0x3f800000
+0x03011e26: vxorps   xmm0, xmm0, xmm0
+0x03011e2a: mov      word ptr [rsi + 0x730], 0x10
+0x03011e33: lea      r9, [rsp + 0x30]
+0x03011e38: mov      r8, rsi
+0x03011e3b: mov      dword ptr [rsi + 0x630], eax
+0x03011e41: mov      qword ptr [rsi + 0x634], rdx
+
+==== ambient_spawner_a_params @ 0x310b6ab..0x310b6e0
+0x0310b6ab: movabs   rax, 0x50000000a
+0x0310b6b5: mov      word ptr [r12 + 0x730], 0x10
+0x0310b6c0: cmp      r14b, dil
+0x0310b6c3: sete     byte ptr [r12 + 0x695]
+0x0310b6cc: mov      dword ptr [r12 + 0x630], r13d
+0x0310b6d4: sete     byte ptr [rsp + 0x48]
+0x0310b6d9: mov      qword ptr [r12 + 0x634], rax
+
+==== ambient_spawner_a_params2 @ 0x310bd64..0x310bd81
+0x0310bd64: mov      dword ptr [rsi + 0x630], r15d
+0x0310bd6b: mov      r15d, dword ptr [rsp + 0x90]
+0x0310bd73: mov      dword ptr [rsi + 0x634], r8d
+0x0310bd7a: mov      dword ptr [rsi + 0x638], 5
+
+==== ambient_spawner_b_params @ 0x311a6b9..0x311a6d0
+0x0311a6b9: mov      dword ptr [rsi + 0x630], eax
+0x0311a6bf: movabs   rax, 0x40000000a
+0x0311a6c9: mov      qword ptr [rsi + 0x634], rax
+
