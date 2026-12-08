@@ -149,7 +149,6 @@ const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
 #[derive(Clone, Copy, Debug)]
 pub enum MainThreadCmd {
     ReplenishAndRepair,
-    PedReplenishSilent,
     VehicleRepairSilent,
     SetPlayerGodMode(bool),
     SetVehicleGodMode(bool),
@@ -158,10 +157,7 @@ pub enum MainThreadCmd {
     SetEntityFrozen(bool),
     SetPedDensity(f32),
     SetVehDensity(f32),
-    WantedUp,
-    WantedDown,
     SetWantedLevel(i32),
-    CycleWeather,
     ForceWeather { prev: i32, next: i32, interp: f32, lock: bool },
     /// Unlocks and hands the weather back to the game's cycle, keeping the current weather.
     ReleaseWeather,
@@ -176,7 +172,6 @@ pub enum MainThreadCmd {
     SetSeatbelt(bool),
     SetIgnoredByAll(bool),
     GiveWeapon { hash32: u32, award_hash32: u32, ammo_award_hash32: u32, equip: bool },
-    GiveLoadout(u32),
     SetWeaponInfAmmo(bool),
     SetWeaponNoReload(bool),
     SetDamageMult(f32),
@@ -338,7 +333,6 @@ pub enum MainThreadCmd {
     },
     SetVehicleGloss(f32),
     SetVehicleLivery(u8),
-    SetVehicleToggleModNative(u32),
     SetVehicleFuelRate(f32),
     MaxUpgradeVehicle,
     SetWeaponFlashlight(bool),
@@ -377,7 +371,6 @@ pub enum MainThreadCmd {
     SetVehicleRadioMute(bool),
     SetVehicleTintParam(f32),
     SetVehicleAlpha(u8),
-    SetVehiclePrimaryRgbNative([u8; 3]),
     VehicleDoorLatch { door_idx: i32, open: bool },
     IgniteVehicleEngine,
     ToggleVehicleTowMagnet,
@@ -393,18 +386,12 @@ pub enum MainThreadCmd {
     SpoonerToggleSelectedCollision,
     SpoonerDropPortal(u8),
     SpoonerStartPedTaskSequence(u8),
-    /// Opt-in photo-booth staging helper: poses last spawned vehicle/ped/prop or player in front of live 3D camera.
-    PhotoBoothStage { kind: u8, dist: f32, z_off: f32, yaw_deg: f32, freeze: bool },
-    /// Refreshes read-only live component pointers & inventory/weapon diagnostics for probe audit.
-    ProbeRefreshDiag { check_weapon_hash: u32 },
     // Schema v12.0 Native Waypoint Set/Clear, Physical 3D Weapon Component Detach, MetaPed Outfits & Clip Helper
     SetNewWaypoint([f32; 3]),
     ClearWaypoint,
     TeleportSafe([f32; 3]),
-    TeleportToWaypointSafe,
     RemoveWeaponAttachment { item_hash32: u32 },
     ApplyPedOutfitHandle(u32),
-    SetActiveWeaponClip(i32),
     // Vehicle Chaos, Superpowers & Photo Mode extras
     LaunchLookedAtVehicle,
     ExplodeLookedAtVehicle,
@@ -416,10 +403,6 @@ pub enum MainThreadCmd {
     SetLodScale(f32),
     SetPlayerSkinHash64(u64),
     RestoreOriginalPlayerSkin,
-    SetPedBodyMorph {
-        key64: u64,
-        value: f32,
-    },
     ApplyBodyFatMuscle {
         fat: f32,
         muscle: f32,
@@ -484,21 +467,9 @@ pub enum MainThreadCmd {
     },
     // Wave 4 (`v2.4.0`): Live Engine Stats, Body/Nutrition/Profiles, Vehicle Tuning IDs, NPC Weapons
     ScanLiveStats,
-    StatSetInt {
-        id: trainer::CStatId,
-        val: i32,
-    },
-    StatSetFloat {
-        id: trainer::CStatId,
-        val: f32,
-    },
     StatSetBool {
         id: trainer::CStatId,
         val: bool,
-    },
-    StatSetU32 {
-        id: trainer::CStatId,
-        val: u32,
     },
     StatIncInt {
         id: trainer::CStatId,
@@ -643,8 +614,6 @@ pub enum MainThreadCmd {
     },
     MaxOutVehicleLscMods,
     WashVehicleNative,
-    SetVehicleHeadlightsNative(bool),
-    SetVehicleHighbeamsNative(bool),
     SetRapidFire {
         enabled: bool,
         mult: f32,
@@ -654,9 +623,6 @@ pub enum MainThreadCmd {
     ExtinguishPlayerAndNearbyFire,
     StartWorldFireAtCrosshair {
         duration_sec: f32,
-    },
-    InspectMetaPedItemVariations {
-        item_hash: u32,
     },
     EquipMetaPedItemVariant {
         item_hash: u32,
@@ -1135,24 +1101,6 @@ thread_local! {
     static IN_BODY_SKEL_WRAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Diagnostic counters for the live skeleton physique sculptor:
-/// `(installed, active, target_skel, bone_count, hits_main, hits_lod, last_applied, n_bones, n_slots, mode)`.
-pub fn body_skel_diag_stats() -> (bool, bool, u64, usize, u64, u64, usize, u32, u32, u32) {
-    let installed = SKIN_MTX_ORIG_TARGET.load(Ordering::Relaxed) != 0
-        || SKIN_MTX_LOD_ORIG_TARGET.load(Ordering::Relaxed) != 0
-        || SKIN_MTX_MP_ORIG_TARGET.load(Ordering::Relaxed) != 0
-        || SKIN_MTX_PED_ORIG_TARGET.load(Ordering::Relaxed) != 0;
-    let active = BODY_SKEL_ACTIVE.load(Ordering::Relaxed);
-    let skel = BODY_SKEL_TARGET_PTR.load(Ordering::Relaxed);
-    let cnt = BODY_SKEL_COUNT.load(Ordering::Relaxed);
-    let hits = BODY_SKEL_HIT_COUNT.load(Ordering::Relaxed);
-    let lod_hits = BODY_SKEL_LOD_HIT_COUNT.load(Ordering::Relaxed);
-    let applied = BODY_SKEL_LAST_APPLIED.load(Ordering::Relaxed);
-    let nb = BODY_SKEL_LAST_NBONES.load(Ordering::Relaxed);
-    let ns = BODY_SKEL_LAST_NSLOTS.load(Ordering::Relaxed);
-    let mode = BODY_SKEL_LAST_MODE.load(Ordering::Relaxed);
-    (installed, active, skel, cnt, hits, lod_hits, applied, nb, ns, mode)
-}
 static CAM_FOV_ADDR: AtomicU64 = AtomicU64::new(0);
 static CAM_MAT_ADDR: AtomicU64 = AtomicU64::new(0);
 static CAM_LOCAL_PED_ADDR: AtomicU64 = AtomicU64::new(0);
@@ -1190,16 +1138,6 @@ pub fn first_person_write_count() -> u64 {
     FP_WRITE_COUNT.load(Ordering::Relaxed)
 }
 
-/// Sets the live per-frame Level of Detail (LOD) scale override (`0.10..=3.00`, `1.0` = native default).
-pub fn set_lod_scale(scale: f32) {
-    LOD_SCALE_BITS.store(scale.clamp(0.10, 3.00).to_bits(), Ordering::Relaxed);
-}
-
-/// Returns the active live LOD scale multiplier (`1.0` = default).
-pub fn active_lod_scale() -> f32 {
-    f32::from_bits(LOD_SCALE_BITS.load(Ordering::Relaxed))
-}
-
 /// Sequence counter incremented whenever the local player skin/model finishes swapping cleanly.
 pub fn player_skin_swap_seq() -> u64 {
     PLAYER_SKIN_SWAP_SEQ.load(Ordering::Acquire)
@@ -1213,19 +1151,6 @@ pub fn orig_player_skin_hash64() -> u64 {
 /// Returns the last read/applied MetaPed outfit handle hash (`0` if unknown).
 pub fn active_outfit_handle() -> u32 {
     DIAG_PED_OUTFIT_HANDLE.load(Ordering::Relaxed)
-}
-
-/// Returns the cached live `CExpressionMap*` (`slot + 0xa8`) for the local player ped.
-pub fn ped_expr_map_ptr() -> u64 {
-    DIAG_PED_EXPR_MAP.load(Ordering::Relaxed)
-}
-
-/// Returns the last spawned/swapped ped's draw-handler pointer and applied outfit hash.
-pub fn last_ped_spawn_diag() -> (u64, u32) {
-    (
-        DIAG_LAST_PED_DRAW_HANDLER.load(Ordering::Relaxed),
-        DIAG_LAST_PED_OUTFIT.load(Ordering::Relaxed),
-    )
 }
 
 /// Updates live First-Person camera geometry & visibility settings atomically.
@@ -1687,11 +1612,6 @@ static METAPED_APPLY_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
 static NO_WITNESSES_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NO_OPEN_CARRY_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DIAG_NEVER_WANTED_CLEARS: AtomicU32 = AtomicU32::new(0);
-
-/// Returns how many times `Never Wanted` actually invoked a wanted-level clear (`live_stars > 0`).
-pub fn never_wanted_clears_count() -> u32 {
-    DIAG_NEVER_WANTED_CLEARS.load(Ordering::Relaxed)
-}
 
 thread_local! {
     static IN_MAIN_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3793,16 +3713,6 @@ fn step_animal_jump_hotkey(base: u64, rvas: &RvaTable, bird_boost_holding_jump: 
     }
 }
 
-/// Returns whether full-map Fog-of-War reveal is currently active.
-pub fn reveal_full_map_enabled() -> bool {
-    REVEAL_FULL_MAP_ON.load(Ordering::Relaxed)
-}
-
-/// Returns active movement animation clipset style (`0=Default, 1=Male Lead, 2=Female Lead, 3=Generic Male, 4=Generic Female`).
-pub fn active_movement_clipset_style() -> u8 {
-    ACTIVE_CLIPSET_STYLE.load(Ordering::Relaxed)
-}
-
 #[inline]
 fn is_player_custom_skin_active() -> bool {
     let cur = CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
@@ -3958,7 +3868,6 @@ static ORIG_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
 static ORIG_PROTAG_ID: AtomicU32 = AtomicU32::new(0);
 static LAST_RESTRAINED_PED_PTR: AtomicU64 = AtomicU64::new(0);
 static PLAYER_SKIN_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
-static DIAG_PED_EXPR_MAP: AtomicU64 = AtomicU64::new(0);
 static BODY_FAT_BITS: AtomicU32 = AtomicU32::new(0);
 static BODY_MUSCLE_BITS: AtomicU32 = AtomicU32::new(0);
 static BODY_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
@@ -4349,11 +4258,6 @@ pub const PROBE_IN_RB: u32 = 1 << 5;
 pub const PROBE_IN_FWD_STICK: u32 = 1 << 6;
 pub const PROBE_IN_LB: u32 = 1 << 7;
 
-/// Automated probe-only input simulation mask (`0` in normal gameplay).
-pub fn set_probe_input_bits(bits: u32) {
-    PROBE_INPUT_BITS.store(bits, Ordering::Release);
-}
-
 /// Opt-in auto-install flag: `MENYOO_DX12_LIVE_HOOKS=1` (also installable live from Tide's Trainer UI).
 pub fn auto_install_env() -> bool {
     std::env::var("MENYOO_DX12_LIVE_HOOKS")
@@ -4378,10 +4282,6 @@ pub fn executed_count() -> u64 {
 
 pub fn spawn_success_count() -> u64 {
     SPAWN_SUCCESSES.load(Ordering::Relaxed)
-}
-
-pub fn has_pending_spawn() -> bool {
-    HAS_PENDING_SPAWN.load(Ordering::Relaxed) || HAS_PENDING_VEH_DROP.load(Ordering::Relaxed)
 }
 
 pub fn active_loop_mask() -> u64 {
@@ -4510,14 +4410,6 @@ pub fn spooner_database_snapshot() -> Vec<(usize, u8, u64, u64, bool, bool, bool
 
 pub fn prop_spawn_success_count() -> u64 {
     PROP_SPAWN_SUCCESSES.load(Ordering::Relaxed)
-}
-
-pub fn ped_spawn_success_count() -> u64 {
-    PED_SPAWN_SUCCESSES.load(Ordering::Relaxed)
-}
-
-pub fn clear_area_deleted_count() -> u64 {
-    CLEAR_AREA_DELETED.load(Ordering::Relaxed)
 }
 
 pub fn bodyguard_count() -> usize {
@@ -6101,7 +5993,6 @@ fn hotkeys_held_by_menu(menu_open: bool) -> bool {
 fn pad_lt() -> bool {
     (PROBE_INPUT_BITS.load(Ordering::Relaxed) & PROBE_IN_AIM_LT) != 0
         || BRIDGE.pad_lt_u8.load(Ordering::Relaxed) >= 48
-        || BRIDGE.aim_held.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -8276,15 +8167,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 f();
             }
         }
-        MainThreadCmd::PedReplenishSilent => {
-            if rvas.fn_ped_replenish_silent != 0
-                && let Some(ped) = read_local_ped(base, rvas)
-            {
-                let f: extern "system" fn(u64) =
-                    unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-                f(ped);
-            }
-        }
         MainThreadCmd::VehicleRepairSilent => {
             if rvas.fn_vehicle_repair_silent != 0
                 && let Some(veh) = active_or_last_vehicle(base, rvas)
@@ -8315,32 +8197,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             VEH_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
             let _ = trainer::direct_set_veh_density(base, rvas, v);
         }
-        MainThreadCmd::WantedUp => {
-            if rvas.fn_cheat_wanted_up != 0 {
-                let f: extern "system" fn() =
-                    unsafe { std::mem::transmute((base + rvas.fn_cheat_wanted_up) as usize) };
-                f();
-            }
-        }
-        MainThreadCmd::WantedDown => {
-            if rvas.fn_cheat_wanted_down != 0 {
-                let f: extern "system" fn() =
-                    unsafe { std::mem::transmute((base + rvas.fn_cheat_wanted_down) as usize) };
-                f();
-            }
-        }
         MainThreadCmd::SetWantedLevel(stars) => {
             apply_set_wanted_level_6star(base, rvas, stars);
-        }
-        MainThreadCmd::CycleWeather => {
-            // A scripted weather left by an earlier set is re-applied every frame and would
-            // snap the cycle straight back, so end it (and the lock) first.
-            release_weather_script(base, rvas);
-            if rvas.fn_cheat_cycle_weather != 0 {
-                let f: extern "system" fn() =
-                    unsafe { std::mem::transmute((base + rvas.fn_cheat_cycle_weather) as usize) };
-                f();
-            }
         }
         MainThreadCmd::ForceWeather { prev, next, interp, lock } => {
             apply_weather(base, rvas, prev, next, interp, lock);
@@ -8402,14 +8260,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 return;
             }
             give_single_weapon(base, rvas, hash32, award_hash32, ammo_award_hash32, equip);
-        }
-        MainThreadCmd::GiveLoadout(loadout_hash32) => {
-            if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
-                || read_local_ped(base, rvas).is_some_and(|ped| !ped_has_metaped(base, rvas, ped))
-            {
-                return;
-            }
-            give_weapon_loadout(base, rvas, loadout_hash32);
         }
         MainThreadCmd::SetWeaponInfAmmo(on) => apply_weapon_inf_ammo(base, rvas, on),
         MainThreadCmd::SetWeaponNoReload(on) => apply_weapon_no_reload(base, rvas, on),
@@ -8722,9 +8572,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetVehicleLivery(idx) => {
             apply_vehicle_livery(base, rvas, idx);
         }
-        MainThreadCmd::SetVehicleToggleModNative(bit) => {
-            apply_vehicle_toggle_mod_native(base, rvas, bit);
-        }
         MainThreadCmd::SetVehicleFuelRate(rate) => {
             apply_vehicle_fuel_rate(base, rvas, rate);
         }
@@ -8822,9 +8669,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetVehicleAlpha(alpha) => {
             apply_vehicle_alpha(base, rvas, alpha);
         }
-        MainThreadCmd::SetVehiclePrimaryRgbNative(rgb) => {
-            apply_vehicle_primary_rgb_native(base, rvas, rgb);
-        }
         MainThreadCmd::VehicleDoorLatch { door_idx, open } => {
             apply_vehicle_door_latch(base, rvas, door_idx, open);
         }
@@ -8870,18 +8714,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SpoonerStartPedTaskSequence(seq) => {
             spooner_start_ped_task_seq(seq);
         }
-        MainThreadCmd::PhotoBoothStage {
-            kind,
-            dist,
-            z_off,
-            yaw_deg,
-            freeze,
-        } => {
-            apply_photobooth_stage(base, rvas, kind, dist, z_off, yaw_deg, freeze);
-        }
-        MainThreadCmd::ProbeRefreshDiag { check_weapon_hash } => {
-            refresh_probe_diag(base, rvas, check_weapon_hash);
-        }
         MainThreadCmd::SetNewWaypoint(pos) => {
             apply_set_new_waypoint(base, rvas, pos);
         }
@@ -8892,17 +8724,11 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::TeleportSafe(pos) => {
             apply_teleport_safe(base, rvas, pos);
         }
-        MainThreadCmd::TeleportToWaypointSafe => {
-            let _ = apply_teleport_to_waypoint_safe(base, rvas);
-        }
         MainThreadCmd::RemoveWeaponAttachment { item_hash32 } => {
             apply_remove_weapon_attachment(base, rvas, item_hash32);
         }
         MainThreadCmd::ApplyPedOutfitHandle(handle) => {
             apply_ped_outfit_handle_cmd(base, rvas, handle);
-        }
-        MainThreadCmd::SetActiveWeaponClip(clip) => {
-            apply_set_active_weapon_clip(base, rvas, clip);
         }
         MainThreadCmd::LaunchLookedAtVehicle => apply_looked_at_vehicle_action(base, rvas, false),
         MainThreadCmd::ExplodeLookedAtVehicle => apply_looked_at_vehicle_action(base, rvas, true),
@@ -8937,9 +8763,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::RestoreOriginalPlayerSkin => {
             apply_clear_permanent_skin_and_restore(base, rvas);
-        }
-        MainThreadCmd::SetPedBodyMorph { key64, value } => {
-            apply_ped_body_morph(base, rvas, key64, value);
         }
         MainThreadCmd::ApplyBodyFatMuscle { fat, muscle } => {
             apply_body_fat_muscle(base, rvas, fat, muscle);
@@ -9078,17 +8901,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::ScanLiveStats => {
             scan_live_stats_table(base, rvas);
         }
-        MainThreadCmd::StatSetInt { id, val } => {
-            let _ = apply_stat_set_int(base, rvas, id, val);
-        }
-        MainThreadCmd::StatSetFloat { id, val } => {
-            let _ = apply_stat_set_float(base, rvas, id, val);
-        }
         MainThreadCmd::StatSetBool { id, val } => {
             let _ = apply_stat_set_bool(base, rvas, id, val);
-        }
-        MainThreadCmd::StatSetU32 { id, val } => {
-            let _ = apply_stat_set_u32(base, rvas, id, val);
         }
         MainThreadCmd::StatIncInt { id, delta } => {
             apply_stat_inc_int(base, rvas, id, delta);
@@ -9334,12 +9148,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::WashVehicleNative => {
             apply_super_wash_vehicle(base, rvas);
         }
-        MainThreadCmd::SetVehicleHeadlightsNative(on) => {
-            apply_vehicle_light_channel(base, rvas, 0, on);
-        }
-        MainThreadCmd::SetVehicleHighbeamsNative(on) => {
-            apply_vehicle_light_channel(base, rvas, 1, on);
-        }
         MainThreadCmd::SetRapidFire { enabled, mult } => {
             apply_set_rapid_fire(base, rvas, enabled, mult);
         }
@@ -9360,9 +9168,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::StartWorldFireAtCrosshair { duration_sec } => {
             apply_start_world_fire_at_crosshair(base, rvas, duration_sec);
-        }
-        MainThreadCmd::InspectMetaPedItemVariations { item_hash } => {
-            apply_inspect_metaped_item_variations(base, rvas, item_hash);
         }
         MainThreadCmd::EquipMetaPedItemVariant {
             item_hash,
@@ -10104,66 +9909,12 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
     }
 }
 
-pub fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
-    if ped < 0x10000 || rvas.fn_get_ped_expr_slot == 0 || rvas.expr_slot_idx_global == 0 {
-        return 0;
-    }
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return 0;
-    };
-    let get_slot: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_expr_slot) as usize) };
-    let container = get_slot(ent_id);
-    if container < 0x10000 {
-        return 0;
-    }
-    let Some(g_idx) = trainer::safe_read::<u8>((base + rvas.expr_slot_idx_global) as usize) else {
-        return 0;
-    };
-    let base_off = u64::from(g_idx) * 6;
-    for sub in 0..6u64 {
-        if let Some(dl) = trainer::safe_read::<u8>((container + base_off + 0x18 + sub) as usize)
-            && dl != 0x1e
-            && let Some(slot) =
-                trainer::safe_read::<u64>((container + u64::from(dl) * 8 + 0xa0) as usize)
-            && slot > 0x10000
-        {
-            return slot + 0xa8;
-        }
-    }
-    0
-}
-
 fn rebind_ped_metaped_exprs(base: u64, rvas: &RvaTable, ped: u64) {
     if ped > 0x10000 && rvas.fn_apply_ped_metaped_exprs != 0 {
         let apply_exprs: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_apply_ped_metaped_exprs) as usize) };
         apply_exprs(ped);
     }
-}
-
-fn apply_ped_body_morph(base: u64, rvas: &RvaTable, key64: u64, value: f32) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let expr_map = resolve_ped_expr_map_ptr(base, rvas, ped);
-    if expr_map > 0x10000 {
-        DIAG_PED_EXPR_MAP.store(expr_map, Ordering::Relaxed);
-    }
-    if key64 == 0 || rvas.fn_set_ped_metaped_expr == 0 {
-        return;
-    }
-    let v = value.clamp(-2.0, 2.5);
-    // SAFETY: verified 3-arg `SetPedMetaPedExpression(CPed*, u64 expr_key64, f32 value)` on main thread.
-    // Static body morph keys (meta 0x17fffc00) are only re-baked when `apply_ped_metaped_exprs`
-    // tears down & re-binds the ped's expression nodes. We write BEFORE + AFTER `rebind_ped_metaped_exprs`
-    // in the same main-thread tick so model-default copies inside the rebind never clobber our override,
-    // and the freshly rebound evaluator reads our exact value on the very next animation tick.
-    let set_expr: extern "system" fn(u64, u64, f32) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    set_expr(ped, key64, v);
-    rebind_ped_metaped_exprs(base, rvas, ped);
-    set_expr(ped, key64, v);
 }
 
 fn ensure_body_axes(base: u64, rvas: &RvaTable) -> trainer::BodyMorphAxes {
@@ -10318,57 +10069,6 @@ fn apply_ped_physique_scale(base: u64, rvas: &RvaTable, scale: f32) {
             unsafe { std::mem::transmute((base + rvas.fn_ped_set_scale_metab) as usize) };
         set_sc(comp, scale.clamp(0.45, 2.25));
     }
-}
-
-/// Refreshes all read-only component pointers & inventory/weapon counters for `probe.rs`.
-fn refresh_probe_diag(base: u64, rvas: &RvaTable, check_weapon_hash: u32) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return;
-    };
-    let (mp_comp, active_oh) = read_active_ped_outfit_state(base, rvas, ent_id);
-    if mp_comp > 0x10000 {
-        DIAG_PED_METAPED_ENTRY.store(mp_comp, Ordering::Relaxed);
-    }
-    DIAG_PED_OUTFIT_HANDLE.store(active_oh, Ordering::Relaxed);
-    if rvas.fn_get_wanted_comp_ex != 0 {
-        let f: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
-        let wc = f(ent_id);
-        if wc > 0x10000 {
-            DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
-        }
-    }
-    if rvas.fn_get_player_info != 0 {
-        let f: extern "system" fn(u64) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_player_info) as usize) };
-        let pi = f(ped);
-        if pi > 0x10000 {
-            DIAG_PLAYER_INFO.store(pi, Ordering::Relaxed);
-        }
-    }
-    if rvas.fn_get_ped_ragdoll_comp != 0 {
-        let f: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_comp) as usize) };
-        let rc = f(ent_id);
-        if rc > 0x10000 {
-            DIAG_RAGDOLL_COMP.store(rc, Ordering::Relaxed);
-        }
-    }
-    if let Some((_p, _id, inv)) = read_local_ped_inventory_alt(base, rvas) {
-        update_inv_item_count_diag(inv);
-    }
-    if let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas)
-        && cur > 0x10000
-    {
-        let _ = read_weapon_clip_counts(cur, rvas);
-    }
-    if check_weapon_hash != 0 && has_ped_got_weapon_native(base, rvas, ped, check_weapon_hash) {
-        DIAG_HAS_WEP_HITS.fetch_add(1, Ordering::Relaxed);
-    }
-    refresh_cash_balances(base, rvas);
 }
 
 // ---------------------------------------------------------------------------
@@ -10932,41 +10632,6 @@ fn give_single_weapon(
         // Inventory transaction commits asynchronously 1-3 ticks later — retry hand equip smoothly!
         schedule_deferred_weapon_equip(&[hash32]);
     }
-}
-
-/// Grants an entire built-in engine weapon loadout from `g_LoadoutTable` via `give_weapon_inner`.
-fn give_weapon_loadout(base: u64, rvas: &RvaTable, loadout_hash32: u32) {
-    if loadout_hash32 == 0 || rvas.fn_give_weapon_inner == 0 {
-        return;
-    }
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let mut out_tx_id: u32 = 0;
-    let cb1 = [0u64; 8];
-    let cb2 = [0u64; 8];
-    let give_loadout: extern "system" fn(
-        *mut u32,
-        u64,
-        u32,
-        u32,
-        u8,
-        *const [u64; 8],
-        *const [u64; 8],
-    ) = unsafe { std::mem::transmute((base + rvas.fn_give_weapon_inner) as usize) };
-    give_loadout(
-        &mut out_tx_id,
-        ped,
-        loadout_hash32,
-        rvas.give_loadout_reason,
-        0,
-        &cb1,
-        &cb2,
-    );
-    if out_tx_id != 0 {
-        DIAG_LAST_GIVE_TX.store(out_tx_id, Ordering::Relaxed);
-    }
-    WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
 }
 
 fn step_weapon_give_queue(base: u64, rvas: &RvaTable) {
@@ -15767,96 +15432,6 @@ fn spooner_track_last_vehicle(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Opt-in live 3D studio photo-booth staging helper: poses a spawned vehicle (`kind=0`),
-/// ped (`kind=1`), Spooner prop (`kind=2`), or player profile (`kind=3`) cleanly dead-center
-/// in front of the live 3D camera, or cleans up the last spawned vehicle (`kind=4`).
-fn apply_photobooth_stage(
-    base: u64,
-    rvas: &RvaTable,
-    kind: u8,
-    dist: f32,
-    z_off: f32,
-    yaw_deg: f32,
-    freeze: bool,
-) {
-    if kind == 4 {
-        let veh = DIAG_LAST_SPAWNED_VEH.swap(0, Ordering::Relaxed);
-        if veh > 0x10000 && rvas.fn_destroy_entity != 0 {
-            let destroy: extern "system" fn(u64, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-            destroy(veh, 0);
-        }
-        return;
-    }
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
-        return;
-    };
-    let (origin, cam_fwd) = if let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas)
-    {
-        (cp, cf)
-    } else {
-        (ppos, pfwd)
-    };
-    let flen = cam_fwd[0].hypot(cam_fwd[1]).max(0.001);
-    let nx = cam_fwd[0] / flen;
-    let ny = cam_fwd[1] / flen;
-    let rad = yaw_deg.to_radians();
-    let (s, c) = rad.sin_cos();
-    let efwd = [nx * c - ny * s, nx * s + ny * c, 0.0];
-    let eright = [efwd[1], -efwd[0], 0.0];
-
-    let target_ent = match kind {
-        0 => DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed),
-        1 => DIAG_LAST_SPAWNED_PED.load(Ordering::Relaxed),
-        2 => SPOONER_STATE
-            .try_lock()
-            .ok()
-            .and_then(|s| s.entities.get(s.selected).map(|e| e.ptr))
-            .unwrap_or(0),
-        3 => ped,
-        _ => 0,
-    };
-    if target_ent < 0x10000 {
-        return;
-    }
-    let target_pos = if kind == 3 {
-        ppos
-    } else {
-        [
-            origin[0] + nx * dist,
-            origin[1] + ny * dist,
-            ppos[2] + z_off,
-        ]
-    };
-    let _ = teleport_entity_native(
-        base,
-        rvas,
-        target_ent,
-        target_pos,
-        Some((eright, efwd)),
-        false,
-    );
-    if freeze {
-        if rvas.fn_phys_freeze != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
-            f(target_ent);
-        }
-    } else {
-        if rvas.fn_phys_unfreeze != 0 {
-            let u: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
-            u(target_ent);
-        }
-        if kind == 0 {
-            set_entity_velocity_native(base, rvas, target_ent, [0.0, 0.0, -1.5]);
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn spawn_placed_prop_with_spec(
     base: u64,
@@ -17510,14 +17085,6 @@ fn apply_vehicle_livery(base: u64, rvas: &RvaTable, idx: u8) {
         u32::from(idx)
     };
     DIAG_VEH_LIVERY_BYTE.store(cur, Ordering::Relaxed);
-}
-
-/// Calls native Bitfield 2 toggle (`veh_set_toggle_mod_bit(&vh, bit)`) + commits variation safely!
-fn apply_vehicle_toggle_mod_native(base: u64, rvas: &RvaTable, bit: u32) {
-    if bit >= 32 {
-        return;
-    }
-    apply_vehicle_extra_bitfield(base, rvas, 2, bit, true);
 }
 
 /// Sets hardware Fuel Consumption Rate Multiplier (`0.0x` zero-burn .. `5.0x`) on `CVehicleFuelComp + 0xa8`.
@@ -19424,15 +18991,6 @@ fn apply_teleport_safe(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
     }
 }
 
-/// Teleports safely to the currently active map/GPS waypoint on the main thread.
-fn apply_teleport_to_waypoint_safe(base: u64, rvas: &RvaTable) -> bool {
-    let Some((wp, _)) = trainer::read_active_waypoint(base, rvas) else {
-        return false;
-    };
-    apply_teleport_safe(base, rvas, wp);
-    true
-}
-
 /// Anti-fall-through settle helper during the ~0.55s collision-streaming window after a far waypoint warp.
 fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
     let cur = if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
@@ -19502,56 +19060,6 @@ fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable) {
     }
     apply_teleport_safe(base, rvas, wp);
     AUTO_WP_TELEPORTS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Helper to directly set the primary firearm's clip count (checks held `cur` first, then slung
-/// `wep_mgr_array` firearms with `max_clip > 1` so `RefillAllAmmo` verification is 100% deterministic!).
-fn apply_set_active_weapon_clip(base: u64, rvas: &RvaTable, clip: i32) {
-    if rvas.fn_set_ammo_in_clip == 0 {
-        return;
-    }
-    let Some((mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
-        return;
-    };
-    let mut target_wep = 0u64;
-    if cur > 0x10000 {
-        let (_, mc) = read_weapon_clip_counts(cur, rvas);
-        if mc > 1 {
-            target_wep = cur;
-        }
-    }
-    if target_wep == 0
-        && rvas.fn_resolve_wep_from_slot != 0
-        && let (Some(arr_ptr), Some(cnt)) = (
-            trainer::safe_read::<u64>((mgr + rvas.wep_mgr_array) as usize),
-            trainer::safe_read::<u16>((mgr + rvas.wep_mgr_count) as usize),
-        )
-        && arr_ptr > 0x10000
-    {
-        let resolve_slot: extern "system" fn(u64) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_resolve_wep_from_slot) as usize) };
-        for i in 0..usize::from(cnt.min(24)) {
-            if let Some(slot_entry) =
-                trainer::safe_read::<u64>((arr_ptr + (i as u64) * 8) as usize)
-                && slot_entry > 0x10000
-            {
-                let wep = resolve_slot(slot_entry);
-                if wep > 0x10000 {
-                    let (_, mc) = read_weapon_clip_counts(wep, rvas);
-                    if mc > 1 {
-                        target_wep = wep;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if target_wep > 0x10000 {
-        let set_clip: extern "system" fn(u64, i32, i32) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_ammo_in_clip) as usize) };
-        set_clip(target_wep, clip.max(0), -1);
-        let _ = read_weapon_clip_counts(target_wep, rvas);
-    }
 }
 
 /// Mounts (`remove=false`) or detaches (`remove=true`) a verified physical 3D `CWeaponComponentInfo`
@@ -28392,17 +27900,6 @@ fn record_last_metaped_item_variations(
     }
 }
 
-fn apply_inspect_metaped_item_variations(base: u64, rvas: &RvaTable, item_hash: u32) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if !ped_has_metaped(base, rvas, ped) {
-        return;
-    }
-    let mp_type = read_ped_metaped_type(base, rvas, ped);
-    record_last_metaped_item_variations(base, rvas, mp_type, item_hash, 0);
-}
-
 fn apply_equip_metaped_item_variant(
     base: u64,
     rvas: &RvaTable,
@@ -33897,13 +33394,6 @@ pub fn start_photo_booth(
 
 fn booth_log(msg: &str) {
     crate::larp_hold::log(&format!("Photo Studio: {msg}"));
-}
-
-/// Asks the studio to stop after cleaning up (the vehicle is removed and the camera released).
-pub fn stop_photo_booth() {
-    if BOOTH_RUNNING.load(Ordering::Acquire) {
-        BOOTH_STOP.store(true, Ordering::Release);
-    }
 }
 
 /// Whether the studio is running (the menu hides all of its drawing while it is).

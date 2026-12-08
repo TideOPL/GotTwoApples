@@ -1,10 +1,9 @@
-//! Generic DX12 host bridge for FPS/frametime telemetry and mouse-look state.
+//! Generic DX12 host bridge for FPS/frametime telemetry.
 //!
 //! Host DX12 applications or overlay injectors push live frame telemetry once per frame
-//! via [`update_perf`] and read or mirror cursor-lock state via [`set_mouse_look_active`].
+//! via [`update_perf`].
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Snapshot of live host render telemetry displayed in the top-right HUD and Tools submenu.
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,8 +31,6 @@ static PERF: Mutex<HostPerfSnapshot> = Mutex::new(HostPerfSnapshot {
     tex_uploaded_mb: 0,
 });
 
-static MOUSE_LOOK: AtomicBool = AtomicBool::new(false);
-
 /// Updates live host frame telemetry consumed by the Tide's Trainer HUD and Engine Tools page.
 pub fn update_perf(snapshot: HostPerfSnapshot) {
     if let Ok(mut g) = PERF.lock() {
@@ -44,14 +41,4 @@ pub fn update_perf(snapshot: HostPerfSnapshot) {
 /// Reads the most recent host frame telemetry snapshot.
 pub fn latest_perf() -> HostPerfSnapshot {
     PERF.lock().map(|g| *g).unwrap_or_default()
-}
-
-/// Updates the host cursor-locked mouse-look indicator.
-pub fn set_mouse_look_active(active: bool) {
-    MOUSE_LOOK.store(active, Ordering::Relaxed);
-}
-
-/// Returns whether host cursor-locked mouse-look is currently active.
-pub fn mouse_look_indicator() -> bool {
-    MOUSE_LOOK.load(Ordering::Relaxed)
 }
