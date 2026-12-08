@@ -366,20 +366,59 @@ pub fn start_local_server(dir: &std::path::Path, port: u16) -> Result<bool, Stri
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .raw_arg(format!("/c start \"Tide's Server\" /min \"{}\" --port {port}", exe.display()))
-            .current_dir(dir)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Could not start tides-server.exe: {e}"))?;
+        spawn_detached_server(&exe, dir, port)?;
         Ok(true)
     }
     #[cfg(not(windows))]
     {
         Err("Starting the server from the game needs Windows".to_owned())
     }
+}
+
+/// Starts the server in a console of its own, minimised and without taking focus from the game.
+/// It inherits NO handles: larp's launcher points the game's stdout/stderr at logs\play.log, and a
+/// server that inherited them (as `cmd /c start` did) kept play.log open after the game exited.
+#[cfg(windows)]
+fn spawn_detached_server(exe: &std::path::Path, dir: &std::path::Path, port: u16) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+        STARTUPINFOW,
+    };
+    const SW_SHOWMINNOACTIVE: u16 = 7;
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let app = wide(exe.as_os_str());
+    let mut cmdline = wide(std::ffi::OsStr::new(&format!("\"{}\" --port {port}", exe.display())));
+    let cwd = wide(dir.as_os_str());
+    let title = wide(std::ffi::OsStr::new("Tide's Server"));
+    // SAFETY: plain Win32 call; every pointer is a NUL-terminated buffer that outlives the call.
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWMINNOACTIVE;
+        si.lpTitle = title.as_ptr() as *mut u16;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0, // bInheritHandles = FALSE: nothing of the game's (play.log) goes to the server
+            CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
+            std::ptr::null(),
+            cwd.as_ptr(),
+            &si,
+            &mut pi,
+        );
+        if ok == 0 {
+            return Err(format!("Could not start tides-server.exe: {}", std::io::Error::last_os_error()));
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    Ok(())
 }
 
 static COOP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1785,3 +1824,21 @@ mod tests {
     }
 }
 
+
+#[cfg(all(test, windows))]
+mod start_server_live {
+    /// Opt-in: `cargo test --release --lib start_server_live -- --ignored` starts target/release/tides-server.exe on 21987.
+    #[test]
+    #[ignore]
+    fn starts_the_built_server_detached() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("release");
+        assert_eq!(super::start_local_server(&dir, 21987), Ok(true));
+        for _ in 0..50 {
+            if std::net::UdpSocket::bind(("0.0.0.0", 21987)).is_err() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("the server never took port 21987");
+    }
+}

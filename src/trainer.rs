@@ -339,14 +339,6 @@ pub fn select_balanced_loadout(
     out
 }
 
-/// Live weapon loadout entry discovered from `g_LoadoutTable`.
-#[derive(Clone, Debug)]
-pub struct LoadoutCatalogEntry {
-    pub name: String,
-    pub hash32: u32,
-    pub item_count: u16,
-}
-
 /// 48-byte `CLoadOutWeapon` descriptor passed directly to `CLoadOutWeapon::AddToTx`
 /// (bypasses `CInventoryAwardDatabase` shop gating and grants weapon + max ammo into `CPedInventory`).
 #[repr(C, align(8))]
@@ -951,11 +943,8 @@ pub struct RvaTable {
     pub clock_datetime: u64,
     pub clock_pause_flag: u64,
     pub clock_ms_per_minute: u64,
-    pub cheat_table: u64,
     pub cheat_vehicle_handle: u64,
     pub cheat_flags_base: u64,
-    pub par_player_tunables_desc: u64,
-    pub par_cam_debug_director_desc: u64,
     // Dynamic ModelInfo hash table & population density globals (Schema v4)
     pub model_info_bitset: u64,
     pub model_info_array: u64,
@@ -1014,9 +1003,6 @@ pub struct RvaTable {
     pub cam_director_ptr: u64,
     pub cam_manager_ptr: u64,
     pub cam_render_frames: u64,
-    pub weather_intensity_global: u64,
-    pub wind_scale_global: u64,
-    pub thermal_fx_flag: u64,
     pub nightvision_fx_flag: u64,
     // Schema v12 globals (Physical 3D weapon component info table + MetaPed outfit store)
     pub weapon_comp_info_table: u64,
@@ -1030,7 +1016,6 @@ pub struct RvaTable {
     pub ped_up_vec: u64,
     pub ped_pos_packed: u64,
     pub ped_entity_id: u64,
-    pub entity_flags: u64,
     pub pool_storage: u64,
     pub pool_elem_size: u64,
     pub pool_max_count: u64,
@@ -1043,14 +1028,10 @@ pub struct RvaTable {
     pub weather_next_type: u64,
     pub weather_interp: u64,
     pub weather_force_lock: u64,
-    pub weather_cycle_idx: u64,
     pub weather_types_ptr_off: u64,
     pub wanted_level_off: u64,
     pub veh_shader_rgb: u64,
-    pub veh_shader_rgb2: u64,
-    pub veh_shader_neon_rgb: u64,
     pub veh_mod_comp_off: u64,
-    pub player_info_flags: u64,
     pub player_info_reset_flags: u64,
     pub model_info_type_byte: u64,
     pub model_info_veh_type: u64,
@@ -1062,9 +1043,7 @@ pub struct RvaTable {
     pub wep_mgr_active_slot: u64,
     pub wep_mgr_array: u64,
     pub wep_mgr_count: u64,
-    pub wep_clip_ammo: u64,
     pub wep_max_clip: u64,
-    pub wep_inf_ammo_byte: u64,
     pub item_info_hash: u64,
     pub item_info_wep_ptr: u64,
     // Self-validating 5-byte `CALL rel32` main-thread tick, camera-FOV & skinning-matrix hook RVAs
@@ -1099,7 +1078,6 @@ pub struct RvaTable {
     pub fn_get_player_info: u64,
     pub fn_phys_freeze: u64,
     pub fn_phys_unfreeze: u64,
-    pub fn_update_entity_world: u64,
     pub fn_get_phys_sync_comp: u64,
     pub fn_commit_phys_sync: u64,
     pub fn_ped_teleport: u64,
@@ -1114,10 +1092,6 @@ pub struct RvaTable {
     pub fn_cheat_wanted_down: u64,
     pub fn_cheat_cycle_weather: u64,
     pub fn_force_weather: u64,
-    pub fn_cycle_weather: u64,
-    /// `(type: i32, transition: u8)`: what the game's own "set weather now" script command
-    /// calls. Ends any scripted weather and puts the natural cycle on `type`.
-    pub fn_weather_set_now: u64,
     /// `(lock: u8)`: writes the `g_Weather` lock byte; script commands clear it before a set.
     pub fn_weather_set_lock: u64,
     /// `()`: clears the scripted weather that `force_weather` starts (it is re-applied every
@@ -1134,8 +1108,6 @@ pub struct RvaTable {
     pub fn_set_wanted_level: u64,
     pub fn_clock_set_time: u64,
     pub fn_clock_set_ms_per_minute: u64,
-    pub fn_show_cheat_feed: u64,
-    pub fn_par_register_structure: u64,
     // Schema v5 functions
     pub fn_set_entity_alpha: u64,
     pub fn_reset_entity_alpha: u64,
@@ -1145,17 +1117,14 @@ pub struct RvaTable {
     pub fn_set_police_ignore_player: u64,
     pub fn_set_everyone_ignore_player: u64,
     pub fn_create_object: u64,
-    pub fn_create_object_no_offset: u64,
     pub fn_object_params_init: u64,
     pub fn_create_object_direct: u64,
-    pub fn_get_object_from_handle: u64,
     pub fn_destroy_entity: u64,
     pub fn_request_model_by_id: u64,
     pub fn_has_model_loaded: u64,
     pub fn_release_model_request: u64,
     pub fn_add_explosion: u64,
     pub fn_expl_substruct_ctor: u64,
-    pub fn_get_item_info: u64,
     pub fn_get_weapon_info: u64,
     pub fn_get_ped_inventory: u64,
     pub fn_get_ped_inv_alt: u64,
@@ -1201,12 +1170,10 @@ pub struct RvaTable {
     pub fn_veh_apply_variation: u64,
     pub fn_veh_set_neon_flags: u64,
     pub fn_get_veh_engine_comp: u64,
-    pub fn_set_veh_engine_flag: u64,
     pub fn_inv_get_currency_balance: u64,
     pub fn_get_weapon_component: u64,
     pub fn_set_weapon_comp_flag: u64,
     pub fn_wep_get_owner_ped: u64,
-    pub fn_get_ped_variation_comp: u64,
     pub fn_ped_params_ctor: u64,
     pub fn_create_ped_direct: u64,
     pub fn_set_ped_random_variation: u64,
@@ -1267,7 +1234,6 @@ pub struct RvaTable {
     pub fn_veh_set_mod_kit_handle: u64,
     pub fn_veh_set_gravity_enabled: u64,
     pub fn_veh_set_gravity_float: u64,
-    pub fn_veh_set_engine_flag_handle: u64,
     pub fn_veh_set_engine_bit_224: u64,
     pub fn_veh_set_engine_bit_228: u64,
     pub fn_veh_set_engine_bit_220: u64,
@@ -1281,7 +1247,6 @@ pub struct RvaTable {
     pub fn_wep_set_rust: u64,
     pub fn_wep_set_never_degrade_native: u64,
     pub fn_weather_set_intensity: u64,
-    pub fn_weather_set_override_u32: u64,
     pub fn_world_set_wind_or_scale: u64,
     pub fn_gfx_set_nightvision_fx: u64,
     pub fn_gfx_set_thermal_fx: u64,
@@ -1340,7 +1305,6 @@ pub struct RvaTable {
     pub fn_set_ped_can_ragdoll: u64,
     pub fn_set_enable_handcuffs: u64,
     pub fn_set_enable_bound_ankles: u64,
-    pub fn_task_duck: u64,
     pub fn_task_cower: u64,
     pub fn_get_protag_mgr: u64,
     pub fn_activate_protag_interactions: u64,
@@ -1359,7 +1323,6 @@ pub struct RvaTable {
     pub zombie_ped_hash_2: u64,
     pub zombie_ped_hash_3: u64,
     pub fn_set_water_sea_state: u64,
-    pub fn_set_water_height_offset: u64,
     pub fn_is_player_free_aiming: u64,
     pub fn_get_entity_player_is_free_aiming_at: u64,
     pub fn_get_player_target_entity: u64,
@@ -1372,7 +1335,6 @@ pub struct RvaTable {
     pub fn_vfx_ped_lookup_1: u64,
     pub fn_vfx_ped_lookup_2: u64,
     pub fn_vfx_ped_damage_events: u64,
-    pub fn_set_ped_ai_flee_flags: u64,
     // Schema v16 (Wave 3: Play As Animals, Permanent Skin Override, Cross-Ped Wardrobe Parts, Animation Player)
     pub protag_model_hash_0: u64,
     pub protag_model_hash_1: u64,
@@ -1397,35 +1359,25 @@ pub struct RvaTable {
     pub fn_remove_shop_item_by_cat: u64,
     pub fn_task_play_anim: u64,
     pub fn_clear_ped_secondary_task: u64,
-    pub fn_clear_ped_tasks_immediately: u64,
     pub fn_clear_ped_tasks_both: u64,
     pub fn_replenish_ped_health: u64,
-    pub fn_wake_physics: u64,
     // Schema v17 (Wave 4: Live Engine Stats / Body & Nutrition / Profiles / Vehicle Tuning IDs / NPC Weapons)
     pub g_stats_interface: u64,
-    pub stat_write_guard_flag: u64,
     pub veh_class_byte: u64,
     pub fn_stat_id_is_valid: u64,
     pub fn_stat_id_is_set: u64,
     pub fn_stat_id_get_int: u64,
     pub fn_stat_id_get_float: u64,
     pub fn_stat_id_get_bool: u64,
-    pub fn_stat_id_get_u64: u64,
     pub fn_stat_id_set_int: u64,
     pub fn_stat_id_set_float: u64,
     pub fn_stat_id_set_bool: u64,
     pub fn_stat_id_inc_int: u64,
     pub fn_stat_id_inc_float: u64,
     pub fn_stat_id_set_u32_ext: u64,
-    pub fn_stat_map_lookup: u64,
     pub fn_set_ped_height_cm: u64,
-    pub fn_set_ped_height_ft_in: u64,
     pub fn_ped_set_metab_3a4: u64,
-    pub fn_ped_get_metab_3a4: u64,
-    pub fn_ped_reset_metab_374: u64,
-    pub fn_get_ped_attribute_comp: u64,
     pub fn_get_veh_variation_comp_fast: u64,
-    pub fn_veh_apply_variation_handle: u64,
     pub fn_veh_set_extra_bit1: u64,
     pub fn_is_ped_dead: u64,
     // MetaVehicle real body paint shop pipeline (Schema v17)
@@ -1458,9 +1410,7 @@ pub struct RvaTable {
     pub fn_veh_set_color_combo: u64,
     pub fn_veh_get_color_combo_count: u64,
     // Schema v18 (Wave 5: Async Mission Launcher & RAM-Safe Chaos Randomizer)
-    pub g_script_store: u64,
     pub g_script_store_mod_id: u64,
-    pub g_script_store_gen: u64,
     pub g_script_store_slots: u64,
     pub g_script_store_slot_stride: u64,
     pub g_script_store_alloc_bitset: u64,
@@ -1488,23 +1438,12 @@ pub struct RvaTable {
     pub fn_str_request_release: u64,
     pub fn_stream_has_object_loaded: u64,
     pub fn_start_script_by_hash: u64,
-    pub fn_game_heap_alloc_16: u64,
-    pub fn_scr_gc_register_buf: u64,
-    pub fn_scr_gc_unregister_buf: u64,
     pub fn_scr_gc_scope_enter: u64,
     pub fn_scr_gc_scope_exit: u64,
-    pub fn_release_script_by_hash: u64,
     pub fn_terminate_script_thread: u64,
     pub fn_get_active_mission_hash: u64,
     pub fn_dispatch_ui_script_event: u64,
     // Reconciled auxiliary schema fields (counted in `populated_count`)
-    pub weather_cycle_len: u64,
-    pub weather_cycle_table: u64,
-    pub fn_clock_add_time: u64,
-    pub fn_clock_advance_to: u64,
-    pub fn_get_wanted_component: u64,
-    pub fn_par_build_structure: u64,
-    pub fn_ui_game_feed_post: u64,
     // Schema v19 (Wave 6: Clone Key / Immobilizer Bypass, Granular Body Morphs, Tattoos, Pause-Menu Mission Controls, Exact RelTempMgr)
     pub g_disable_veh_keyless: u64,
     pub g_rel_temp_mgr: u64,
@@ -1528,14 +1467,10 @@ pub struct RvaTable {
     pub veh_door_lock_flags_off: u64,
     pub ped_cap_flags_off: u64,
     pub rel_score_off: u64,
-    pub rel_max_cap_off: u64,
-    pub rel_min_floor_off: u64,
     pub rel_frosty_off: u64,
     pub rel_frozen_off: u64,
     pub rel_tier_off: u64,
     pub temp_entry_char_key_off: u64,
-    pub temp_entry_score_off: u64,
-    pub temp_entry_lock_off: u64,
     pub fn_set_disable_veh_keyless_global: u64,
     pub fn_get_veh_door_lock_comp: u64,
     pub fn_get_ped_cap_comp: u64,
@@ -1583,14 +1518,11 @@ pub struct RvaTable {
     pub fn_veh_set_headlights_native: u64,
     pub fn_veh_set_highbeams_native: u64,
     pub fn_add_explosion_native: u64,
-    pub fn_start_script_fire_handle: u64,
     pub fn_start_script_fire_timed: u64,
     pub fn_stop_entity_fire: u64,
     pub fn_worldprobe_raycast_sync: u64,
     pub fn_wep_refill_instant_native: u64,
-    pub fn_metaped_lookup_variation: u64,
     pub fn_attach_entity_to_entity: u64,
-    pub fn_attach_to_physical_direct: u64,
     pub fn_detach_entity: u64,
     // Schema v22 (Wave 10D: TRUE Rainbomizer ambient-only callsite hooks & params offsets)
     pub rainbo_veh_callsite_1: u64,
@@ -1605,8 +1537,6 @@ pub struct RvaTable {
     pub rainbo_ped_orig_target: u64,
     pub veh_create_model_id_off: u64,
     pub veh_create_pop_type_off: u64,
-    pub veh_create_reason_off: u64,
-    pub ped_create_model_id_off: u64,
     // Schema v23 (Wave 10 Community: Waypoint/Pin, UIApps Mission Launcher, Melee/Voice, Gym 1-5, Bags, FOW, ClipSets, HD Outfit LOD)
     pub map_target_mode: u64,
     pub map_target_pos: u64,
@@ -1616,10 +1546,7 @@ pub struct RvaTable {
     pub primary_map_blip_ptr: u64,
     pub stat_prefix_protag_a: u32,
     pub stat_prefix_protag_b: u32,
-    pub stat_prefix_sp_global: u32,
     pub stat_base_current_level: u32,
-    pub stat_base_level_ups: u32,
-    pub stat_base_level_downs: u32,
     pub stat_base_attr_points: u32,
     pub stat_base_attr_rank: u32,
     pub stat_perm_muscle: u32,
@@ -1630,9 +1557,6 @@ pub struct RvaTable {
     pub stat_perm_stamina_max: u32,
     pub stat_perm_focus_max: u32,
     pub stat_perm_special_max: u32,
-    pub inv_slot_duffel_bag: u32,
-    pub inv_slot_none_sentinel: u32,
-    pub inv_tag_duffel_bag: u32,
     pub metaped_cat_duffel_bag: u32,
     pub item_hash_backpack: u32,
     pub item_hash_duffel_bag: u32,
@@ -1645,12 +1569,6 @@ pub struct RvaTable {
     pub item_hash_wallet: u32,
     pub fow_map_primary: u32,
     pub clipset_protag_a_move: u32,
-    pub clipset_protag_b_move: u32,
-    pub clipset_npc_male_move: u32,
-    pub clipset_npc_female_move: u32,
-    pub brawling_style_protag_a: u32,
-    pub brawling_style_protag_b: u32,
-    pub brawling_style_ai: u32,
     pub weapon_unarmed_human: u32,
     pub metaped_var_blacklist: u32,
     pub speech_params_force: u32,
@@ -1664,7 +1582,6 @@ pub struct RvaTable {
     pub speech_hash_shocked: u32,
     pub speech_hash_insult: u32,
     pub speech_hash_bye: u32,
-    pub speech_hash_animal: u32,
     pub animal_speech_comp_hash: u32,
     pub animal_vocal_bark: u32,
     pub animal_vocal_growl: u32,
@@ -1679,57 +1596,20 @@ pub struct RvaTable {
     pub animal_vocal_snort: u32,
     pub animal_vocal_idle: u32,
     pub animal_vocal_pain: u32,
-    pub fn_get_blip_coords: u64,
-    pub fn_does_blip_exist: u64,
-    pub fn_get_primary_blip_handle: u64,
-    pub fn_get_blip_from_entity: u64,
     pub fn_get_uiapp_mgr: u64,
     pub fn_is_uiapp_running_by_hash: u64,
-    pub fn_is_uiapp_active_core: u64,
     pub fn_close_uiapp_by_hash: u64,
-    pub fn_close_uiapp_direct: u64,
     pub fn_launch_uiapp_with_entry: u64,
     pub fn_launch_uiapp_direct: u64,
     pub fn_mission_mgr_clear: u64,
     pub fn_get_ped_default_unarmed_weapon: u64,
-    pub fn_get_ped_audio_entity: u64,
-    pub fn_get_ped_speech_audio_entity: u64,
-    pub fn_audio_play_pain: u64,
-    pub fn_audio_play_ped_speech_hash: u64,
-    pub fn_audio_stop_ped_speech_hash: u64,
-    pub fn_audio_play_pain_id: u64,
     pub fn_audio_is_ambient_speech_playing: u64,
-    pub fn_audio_set_ped_flag: u64,
-    pub fn_audio_set_ambient_voice_hash: u64,
-    pub fn_audio_set_mood_or_animal_hash: u64,
-    pub fn_audio_play_sound_hash_on_ped: u64,
-    pub fn_audio_play_speech_at_pos: u64,
-    pub fn_get_fitness_current_level: u64,
     pub fn_ped_set_metabolism_full: u64,
-    pub fn_ped_set_metabolism_94: u64,
-    pub fn_ped_set_metabolism_3a8: u64,
-    pub fn_ped_set_metabolism_388_38c: u64,
-    pub fn_inv_add_equip_item: u64,
-    pub fn_inv_can_carry_item: u64,
-    pub fn_inv_resolve_duffel_slot: u64,
-    pub fn_inv_equip_slot_direct: u64,
-    pub fn_inv_get_item_equip_slot: u64,
     pub fn_inv_lookup_catalog_item: u64,
     pub fn_set_minimap_fow_enabled: u64,
-    pub fn_fow_set_layer_enabled: u64,
     pub fn_fow_get_layer_enabled: u64,
     pub fn_reset_minimap_fow: u64,
     pub fn_get_fow_mgr: u64,
-    pub fn_request_clip_set_by_hash: u64,
-    pub fn_rerequest_clip_set_by_hash: u64,
-    pub fn_has_clip_set_loaded_by_hash: u64,
-    pub fn_get_ped_motion_comp: u64,
-    pub fn_set_ped_movement_clipset_direct: u64,
-    pub fn_reset_ped_movement_clipset_owner: u64,
-    pub fn_reset_ped_movement_clipset_full: u64,
-    pub fn_clear_ped_motion_clipset_slot: u64,
-    pub fn_set_ped_clipset_blend: u64,
-    pub fn_is_clipset_valid_for_ped: u64,
     pub fn_is_ped_protag_male: u64,
     pub fn_is_ped_protag_female: u64,
     pub fn_metaped_get_variations: u64,
@@ -1760,11 +1640,8 @@ pub struct RvaTable {
     pub g_speech_queue_count: u64,
     pub fow_mgr_hide_flag_off: u64,
     pub fow_mgr_hide_render_off: u64,
-    pub fow_layer_enabled_off: u64,
     pub fow_layer_revealed_all_off: u64,
-    pub motion_clipset_owner_off: u64,
     pub motion_active_clipset_off: u64,
-    pub motion_blend_clipset_off: u64,
     pub fn_launch_uiapp_by_hash_ret: u64,
     pub fn_fow_is_layer_revealed_all: u64,
     // Schema v25 (v3.0.1 Rev 2: Real 3D Bags CAT, Female Duffels/Totes, Inv GUID Offsets, Real LocoController API)
@@ -1788,13 +1665,7 @@ pub struct RvaTable {
     pub fn_set_ped_movement_style: u64,
     pub fn_reset_ped_movement_style: u64,
     pub fn_get_ped_movement_style: u64,
-    pub fn_loco_set_motion_style: u64,
-    pub fn_loco_reset_motion_style: u64,
     pub fn_loco_has_motion_type: u64,
-    pub fn_loco_find_motion_type: u64,
-    pub fn_loco_get_active_archetype: u64,
-    pub fn_loco_refresh_archetype: u64,
-    pub fn_loco_invalidate: u64,
     // Schema v26 (v3.0.1 Run 2 Final Fixes: Direct Player Melee, Animal Vocal Chain, Pause-Safe Tick + Mission DeepLink, Async Bag GUID)
     pub g_is_game_paused: u64,
     pub inv_invalid_tx_id: u64,
@@ -1822,9 +1693,6 @@ pub struct RvaTable {
     pub animal_vocal_ctx_default: u32,
     pub animal_vocal_engine_call: u32,
     pub script_hash_standalone_0arg: u32,
-    pub script_hash_photomode: u32,
-    pub script_hash_gym: u32,
-    pub script_hash_arcade: u32,
     pub health_comp_cur_off: u64,
     pub health_comp_max_off: u64,
     pub fn_get_ped_health_comp: u64,
@@ -1835,10 +1703,6 @@ pub struct RvaTable {
     // Schema v28 (v3.1.0: Character Appearance Swap, Full Base-Body Strip, 5-Layer Owned-Car Unlock,
     // Pause-Map POI Star Marker Swiss-Table, and True 6-Star Max Wanted API)
     pub metaped_cat_bodyuppers: u32,
-    pub metaped_cat_bodylowers: u32,
-    pub metaped_cat_bodynipples: u32,
-    pub metaped_cat_bodygenitals: u32,
-    pub metaped_cat_body_lower_f_detail: u32,
     pub metaped_body_upper_root_m: u32,
     pub metaped_body_upper_root_f: u32,
     pub metaped_body_upper_protag_m: u32,
@@ -1856,19 +1720,16 @@ pub struct RvaTable {
     pub wanted_max_points_cap: u64,
     pub entity_model_info_off: u64,
     pub model_info_hash64_off: u64,
-    pub model_info_filed_hash_off: u64,
     pub outfit_record_lod_off: u64,
     pub outfit_record_token_off: u64,
     pub veh_entry_state_off: u64,
     pub veh_door_lock_bitset_off: u64,
     pub veh_door_lock_override_off: u64,
     pub veh_door_lock_flags61_off: u64,
-    pub veh_door_lock_flags62_off: u64,
     pub veh_door_lock_flags63_off: u64,
     pub veh_seat_mgr_flags10_off: u64,
     pub veh_seat_mgr_flags14_off: u64,
     pub veh_seat_mgr_block_entry_off: u64,
-    pub veh_seat_mgr_excl_driver_off: u64,
     pub veh_var_comp_flags_off: u64,
     pub veh_tracker_arr_count_off: u64,
     pub veh_tracker_arr_ptr_off: u64,
@@ -1902,21 +1763,13 @@ pub struct RvaTable {
     pub fn_resolve_stream_req_look: u64,
     pub fn_pin_outfit_record: u64,
     pub fn_stream_req_dtor: u64,
-    pub fn_stream_look_for_model: u64,
     pub fn_lookup_outfit_record: u64,
     pub fn_dress_existing_ped: u64,
     pub fn_session_reset: u64,
-    pub fn_composer_alloc: u64,
-    pub fn_composer_clear: u64,
-    pub fn_composer_add_look: u64,
-    pub fn_composer_read_entry: u64,
-    pub fn_composer_release: u64,
     pub fn_veh_set_doors_locked_direct: u64,
     pub fn_veh_door_lock_set_state: u64,
     pub fn_veh_clear_exclusive_drivers: u64,
     pub fn_set_max_wanted_level: u64,
-    pub fn_wanted_points_for_level: u64,
-    pub fn_wanted_level_for_points: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -1975,12 +1828,8 @@ impl RvaTable {
         t.clock_datetime = parse_json_hex(&text, "clock_datetime").unwrap_or(0);
         t.clock_pause_flag = parse_json_hex(&text, "clock_pause_flag").unwrap_or(0);
         t.clock_ms_per_minute = parse_json_hex(&text, "clock_ms_per_minute").unwrap_or(0);
-        t.cheat_table = parse_json_hex(&text, "cheat_table").unwrap_or(0);
         t.cheat_vehicle_handle = parse_json_hex(&text, "cheat_vehicle_handle").unwrap_or(0);
         t.cheat_flags_base = parse_json_hex(&text, "cheat_flags_base").unwrap_or(0);
-        t.par_player_tunables_desc = parse_json_hex(&text, "par_player_tunables_desc").unwrap_or(0);
-        t.par_cam_debug_director_desc =
-            parse_json_hex(&text, "par_cam_debug_director_desc").unwrap_or(0);
 
         t.model_info_bitset = parse_json_hex(&text, "model_info_bitset").unwrap_or(0);
         t.model_info_array = parse_json_hex(&text, "model_info_array").unwrap_or(0);
@@ -2040,9 +1889,6 @@ impl RvaTable {
         t.cam_director_ptr = parse_json_hex(&text, "cam_director_ptr").unwrap_or(0);
         t.cam_manager_ptr = parse_json_hex(&text, "cam_manager_ptr").unwrap_or(0);
         t.cam_render_frames = parse_json_hex(&text, "cam_render_frames").unwrap_or(0);
-        t.weather_intensity_global = parse_json_hex(&text, "weather_intensity_global").unwrap_or(0);
-        t.wind_scale_global = parse_json_hex(&text, "wind_scale_global").unwrap_or(0);
-        t.thermal_fx_flag = parse_json_hex(&text, "thermal_fx_flag").unwrap_or(0);
         t.nightvision_fx_flag = parse_json_hex(&text, "nightvision_fx_flag").unwrap_or(0);
         t.weapon_comp_info_table = parse_json_hex(&text, "weapon_comp_info_table").unwrap_or(0);
         t.meta_ped_outfit_store = parse_json_hex(&text, "meta_ped_outfit_store").unwrap_or(0);
@@ -2055,7 +1901,6 @@ impl RvaTable {
         t.ped_up_vec = parse_json_hex(&text, "ped_up_vec").unwrap_or(0x60);
         t.ped_pos_packed = parse_json_hex(&text, "ped_pos_packed").unwrap_or(0x70);
         t.ped_entity_id = parse_json_hex(&text, "ped_entity_id").unwrap_or(0x9c);
-        t.entity_flags = parse_json_hex(&text, "entity_flags").unwrap_or(0xb0);
         t.pool_storage = parse_json_hex(&text, "pool_storage").unwrap_or(0x00);
         t.pool_elem_size = parse_json_hex(&text, "pool_elem_size").unwrap_or(0x08);
         t.pool_max_count = parse_json_hex(&text, "pool_max_count").unwrap_or(0x0c);
@@ -2068,14 +1913,10 @@ impl RvaTable {
         t.weather_next_type = parse_json_hex(&text, "weather_next_type").unwrap_or(0x314);
         t.weather_interp = parse_json_hex(&text, "weather_interp").unwrap_or(0x318);
         t.weather_force_lock = parse_json_hex(&text, "weather_force_lock").unwrap_or(0x350);
-        t.weather_cycle_idx = parse_json_hex(&text, "weather_cycle_idx").unwrap_or(0x37c);
         t.weather_types_ptr_off = parse_json_hex(&text, "weather_types_ptr_off").unwrap_or(0x38);
         t.wanted_level_off = parse_json_hex(&text, "wanted_level_off").unwrap_or(0x5f2c);
         t.veh_shader_rgb = parse_json_hex(&text, "veh_shader_rgb").unwrap_or(0x154);
-        t.veh_shader_rgb2 = parse_json_hex(&text, "veh_shader_rgb2").unwrap_or(0x134);
-        t.veh_shader_neon_rgb = parse_json_hex(&text, "veh_shader_neon_rgb").unwrap_or(0x124);
         t.veh_mod_comp_off = parse_json_hex(&text, "veh_mod_comp_off").unwrap_or(0xcc8);
-        t.player_info_flags = parse_json_hex(&text, "player_info_flags").unwrap_or(0x10);
         t.player_info_reset_flags = parse_json_hex(&text, "player_info_reset_flags").unwrap_or(0x14);
         t.model_info_type_byte = parse_json_hex(&text, "model_info_type_byte").unwrap_or(0x99);
         t.model_info_veh_type = parse_json_hex(&text, "model_info_veh_type").unwrap_or(0x1dc);
@@ -2089,9 +1930,7 @@ impl RvaTable {
         t.wep_mgr_active_slot = parse_json_hex(&text, "wep_mgr_active_slot").unwrap_or(0x1410);
         t.wep_mgr_array = parse_json_hex(&text, "wep_mgr_array").unwrap_or(0x1488);
         t.wep_mgr_count = parse_json_hex(&text, "wep_mgr_count").unwrap_or(0x1490);
-        t.wep_clip_ammo = parse_json_hex(&text, "wep_clip_ammo").unwrap_or(0x14);
         t.wep_max_clip = parse_json_hex(&text, "wep_max_clip").unwrap_or(0x11a0);
-        t.wep_inf_ammo_byte = parse_json_hex(&text, "wep_inf_ammo_byte").unwrap_or(0x11ca);
         t.item_info_hash = parse_json_hex(&text, "item_info_hash").unwrap_or(0x20);
         t.item_info_wep_ptr = parse_json_hex(&text, "item_info_wep_ptr").unwrap_or(0x28);
 
@@ -2131,7 +1970,6 @@ impl RvaTable {
         t.fn_get_player_info = parse_json_hex(&text, "get_player_info").unwrap_or(0);
         t.fn_phys_freeze = parse_json_hex(&text, "phys_freeze").unwrap_or(0);
         t.fn_phys_unfreeze = parse_json_hex(&text, "phys_unfreeze").unwrap_or(0);
-        t.fn_update_entity_world = parse_json_hex(&text, "update_entity_world").unwrap_or(0);
         t.fn_get_phys_sync_comp = parse_json_hex(&text, "get_phys_sync_comp").unwrap_or(0);
         t.fn_commit_phys_sync = parse_json_hex(&text, "commit_phys_sync").unwrap_or(0);
         t.fn_ped_teleport = parse_json_hex(&text, "ped_teleport").unwrap_or(0);
@@ -2146,8 +1984,6 @@ impl RvaTable {
         t.fn_cheat_wanted_down = parse_json_hex(&text, "cheat_wanted_down").unwrap_or(0);
         t.fn_cheat_cycle_weather = parse_json_hex(&text, "cheat_cycle_weather").unwrap_or(0);
         t.fn_force_weather = parse_json_hex(&text, "force_weather").unwrap_or(0);
-        t.fn_cycle_weather = parse_json_hex(&text, "cycle_weather").unwrap_or(0);
-        t.fn_weather_set_now = parse_json_hex(&text, "weather_set_now").unwrap_or(0);
         t.fn_weather_set_lock = parse_json_hex(&text, "weather_set_lock").unwrap_or(0);
         t.fn_weather_clear_scripted = parse_json_hex(&text, "weather_clear_scripted").unwrap_or(0);
         t.fn_weather_set_persist = parse_json_hex(&text, "weather_set_persist").unwrap_or(0);
@@ -2157,8 +1993,6 @@ impl RvaTable {
         t.fn_clock_set_time = parse_json_hex(&text, "clock_set_time").unwrap_or(0);
         t.fn_clock_set_ms_per_minute =
             parse_json_hex(&text, "clock_set_ms_per_minute").unwrap_or(0);
-        t.fn_show_cheat_feed = parse_json_hex(&text, "cheat_show_feed").unwrap_or(0);
-        t.fn_par_register_structure = parse_json_hex(&text, "par_register_structure").unwrap_or(0);
 
         t.fn_set_entity_alpha = parse_json_hex(&text, "set_entity_alpha").unwrap_or(0);
         t.fn_reset_entity_alpha = parse_json_hex(&text, "reset_entity_alpha").unwrap_or(0);
@@ -2171,18 +2005,14 @@ impl RvaTable {
         t.fn_set_everyone_ignore_player =
             parse_json_hex(&text, "set_everyone_ignore_player").unwrap_or(0);
         t.fn_create_object = parse_json_hex(&text, "create_object").unwrap_or(0);
-        t.fn_create_object_no_offset =
-            parse_json_hex(&text, "create_object_no_offset").unwrap_or(0);
         t.fn_object_params_init = parse_json_hex(&text, "object_params_init").unwrap_or(0);
         t.fn_create_object_direct = parse_json_hex(&text, "create_object_direct").unwrap_or(0);
-        t.fn_get_object_from_handle = parse_json_hex(&text, "get_object_from_handle").unwrap_or(0);
         t.fn_destroy_entity = parse_json_hex(&text, "destroy_entity").unwrap_or(0);
         t.fn_request_model_by_id = parse_json_hex(&text, "request_model_by_id").unwrap_or(0);
         t.fn_has_model_loaded = parse_json_hex(&text, "has_model_loaded").unwrap_or(0);
         t.fn_release_model_request = parse_json_hex(&text, "release_model_request").unwrap_or(0);
         t.fn_add_explosion = parse_json_hex(&text, "add_explosion").unwrap_or(0);
         t.fn_expl_substruct_ctor = parse_json_hex(&text, "expl_substruct_ctor").unwrap_or(0);
-        t.fn_get_item_info = parse_json_hex(&text, "get_item_info").unwrap_or(0);
         t.fn_get_weapon_info = parse_json_hex(&text, "get_weapon_info").unwrap_or(0);
         t.fn_get_ped_inventory = parse_json_hex(&text, "get_ped_inventory").unwrap_or(0);
         t.fn_get_ped_inv_alt = parse_json_hex(&text, "get_ped_inv_alt").unwrap_or(0);
@@ -2232,13 +2062,11 @@ impl RvaTable {
         t.fn_veh_apply_variation = parse_json_hex(&text, "veh_apply_variation").unwrap_or(0);
         t.fn_veh_set_neon_flags = parse_json_hex(&text, "veh_set_neon_flags").unwrap_or(0);
         t.fn_get_veh_engine_comp = parse_json_hex(&text, "get_veh_engine_comp").unwrap_or(0);
-        t.fn_set_veh_engine_flag = parse_json_hex(&text, "set_veh_engine_flag").unwrap_or(0);
         t.fn_inv_get_currency_balance =
             parse_json_hex(&text, "inv_get_currency_balance").unwrap_or(0);
         t.fn_get_weapon_component = parse_json_hex(&text, "get_weapon_component").unwrap_or(0);
         t.fn_set_weapon_comp_flag = parse_json_hex(&text, "set_weapon_comp_flag").unwrap_or(0);
         t.fn_wep_get_owner_ped = parse_json_hex(&text, "wep_get_owner_ped").unwrap_or(0);
-        t.fn_get_ped_variation_comp = parse_json_hex(&text, "get_ped_variation_comp").unwrap_or(0);
         t.fn_ped_params_ctor = parse_json_hex(&text, "ped_params_ctor").unwrap_or(0);
         t.fn_create_ped_direct = parse_json_hex(&text, "create_ped_direct").unwrap_or(0);
         t.fn_set_ped_random_variation =
@@ -2313,8 +2141,6 @@ impl RvaTable {
         t.fn_veh_set_gravity_enabled =
             parse_json_hex(&text, "veh_set_gravity_enabled").unwrap_or(0);
         t.fn_veh_set_gravity_float = parse_json_hex(&text, "veh_set_gravity_float").unwrap_or(0);
-        t.fn_veh_set_engine_flag_handle =
-            parse_json_hex(&text, "veh_set_engine_flag_handle").unwrap_or(0);
         t.fn_veh_set_engine_bit_224 = parse_json_hex(&text, "veh_set_engine_bit_224").unwrap_or(0);
         t.fn_veh_set_engine_bit_228 = parse_json_hex(&text, "veh_set_engine_bit_228").unwrap_or(0);
         t.fn_veh_set_engine_bit_220 = parse_json_hex(&text, "veh_set_engine_bit_220").unwrap_or(0);
@@ -2330,8 +2156,6 @@ impl RvaTable {
         t.fn_wep_set_never_degrade_native =
             parse_json_hex(&text, "wep_set_never_degrade_native").unwrap_or(0);
         t.fn_weather_set_intensity = parse_json_hex(&text, "weather_set_intensity").unwrap_or(0);
-        t.fn_weather_set_override_u32 =
-            parse_json_hex(&text, "weather_set_override_u32").unwrap_or(0);
         t.fn_world_set_wind_or_scale =
             parse_json_hex(&text, "world_set_wind_or_scale").unwrap_or(0);
         t.fn_gfx_set_nightvision_fx = parse_json_hex(&text, "gfx_set_nightvision_fx").unwrap_or(0);
@@ -2400,7 +2224,6 @@ impl RvaTable {
         t.fn_set_enable_handcuffs = parse_json_hex(&text, "set_enable_handcuffs").unwrap_or(0);
         t.fn_set_enable_bound_ankles =
             parse_json_hex(&text, "set_enable_bound_ankles").unwrap_or(0);
-        t.fn_task_duck = parse_json_hex(&text, "task_duck").unwrap_or(0);
         t.fn_task_cower = parse_json_hex(&text, "task_cower").unwrap_or(0);
         t.fn_get_protag_mgr = parse_json_hex(&text, "get_protag_mgr").unwrap_or(0);
         t.fn_activate_protag_interactions =
@@ -2424,8 +2247,6 @@ impl RvaTable {
         t.zombie_ped_hash_2 = parse_json_hex(&text, "zombie_ped_hash_2").unwrap_or(0);
         t.zombie_ped_hash_3 = parse_json_hex(&text, "zombie_ped_hash_3").unwrap_or(0);
         t.fn_set_water_sea_state = parse_json_hex(&text, "set_water_sea_state").unwrap_or(0);
-        t.fn_set_water_height_offset =
-            parse_json_hex(&text, "set_water_height_offset").unwrap_or(0);
         t.fn_is_player_free_aiming = parse_json_hex(&text, "is_player_free_aiming").unwrap_or(0);
         t.fn_get_entity_player_is_free_aiming_at =
             parse_json_hex(&text, "get_entity_player_is_free_aiming_at").unwrap_or(0);
@@ -2442,7 +2263,6 @@ impl RvaTable {
         t.fn_vfx_ped_lookup_1 = parse_json_hex(&text, "vfx_ped_lookup_1").unwrap_or(0);
         t.fn_vfx_ped_lookup_2 = parse_json_hex(&text, "vfx_ped_lookup_2").unwrap_or(0);
         t.fn_vfx_ped_damage_events = parse_json_hex(&text, "vfx_ped_damage_events").unwrap_or(0);
-        t.fn_set_ped_ai_flee_flags = parse_json_hex(&text, "set_ped_ai_flee_flags").unwrap_or(0);
         t.protag_model_hash_0 = parse_json_hex(&text, "protag_model_hash_0").unwrap_or(0);
         t.protag_model_hash_1 = parse_json_hex(&text, "protag_model_hash_1").unwrap_or(0);
         t.metaped_default_var_hash =
@@ -2477,37 +2297,25 @@ impl RvaTable {
         t.fn_task_play_anim = parse_json_hex(&text, "task_play_anim").unwrap_or(0);
         t.fn_clear_ped_secondary_task =
             parse_json_hex(&text, "clear_ped_secondary_task").unwrap_or(0);
-        t.fn_clear_ped_tasks_immediately =
-            parse_json_hex(&text, "clear_ped_tasks_immediately").unwrap_or(0);
         t.fn_clear_ped_tasks_both = parse_json_hex(&text, "clear_ped_tasks_both").unwrap_or(0);
         t.fn_replenish_ped_health = parse_json_hex(&text, "replenish_ped_health").unwrap_or(0);
-        t.fn_wake_physics = parse_json_hex(&text, "wake_physics").unwrap_or(0);
         t.g_stats_interface = parse_json_hex(&text, "g_stats_interface").unwrap_or(0);
-        t.stat_write_guard_flag = parse_json_hex(&text, "stat_write_guard_flag").unwrap_or(0);
         t.veh_class_byte = parse_json_hex(&text, "veh_class_byte").unwrap_or(0);
         t.fn_stat_id_is_valid = parse_json_hex(&text, "stat_id_is_valid").unwrap_or(0);
         t.fn_stat_id_is_set = parse_json_hex(&text, "stat_id_is_set").unwrap_or(0);
         t.fn_stat_id_get_int = parse_json_hex(&text, "stat_id_get_int").unwrap_or(0);
         t.fn_stat_id_get_float = parse_json_hex(&text, "stat_id_get_float").unwrap_or(0);
         t.fn_stat_id_get_bool = parse_json_hex(&text, "stat_id_get_bool").unwrap_or(0);
-        t.fn_stat_id_get_u64 = parse_json_hex(&text, "stat_id_get_u64").unwrap_or(0);
         t.fn_stat_id_set_int = parse_json_hex(&text, "stat_id_set_int").unwrap_or(0);
         t.fn_stat_id_set_float = parse_json_hex(&text, "stat_id_set_float").unwrap_or(0);
         t.fn_stat_id_set_bool = parse_json_hex(&text, "stat_id_set_bool").unwrap_or(0);
         t.fn_stat_id_inc_int = parse_json_hex(&text, "stat_id_inc_int").unwrap_or(0);
         t.fn_stat_id_inc_float = parse_json_hex(&text, "stat_id_inc_float").unwrap_or(0);
         t.fn_stat_id_set_u32_ext = parse_json_hex(&text, "stat_id_set_u32_ext").unwrap_or(0);
-        t.fn_stat_map_lookup = parse_json_hex(&text, "stat_map_lookup").unwrap_or(0);
         t.fn_set_ped_height_cm = parse_json_hex(&text, "set_ped_height_cm").unwrap_or(0);
-        t.fn_set_ped_height_ft_in = parse_json_hex(&text, "set_ped_height_ft_in").unwrap_or(0);
         t.fn_ped_set_metab_3a4 = parse_json_hex(&text, "ped_set_metab_3a4").unwrap_or(0);
-        t.fn_ped_get_metab_3a4 = parse_json_hex(&text, "ped_get_metab_3a4").unwrap_or(0);
-        t.fn_ped_reset_metab_374 = parse_json_hex(&text, "ped_reset_metab_374").unwrap_or(0);
-        t.fn_get_ped_attribute_comp = parse_json_hex(&text, "get_ped_attribute_comp").unwrap_or(0);
         t.fn_get_veh_variation_comp_fast =
             parse_json_hex(&text, "get_veh_variation_comp_fast").unwrap_or(0);
-        t.fn_veh_apply_variation_handle =
-            parse_json_hex(&text, "veh_apply_variation_handle").unwrap_or(0);
         t.fn_veh_set_extra_bit1 = parse_json_hex(&text, "veh_set_extra_bit1").unwrap_or(0);
         t.fn_is_ped_dead = parse_json_hex(&text, "is_ped_dead").unwrap_or(0);
         t.g_veh_shop_item_store = parse_json_hex(&text, "g_veh_shop_item_store").unwrap_or(0);
@@ -2543,9 +2351,7 @@ impl RvaTable {
         t.fn_veh_set_color_combo = parse_json_hex(&text, "veh_set_color_combo").unwrap_or(0);
         t.fn_veh_get_color_combo_count =
             parse_json_hex(&text, "veh_get_color_combo_count").unwrap_or(0);
-        t.g_script_store = parse_json_hex(&text, "g_script_store").unwrap_or(0);
         t.g_script_store_mod_id = parse_json_hex(&text, "g_script_store_mod_id").unwrap_or(0);
-        t.g_script_store_gen = parse_json_hex(&text, "g_script_store_gen").unwrap_or(0);
         t.g_script_store_slots = parse_json_hex(&text, "g_script_store_slots").unwrap_or(0);
         t.g_script_store_slot_stride =
             parse_json_hex(&text, "g_script_store_slot_stride").unwrap_or(0);
@@ -2580,25 +2386,14 @@ impl RvaTable {
         t.fn_stream_has_object_loaded =
             parse_json_hex(&text, "stream_has_object_loaded").unwrap_or(0);
         t.fn_start_script_by_hash = parse_json_hex(&text, "start_script_by_hash").unwrap_or(0);
-        t.fn_game_heap_alloc_16 = parse_json_hex(&text, "game_heap_alloc_16").unwrap_or(0);
-        t.fn_scr_gc_register_buf = parse_json_hex(&text, "scr_gc_register_buf").unwrap_or(0);
-        t.fn_scr_gc_unregister_buf = parse_json_hex(&text, "scr_gc_unregister_buf").unwrap_or(0);
         t.fn_scr_gc_scope_enter = parse_json_hex(&text, "scr_gc_scope_enter").unwrap_or(0);
         t.fn_scr_gc_scope_exit = parse_json_hex(&text, "scr_gc_scope_exit").unwrap_or(0);
-        t.fn_release_script_by_hash = parse_json_hex(&text, "release_script_by_hash").unwrap_or(0);
         t.fn_terminate_script_thread =
             parse_json_hex(&text, "terminate_script_thread").unwrap_or(0);
         t.fn_get_active_mission_hash =
             parse_json_hex(&text, "get_active_mission_hash").unwrap_or(0);
         t.fn_dispatch_ui_script_event =
             parse_json_hex(&text, "dispatch_ui_script_event").unwrap_or(0);
-        t.weather_cycle_len = parse_json_hex(&text, "weather_cycle_len").unwrap_or(0);
-        t.weather_cycle_table = parse_json_hex(&text, "weather_cycle_table").unwrap_or(0);
-        t.fn_clock_add_time = parse_json_hex(&text, "clock_add_time").unwrap_or(0);
-        t.fn_clock_advance_to = parse_json_hex(&text, "clock_advance_to").unwrap_or(0);
-        t.fn_get_wanted_component = parse_json_hex(&text, "get_wanted_component").unwrap_or(0);
-        t.fn_par_build_structure = parse_json_hex(&text, "par_build_structure").unwrap_or(0);
-        t.fn_ui_game_feed_post = parse_json_hex(&text, "ui_game_feed_post").unwrap_or(0);
         // Schema v19 (Wave 6)
         t.g_disable_veh_keyless = parse_json_hex(&text, "g_disable_veh_keyless").unwrap_or(0);
         t.g_rel_temp_mgr = parse_json_hex(&text, "g_rel_temp_mgr").unwrap_or(0);
@@ -2630,14 +2425,10 @@ impl RvaTable {
         t.veh_door_lock_flags_off = parse_json_hex(&text, "veh_door_lock_flags_off").unwrap_or(0);
         t.ped_cap_flags_off = parse_json_hex(&text, "ped_cap_flags_off").unwrap_or(0);
         t.rel_score_off = parse_json_hex(&text, "rel_score_off").unwrap_or(0);
-        t.rel_max_cap_off = parse_json_hex(&text, "rel_max_cap_off").unwrap_or(0);
-        t.rel_min_floor_off = parse_json_hex(&text, "rel_min_floor_off").unwrap_or(0);
         t.rel_frosty_off = parse_json_hex(&text, "rel_frosty_off").unwrap_or(0);
         t.rel_frozen_off = parse_json_hex(&text, "rel_frozen_off").unwrap_or(0);
         t.rel_tier_off = parse_json_hex(&text, "rel_tier_off").unwrap_or(0);
         t.temp_entry_char_key_off = parse_json_hex(&text, "temp_entry_char_key_off").unwrap_or(0);
-        t.temp_entry_score_off = parse_json_hex(&text, "temp_entry_score_off").unwrap_or(0);
-        t.temp_entry_lock_off = parse_json_hex(&text, "temp_entry_lock_off").unwrap_or(0);
         t.fn_set_disable_veh_keyless_global =
             parse_json_hex(&text, "set_disable_veh_keyless_global").unwrap_or(0);
         t.fn_get_veh_door_lock_comp = parse_json_hex(&text, "get_veh_door_lock_comp").unwrap_or(0);
@@ -2694,8 +2485,6 @@ impl RvaTable {
         t.fn_veh_set_highbeams_native =
             parse_json_hex(&text, "veh_set_highbeams_native").unwrap_or(0);
         t.fn_add_explosion_native = parse_json_hex(&text, "add_explosion_native").unwrap_or(0);
-        t.fn_start_script_fire_handle =
-            parse_json_hex(&text, "start_script_fire_handle").unwrap_or(0);
         t.fn_start_script_fire_timed =
             parse_json_hex(&text, "start_script_fire_timed").unwrap_or(0);
         t.fn_stop_entity_fire = parse_json_hex(&text, "stop_entity_fire").unwrap_or(0);
@@ -2703,12 +2492,8 @@ impl RvaTable {
             parse_json_hex(&text, "worldprobe_raycast_sync").unwrap_or(0);
         t.fn_wep_refill_instant_native =
             parse_json_hex(&text, "wep_refill_instant_native").unwrap_or(0);
-        t.fn_metaped_lookup_variation =
-            parse_json_hex(&text, "metaped_lookup_variation").unwrap_or(0);
         t.fn_attach_entity_to_entity =
             parse_json_hex(&text, "attach_entity_to_entity").unwrap_or(0);
-        t.fn_attach_to_physical_direct =
-            parse_json_hex(&text, "attach_to_physical_direct").unwrap_or(0);
         t.fn_detach_entity = parse_json_hex(&text, "detach_entity").unwrap_or(0);
         // Schema v22 (Wave 10D TRUE Rainbomizer)
         t.rainbo_veh_callsite_1 = parse_json_hex(&text, "rainbo_veh_callsite_1").unwrap_or(0);
@@ -2727,8 +2512,6 @@ impl RvaTable {
         t.rainbo_ped_orig_target = parse_json_hex(&text, "rainbo_ped_orig_target").unwrap_or(0);
         t.veh_create_model_id_off = parse_json_hex(&text, "veh_create_model_id_off").unwrap_or(0);
         t.veh_create_pop_type_off = parse_json_hex(&text, "veh_create_pop_type_off").unwrap_or(0);
-        t.veh_create_reason_off = parse_json_hex(&text, "veh_create_reason_off").unwrap_or(0);
-        t.ped_create_model_id_off = parse_json_hex(&text, "ped_create_model_id_off").unwrap_or(0);
         // Schema v23 (Wave 10 Community RE upgrades)
         t.map_target_mode = parse_json_hex(&text, "map_target_mode").unwrap_or(0);
         t.map_target_pos = parse_json_hex(&text, "map_target_pos").unwrap_or(0);
@@ -2738,11 +2521,8 @@ impl RvaTable {
         t.primary_map_blip_ptr = parse_json_hex(&text, "primary_map_blip_ptr").unwrap_or(0);
         t.stat_prefix_protag_a = parse_json_hex(&text, "stat_prefix_protag_a").unwrap_or(0) as u32;
         t.stat_prefix_protag_b = parse_json_hex(&text, "stat_prefix_protag_b").unwrap_or(0) as u32;
-        t.stat_prefix_sp_global = parse_json_hex(&text, "stat_prefix_sp_global").unwrap_or(0) as u32;
         t.stat_base_current_level =
             parse_json_hex(&text, "stat_base_current_level").unwrap_or(0) as u32;
-        t.stat_base_level_ups = parse_json_hex(&text, "stat_base_level_ups").unwrap_or(0) as u32;
-        t.stat_base_level_downs = parse_json_hex(&text, "stat_base_level_downs").unwrap_or(0) as u32;
         t.stat_base_attr_points = parse_json_hex(&text, "stat_base_attr_points").unwrap_or(0) as u32;
         t.stat_base_attr_rank = parse_json_hex(&text, "stat_base_attr_rank").unwrap_or(0) as u32;
         t.stat_perm_muscle = parse_json_hex(&text, "stat_perm_muscle").unwrap_or(0) as u32;
@@ -2753,10 +2533,6 @@ impl RvaTable {
         t.stat_perm_stamina_max = parse_json_hex(&text, "stat_perm_stamina_max").unwrap_or(0) as u32;
         t.stat_perm_focus_max = parse_json_hex(&text, "stat_perm_focus_max").unwrap_or(0) as u32;
         t.stat_perm_special_max = parse_json_hex(&text, "stat_perm_special_max").unwrap_or(0) as u32;
-        t.inv_slot_duffel_bag = parse_json_hex(&text, "inv_slot_duffel_bag").unwrap_or(0) as u32;
-        t.inv_slot_none_sentinel =
-            parse_json_hex(&text, "inv_slot_none_sentinel").unwrap_or(0) as u32;
-        t.inv_tag_duffel_bag = parse_json_hex(&text, "inv_tag_duffel_bag").unwrap_or(0) as u32;
         t.metaped_cat_duffel_bag =
             parse_json_hex(&text, "metaped_cat_duffel_bag").unwrap_or(0) as u32;
         t.item_hash_backpack = parse_json_hex(&text, "item_hash_backpack").unwrap_or(0) as u32;
@@ -2771,15 +2547,6 @@ impl RvaTable {
         t.item_hash_wallet = parse_json_hex(&text, "item_hash_wallet").unwrap_or(0) as u32;
         t.fow_map_primary = parse_json_hex(&text, "fow_map_primary").unwrap_or(0) as u32;
         t.clipset_protag_a_move = parse_json_hex(&text, "clipset_protag_a_move").unwrap_or(0) as u32;
-        t.clipset_protag_b_move = parse_json_hex(&text, "clipset_protag_b_move").unwrap_or(0) as u32;
-        t.clipset_npc_male_move = parse_json_hex(&text, "clipset_npc_male_move").unwrap_or(0) as u32;
-        t.clipset_npc_female_move =
-            parse_json_hex(&text, "clipset_npc_female_move").unwrap_or(0) as u32;
-        t.brawling_style_protag_a =
-            parse_json_hex(&text, "brawling_style_protag_a").unwrap_or(0) as u32;
-        t.brawling_style_protag_b =
-            parse_json_hex(&text, "brawling_style_protag_b").unwrap_or(0) as u32;
-        t.brawling_style_ai = parse_json_hex(&text, "brawling_style_ai").unwrap_or(0) as u32;
         t.weapon_unarmed_human = parse_json_hex(&text, "weapon_unarmed_human").unwrap_or(0) as u32;
         t.metaped_var_blacklist = parse_json_hex(&text, "metaped_var_blacklist").unwrap_or(0) as u32;
         t.speech_params_force = parse_json_hex(&text, "speech_params_force").unwrap_or(0) as u32;
@@ -2795,7 +2562,6 @@ impl RvaTable {
         t.speech_hash_shocked = parse_json_hex(&text, "speech_hash_shocked").unwrap_or(0) as u32;
         t.speech_hash_insult = parse_json_hex(&text, "speech_hash_insult").unwrap_or(0) as u32;
         t.speech_hash_bye = parse_json_hex(&text, "speech_hash_bye").unwrap_or(0) as u32;
-        t.speech_hash_animal = parse_json_hex(&text, "speech_hash_animal").unwrap_or(0) as u32;
         t.animal_speech_comp_hash =
             parse_json_hex(&text, "animal_speech_comp_hash").unwrap_or(0) as u32;
         t.animal_vocal_bark = parse_json_hex(&text, "animal_vocal_bark").unwrap_or(0) as u32;
@@ -2811,84 +2577,27 @@ impl RvaTable {
         t.animal_vocal_snort = parse_json_hex(&text, "animal_vocal_snort").unwrap_or(0) as u32;
         t.animal_vocal_idle = parse_json_hex(&text, "animal_vocal_idle").unwrap_or(0) as u32;
         t.animal_vocal_pain = parse_json_hex(&text, "animal_vocal_pain").unwrap_or(0) as u32;
-        t.fn_get_blip_coords = parse_json_hex(&text, "get_blip_coords").unwrap_or(0);
-        t.fn_does_blip_exist = parse_json_hex(&text, "does_blip_exist").unwrap_or(0);
-        t.fn_get_primary_blip_handle =
-            parse_json_hex(&text, "get_primary_blip_handle").unwrap_or(0);
-        t.fn_get_blip_from_entity = parse_json_hex(&text, "get_blip_from_entity").unwrap_or(0);
         t.fn_get_uiapp_mgr = parse_json_hex(&text, "get_uiapp_mgr").unwrap_or(0);
         t.fn_is_uiapp_running_by_hash =
             parse_json_hex(&text, "is_uiapp_running_by_hash").unwrap_or(0);
-        t.fn_is_uiapp_active_core = parse_json_hex(&text, "is_uiapp_active_core").unwrap_or(0);
         t.fn_close_uiapp_by_hash = parse_json_hex(&text, "close_uiapp_by_hash").unwrap_or(0);
-        t.fn_close_uiapp_direct = parse_json_hex(&text, "close_uiapp_direct").unwrap_or(0);
         t.fn_launch_uiapp_with_entry =
             parse_json_hex(&text, "launch_uiapp_with_entry").unwrap_or(0);
         t.fn_launch_uiapp_direct = parse_json_hex(&text, "launch_uiapp_direct").unwrap_or(0);
         t.fn_mission_mgr_clear = parse_json_hex(&text, "mission_mgr_clear").unwrap_or(0);
         t.fn_get_ped_default_unarmed_weapon =
             parse_json_hex(&text, "get_ped_default_unarmed_weapon").unwrap_or(0);
-        t.fn_get_ped_audio_entity = parse_json_hex(&text, "get_ped_audio_entity").unwrap_or(0);
-        t.fn_get_ped_speech_audio_entity =
-            parse_json_hex(&text, "get_ped_speech_audio_entity").unwrap_or(0);
-        t.fn_audio_play_pain = parse_json_hex(&text, "audio_play_pain").unwrap_or(0);
-        t.fn_audio_play_ped_speech_hash =
-            parse_json_hex(&text, "audio_play_ped_speech_hash").unwrap_or(0);
-        t.fn_audio_stop_ped_speech_hash =
-            parse_json_hex(&text, "audio_stop_ped_speech_hash").unwrap_or(0);
-        t.fn_audio_play_pain_id = parse_json_hex(&text, "audio_play_pain_id").unwrap_or(0);
         t.fn_audio_is_ambient_speech_playing =
             parse_json_hex(&text, "audio_is_ambient_speech_playing").unwrap_or(0);
-        t.fn_audio_set_ped_flag = parse_json_hex(&text, "audio_set_ped_flag").unwrap_or(0);
-        t.fn_audio_set_ambient_voice_hash =
-            parse_json_hex(&text, "audio_set_ambient_voice_hash").unwrap_or(0);
-        t.fn_audio_set_mood_or_animal_hash =
-            parse_json_hex(&text, "audio_set_mood_or_animal_hash").unwrap_or(0);
-        t.fn_audio_play_sound_hash_on_ped =
-            parse_json_hex(&text, "audio_play_sound_hash_on_ped").unwrap_or(0);
-        t.fn_audio_play_speech_at_pos =
-            parse_json_hex(&text, "audio_play_speech_at_pos").unwrap_or(0);
-        t.fn_get_fitness_current_level =
-            parse_json_hex(&text, "get_fitness_current_level").unwrap_or(0);
         t.fn_ped_set_metabolism_full =
             parse_json_hex(&text, "ped_set_metabolism_full").unwrap_or(0);
-        t.fn_ped_set_metabolism_94 = parse_json_hex(&text, "ped_set_metabolism_94").unwrap_or(0);
-        t.fn_ped_set_metabolism_3a8 = parse_json_hex(&text, "ped_set_metabolism_3a8").unwrap_or(0);
-        t.fn_ped_set_metabolism_388_38c =
-            parse_json_hex(&text, "ped_set_metabolism_388_38c").unwrap_or(0);
-        t.fn_inv_add_equip_item = parse_json_hex(&text, "inv_add_equip_item").unwrap_or(0);
-        t.fn_inv_can_carry_item = parse_json_hex(&text, "inv_can_carry_item").unwrap_or(0);
-        t.fn_inv_resolve_duffel_slot =
-            parse_json_hex(&text, "inv_resolve_duffel_slot").unwrap_or(0);
-        t.fn_inv_equip_slot_direct = parse_json_hex(&text, "inv_equip_slot_direct").unwrap_or(0);
-        t.fn_inv_get_item_equip_slot =
-            parse_json_hex(&text, "inv_get_item_equip_slot").unwrap_or(0);
         t.fn_inv_lookup_catalog_item =
             parse_json_hex(&text, "inv_lookup_catalog_item").unwrap_or(0);
         t.fn_set_minimap_fow_enabled =
             parse_json_hex(&text, "set_minimap_fow_enabled").unwrap_or(0);
-        t.fn_fow_set_layer_enabled = parse_json_hex(&text, "fow_set_layer_enabled").unwrap_or(0);
         t.fn_fow_get_layer_enabled = parse_json_hex(&text, "fow_get_layer_enabled").unwrap_or(0);
         t.fn_reset_minimap_fow = parse_json_hex(&text, "reset_minimap_fow").unwrap_or(0);
         t.fn_get_fow_mgr = parse_json_hex(&text, "get_fow_mgr").unwrap_or(0);
-        t.fn_request_clip_set_by_hash =
-            parse_json_hex(&text, "request_clip_set_by_hash").unwrap_or(0);
-        t.fn_rerequest_clip_set_by_hash =
-            parse_json_hex(&text, "rerequest_clip_set_by_hash").unwrap_or(0);
-        t.fn_has_clip_set_loaded_by_hash =
-            parse_json_hex(&text, "has_clip_set_loaded_by_hash").unwrap_or(0);
-        t.fn_get_ped_motion_comp = parse_json_hex(&text, "get_ped_motion_comp").unwrap_or(0);
-        t.fn_set_ped_movement_clipset_direct =
-            parse_json_hex(&text, "set_ped_movement_clipset_direct").unwrap_or(0);
-        t.fn_reset_ped_movement_clipset_owner =
-            parse_json_hex(&text, "reset_ped_movement_clipset_owner").unwrap_or(0);
-        t.fn_reset_ped_movement_clipset_full =
-            parse_json_hex(&text, "reset_ped_movement_clipset_full").unwrap_or(0);
-        t.fn_clear_ped_motion_clipset_slot =
-            parse_json_hex(&text, "clear_ped_motion_clipset_slot").unwrap_or(0);
-        t.fn_set_ped_clipset_blend = parse_json_hex(&text, "set_ped_clipset_blend").unwrap_or(0);
-        t.fn_is_clipset_valid_for_ped =
-            parse_json_hex(&text, "is_clipset_valid_for_ped").unwrap_or(0);
         t.fn_is_ped_protag_male = parse_json_hex(&text, "is_ped_protag_male").unwrap_or(0);
         t.fn_is_ped_protag_female = parse_json_hex(&text, "is_ped_protag_female").unwrap_or(0);
         t.fn_metaped_get_variations = parse_json_hex(&text, "metaped_get_variations").unwrap_or(0);
@@ -2933,15 +2642,10 @@ impl RvaTable {
         t.g_speech_queue_count = parse_json_hex(&text, "g_speech_queue_count").unwrap_or(0);
         t.fow_mgr_hide_flag_off = parse_json_hex(&text, "fow_mgr_hide_flag_off").unwrap_or(0);
         t.fow_mgr_hide_render_off = parse_json_hex(&text, "fow_mgr_hide_render_off").unwrap_or(0);
-        t.fow_layer_enabled_off = parse_json_hex(&text, "fow_layer_enabled_off").unwrap_or(0);
         t.fow_layer_revealed_all_off =
             parse_json_hex(&text, "fow_layer_revealed_all_off").unwrap_or(0);
-        t.motion_clipset_owner_off =
-            parse_json_hex(&text, "motion_clipset_owner_off").unwrap_or(0);
         t.motion_active_clipset_off =
             parse_json_hex(&text, "motion_active_clipset_off").unwrap_or(0);
-        t.motion_blend_clipset_off =
-            parse_json_hex(&text, "motion_blend_clipset_off").unwrap_or(0);
         t.fn_launch_uiapp_by_hash_ret =
             parse_json_hex(&text, "launch_uiapp_by_hash_ret").unwrap_or(0);
         t.fn_fow_is_layer_revealed_all =
@@ -2980,15 +2684,7 @@ impl RvaTable {
         t.fn_reset_ped_movement_style =
             parse_json_hex(&text, "reset_ped_movement_style").unwrap_or(0);
         t.fn_get_ped_movement_style = parse_json_hex(&text, "get_ped_movement_style").unwrap_or(0);
-        t.fn_loco_set_motion_style = parse_json_hex(&text, "loco_set_motion_style").unwrap_or(0);
-        t.fn_loco_reset_motion_style =
-            parse_json_hex(&text, "loco_reset_motion_style").unwrap_or(0);
         t.fn_loco_has_motion_type = parse_json_hex(&text, "loco_has_motion_type").unwrap_or(0);
-        t.fn_loco_find_motion_type = parse_json_hex(&text, "loco_find_motion_type").unwrap_or(0);
-        t.fn_loco_get_active_archetype =
-            parse_json_hex(&text, "loco_get_active_archetype").unwrap_or(0);
-        t.fn_loco_refresh_archetype = parse_json_hex(&text, "loco_refresh_archetype").unwrap_or(0);
-        t.fn_loco_invalidate = parse_json_hex(&text, "loco_invalidate").unwrap_or(0);
         // Schema v26: Direct Melee, Animal Vocal Chain, Pause-Safe Tick + DeepLink, Async Bag GUID
         t.g_is_game_paused = parse_json_hex(&text, "g_is_game_paused").unwrap_or(0);
         t.inv_invalid_tx_id = parse_json_hex(&text, "inv_invalid_tx_id").unwrap_or(0);
@@ -3037,9 +2733,6 @@ impl RvaTable {
             parse_json_hex(&text, "animal_vocal_engine_call").unwrap_or(0) as u32;
         t.script_hash_standalone_0arg =
             parse_json_hex(&text, "script_hash_standalone_0arg").unwrap_or(0) as u32;
-        t.script_hash_photomode = parse_json_hex(&text, "script_hash_photomode").unwrap_or(0) as u32;
-        t.script_hash_gym = parse_json_hex(&text, "script_hash_gym").unwrap_or(0) as u32;
-        t.script_hash_arcade = parse_json_hex(&text, "script_hash_arcade").unwrap_or(0) as u32;
         t.health_comp_cur_off = parse_json_hex(&text, "health_comp_cur_off").unwrap_or(0);
         t.health_comp_max_off = parse_json_hex(&text, "health_comp_max_off").unwrap_or(0);
         t.fn_get_ped_health_comp = parse_json_hex(&text, "get_ped_health_comp").unwrap_or(0);
@@ -3052,14 +2745,6 @@ impl RvaTable {
         // Pause-Map POI Star Marker Swiss-Table, and True 6-Star Max Wanted API
         t.metaped_cat_bodyuppers =
             parse_json_hex(&text, "metaped_cat_bodyuppers").unwrap_or(0) as u32;
-        t.metaped_cat_bodylowers =
-            parse_json_hex(&text, "metaped_cat_bodylowers").unwrap_or(0) as u32;
-        t.metaped_cat_bodynipples =
-            parse_json_hex(&text, "metaped_cat_bodynipples").unwrap_or(0) as u32;
-        t.metaped_cat_bodygenitals =
-            parse_json_hex(&text, "metaped_cat_bodygenitals").unwrap_or(0) as u32;
-        t.metaped_cat_body_lower_f_detail =
-            parse_json_hex(&text, "metaped_cat_body_lower_f_detail").unwrap_or(0) as u32;
         t.metaped_body_upper_root_m =
             parse_json_hex(&text, "metaped_body_upper_root_m").unwrap_or(0) as u32;
         t.metaped_body_upper_root_f =
@@ -3089,8 +2774,6 @@ impl RvaTable {
         t.wanted_max_points_cap = parse_json_hex(&text, "wanted_max_points_cap").unwrap_or(0);
         t.entity_model_info_off = parse_json_hex(&text, "entity_model_info_off").unwrap_or(0);
         t.model_info_hash64_off = parse_json_hex(&text, "model_info_hash64_off").unwrap_or(0);
-        t.model_info_filed_hash_off =
-            parse_json_hex(&text, "model_info_filed_hash_off").unwrap_or(0);
         t.outfit_record_lod_off = parse_json_hex(&text, "outfit_record_lod_off").unwrap_or(0);
         t.outfit_record_token_off = parse_json_hex(&text, "outfit_record_token_off").unwrap_or(0);
         t.veh_entry_state_off = parse_json_hex(&text, "veh_entry_state_off").unwrap_or(0);
@@ -3100,8 +2783,6 @@ impl RvaTable {
             parse_json_hex(&text, "veh_door_lock_override_off").unwrap_or(0);
         t.veh_door_lock_flags61_off =
             parse_json_hex(&text, "veh_door_lock_flags61_off").unwrap_or(0);
-        t.veh_door_lock_flags62_off =
-            parse_json_hex(&text, "veh_door_lock_flags62_off").unwrap_or(0);
         t.veh_door_lock_flags63_off =
             parse_json_hex(&text, "veh_door_lock_flags63_off").unwrap_or(0);
         t.veh_seat_mgr_flags10_off =
@@ -3110,8 +2791,6 @@ impl RvaTable {
             parse_json_hex(&text, "veh_seat_mgr_flags14_off").unwrap_or(0);
         t.veh_seat_mgr_block_entry_off =
             parse_json_hex(&text, "veh_seat_mgr_block_entry_off").unwrap_or(0);
-        t.veh_seat_mgr_excl_driver_off =
-            parse_json_hex(&text, "veh_seat_mgr_excl_driver_off").unwrap_or(0);
         t.veh_var_comp_flags_off = parse_json_hex(&text, "veh_var_comp_flags_off").unwrap_or(0);
         t.veh_tracker_arr_count_off =
             parse_json_hex(&text, "veh_tracker_arr_count_off").unwrap_or(0);
@@ -3158,16 +2837,9 @@ impl RvaTable {
             parse_json_hex(&text, "resolve_stream_req_look").unwrap_or(0);
         t.fn_pin_outfit_record = parse_json_hex(&text, "pin_outfit_record").unwrap_or(0);
         t.fn_stream_req_dtor = parse_json_hex(&text, "stream_req_dtor").unwrap_or(0);
-        t.fn_stream_look_for_model =
-            parse_json_hex(&text, "stream_look_for_model").unwrap_or(0);
         t.fn_lookup_outfit_record = parse_json_hex(&text, "lookup_outfit_record").unwrap_or(0);
         t.fn_dress_existing_ped = parse_json_hex(&text, "dress_existing_ped").unwrap_or(0);
         t.fn_session_reset = parse_json_hex(&text, "session_reset").unwrap_or(0);
-        t.fn_composer_alloc = parse_json_hex(&text, "composer_alloc").unwrap_or(0);
-        t.fn_composer_clear = parse_json_hex(&text, "composer_clear").unwrap_or(0);
-        t.fn_composer_add_look = parse_json_hex(&text, "composer_add_look").unwrap_or(0);
-        t.fn_composer_read_entry = parse_json_hex(&text, "composer_read_entry").unwrap_or(0);
-        t.fn_composer_release = parse_json_hex(&text, "composer_release").unwrap_or(0);
         t.fn_veh_set_doors_locked_direct =
             parse_json_hex(&text, "veh_set_doors_locked_direct").unwrap_or(0);
         t.fn_veh_door_lock_set_state =
@@ -3175,10 +2847,6 @@ impl RvaTable {
         t.fn_veh_clear_exclusive_drivers =
             parse_json_hex(&text, "veh_clear_exclusive_drivers").unwrap_or(0);
         t.fn_set_max_wanted_level = parse_json_hex(&text, "set_max_wanted_level").unwrap_or(0);
-        t.fn_wanted_points_for_level =
-            parse_json_hex(&text, "wanted_points_for_level").unwrap_or(0);
-        t.fn_wanted_level_for_points =
-            parse_json_hex(&text, "wanted_level_for_points").unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -3255,7 +2923,6 @@ impl RvaTable {
             self.clock_datetime,
             self.clock_pause_flag,
             self.clock_ms_per_minute,
-            self.cheat_table,
             self.cheat_flags_base,
             self.model_info_bitset,
             self.model_info_array,
@@ -3300,7 +2967,6 @@ impl RvaTable {
             self.fn_get_player_info,
             self.fn_phys_freeze,
             self.fn_phys_unfreeze,
-            self.fn_update_entity_world,
             self.fn_ped_teleport,
             self.fn_set_entity_velocity,
             self.fn_get_ped_ragdoll_comp,
@@ -3310,8 +2976,6 @@ impl RvaTable {
             self.fn_get_entity_from_handle,
             self.fn_commit_veh_color,
             self.fn_force_weather,
-            self.fn_cycle_weather,
-            self.fn_weather_set_now,
             self.fn_weather_set_lock,
             self.fn_weather_clear_scripted,
             self.fn_weather_set_persist,
@@ -3320,8 +2984,6 @@ impl RvaTable {
             self.fn_set_wanted_level,
             self.fn_clock_set_time,
             self.fn_clock_set_ms_per_minute,
-            self.fn_show_cheat_feed,
-            self.fn_par_register_structure,
             self.fn_set_entity_alpha,
             self.fn_reset_entity_alpha,
             self.fn_get_ped_config_flags_comp,
@@ -3330,17 +2992,14 @@ impl RvaTable {
             self.fn_set_police_ignore_player,
             self.fn_set_everyone_ignore_player,
             self.fn_create_object,
-            self.fn_create_object_no_offset,
             self.fn_object_params_init,
             self.fn_create_object_direct,
-            self.fn_get_object_from_handle,
             self.fn_destroy_entity,
             self.fn_request_model_by_id,
             self.fn_has_model_loaded,
             self.fn_release_model_request,
             self.fn_add_explosion,
             self.fn_expl_substruct_ctor,
-            self.fn_get_item_info,
             self.fn_get_weapon_info,
             self.fn_get_ped_inventory,
             self.fn_get_ped_inv_alt,
@@ -3380,7 +3039,6 @@ impl RvaTable {
             self.fn_inv_get_currency_balance,
             self.fn_get_weapon_component,
             self.fn_set_weapon_comp_flag,
-            self.fn_get_ped_variation_comp,
             self.cam_mat_base,
             self.fn_ped_params_ctor,
             self.fn_create_ped_direct,
@@ -3439,7 +3097,6 @@ impl RvaTable {
             self.fn_veh_set_mod_kit_handle,
             self.fn_veh_set_gravity_enabled,
             self.fn_veh_set_gravity_float,
-            self.fn_veh_set_engine_flag_handle,
             self.fn_veh_set_engine_bit_224,
             self.fn_veh_set_engine_bit_228,
             self.fn_veh_set_engine_bit_220,
@@ -3452,7 +3109,6 @@ impl RvaTable {
             self.fn_wep_set_rust,
             self.fn_wep_set_never_degrade_native,
             self.fn_weather_set_intensity,
-            self.fn_weather_set_override_u32,
             self.fn_world_set_wind_or_scale,
             self.fn_gfx_set_nightvision_fx,
             self.fn_gfx_set_thermal_fx,
@@ -3515,7 +3171,6 @@ impl RvaTable {
             self.fn_set_ped_can_ragdoll,
             self.fn_set_enable_handcuffs,
             self.fn_set_enable_bound_ankles,
-            self.fn_task_duck,
             self.fn_task_cower,
             self.fn_get_protag_mgr,
             self.fn_activate_protag_interactions,
@@ -3533,7 +3188,6 @@ impl RvaTable {
             self.zombie_ped_hash_2,
             self.zombie_ped_hash_3,
             self.fn_set_water_sea_state,
-            self.fn_set_water_height_offset,
             self.fn_is_player_free_aiming,
             self.fn_get_entity_player_is_free_aiming_at,
             self.fn_get_player_target_entity,
@@ -3546,7 +3200,6 @@ impl RvaTable {
             self.fn_vfx_ped_lookup_1,
             self.fn_vfx_ped_lookup_2,
             self.fn_vfx_ped_damage_events,
-            self.fn_set_ped_ai_flee_flags,
             self.protag_model_hash_0,
             self.protag_model_hash_1,
             u64::from(self.metaped_default_var_hash),
@@ -3570,34 +3223,24 @@ impl RvaTable {
             self.fn_remove_shop_item_by_cat,
             self.fn_task_play_anim,
             self.fn_clear_ped_secondary_task,
-            self.fn_clear_ped_tasks_immediately,
             self.fn_clear_ped_tasks_both,
             self.fn_replenish_ped_health,
-            self.fn_wake_physics,
             self.g_stats_interface,
-            self.stat_write_guard_flag,
             self.veh_class_byte,
             self.fn_stat_id_is_valid,
             self.fn_stat_id_is_set,
             self.fn_stat_id_get_int,
             self.fn_stat_id_get_float,
             self.fn_stat_id_get_bool,
-            self.fn_stat_id_get_u64,
             self.fn_stat_id_set_int,
             self.fn_stat_id_set_float,
             self.fn_stat_id_set_bool,
             self.fn_stat_id_inc_int,
             self.fn_stat_id_inc_float,
             self.fn_stat_id_set_u32_ext,
-            self.fn_stat_map_lookup,
             self.fn_set_ped_height_cm,
-            self.fn_set_ped_height_ft_in,
             self.fn_ped_set_metab_3a4,
-            self.fn_ped_get_metab_3a4,
-            self.fn_ped_reset_metab_374,
-            self.fn_get_ped_attribute_comp,
             self.fn_get_veh_variation_comp_fast,
-            self.fn_veh_apply_variation_handle,
             self.fn_veh_set_extra_bit1,
             self.fn_is_ped_dead,
             self.g_veh_shop_item_store,
@@ -3615,9 +3258,7 @@ impl RvaTable {
             self.fn_game_heap_free,
             self.fn_veh_set_color_combo,
             self.fn_veh_get_color_combo_count,
-            self.g_script_store,
             self.g_script_store_mod_id,
-            self.g_script_store_gen,
             self.g_script_store_slots,
             self.g_script_store_slot_stride,
             self.g_script_store_alloc_bitset,
@@ -3645,18 +3286,12 @@ impl RvaTable {
             self.fn_str_request_release,
             self.fn_stream_has_object_loaded,
             self.fn_start_script_by_hash,
-            self.fn_game_heap_alloc_16,
-            self.fn_scr_gc_register_buf,
-            self.fn_scr_gc_unregister_buf,
             self.fn_scr_gc_scope_enter,
             self.fn_scr_gc_scope_exit,
-            self.fn_release_script_by_hash,
             self.fn_terminate_script_thread,
             self.fn_get_active_mission_hash,
             self.fn_dispatch_ui_script_event,
             self.cheat_vehicle_handle,
-            self.par_player_tunables_desc,
-            self.par_cam_debug_director_desc,
             self.model_info_stride,
             self.model_info_bucket_count,
             self.ped_density_mult_2,
@@ -3686,9 +3321,6 @@ impl RvaTable {
             self.cam_director_ptr,
             self.cam_manager_ptr,
             self.cam_render_frames,
-            self.weather_intensity_global,
-            self.wind_scale_global,
-            self.thermal_fx_flag,
             self.nightvision_fx_flag,
             self.entity_draw_handler,
             self.entity_type,
@@ -3698,7 +3330,6 @@ impl RvaTable {
             self.ped_up_vec,
             self.ped_pos_packed,
             self.ped_entity_id,
-            self.entity_flags,
             self.pool_storage,
             self.pool_elem_size,
             self.pool_max_count,
@@ -3711,14 +3342,10 @@ impl RvaTable {
             self.weather_next_type,
             self.weather_interp,
             self.weather_force_lock,
-            self.weather_cycle_idx,
             self.weather_types_ptr_off,
             self.wanted_level_off,
             self.veh_shader_rgb,
-            self.veh_shader_rgb2,
-            self.veh_shader_neon_rgb,
             self.veh_mod_comp_off,
-            self.player_info_flags,
             self.player_info_reset_flags,
             self.model_info_type_byte,
             self.model_info_veh_type,
@@ -3729,9 +3356,7 @@ impl RvaTable {
             self.wep_mgr_active_slot,
             self.wep_mgr_array,
             self.wep_mgr_count,
-            self.wep_clip_ammo,
             self.wep_max_clip,
-            self.wep_inf_ammo_byte,
             self.item_info_hash,
             self.item_info_wep_ptr,
             self.fn_get_damage_proof_comp,
@@ -3751,16 +3376,8 @@ impl RvaTable {
             self.fn_inv_submit_batch_tx,
             self.fn_get_text_by_hash,
             self.fn_inv_remove_category,
-            self.fn_set_veh_engine_flag,
             self.fn_wep_get_owner_ped,
             self.fn_veh_lock_comp,
-            self.weather_cycle_len,
-            self.weather_cycle_table,
-            self.fn_clock_add_time,
-            self.fn_clock_advance_to,
-            self.fn_get_wanted_component,
-            self.fn_par_build_structure,
-            self.fn_ui_game_feed_post,
             self.g_disable_veh_keyless,
             self.g_rel_temp_mgr,
             u64::from(self.metaped_expr_ns_prefix),
@@ -3783,14 +3400,10 @@ impl RvaTable {
             self.veh_door_lock_flags_off,
             self.ped_cap_flags_off,
             self.rel_score_off,
-            self.rel_max_cap_off,
-            self.rel_min_floor_off,
             self.rel_frosty_off,
             self.rel_frozen_off,
             self.rel_tier_off,
             self.temp_entry_char_key_off,
-            self.temp_entry_score_off,
-            self.temp_entry_lock_off,
             self.fn_set_disable_veh_keyless_global,
             self.fn_get_veh_door_lock_comp,
             self.fn_get_ped_cap_comp,
@@ -3835,14 +3448,11 @@ impl RvaTable {
             self.fn_veh_set_headlights_native,
             self.fn_veh_set_highbeams_native,
             self.fn_add_explosion_native,
-            self.fn_start_script_fire_handle,
             self.fn_start_script_fire_timed,
             self.fn_stop_entity_fire,
             self.fn_worldprobe_raycast_sync,
             self.fn_wep_refill_instant_native,
-            self.fn_metaped_lookup_variation,
             self.fn_attach_entity_to_entity,
-            self.fn_attach_to_physical_direct,
             self.fn_detach_entity,
             self.rainbo_veh_callsite_1,
             self.rainbo_veh_callsite_2,
@@ -3856,8 +3466,6 @@ impl RvaTable {
             self.rainbo_ped_orig_target,
             self.veh_create_model_id_off,
             self.veh_create_pop_type_off,
-            self.veh_create_reason_off,
-            self.ped_create_model_id_off,
             self.map_target_mode,
             self.map_target_pos,
             self.map_focus_pos,
@@ -3866,10 +3474,7 @@ impl RvaTable {
             self.primary_map_blip_ptr,
             u64::from(self.stat_prefix_protag_a),
             u64::from(self.stat_prefix_protag_b),
-            u64::from(self.stat_prefix_sp_global),
             u64::from(self.stat_base_current_level),
-            u64::from(self.stat_base_level_ups),
-            u64::from(self.stat_base_level_downs),
             u64::from(self.stat_base_attr_points),
             u64::from(self.stat_base_attr_rank),
             u64::from(self.stat_perm_muscle),
@@ -3880,9 +3485,6 @@ impl RvaTable {
             u64::from(self.stat_perm_stamina_max),
             u64::from(self.stat_perm_focus_max),
             u64::from(self.stat_perm_special_max),
-            u64::from(self.inv_slot_duffel_bag),
-            u64::from(self.inv_slot_none_sentinel),
-            u64::from(self.inv_tag_duffel_bag),
             u64::from(self.metaped_cat_duffel_bag),
             u64::from(self.item_hash_backpack),
             u64::from(self.item_hash_duffel_bag),
@@ -3895,12 +3497,6 @@ impl RvaTable {
             u64::from(self.item_hash_wallet),
             u64::from(self.fow_map_primary),
             u64::from(self.clipset_protag_a_move),
-            u64::from(self.clipset_protag_b_move),
-            u64::from(self.clipset_npc_male_move),
-            u64::from(self.clipset_npc_female_move),
-            u64::from(self.brawling_style_protag_a),
-            u64::from(self.brawling_style_protag_b),
-            u64::from(self.brawling_style_ai),
             u64::from(self.weapon_unarmed_human),
             u64::from(self.metaped_var_blacklist),
             u64::from(self.speech_params_force),
@@ -3914,7 +3510,6 @@ impl RvaTable {
             u64::from(self.speech_hash_shocked),
             u64::from(self.speech_hash_insult),
             u64::from(self.speech_hash_bye),
-            u64::from(self.speech_hash_animal),
             u64::from(self.animal_speech_comp_hash),
             u64::from(self.animal_vocal_bark),
             u64::from(self.animal_vocal_growl),
@@ -3929,57 +3524,20 @@ impl RvaTable {
             u64::from(self.animal_vocal_snort),
             u64::from(self.animal_vocal_idle),
             u64::from(self.animal_vocal_pain),
-            self.fn_get_blip_coords,
-            self.fn_does_blip_exist,
-            self.fn_get_primary_blip_handle,
-            self.fn_get_blip_from_entity,
             self.fn_get_uiapp_mgr,
             self.fn_is_uiapp_running_by_hash,
-            self.fn_is_uiapp_active_core,
             self.fn_close_uiapp_by_hash,
-            self.fn_close_uiapp_direct,
             self.fn_launch_uiapp_with_entry,
             self.fn_launch_uiapp_direct,
             self.fn_mission_mgr_clear,
             self.fn_get_ped_default_unarmed_weapon,
-            self.fn_get_ped_audio_entity,
-            self.fn_get_ped_speech_audio_entity,
-            self.fn_audio_play_pain,
-            self.fn_audio_play_ped_speech_hash,
-            self.fn_audio_stop_ped_speech_hash,
-            self.fn_audio_play_pain_id,
             self.fn_audio_is_ambient_speech_playing,
-            self.fn_audio_set_ped_flag,
-            self.fn_audio_set_ambient_voice_hash,
-            self.fn_audio_set_mood_or_animal_hash,
-            self.fn_audio_play_sound_hash_on_ped,
-            self.fn_audio_play_speech_at_pos,
-            self.fn_get_fitness_current_level,
             self.fn_ped_set_metabolism_full,
-            self.fn_ped_set_metabolism_94,
-            self.fn_ped_set_metabolism_3a8,
-            self.fn_ped_set_metabolism_388_38c,
-            self.fn_inv_add_equip_item,
-            self.fn_inv_can_carry_item,
-            self.fn_inv_resolve_duffel_slot,
-            self.fn_inv_equip_slot_direct,
-            self.fn_inv_get_item_equip_slot,
             self.fn_inv_lookup_catalog_item,
             self.fn_set_minimap_fow_enabled,
-            self.fn_fow_set_layer_enabled,
             self.fn_fow_get_layer_enabled,
             self.fn_reset_minimap_fow,
             self.fn_get_fow_mgr,
-            self.fn_request_clip_set_by_hash,
-            self.fn_rerequest_clip_set_by_hash,
-            self.fn_has_clip_set_loaded_by_hash,
-            self.fn_get_ped_motion_comp,
-            self.fn_set_ped_movement_clipset_direct,
-            self.fn_reset_ped_movement_clipset_owner,
-            self.fn_reset_ped_movement_clipset_full,
-            self.fn_clear_ped_motion_clipset_slot,
-            self.fn_set_ped_clipset_blend,
-            self.fn_is_clipset_valid_for_ped,
             self.fn_is_ped_protag_male,
             self.fn_is_ped_protag_female,
             self.fn_metaped_get_variations,
@@ -4016,11 +3574,8 @@ impl RvaTable {
             self.g_speech_queue_count,
             self.fow_mgr_hide_flag_off,
             self.fow_mgr_hide_render_off,
-            self.fow_layer_enabled_off,
             self.fow_layer_revealed_all_off,
-            self.motion_clipset_owner_off,
             self.motion_active_clipset_off,
-            self.motion_blend_clipset_off,
             self.fn_launch_uiapp_by_hash_ret,
             self.fn_fow_is_layer_revealed_all,
             u64::from(self.metaped_cat_bags_3d),
@@ -4050,13 +3605,7 @@ impl RvaTable {
             self.fn_set_ped_movement_style,
             self.fn_reset_ped_movement_style,
             self.fn_get_ped_movement_style,
-            self.fn_loco_set_motion_style,
-            self.fn_loco_reset_motion_style,
             self.fn_loco_has_motion_type,
-            self.fn_loco_find_motion_type,
-            self.fn_loco_get_active_archetype,
-            self.fn_loco_refresh_archetype,
-            self.fn_loco_invalidate,
             self.g_is_game_paused,
             self.inv_invalid_tx_id,
             u64::from(self.uiapp_cat_missions_ch1),
@@ -4086,9 +3635,6 @@ impl RvaTable {
             u64::from(self.animal_vocal_ctx_default),
             u64::from(self.animal_vocal_engine_call),
             u64::from(self.script_hash_standalone_0arg),
-            u64::from(self.script_hash_photomode),
-            u64::from(self.script_hash_gym),
-            u64::from(self.script_hash_arcade),
             self.health_comp_cur_off,
             self.health_comp_max_off,
             self.fn_get_ped_health_comp,
@@ -4097,10 +3643,6 @@ impl RvaTable {
             self.fn_get_ped_speech_ent_direct,
             self.fn_speech_play_sound_hash,
             u64::from(self.metaped_cat_bodyuppers),
-            u64::from(self.metaped_cat_bodylowers),
-            u64::from(self.metaped_cat_bodynipples),
-            u64::from(self.metaped_cat_bodygenitals),
-            u64::from(self.metaped_cat_body_lower_f_detail),
             u64::from(self.metaped_body_upper_root_m),
             u64::from(self.metaped_body_upper_root_f),
             u64::from(self.metaped_body_upper_protag_m),
@@ -4118,19 +3660,16 @@ impl RvaTable {
             self.wanted_max_points_cap,
             self.entity_model_info_off,
             self.model_info_hash64_off,
-            self.model_info_filed_hash_off,
             self.outfit_record_lod_off,
             self.outfit_record_token_off,
             self.veh_entry_state_off,
             self.veh_door_lock_bitset_off,
             self.veh_door_lock_override_off,
             self.veh_door_lock_flags61_off,
-            self.veh_door_lock_flags62_off,
             self.veh_door_lock_flags63_off,
             self.veh_seat_mgr_flags10_off,
             self.veh_seat_mgr_flags14_off,
             self.veh_seat_mgr_block_entry_off,
-            self.veh_seat_mgr_excl_driver_off,
             self.veh_var_comp_flags_off,
             self.veh_tracker_arr_count_off,
             self.veh_tracker_arr_ptr_off,
@@ -4164,21 +3703,13 @@ impl RvaTable {
             self.fn_resolve_stream_req_look,
             self.fn_pin_outfit_record,
             self.fn_stream_req_dtor,
-            self.fn_stream_look_for_model,
             self.fn_lookup_outfit_record,
             self.fn_dress_existing_ped,
             self.fn_session_reset,
-            self.fn_composer_alloc,
-            self.fn_composer_clear,
-            self.fn_composer_add_look,
-            self.fn_composer_read_entry,
-            self.fn_composer_release,
             self.fn_veh_set_doors_locked_direct,
             self.fn_veh_door_lock_set_state,
             self.fn_veh_clear_exclusive_drivers,
             self.fn_set_max_wanted_level,
-            self.fn_wanted_points_for_level,
-            self.fn_wanted_level_for_points,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -5002,93 +4533,6 @@ pub fn current_weather_type(base: u64, rvas: &RvaTable) -> Option<i32> {
     (next >= 0 && (next as u32) < count).then_some(next)
 }
 
-/// Snow Lab offsets in a weather settings block (the 0x170-byte block a `g_Weather` entry
-/// points at from `+0x28`). Read from all 25 blocks of the retail Series master build:
-/// `+0x18` is rain (Drizzle 0.4, Rain 0.6, Thunderstorm 1.0), `+0x1C` is set only on Hail,
-/// `+0x20` is fog; `+0x14` is 0 in every weather, where RAGE keeps snow beside rain.
-pub const SNOW_LAB_UNUSED: u64 = 0x14;
-pub const SNOW_LAB_HAIL: u64 = 0x1C;
-
-/// The settings blocks of the weathers the game is blending between right now (its previous
-/// and next type), deduplicated.
-pub fn current_weather_blocks(base: u64, rvas: &RvaTable) -> Vec<u64> {
-    if base == 0 || !rvas.loaded || rvas.weather_struct == 0 || rvas.weather_types_ptr_off == 0 {
-        return Vec::new();
-    }
-    let wb = base + rvas.weather_struct;
-    let (Some(count), Some(arr)) = (
-        safe_read::<u32>(wb as usize),
-        safe_read::<u64>((wb + rvas.weather_types_ptr_off) as usize),
-    ) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for off in [rvas.weather_prev_type, rvas.weather_next_type] {
-        let Some(idx) = safe_read::<i32>((wb + off) as usize) else { continue };
-        if idx < 0 || idx as u32 >= count || arr < 0x10000 {
-            continue;
-        }
-        let Some(block) = safe_read::<u64>((arr + idx as u64 * 0x38 + 0x28) as usize) else {
-            continue;
-        };
-        if (0x10000..0x7FFF_FFFF_FFFF).contains(&block) && !out.contains(&block) {
-            out.push(block);
-        }
-    }
-    out
-}
-
-/// Writes `value` at `field` of each current weather's settings block, recording each address's
-/// original value in `originals` the first time it is touched (for [`snow_lab_reset`]).
-/// Returns how many blocks were written.
-pub fn snow_lab_set(
-    base: u64,
-    rvas: &RvaTable,
-    field: u64,
-    value: f32,
-    originals: &mut Vec<(usize, f32)>,
-) -> Result<usize, &'static str> {
-    if base == 0 {
-        return Err("Offline preview mode (launch game first)");
-    }
-    let blocks = current_weather_blocks(base, rvas);
-    if blocks.is_empty() {
-        return Err("No live weather settings block found");
-    }
-    let mut written = 0;
-    for b in blocks {
-        let addr = (b + field) as usize;
-        if !originals.iter().any(|&(a, _)| a == addr)
-            && let Some(old) = safe_read::<f32>(addr)
-        {
-            originals.push((addr, old));
-        }
-        if safe_write::<f32>(addr, value) {
-            written += 1;
-        }
-    }
-    if written == 0 {
-        Err("Weather settings block not writable")
-    } else {
-        Ok(written)
-    }
-}
-
-/// Puts back every value [`snow_lab_set`] changed.
-pub fn snow_lab_reset(originals: &mut Vec<(usize, f32)>) -> usize {
-    let n = originals
-        .iter()
-        .filter(|&&(addr, old)| safe_write::<f32>(addr, old))
-        .count();
-    originals.clear();
-    n
-}
-
-/// Detaches the last tracked spawned vehicle handle (alias kept for Inspector button).
-pub fn unlock_builtin_cheats(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
-    detach_last_spawned_vehicle(base, rvas)
-}
-
 /// Safely reads an entity's `Mat34V` `[right, forward, up, world_pos]` via `VirtualQuery`.
 pub fn read_entity_basis_and_pos(
     entity: u64,
@@ -5160,19 +4604,6 @@ pub fn direct_set_veh_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(
     } else {
         Err("Vehicle density globals missing or not writable")
     }
-}
-
-/// Reads the 9 core body-morph expression IDs from `body_morph_axis_ids` (`[u32; 9]`).
-pub fn read_body_morph_axis_ids(base: u64, rvas: &RvaTable) -> [u32; 9] {
-    let mut out = [0u32; 9];
-    if base == 0 || rvas.body_morph_axis_ids == 0 {
-        return out;
-    }
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = safe_read::<u32>((base + rvas.body_morph_axis_ids + (i as u64) * 4) as usize)
-            .unwrap_or(0);
-    }
-    out
 }
 
 /// One live body-morph preset entry from `body_morph_table` (`stride = 0x48`).
@@ -5346,38 +4777,6 @@ pub fn resolve_outfit_id_input(
         return None;
     }
     Some((None, h))
-}
-
-/// Reads all active `(key64, f32)` entries from a live ped's expression map (`slot + 0xa8`).
-pub fn read_expression_map_entries(map_ptr: u64) -> Vec<(u64, f32)> {
-    let mut out = Vec::new();
-    if map_ptr < 0x10000 {
-        return out;
-    }
-    let cap = safe_read::<u32>((map_ptr + 0x28) as usize).unwrap_or(0);
-    let buckets = safe_read::<u64>((map_ptr + 0x30) as usize).unwrap_or(0);
-    let val_buf = safe_read::<u64>((map_ptr + 0x48) as usize).unwrap_or(0);
-    if cap == 0 || cap > 4096 || buckets < 0x10000 || val_buf < 0x10000 {
-        return out;
-    }
-    for i in 0..u64::from(cap) {
-        let b = buckets + i * 16;
-        let key64 = safe_read::<u64>(b as usize).unwrap_or(0);
-        if key64 == 0 {
-            continue;
-        }
-        let meta = safe_read::<u64>((b + 8) as usize).unwrap_or(0);
-        if (meta & 0x3c00_0000_0000_0000) == 0x1400_0000_0000_0000 {
-            let byte_off = meta & 0x03ff_ffff;
-            if byte_off < 0x10_0000
-                && let Some(v) = safe_read::<f32>((val_buf + byte_off) as usize)
-                && v.is_finite()
-            {
-                out.push((key64, v));
-            }
-        }
-    }
-    out
 }
 
 /// Converts `(hue_deg: 0..360, s: 0..1, v: 0..1)` to normalized `[r, g, b]` in `0.0..=1.0`.
@@ -5605,13 +5004,6 @@ pub fn read_clean_cstr_name_fast(reader: &mut FastSafeReader, ptr: u64) -> Optio
     clean_localized_cstr_bytes(&raw[..len])
 }
 
-/// Safely reads a null-terminated localized display name from guest memory (up to 64 bytes),
-/// strips engine `~...~` color/control tags, and filters out placeholders or printf format strings.
-pub fn read_clean_cstr_name(ptr: u64) -> Option<String> {
-    let mut reader = FastSafeReader::new();
-    read_clean_cstr_name_fast(&mut reader, ptr)
-}
-
 fn clean_localized_cstr_bytes(raw: &[u8]) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -5689,13 +5081,6 @@ fn is_plausible_text_hash(h: u32) -> bool {
 }
 
 static LAST_NAME_SCAN_DIAG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-
-pub fn last_name_scan_diag() -> String {
-    LAST_NAME_SCAN_DIAG
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default()
-}
 
 fn append_name_scan_diag(part: &str) {
     if let Ok(mut s) = LAST_NAME_SCAN_DIAG.lock() {
@@ -7975,211 +7360,6 @@ pub fn scan_live_player_outfits(base: u64, rvas: &RvaTable) -> Vec<OutfitCatalog
                 }
             })
     });
-    out
-}
-
-/// 100% safe, read-only walk of `g_LoadoutTable` (`loadout_table_ptr` / `loadout_table_count`)
-/// to discover built-in weapon loadouts (stride 24 bytes: `+0x00 hash32`, `+0x08 items_ptr`, `+0x10 u16 count`).
-/// Cross-references `CLoadOutWeapon` weapon hashes against `weapon_names` (already resolved via
-/// `scan_live_weapon_catalog`) AND `.gxt2` text hashes so loadouts display real weapon names!
-pub fn scan_live_loadout_catalog(
-    base: u64,
-    rvas: &RvaTable,
-    weapon_names: &std::collections::HashMap<u32, String>,
-) -> Vec<LoadoutCatalogEntry> {
-    if base == 0 || !rvas.loaded || rvas.loadout_table_ptr == 0 || rvas.loadout_table_count == 0 {
-        return Vec::new();
-    }
-    let mut reader = FastSafeReader::new();
-    let Some(arr_ptr) = reader.read::<u64>((base + rvas.loadout_table_ptr) as usize) else {
-        return Vec::new();
-    };
-    let Some(cnt) = reader.read::<u16>((base + rvas.loadout_table_count) as usize) else {
-        return Vec::new();
-    };
-    if arr_ptr < 0x10000 || cnt == 0 {
-        return Vec::new();
-    }
-    // Build fast hash-redirect map (`[entry + 0x20] -> [*(entry + 0x28) + 0x20]` from
-    // `weapon_info_table`/`item_info_table`, plus `inv_catalog_db` `cat_h <-> item_h`) matching `0x16697a0`!
-    let mut hash_redirect = std::collections::HashMap::<u32, u32>::new();
-    if let Some(rel_base) = (rvas.item_info_base != 0)
-        .then(|| reader.read::<u64>((base + rvas.item_info_base) as usize))
-        .flatten()
-        .filter(|&p| p > 0x10000)
-    {
-        for tbl_rva in [rvas.weapon_info_table, rvas.item_info_table] {
-            if tbl_rva == 0 {
-                continue;
-            }
-            if let Some(tbl_ptr) = reader.read::<u64>((base + tbl_rva) as usize)
-                && tbl_ptr > 0x10000
-                && let (Some(tcnt), Some(offs_ptr)) = (
-                    reader.read::<u32>((tbl_ptr + 0x14) as usize),
-                    reader.read::<u64>((tbl_ptr + 0x18) as usize),
-                )
-                && offs_ptr > 0x10000
-            {
-                for k in 0..tcnt.min(8192) as u64 {
-                    if let Some(off) = reader.read::<u32>((offs_ptr + k * 4) as usize)
-                        && off != 0
-                    {
-                        let info = rel_base.wrapping_add(u64::from(off));
-                        if let (Some(h_key), Some(sub_ptr)) = (
-                            reader.read::<u32>((info + 0x20) as usize),
-                            reader.read::<u64>((info + 0x28) as usize),
-                        ) && h_key != 0
-                            && sub_ptr > 0x10000
-                            && let Some(h_sub) = reader.read::<u32>((sub_ptr + 0x20) as usize)
-                            && h_sub != 0
-                        {
-                            hash_redirect.insert(h_key, h_sub);
-                            hash_redirect.entry(h_sub).or_insert(h_key);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if rvas.inv_catalog_db != 0
-        && let Some(cat_db) = reader.read::<u64>((base + rvas.inv_catalog_db) as usize)
-        && cat_db > 0x10000
-        && let (Some(cat_arr), Some(cat_cnt)) = (
-            reader.read::<u64>((cat_db + 0x58) as usize),
-            reader.read::<u16>((cat_db + 0x60) as usize),
-        )
-        && cat_arr > 0x10000
-    {
-        for k in 0..usize::from(cat_cnt).min(12_000) {
-            let e = cat_arr + (k as u64) * 0x68;
-            if let (Some(cat_h), Some(item_h)) = (
-                reader.read::<u32>(e as usize),
-                reader.read::<u32>((e + 0x10) as usize),
-            ) && cat_h != 0
-                && item_h != 0
-            {
-                hash_redirect.entry(cat_h).or_insert(item_h);
-                hash_redirect.entry(item_h).or_insert(cat_h);
-            }
-        }
-    }
-
-    let mut raw: Vec<(u32, u16, Vec<u32>)> = Vec::with_capacity(usize::from(cnt.min(512)));
-    for i in 0..u64::from(cnt.min(512)) {
-        let entry = arr_ptr + i * 24;
-        let Some(hash32) = reader.read::<u32>(entry as usize) else {
-            break;
-        };
-        let Some(items_ptr) = reader.read::<u64>((entry + 8) as usize) else {
-            break;
-        };
-        let Some(item_count) = reader.read::<u16>((entry + 16) as usize) else {
-            break;
-        };
-        if hash32 != 0 && items_ptr > 0x10000 && item_count > 0 && item_count <= 64 {
-            let mut wep_cands = Vec::new();
-            let push_item_hashes = |reader: &mut FastSafeReader, item_p: u64, cands: &mut Vec<u32>| {
-                for off in [0x18u64, 0x1c, 0x20] {
-                    if let Some(h) = reader.read::<u32>((item_p + off) as usize)
-                        && h != 0
-                    {
-                        if let Some(&redir) = hash_redirect.get(&h)
-                            && !cands.contains(&redir)
-                        {
-                            cands.push(redir);
-                        }
-                        if (weapon_names.contains_key(&h) || is_plausible_text_hash(h))
-                            && !cands.contains(&h)
-                        {
-                            cands.push(h);
-                        }
-                    }
-                }
-            };
-            for j in 0..u64::from(item_count.min(12)) {
-                let Some(item_p) = reader.read::<u64>((items_ptr + j * 8) as usize) else {
-                    break;
-                };
-                if item_p < 0x10000 {
-                    continue;
-                }
-                // Detect `CLoadOutRandom` (`+0x18` = `sRandomItem*` array ptr, `+0x20` = `u16 count`, stride `0x10`)!
-                if let (Some(sub_arr), Some(sub_cnt)) = (
-                    reader.read::<u64>((item_p + 0x18) as usize),
-                    reader.read::<u16>((item_p + 0x20) as usize),
-                ) && sub_arr > 0x10000
-                    && sub_arr < 0x0000_7FFF_FFFF_FFFF
-                    && (1..=64).contains(&sub_cnt)
-                    && reader.read::<u64>(sub_arr as usize).is_some_and(|p| p > 0x10000)
-                {
-                    for k in 0..u64::from(sub_cnt.min(6)) {
-                        if let Some(sub_item) = reader.read::<u64>((sub_arr + k * 0x10) as usize)
-                            && sub_item > 0x10000
-                        {
-                            push_item_hashes(&mut reader, sub_item, &mut wep_cands);
-                        }
-                    }
-                } else {
-                    push_item_hashes(&mut reader, item_p, &mut wep_cands);
-                }
-                if wep_cands.len() >= 12 {
-                    break;
-                }
-            }
-            raw.push((hash32, item_count, wep_cands));
-        }
-    }
-    let mut text_map = std::collections::HashMap::<u32, String>::new();
-    if rvas.fn_get_text_by_hash != 0 && super::hook::is_installed() && !raw.is_empty() {
-        let mut hashes = Vec::with_capacity(raw.len() * 4);
-        for (lh, _, cands) in &raw {
-            if is_plausible_text_hash(*lh) {
-                hashes.push(*lh);
-            }
-            for &ch in cands {
-                if !weapon_names.contains_key(&ch) && is_plausible_text_hash(ch) {
-                    hashes.push(ch);
-                }
-            }
-        }
-        text_map = super::hook::resolve_text_hashes_blocking(&hashes);
-    }
-    let mut named_cnt = 0usize;
-    let mut out = Vec::with_capacity(raw.len());
-    for (hash32, item_count, cands) in raw {
-        let name = if let Some(s) = text_map.get(&hash32) {
-            named_cnt += 1;
-            format!("{s} ({item_count} items)")
-        } else {
-            let mut hit_names: Vec<String> = Vec::new();
-            for ch in cands {
-                if let Some(w) = weapon_names.get(&ch).or_else(|| text_map.get(&ch))
-                    && !hit_names.iter().any(|p| p.eq_ignore_ascii_case(w))
-                {
-                    hit_names.push(w.clone());
-                    if hit_names.len() >= 2 {
-                        break;
-                    }
-                }
-            }
-            if hit_names.len() == 2 {
-                named_cnt += 1;
-                format!("{} + {} ({item_count} items)", hit_names[0], hit_names[1])
-            } else if let Some(w) = hit_names.into_iter().next() {
-                named_cnt += 1;
-                format!("{w} Loadout ({item_count} items)")
-            } else {
-                format!("Loadout [0x{hash32:08X}] ({item_count} items)")
-            }
-        };
-        out.push(LoadoutCatalogEntry {
-            name,
-            hash32,
-            item_count,
-        });
-    }
-    append_name_scan_diag(&format!("loadout_named={named_cnt}/{}", out.len()));
-    out.sort_by(|a, b| b.item_count.cmp(&a.item_count));
     out
 }
 
@@ -10739,6 +9919,32 @@ mod tests {
         let label = b"~y~Sports Coupe~s~\0";
         let cleaned = read_clean_cstr_name_fast(&mut reader, label.as_ptr() as u64);
         assert_eq!(cleaned.as_deref(), Some("Sports Coupe"));
+    }
+
+    #[test]
+    fn rva_table_load_accepts_keys_it_no_longer_parses() {
+        // Installed rvas.json files still carry keys the trainer stopped reading in the
+        // 2026-12-08 cleanup: they must load as before and stay reachable by name (plugins).
+        let dir = std::env::temp_dir().join(format!("menyoo_rva_extra_keys_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let json = r#"{
+            "schema_version": 28,
+            "globals": { "local_player_ped": "0x01234560", "cheat_table": "0x00C0FFEE" },
+            "functions": {
+                "main_tick_callsite": "0x00100000",
+                "wake_physics": "0x00200000",
+                "audio_play_pain": "0x00300000"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), json).expect("write rvas");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(t.loaded);
+        assert_eq!(t.local_player_ped, 0x0123_4560);
+        assert_eq!(t.main_tick_callsite, 0x0010_0000);
+        assert_eq!(t.lookup_by_name("cheat_table"), Some(0x00C0_FFEE));
+        assert_eq!(t.lookup_by_name("wake_physics"), Some(0x0020_0000));
     }
 
     #[test]

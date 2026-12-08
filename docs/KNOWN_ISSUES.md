@@ -36,7 +36,7 @@ Cars show a preview in the spawner only when a photo for that exact car exists i
 
 ## Weather
 
-There is no snow. The game's weather data has no snow type, and the Snow Lab writes show nothing.
+There is no snow. The game's weather data has no snow type (the Snow Lab experiment showed nothing and was removed).
 
 ## Other
 

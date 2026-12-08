@@ -1,7 +1,7 @@
 //! D3D12 swapchain overlay uploader for Tide's Trainer — Universal DirectX 12 Overlay,
 //! plus a standalone interactive Win32 preview window (`menyoo-preview`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -490,9 +490,6 @@ fn step_composited_snapshot(
     }
 }
 
-#[allow(dead_code)]
-fn _keep_path_import(_: &Path) {}
-
 /// Number of upload staging buffers in the ring (matches `NUM_ALLOCS = 4` in proxy).
 const UPLOAD_RING: usize = 4;
 
@@ -657,21 +654,6 @@ fn barrier(
             }),
         },
     }
-}
-
-/// Uploads the Tide's Trainer overlay texture (only when `dirty_pixels` is `Some`) using a
-/// full-frame staging transfer and alpha-blends it over `back` (`RENDER_TARGET` state).
-/// Backwards-compatible wrapper around [`record_overlay_rect`].
-#[allow(dead_code)]
-pub(crate) fn record_overlay(
-    device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
-    back: &ID3D12Resource,
-    format: DXGI_FORMAT,
-    size: (u32, u32),
-    dirty_pixels: Option<&[u32]>,
-) -> bool {
-    record_overlay_rect(device, list, back, format, size, dirty_pixels, None)
 }
 
 /// Ring-buffered, dirty-rect partial overlay uploader (`UPLOAD_RING = 4`).
