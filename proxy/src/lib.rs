@@ -2339,15 +2339,17 @@ unsafe extern "system" fn hook_hidp_get_usages(
             unsafe {
                 *usage_length = 0;
             }
-        } else if menyoo_dx12::blocks_game_shoulder_buttons() && !usage_list.is_null() {
-            // Suppress DualSense/DS4 L1 (usage 5) & R1 (usage 6) while Grapple FreeCam is active
-            // so holding L1 + R1 to fly never opens the weapon wheel.
+        } else if (menyoo_dx12::blocks_game_shoulder_buttons() || menyoo_dx12::is_open()) && !usage_list.is_null() {
+            // Grapple FreeCam: drop DualSense/DS4 L1 (5) & R1 (6) so L1 + R1 never opens the weapon wheel.
+            // Menu open: drop Square (1) & Triangle (4) (Reset Default / Favorite).
+            let shoulders = menyoo_dx12::blocks_game_shoulder_buttons();
+            let menu = menyoo_dx12::is_open();
             unsafe {
                 let len = *usage_length as usize;
                 let mut write = 0usize;
                 for read in 0..len {
                     let u = *usage_list.add(read);
-                    if u != 5 && u != 6 {
+                    if !((shoulders && (u == 5 || u == 6)) || (menu && (u == 1 || u == 4))) {
                         *usage_list.add(write) = u;
                         write += 1;
                     }
@@ -3111,12 +3113,13 @@ mod tests {
             },
         };
 
-        // 1. Normal open-menu mode: mask ONLY D-Pad (0x000F); A/B/X/Y/LB/RB/Start/Back/L3/R3 pass!
+        // 1. Normal open-menu mode: mask D-Pad (0x000F) + X/Y menu actions (0xC000); A/B/LB/RB/Start/Back/L3/R3 pass!
+        let open_mask = menyoo_dx12::XINPUT_MENU_DPAD_MASK | menyoo_dx12::XINPUT_MENU_ACTIONS_MASK;
         MOCK_PAD_BUTTONS.store(ALL_CAPTURED | L3_R3, Ordering::Relaxed);
         assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
         assert_eq!(
             xst.gamepad.w_buttons,
-            (ALL_CAPTURED | L3_R3) & !menyoo_dx12::XINPUT_MENU_DPAD_MASK
+            (ALL_CAPTURED | L3_R3) & !open_mask
         );
         assert_eq!(xst.gamepad.b_left_trigger, 180);
         assert_eq!(xst.gamepad.s_thumb_lx, 9876);
@@ -3152,18 +3155,18 @@ mod tests {
         assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
         let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
         std::thread::sleep(Duration::from_millis(65));
-        // B stays suppressed while still held, whereas freshly pressed Y (0x8000) passes!
-        MOCK_PAD_BUTTONS.store(0x2000 | 0x8000 | 0x0001, Ordering::Relaxed);
+        // B stays suppressed while still held, whereas freshly pressed A (0x1000) passes!
+        MOCK_PAD_BUTTONS.store(0x2000 | 0x1000 | 0x0001, Ordering::Relaxed);
         assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
-        assert_eq!(xst.gamepad.w_buttons, 0x8000);
-        // Release B -> release latch clears immediately, returning to D-Pad-only open mode!
+        assert_eq!(xst.gamepad.w_buttons, 0x1000);
+        // Release B -> release latch clears immediately, returning to open-menu mode!
         MOCK_PAD_BUTTONS.store(0x0000, Ordering::Relaxed);
         assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
         let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
         assert!(!menyoo_dx12::blocks_game_pad_capture());
         MOCK_PAD_BUTTONS.store(ALL_CAPTURED, Ordering::Relaxed);
         assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
-        assert_eq!(xst.gamepad.w_buttons, ALL_CAPTURED & !menyoo_dx12::XINPUT_MENU_DPAD_MASK);
+        assert_eq!(xst.gamepad.w_buttons, ALL_CAPTURED & !open_mask);
 
         // 4. awaiting_rebind active: mask ALL 0xF33F + suppress toggle chord + release latch on exit!
         menyoo_dx12::menu::BRIDGE
@@ -3319,7 +3322,40 @@ mod tests {
             .text_prompt_active
             .store(false, Ordering::Release);
 
-        // Grapple FreeCam active: strips ONLY HID L1 (5) and R1 (6), leaving face buttons intact!
+        // Open menu strips Square (1) & Triangle (4) while keeping Cross (2) & Circle (3).
+        unsafe extern "system" fn mock_hid_menu_actions(
+            _rt: u32,
+            _up: u16,
+            _lc: u16,
+            list: *mut u16,
+            len: *mut u32,
+            _ppd: *mut c_void,
+            _rep: *mut u8,
+            _rlen: u32,
+        ) -> i32 {
+            unsafe {
+                if !list.is_null() && !len.is_null() && *len >= 4 {
+                    *list.add(0) = 1; // Square
+                    *list.add(1) = 2; // Cross
+                    *list.add(2) = 3; // Circle
+                    *list.add(3) = 4; // Triangle
+                    *len = 4;
+                }
+            }
+            HIDP_STATUS_SUCCESS
+        }
+        ORIG_HIDP_GET_USAGES.store(mock_hid_menu_actions as *const () as usize, Ordering::Release);
+        blen = 8;
+        assert_eq!(
+            unsafe {
+                hook_hidp_get_usages(0, 0x09, 0, btns.as_mut_ptr(), &mut blen, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            },
+            HIDP_STATUS_SUCCESS
+        );
+        assert_eq!(blen, 2);
+        assert_eq!(&btns[..2], &[2, 3]);
+
+        // Grapple FreeCam active too: L1 (5) and R1 (6) go as well; Cross and Circle stay.
         unsafe extern "system" fn mock_hid_shoulders(
             _rt: u32,
             _up: u16,
@@ -3335,7 +3371,7 @@ mod tests {
                     *list.add(0) = 2; // Cross
                     *list.add(1) = 5; // L1
                     *list.add(2) = 6; // R1
-                    *list.add(3) = 4; // Triangle
+                    *list.add(3) = 3; // Circle
                     *len = 4;
                 }
             }
@@ -3352,7 +3388,7 @@ mod tests {
             HIDP_STATUS_SUCCESS
         );
         assert_eq!(blen, 2);
-        assert_eq!(&btns[..2], &[2, 4]);
+        assert_eq!(&btns[..2], &[2, 3]);
         menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
 
         // Cleanup
