@@ -1701,6 +1701,7 @@ pub struct RvaTable {
     pub animal_vocal_ctx_default: u32,
     pub animal_vocal_engine_call: u32,
     pub script_hash_standalone_0arg: u32,
+    pub script_hash_photomode: u32,
     pub health_comp_cur_off: u64,
     pub health_comp_max_off: u64,
     pub fn_get_ped_health_comp: u64,
@@ -2844,6 +2845,8 @@ impl RvaTable {
             parse_json_hex(&text, "animal_vocal_engine_call").unwrap_or(0) as u32;
         t.script_hash_standalone_0arg =
             parse_json_hex(&text, "script_hash_standalone_0arg").unwrap_or(0) as u32;
+        t.script_hash_photomode =
+            parse_json_hex(&text, "script_hash_photomode").unwrap_or(0xe1b6_886f) as u32;
         t.health_comp_cur_off = parse_json_hex(&text, "health_comp_cur_off").unwrap_or(0);
         t.health_comp_max_off = parse_json_hex(&text, "health_comp_max_off").unwrap_or(0);
         t.fn_get_ped_health_comp = parse_json_hex(&text, "get_ped_health_comp").unwrap_or(0);
@@ -3802,6 +3805,7 @@ impl RvaTable {
             u64::from(self.animal_vocal_ctx_default),
             u64::from(self.animal_vocal_engine_call),
             u64::from(self.script_hash_standalone_0arg),
+            u64::from(self.script_hash_photomode),
             self.health_comp_cur_off,
             self.health_comp_max_off,
             self.fn_get_ped_health_comp,
@@ -10626,6 +10630,30 @@ mod tests {
         assert_eq!(poi.1, [-777.5, 1234.25, 0.0]);
         let wp = read_active_waypoint(fake_base, &parsed28).expect("waypoint via poi");
         assert_eq!(wp, ([-777.5, 1234.25, 0.0], true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_hash_photomode_parses_and_has_default() {
+        let dir = std::env::temp_dir().join(format!("menyoo_photomode_rva_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Explicit script_hash_photomode override in rvas.json.
+        std::fs::write(
+            dir.join("rvas.json"),
+            r#"{"schema_version": 28, "globals": {"script_hash_photomode": "0x12345678"}}"#,
+        )
+        .expect("write custom");
+        let parsed = RvaTable::load(&dir);
+        assert_eq!(parsed.script_hash_photomode, 0x1234_5678);
+
+        // Missing key falls back to canonical joaat("photomode") = 0xe1b6886f.
+        std::fs::write(dir.join("rvas.json"), r#"{"schema_version": 28, "globals": {}}"#)
+            .expect("write default");
+        let fallback = RvaTable::load(&dir);
+        assert_eq!(fallback.script_hash_photomode, 0xe1b6_886f);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

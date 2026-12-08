@@ -1037,6 +1037,7 @@ pub enum Action {
     ToggleGrapplePull,
     OrbitalStrikeAtCrosshair,
     ToggleFreezeWorldPhoto,
+    TogglePhotoModeUnrestricted,
     CycleFpsCap,
     HotReloadAll,
     ToggleMainHook,
@@ -3044,6 +3045,7 @@ impl MenyooState {
         if self.freecam_enabled || self.grapple_pull_mode { mask_ex |= hook::LOOP_EX_GRAPPLE_PULL; }
         if self.freecam_enabled && self.player_noclip { mask_ex |= hook::LOOP_EX_PLAYER_NOCLIP; }
         if self.freeze_world_photo { mask_ex |= hook::LOOP_EX_FREEZE_WORLD; }
+        if self.cfg.photo_mode_unrestricted { mask_ex |= hook::LOOP_EX_PHOTO_MODE_UNRESTRICTED; }
         if self.disable_all_npcs { mask_ex |= hook::LOOP_EX_DISABLE_NPCS; }
         if self.disable_all_traffic { mask_ex |= hook::LOOP_EX_DISABLE_TRAFFIC; }
         if self.lock_body_physique { mask_ex |= hook::LOOP_EX_LOCK_PHYSIQUE; }
@@ -8390,6 +8392,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Player No-Clip", self.player_noclip, Action::TogglePlayerNoclip, "Disable player collision and hover in place while FreeCam is ON (fly through walls & floors).", true));
                 items.push(MenuItem::slider("Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "How fast FreeCam flies (0.25x - 5.00x; Shift/L3 fast, Ctrl/R3 slow)", true));
                 items.push(MenuItem::toggle("Freeze World", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby people, traffic and the clock, for photos", true));
+                items.push(MenuItem::toggle("Unlock Photo Mode Camera", self.cfg.photo_mode_unrestricted, Action::TogglePhotoModeUnrestricted, "Removes distance & collision limits in Photo Mode. Move with Left Stick/WASD, LT/RT or Q/E up/down, L3/Shift fast, R3/Ctrl slow.", true));
                 items.push(MenuItem::submenu("FreeCam Keys", SubmenuId::SettingsFreeCamBinds, "Change the FreeCam fly key (default G), fast key and quick toggle", true));
                 items.push(MenuItem::sep("---Camera FOV---"));
                 items.push(MenuItem::slider("Camera Vertical FOV", fov_lbl, Action::AdjustCameraFov, "Cam_fov_deg override (20 deg Telephoto - 115 deg Ultra-Wide, 0 = Default)", true));
@@ -17900,6 +17903,29 @@ impl MenyooState {
                     self.freeze_world_photo,
                 );
             }
+            Action::TogglePhotoModeUnrestricted => {
+                self.cfg.photo_mode_unrestricted = !self.cfg.photo_mode_unrestricted;
+                if !self.cfg.photo_mode_unrestricted {
+                    hook::reset_photo_mode_cam();
+                }
+                self.sync_hook_loops();
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Photo Mode",
+                    if self.cfg.photo_mode_unrestricted {
+                        "Camera Unlocked"
+                    } else {
+                        "Camera Restricted"
+                    },
+                    if self.cfg.photo_mode_unrestricted {
+                        "Move freely in Photo Mode (Left Stick/WASD, LT/RT or Q/E, L3/Shift fast, R3/Ctrl slow)."
+                    } else {
+                        "Restored native Photo Mode distance & collision limits."
+                    },
+                    Duration::from_secs(4),
+                    self.cfg.photo_mode_unrestricted,
+                );
+            }
             Action::ToggleSyncConfig => {
                 self.cfg.sync_with_config = !self.cfg.sync_with_config;
                 let _ = self.cfg.save(&self.stuff_dir);
@@ -17926,7 +17952,9 @@ impl MenyooState {
             },
             Action::ResetMenuSettings => {
                 self.cfg = MenyooConfig::default();
+                hook::reset_photo_mode_cam();
                 self.sync_bridge();
+                self.sync_hook_loops();
                 crate::discord::sync_config(&self.cfg);
                 self.push_toast("", "", "Restored exact 1:1 Tide's Trainer Classic Cyan defaults.", Duration::from_secs(3), true);
             }
@@ -18926,7 +18954,16 @@ mod tests {
         assert!(s.build_items().iter().any(|it| it.label == "FreeCam"));
         assert!(s.build_items().iter().any(|it| it.label == "Player No-Clip"));
         assert!(s.build_items().iter().any(|it| it.label == "Fly Speed"));
+        assert!(s.build_items().iter().any(|it| it.label == "Unlock Photo Mode Camera"));
         assert!(s.build_items().iter().any(|it| it.label == "FreeCam Keys"));
+        assert!(!s.cfg.photo_mode_unrestricted);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_PHOTO_MODE_UNRESTRICTED, 0);
+        s.execute(Action::TogglePhotoModeUnrestricted, 1);
+        assert!(s.cfg.photo_mode_unrestricted);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_PHOTO_MODE_UNRESTRICTED, 0);
+        s.execute(Action::TogglePhotoModeUnrestricted, 1);
+        assert!(!s.cfg.photo_mode_unrestricted);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_PHOTO_MODE_UNRESTRICTED, 0);
         assert!(s.cfg.freecam_mouse_look);
         assert!((s.cfg.freecam_mouse_sens - 1.0).abs() < 1e-5);
         s.execute(Action::AdjustFreeCamMouseSens, 1);

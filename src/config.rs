@@ -551,6 +551,8 @@ pub struct MenyooConfig {
     /// FreeCam Mouse-Look toggle & sensitivity (`0.2..=3.0`, default `1.0`) under `[camera]`.
     pub freecam_mouse_look: bool,
     pub freecam_mouse_sens: f32,
+    /// Removes distance/collision restrictions in native Photo Mode (`[camera]`, default `false`).
+    pub photo_mode_unrestricted: bool,
     /// Experimental IPv6/UDP P2P Co-Op display name, last joined `[IPv6]:port` peer & host port.
     pub coop_player_name: String,
     pub coop_last_peer: String,
@@ -847,6 +849,7 @@ impl Default for MenyooConfig {
             animal_jump: true,
             freecam_mouse_look: true,
             freecam_mouse_sens: 1.0,
+            photo_mode_unrestricted: false,
             coop_player_name: "Player".to_owned(),
             coop_last_peer: "[::1]:7788".to_owned(),
             coop_last_server: String::new(),
@@ -1301,6 +1304,11 @@ impl MenyooConfig {
                         cfg.freecam_mouse_sens = val.clamp(0.2, 3.0);
                     }
                 }
+                ("camera", "photo_mode_unrestricted")
+                | ("freecam", "photo_mode_unrestricted")
+                | ("settings", "photo_mode_unrestricted") => {
+                    cfg.photo_mode_unrestricted = b();
+                }
                 ("coop", "player_name") => {
                     let n = v.trim();
                     if !n.is_empty() && n.len() <= 24 {
@@ -1528,7 +1536,8 @@ impl MenyooConfig {
              animal_jump = {}\n\n\
              [camera]\n\
              freecam_mouse_look = {}\n\
-             freecam_mouse_sens = {:.1}\n\n\
+             freecam_mouse_sens = {:.1}\n\
+             photo_mode_unrestricted = {}\n\n\
              [coop]\n\
              player_name = {}\n\
              last_peer = {}\n\
@@ -1658,6 +1667,7 @@ impl MenyooConfig {
             b(self.animal_jump),
             b(self.freecam_mouse_look),
             self.freecam_mouse_sens.clamp(0.2, 3.0),
+            b(self.photo_mode_unrestricted),
             if self.coop_player_name.trim().is_empty() { "Player" } else { self.coop_player_name.trim() },
             if self.coop_last_peer.trim().is_empty() { "[::1]:7788" } else { self.coop_last_peer.trim() },
             self.coop_last_server.trim(),
@@ -2355,5 +2365,21 @@ mod tests {
         // status_display_type clamps to 2 safely.
         let bad = MenyooConfig::parse_ini("[discord]\nstatus_display_type = 99\n");
         assert_eq!(bad.discord_status_display_type, 2);
+    }
+
+    #[test]
+    fn photo_mode_unrestricted_defaults_false_and_round_trips() {
+        let mut cfg = MenyooConfig::default();
+        assert!(!cfg.photo_mode_unrestricted);
+
+        cfg.photo_mode_unrestricted = true;
+        let ini = cfg.format_ini();
+        assert!(ini.contains("[camera]"));
+        assert!(ini.contains("photo_mode_unrestricted = true"));
+        let parsed = MenyooConfig::parse_ini(&ini);
+        assert!(parsed.photo_mode_unrestricted);
+
+        let parsed_off = MenyooConfig::parse_ini("[camera]\nphoto_mode_unrestricted = false\n");
+        assert!(!parsed_off.photo_mode_unrestricted);
     }
 }
