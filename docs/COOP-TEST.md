@@ -45,7 +45,19 @@ Tick each line, or note what you saw instead.
 - [ ] Steering: the front wheels of the copy turn.
 - [ ] Crash it: the copy shows damage and smokes at low engine health.
 
-## 6. Trainer
+## 6. Shared traffic (Testing > Online > Share Traffic on, for both)
+- [ ] Far apart, each of you has your own traffic. The **Traffic** line says `your own (nobody near)`.
+- [ ] One of you (B) drives to the other (A) and stops within 80 m. B's log: `traffic: you show player #A's traffic here (yours is hidden)`; A's log: `you own the traffic here`. Within about 3 s, B's own cars and people are gone and A's show up instead.
+- [ ] Compare: the same car models and the same people in the same places, moving the same way. People walk, they don't slide.
+- [ ] Drive and walk together for a few minutes: no doubled cars, no flashing, parked cars stay parked.
+- [ ] A crashes into a traffic car: B sees it move.
+- [ ] B gets in the driver's seat of a traffic car: B's log `you took the wheel of traffic car #N`, and A sees B drive it.
+- [ ] A drives away (more than 120 m): B takes over the traffic and the street doesn't pop. Come back: A now shows B's traffic.
+- [ ] Solo: **Disable Traffic** empties the roads within seconds and brings traffic back when switched off. Same for **Disable NPCs**.
+- [ ] Send the line starting `traffic: first look at your traffic` and the `population N` lines: they tell us how the game marks ordinary traffic.
+- [ ] If traffic copies disappear on their own, set `traffic_copy_pop = 6` under `[coop]` in the trainer's settings file and try again.
+
+## 7. Trainer
 - [ ] FreeCam: hold G or LB+RB to fly. With FreeCam on and not flying, the D-pad, A and B still work in the game.
 - [ ] Favorites: press Triangle/Y/F on a row to star it. It appears under Favorites.
 - [ ] Reset to Default: press Square/X/R on a changed setting to put it back.
