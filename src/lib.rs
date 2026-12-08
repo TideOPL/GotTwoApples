@@ -1342,7 +1342,7 @@ fn tick_larp_hold() {
         && (BRIDGE.menu_open.load(Ordering::Relaxed)
             || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
             || full_keyboard_capture_active()
-            || blocks_game_shoulder_buttons());
+            || grapple_shoulders_held());
     larp_hold::tick(want, monotonic_ms());
 }
 
@@ -2109,6 +2109,15 @@ pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> 
 /// `LB + RB` to fly in Grapple FreeCam never opens the in-game weapon wheel.
 pub fn blocks_game_shoulder_buttons() -> bool {
     enabled() && (hook::active_loop_mask_ex() & hook::LOOP_EX_GRAPPLE_PULL) != 0
+}
+
+/// The larp hold blocks D-pad/A/B along with LB/RB, so with FreeCam on it only holds
+/// while a shoulder button is actually down (about to fly), not the whole time FreeCam is on.
+fn grapple_shoulders_held() -> bool {
+    const PAD_LB: u32 = 0x0400;
+    const PAD_RB: u32 = 0x0800;
+    blocks_game_shoulder_buttons()
+        && BRIDGE.pad_buttons.load(Ordering::Relaxed) & (PAD_LB | PAD_RB) != 0
 }
 
 /// Convenience wrapper around [`xinput_suppressed_buttons_mask_for`] for controller slot `0`.
