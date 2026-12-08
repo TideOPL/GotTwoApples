@@ -70,7 +70,7 @@ state, so run them on one thread. `scripts\make-share-zip.ps1` makes the install
 | `proxy/` | The `dxgi.dll` proxy that loads it |
 | `server/` | `tides-server`, the dedicated co-op server |
 | `crates/tides-coop-proto/` | The co-op packet format shared by the trainer and the server |
-| `config/rvas.json` | The real game addresses for GTA VI 1.0.2.1: copy it to `LarpCityin\TidesTrainervas.json` after every build (the trainer needs it; missing keys switch features off) |
+| `config/rvas.json` | The real game addresses for GTA VI 1.0.2.1: copy it to `LarpCity\bin\TidesTrainer\rvas.json` after every build (the trainer needs it; missing keys switch features off) |
 | `config/rvas.example.json` | Blank template with every key at 0 (the list of keys the trainer knows) |
 
 ## Licence

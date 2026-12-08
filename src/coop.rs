@@ -20,6 +20,7 @@
 
 pub mod cars;
 pub mod interp;
+pub mod removal;
 pub mod sync;
 pub mod traffic;
 
