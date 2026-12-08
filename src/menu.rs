@@ -405,7 +405,6 @@ pub enum SubmenuId {
     TeleportFavourites,
     TeleportBookmarks,
     WeaponOptions,
-    WeaponFunMods,
     WeaponAttachments,
     GravityGun,
     VehicleLaunchGun,
@@ -419,6 +418,11 @@ pub enum SubmenuId {
     MiscOptions,
     FunChaos,
     Testing,
+    TestingPlayer,
+    TestingVehicles,
+    TestingWeapons,
+    TestingCamera,
+    TestingWorld,
     Rainbomizer,
     WaterSeaLevel,
     ZombieApocalypse,
@@ -5242,7 +5246,6 @@ impl MenyooState {
             SubmenuId::TeleportFavourites => "Favourites".into(),
             SubmenuId::TeleportBookmarks => "Bookmarks & World Atlas".into(),
             SubmenuId::WeaponOptions => "Weapon Options".into(),
-            SubmenuId::WeaponFunMods => "Fun Gun Mods & Bullet FX".into(),
             SubmenuId::WeaponAttachments => "Weapon Attachments".into(),
             SubmenuId::GravityGun => "Gravity Gun".into(),
             SubmenuId::VehicleLaunchGun => "Vehicle Launch Gun".into(),
@@ -5256,6 +5259,11 @@ impl MenyooState {
             SubmenuId::MiscOptions => "World".into(),
             SubmenuId::FunChaos => "Fun & Chaos".into(),
             SubmenuId::Testing => "Testing".into(),
+            SubmenuId::TestingPlayer => "Testing: Player".into(),
+            SubmenuId::TestingVehicles => "Testing: Vehicles".into(),
+            SubmenuId::TestingWeapons => "Testing: Weapons".into(),
+            SubmenuId::TestingCamera => "Testing: Camera".into(),
+            SubmenuId::TestingWorld => "Testing: World".into(),
             SubmenuId::Rainbomizer => "TRUE Rainbomizer".into(),
             SubmenuId::WaterSeaLevel => "Water & Sea Level".into(),
             SubmenuId::ZombieApocalypse => "Zombie Apocalypse".into(),
@@ -5306,7 +5314,7 @@ impl MenyooState {
                     ));
                     items.push(MenuItem::submenu("Weather", SubmenuId::WeatherLighting, "Set or lock the weather", true));
                     items.push(MenuItem::submenu("Time", SubmenuId::TimeOptions, "Time of day, clock speed, game speed", true));
-                    items.push(MenuItem::submenu("World", SubmenuId::MiscOptions, "Clear area, population, gravity, missions", true));
+                    items.push(MenuItem::submenu("World", SubmenuId::MiscOptions, "Clear area, population, gravity", true));
                     items.push(MenuItem::submenu("Object Spooner", SubmenuId::ObjectSpooner, "Spawn and place props", true));
                     items.push(MenuItem::submenu("Fun & Chaos", SubmenuId::FunChaos, "Rainbomizer, zombies, explosions, traffic madness", true));
                     items.push(MenuItem::submenu("Testing", SubmenuId::Testing, "Features that haven't been tested yet", true));
@@ -5363,7 +5371,6 @@ impl MenyooState {
             SubmenuId::PlayerOptions => {
                 items.push(MenuItem::submenu("Skin / Model Changer", SubmenuId::PlayerModelChanger, "Play as ANY ped skin/model + Permanent Gameplay & Cutscene Skin Override", true));
                 items.push(MenuItem::submenu("Play As Animals", SubmenuId::PlayAsAnimals, "Play as 261 dogs, gators, sharks, birds & wildlife + Fur Variation & Flight Boost", true));
-                items.push(MenuItem::submenu("Body, Nutrition & Profiles", SubmenuId::BodyProfiles, "Phone Body & Nutrition (Fat, Muscle, Calories, Strength/Cardio/Focus, Height), Relationship & Criminal Profiles + Stats Browser", true));
                 items.push(MenuItem::submenu("Body, Fat & Muscle", SubmenuId::PlayerBodyPhysique, "Body Fat, Muscle / Brawniness, Body Scale/Height & Physique Presets", true));
                 items.push(MenuItem::submenu("Wardrobe", SubmenuId::Wardrobe, "Change clothes, hair and accessories", true));
                 items.push(MenuItem::submenu(
@@ -5372,12 +5379,9 @@ impl MenyooState {
                     "Spawn consumables, medical buffs, stimulants, food, drinks, tools & heist gear directly into inventory",
                     true,
                 ));
-                items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags", true));
                 items.push(MenuItem::submenu("Cash / Wallet & Bank", SubmenuId::CashEditor, "Read Story Mode Wallet & Bank balances & add cash (CURRENCY_CASH)", true));
-                items.push(MenuItem::submenu("Animations, Stances & Carry", SubmenuId::PlayerAnimations, "World Scenarios, Hands Up, Guard, Crouch, Prone, Restrain & Body Carry", true));
                 items.push(MenuItem::submenu("First-Person & Camera", SubmenuId::PlayerControls, "True First-Person Mode (On-Foot & Vehicle POV), Photo/Drone FreeCam & FOV", true));
                 items.push(MenuItem::submenu("Damage Proofs", SubmenuId::PlayerProofs, "Toggle individual Bullet, Fire, Collision, Melee, Explosion & Projectile proofs", true));
-                items.push(MenuItem::submenu("Peds, Pets & Bodyguards", SubmenuId::PedSpawner, "Armed Defenders/Attackers, Pet Companion, Animal Riding & Train Warp", true));
                 items.push(MenuItem::sep("---Main-Thread Cheats---"));
                 items.push(MenuItem::option("Replenish Player", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
                 items.push(MenuItem::option("Max All Player Stats", Action::MaxAllPlayerStats, "Maxes Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags", true));
@@ -5631,21 +5635,9 @@ impl MenyooState {
                 };
                 items.push(MenuItem::sep("---Cross-Ped Parts, Hair & Shirts---"));
                 items.push(MenuItem::submenu(
-                    "Clothing Part Saver & Transfer",
-                    SubmenuId::WardrobePartTransfer,
-                    "Inspect, copy, save & transfer individual clothing parts across Player, Custom Skins & NPCs",
-                    true,
-                ));
-                items.push(MenuItem::submenu(
                     &format!("Clothing, Hair & Accessories ({})", self.wardrobe_items_catalog.len()),
                     SubmenuId::WardrobeItemsBrowser,
                     "Browse & stack 9,665 hairstyles, grooming, shades, hats, bags, shirts, dresses & more with Gender Filters",
-                    true,
-                ));
-                items.push(MenuItem::submenu(
-                    &format!("Tattoo Studio ({} Tattoos)", self.tattoo_catalog.len()),
-                    SubmenuId::TattooStudio,
-                    "Apply any of 1,458 catalog tattoos across 13 zones or 1-click atomic Remove ALL Tattoos on Player or Nearby NPCs",
                     true,
                 ));
                 items.push(MenuItem::sep("---Backpacks & Functional Carry Bags---"));
@@ -7354,38 +7346,14 @@ impl MenyooState {
                 items.push(MenuItem::slider("Look Sensitivity", format!("{:.1}x", self.cfg.freecam_mouse_sens), Action::AdjustFreeCamMouseSens, "How fast the mouse and right stick turn the view", true));
                 items.push(MenuItem::toggle("Freeze World", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby people, traffic and the clock, for photos", true));
                 items.push(MenuItem::option("Teleport Here", Action::TeleportPlayerToPhotoCam, "Moves you (or your vehicle) to where the FreeCam is", true));
-                let w9 = hook::wave9_status();
-                let live_roll = if w9.cam_roll_deg.abs() > 0.05 {
-                    w9.cam_roll_deg
-                } else {
-                    self.cam_roll_deg
-                };
-                items.push(MenuItem::sep("---Cinema FreeCam Roll & FOV---"));
-                items.push(MenuItem::slider("Camera Roll (Dutch Tilt)", format!("{live_roll:+.0} deg"), Action::AdjustCamRollDeg, "Tilts the horizon. In FreeCam, hold Z / C or LB / RB to tilt.", true));
-                items.push(MenuItem::option("Reset Camera Roll (0 deg)", Action::ResetCamRollDeg, "Levels camera horizon back to 0 degrees", true));
+                items.push(MenuItem::sep("---Camera FOV---"));
                 items.push(MenuItem::slider("Camera Vertical FOV", fov_lbl, Action::AdjustCameraFov, "Cam_fov_deg override (20 deg Telephoto - 115 deg Ultra-Wide, 0 = Default)", true));
                 items.push(MenuItem::option("Reset Default Camera FOV", Action::ResetCameraFov, "Unlocks camera FOV back to native Sandbox Engine gameplay default", true));
-                items.push(MenuItem::sep("---Multi-Point Keyframe Dolly Cam---"));
-                let dolly_status = format!(
-                    "{} Keyframes | {}",
-                    w9.dolly_keyframes,
-                    if w9.dolly_playing { "PLAYING" } else { "Ready" }
-                );
-                items.push(MenuItem::tag("Dolly Path Status", dolly_status, "Record 2+ camera keyframes in Photo/FreeCam then play a smooth cubic-eased cinematic dolly glide", true));
-                items.push(MenuItem::option("Add Camera Keyframe (Current View)", Action::DollyAddKeyframe, "Captures current camera position, rotation, roll & FOV as the next Dolly Path waypoint", true));
-                items.push(MenuItem::toggle("Play Smooth Dolly Path", w9.dolly_playing, Action::ToggleDollyPlay, "Smoothly glides the camera through all recorded keyframes with cubic ease-in-out", true));
-                items.push(MenuItem::slider("Dolly Segment Duration", format!("{:.1} s", self.dolly_seg_secs), Action::AdjustDollySegSecs, "Seconds per keyframe-to-keyframe camera glide segment (1.0s - 15.0s)", true));
-                items.push(MenuItem::toggle("Loop Dolly Path", self.dolly_looped, Action::ToggleDollyLoop, "Continuously loops smoothly from the final keyframe back to keyframe #1", true));
-                items.push(MenuItem::option("Stop & Clear All Keyframes", Action::DollyClearKeyframes, "Stops Dolly playback and clears all recorded camera keyframes", true));
             }
 
             SubmenuId::VehicleOptions => {
-                items.push(MenuItem::submenu("Sandbox Engine Fuel, Lights & Mods", SubmenuId::VehicleTechSystems, "Real-Time Fuel, Headlights/High-Beams/Siren, 4-Layer Wash, Nitrous/Turbo/Xenon & Car Jump", true));
                 items.push(MenuItem::submenu("Vehicle Spawner", SubmenuId::VehicleSpawner, "Auto-streaming All-Vehicles Sandbox Engine spawner + Spawn Inside & search", true));
-                items.push(MenuItem::submenu("Tuning & Mod IDs", SubmenuId::VehicleTuningIds, "Numeric ID steppers: Bitfield 1 & 2 Mod/Extra Slots (0-31), Paint IDs, Wheels, Smoke & Tire Compound", true));
                 items.push(MenuItem::submenu("Customs", SubmenuId::VehicleCustoms, "Primary & Secondary RGB, Driving Style, Tint, Alpha, Plate, Power & Saved Rides", true));
-                items.push(MenuItem::submenu("Dynamic LSC Vehicle Mods", SubmenuId::VehicleLscMods, "Auto-scans all MetaVehicle visual & performance categories (Spoilers, Bumpers, Hoods, Exhausts, Rims, Tint, Plate Frames, Engine/Brakes/Suspension) + 1-Click Max Out", true));
-                items.push(MenuItem::submenu("Extras (1-13)", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13 and the Subwoofer (bit 25)", true));
                 items.push(MenuItem::submenu("Vehicle Doors", SubmenuId::VehicleDoors, "Open All, Shut All, Pop Doors, Latch & per-door controls", true));
                 items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom tuned rides from TidesTrainer/Vehicles/*.json", true));
                 items.push(MenuItem::sep("---Keyless / Immobilizer Bypass---"));
@@ -8301,10 +8269,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Explosive Ammo", self.wep_explosive, Action::ToggleExplosiveBullets, "Native PLAYER_RESET_FLAG_EXPLOSIVE_AMMO_ON every frame", true));
                 items.push(MenuItem::toggle("Fire Ammo", self.wep_fire, Action::ToggleFireAmmo, "Native PLAYER_RESET_FLAG_FIRE_AMMO_ON every frame", true));
                 items.push(MenuItem::toggle("Explosive Melee", self.wep_explosive_melee, Action::ToggleExplosiveMelee, "Native PLAYER_RESET_FLAG_EXPLOSIVE_MELEE_ON every frame", true));
-                items.push(MenuItem::sep("---Special Physics, Fun Guns & Launcher Guns---"));
-                items.push(MenuItem::submenu("Fun Gun Mods & Bullet FX (22 Guns)", SubmenuId::WeaponFunMods, "WorldProbe 3D Raycast Fun Guns (Fire/Lightning/Hydrant/Firework/Teleport/Explosive/Delete), Engine Rapid Fire, One-Hit Kill (1000x) & Instant Refill", true));
-                items.push(MenuItem::submenu("Gravity Gun (Aim & Launch)", SubmenuId::GravityGun, "Aim (RMB/LT) to levitate cars, NPCs & props smoothly; Fire (LMB/RT) to launch", true));
-                items.push(MenuItem::submenu("Vehicle Launch Gun", SubmenuId::VehicleLaunchGun, "Fires cars nose-first along your crosshair with a safe 10-car cleanup ring", true));
                 items.push(MenuItem::sep("---Arsenal (Physical Inventory Slots)---"));
                 items.push(MenuItem::option(
                     "Give Balanced Wheel Loadout",
@@ -8323,12 +8287,6 @@ impl MenyooState {
                 items.push(MenuItem::option("Refill All Ammo", Action::RefillAllAmmo, "Tops up active clip & carried reserve ammo via secondary ammo inventory", true));
                 items.push(MenuItem::option("Remove All Weapons", Action::RemoveAllWeapons, "SwissTable weapon removal clearing carried weapons from CPedInventory", true));
                 items.push(MenuItem::sep("---Weapon Maintenance & Wear---"));
-                items.push(MenuItem::submenu(
-                    &format!("Weapon Attachments & Optics ({})", self.live_attachments.len()),
-                    SubmenuId::WeaponAttachments,
-                    "Scan & equip Sandbox Engine Weapon Attachments, Scopes, Suppressors & Grips",
-                    true,
-                ));
                 items.push(MenuItem::toggle("No Weapon Degradation", self.wep_no_degradation, Action::ToggleNoWepDegradation, "Locks degradation bit OFF + PCF_IgnoreWeaponDegradation (294) + auto-clean", true));
                 items.push(MenuItem::option("Clean Active Weapon (0% Wear)", Action::CleanActiveWeapon, "Zeroes active weapon degradation float & clears rust/mud/soot bits", true));
                 items.push(MenuItem::slider("Weapon Soot Wear", format!("{}%", (self.wep_soot * 100.0).round() as u32), Action::AdjustWeaponSoot, "CWeaponComponentDegradation Soot channel (0% - 100%)", true));
@@ -8868,75 +8826,6 @@ impl MenyooState {
                         self.mission_catalog.len()
                     ),
                     "RAM vehicle/weapon pools and Schema v3 mission pool feeding the Chaos Randomizer",
-                    true,
-                ));
-            }
-
-            SubmenuId::WeaponFunMods => {
-                let w9 = hook::wave9_status();
-                items.push(MenuItem::sep("---WorldProbe 3D Raycast Fun Guns---"));
-                items.push(MenuItem::tag(
-                    "WorldProbe 3D Raycast Hits",
-                    format!("{}", w9.raycast_hits),
-                    "Exact synchronous 3D physics bullet impact coordinates resolved via worldprobe_raycast_sync",
-                    true,
-                ));
-                items.push(MenuItem::slider(
-                    "Fun Gun Mode (22 Guns)",
-                    FUN_GUN_MODES[self.fun_gun_mode % FUN_GUN_MODES.len()].into(),
-                    Action::CycleFunGunMode,
-                    "22 Fun Guns using exact 3D WorldProbe impact raycast: Teleport, Explosive, Fire, Lightning, Water Hydrant, Firework, Delete & more",
-                    true,
-                ));
-                items.push(MenuItem::slider(
-                    "Explosion Tag (69-Tag Engine)",
-                    EXPLOSION_TAGS[self.explosion_tag_idx % EXPLOSION_TAGS.len()].1.into(),
-                    Action::CycleExplosionTag,
-                    "Select explosion tag for Explosive Impact & Airstrike Guns (Lightning, Firework, Hydrant, Molotov, Tanker & more)",
-                    true,
-                ));
-                items.push(MenuItem::sep("---Fire Rate, Damage & Ammo---"));
-                items.push(MenuItem::toggle(
-                    "Engine Rapid Fire (CWeaponInfo)",
-                    self.wep_engine_rapid_fire,
-                    Action::ToggleEngineRapidFire,
-                    "Scales CWeaponInfo TimeBetweenShots & SpinUpTime (restores exact originals when OFF)",
-                    true,
-                ));
-                items.push(MenuItem::slider(
-                    "Rapid Fire Multiplier",
-                    format!("{:.1}x", self.wep_engine_rapid_fire_mult),
-                    Action::AdjustEngineRapidFireMult,
-                    "Fire-rate multiplier for Engine Rapid Fire (1.5x - 10.0x)",
-                    true,
-                ));
-                items.push(MenuItem::toggle(
-                    "One-Hit Kill (1000x Native)",
-                    self.wep_one_hit,
-                    Action::ToggleOneHitKill,
-                    "Forces ped_damage_mult_off & ped_veh_damage_mult_off to 1000.0x (restores slider when OFF)",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Instant Refill Ammo (Native)",
-                    Action::InstantRefillWeaponAmmo,
-                    "Instant ammo refill via verified wep_refill_instant_native + clip top-up",
-                    true,
-                ));
-                items.push(MenuItem::sep("---Native Bullet & Fire FX---"));
-                items.push(MenuItem::toggle("Explosive Ammo (Native Flag)", self.wep_explosive, Action::ToggleExplosiveBullets, "PLAYER_RESET_FLAG_EXPLOSIVE_AMMO_ON every frame", true));
-                items.push(MenuItem::toggle("Fire Ammo (Native Flag)", self.wep_fire, Action::ToggleFireAmmo, "PLAYER_RESET_FLAG_FIRE_AMMO_ON every frame", true));
-                items.push(MenuItem::toggle("Explosive Melee (Native Flag)", self.wep_explosive_melee, Action::ToggleExplosiveMelee, "PLAYER_RESET_FLAG_EXPLOSIVE_MELEE_ON every frame", true));
-                items.push(MenuItem::option(
-                    "Start World Fire At Crosshair (20s)",
-                    Action::StartWorldFireCrosshair,
-                    "WorldProbe 3D raycast -> start_script_fire_timed at exact aimed surface",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Extinguish Self & Nearby Fire",
-                    Action::ExtinguishNearbyFire,
-                    "Calls verified stop_entity_fire on player, vehicle & nearby burning peds/cars within 16m",
                     true,
                 ));
             }
@@ -9502,12 +9391,6 @@ impl MenyooState {
             }
 
             SubmenuId::MiscOptions => {
-                let ml_lbl = if self.mission_catalog.is_empty() {
-                    "Mission Launcher".to_owned()
-                } else {
-                    format!("Mission Launcher ({})", self.mission_catalog.len())
-                };
-                items.push(MenuItem::submenu(&ml_lbl, SubmenuId::MissionLauncher, "Start any story mission", true));
                 items.push(MenuItem::sep("---Clear Area---"));
                 items.push(MenuItem::option("Clear Nearby Vehicles (80m)", Action::ClearNearbyVehicles, "Removes traffic around you; keeps your car", true));
                 items.push(MenuItem::option("Clear Nearby Peds (80m)", Action::ClearNearbyPeds, "Removes people around you; keeps bodyguards", true));
@@ -9552,6 +9435,12 @@ impl MenyooState {
 
             SubmenuId::Testing => {
                 items.push(MenuItem::sep("---Not tested yet: may not work---"));
+                items.push(MenuItem::submenu("Player", SubmenuId::TestingPlayer, "Body & nutrition, survival, animations, peds & pets, clothing part saver, tattoos", true));
+                items.push(MenuItem::submenu("Vehicles", SubmenuId::TestingVehicles, "Fuel & lights, tuning IDs, LSC mods, extras", true));
+                items.push(MenuItem::submenu("Weapons", SubmenuId::TestingWeapons, "Gravity gun, vehicle launch gun, attachments, fire at crosshair", true));
+                items.push(MenuItem::submenu("Camera", SubmenuId::TestingCamera, "Camera roll and dolly cam", true));
+                items.push(MenuItem::submenu("World", SubmenuId::TestingWorld, "Mission launcher, water & sea level", true));
+                items.push(MenuItem::sep("---Tools & Display---"));
                 items.push(MenuItem::submenu("Session Info", SubmenuId::Players, "Overlay mode, controller, RVA table", true));
                 items.push(MenuItem::submenu("Online (P2P Co-Op)", SubmenuId::CoopOnline, "Free-roam co-op over UDP", true));
                 let s_cnt = crate::scripts::list_scripts().len();
@@ -9561,10 +9450,100 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Screen Filters", SubmenuId::VisionHax, "Night vision, thermal and colour filters", true));
                 items.push(MenuItem::submenu("HUD Options", SubmenuId::HudOptions, "FPS counter, speedometer, clock, compass", true));
                 items.push(MenuItem::submenu("Engine Tools", SubmenuId::EngineTools, "Frame cap, memory scanner, RVA inspector", true));
-                items.push(MenuItem::submenu("Water & Sea Level", SubmenuId::WaterSeaLevel, "Raise or drain the sea", true));
                 items.push(MenuItem::submenu("Presets", SubmenuId::StudioPresets, "1986 mode and panic button", true));
                 items.push(MenuItem::sep("---Level of Detail---"));
                 items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "0.10x to 3.00x", true));
+            }
+
+            SubmenuId::TestingPlayer => {
+                items.push(MenuItem::submenu("Body, Nutrition & Profiles", SubmenuId::BodyProfiles, "Phone Body & Nutrition (Fat, Muscle, Calories, Strength/Cardio/Focus, Height), Relationship & Criminal Profiles + Stats Browser", true));
+                items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags", true));
+                items.push(MenuItem::submenu("Animations, Stances & Carry", SubmenuId::PlayerAnimations, "World Scenarios, Hands Up, Guard, Crouch, Prone, Restrain & Body Carry", true));
+                items.push(MenuItem::submenu("Peds, Pets & Bodyguards", SubmenuId::PedSpawner, "Armed Defenders/Attackers, Pet Companion, Animal Riding & Train Warp", true));
+                items.push(MenuItem::submenu(
+                    "Clothing Part Saver & Transfer",
+                    SubmenuId::WardrobePartTransfer,
+                    "Inspect, copy, save & transfer individual clothing parts across Player, Custom Skins & NPCs",
+                    true,
+                ));
+                items.push(MenuItem::submenu(
+                    &format!("Tattoo Studio ({} Tattoos)", self.tattoo_catalog.len()),
+                    SubmenuId::TattooStudio,
+                    "Apply any of 1,458 catalog tattoos across 13 zones or 1-click atomic Remove ALL Tattoos on Player or Nearby NPCs",
+                    true,
+                ));
+            }
+
+            SubmenuId::TestingVehicles => {
+                items.push(MenuItem::submenu("Sandbox Engine Fuel, Lights & Mods", SubmenuId::VehicleTechSystems, "Real-Time Fuel, Headlights/High-Beams/Siren, 4-Layer Wash, Nitrous/Turbo/Xenon & Car Jump", true));
+                items.push(MenuItem::submenu("Tuning & Mod IDs", SubmenuId::VehicleTuningIds, "Numeric ID steppers: Bitfield 1 & 2 Mod/Extra Slots (0-31), Paint IDs, Wheels, Smoke & Tire Compound", true));
+                items.push(MenuItem::submenu("Dynamic LSC Vehicle Mods", SubmenuId::VehicleLscMods, "Auto-scans all MetaVehicle visual & performance categories (Spoilers, Bumpers, Hoods, Exhausts, Rims, Tint, Plate Frames, Engine/Brakes/Suspension) + 1-Click Max Out", true));
+                items.push(MenuItem::submenu("Extras (1-13)", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13 and the Subwoofer (bit 25)", true));
+            }
+
+            SubmenuId::TestingWeapons => {
+                items.push(MenuItem::submenu("Gravity Gun (Aim & Launch)", SubmenuId::GravityGun, "Aim (RMB/LT) to levitate cars, NPCs & props smoothly; Fire (LMB/RT) to launch", true));
+                items.push(MenuItem::submenu("Vehicle Launch Gun", SubmenuId::VehicleLaunchGun, "Fires cars nose-first along your crosshair with a safe 10-car cleanup ring", true));
+                items.push(MenuItem::submenu(
+                    &format!("Weapon Attachments & Optics ({})", self.live_attachments.len()),
+                    SubmenuId::WeaponAttachments,
+                    "Scan & equip Sandbox Engine Weapon Attachments, Scopes, Suppressors & Grips",
+                    true,
+                ));
+                let w9 = hook::wave9_status();
+                items.push(MenuItem::sep("---Bullet & Fire FX---"));
+                items.push(MenuItem::tag(
+                    "WorldProbe 3D Raycast Hits",
+                    format!("{}", w9.raycast_hits),
+                    "Exact synchronous 3D physics bullet impact coordinates resolved via worldprobe_raycast_sync",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Start World Fire At Crosshair (20s)",
+                    Action::StartWorldFireCrosshair,
+                    "WorldProbe 3D raycast -> start_script_fire_timed at exact aimed surface",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Extinguish Self & Nearby Fire",
+                    Action::ExtinguishNearbyFire,
+                    "Calls verified stop_entity_fire on player, vehicle & nearby burning peds/cars within 16m",
+                    true,
+                ));
+            }
+
+            SubmenuId::TestingCamera => {
+                let w9 = hook::wave9_status();
+                let live_roll = if w9.cam_roll_deg.abs() > 0.05 {
+                    w9.cam_roll_deg
+                } else {
+                    self.cam_roll_deg
+                };
+                items.push(MenuItem::sep("---Camera Roll (Dutch Tilt)---"));
+                items.push(MenuItem::slider("Camera Roll (Dutch Tilt)", format!("{live_roll:+.0} deg"), Action::AdjustCamRollDeg, "Tilts the horizon. In FreeCam, hold Z / C or LB / RB to tilt.", true));
+                items.push(MenuItem::option("Reset Camera Roll (0 deg)", Action::ResetCamRollDeg, "Levels camera horizon back to 0 degrees", true));
+                items.push(MenuItem::sep("---Multi-Point Keyframe Dolly Cam---"));
+                let dolly_status = format!(
+                    "{} Keyframes | {}",
+                    w9.dolly_keyframes,
+                    if w9.dolly_playing { "PLAYING" } else { "Ready" }
+                );
+                items.push(MenuItem::tag("Dolly Path Status", dolly_status, "Record 2+ camera keyframes in Photo/FreeCam then play a smooth cubic-eased cinematic dolly glide", true));
+                items.push(MenuItem::option("Add Camera Keyframe (Current View)", Action::DollyAddKeyframe, "Captures current camera position, rotation, roll & FOV as the next Dolly Path waypoint", true));
+                items.push(MenuItem::toggle("Play Smooth Dolly Path", w9.dolly_playing, Action::ToggleDollyPlay, "Smoothly glides the camera through all recorded keyframes with cubic ease-in-out", true));
+                items.push(MenuItem::slider("Dolly Segment Duration", format!("{:.1} s", self.dolly_seg_secs), Action::AdjustDollySegSecs, "Seconds per keyframe-to-keyframe camera glide segment (1.0s - 15.0s)", true));
+                items.push(MenuItem::toggle("Loop Dolly Path", self.dolly_looped, Action::ToggleDollyLoop, "Continuously loops smoothly from the final keyframe back to keyframe #1", true));
+                items.push(MenuItem::option("Stop & Clear All Keyframes", Action::DollyClearKeyframes, "Stops Dolly playback and clears all recorded camera keyframes", true));
+            }
+
+            SubmenuId::TestingWorld => {
+                let ml_lbl = if self.mission_catalog.is_empty() {
+                    "Mission Launcher".to_owned()
+                } else {
+                    format!("Mission Launcher ({})", self.mission_catalog.len())
+                };
+                items.push(MenuItem::submenu(&ml_lbl, SubmenuId::MissionLauncher, "Start any story mission", true));
+                items.push(MenuItem::submenu("Water & Sea Level", SubmenuId::WaterSeaLevel, "Raise or drain the sea", true));
             }
 
             SubmenuId::StudioPresets => {
@@ -17570,6 +17549,63 @@ mod tests {
     }
 
     #[test]
+    fn untried_features_are_parked_under_testing_by_area() {
+        let mut s = MenyooState::new();
+        let links = |s: &mut MenyooState, sub: SubmenuId| -> Vec<SubmenuId> {
+            s.current_sub = sub;
+            s.build_items()
+                .iter()
+                .filter_map(|it| match it.action {
+                    Action::OpenSub(t) => Some(t),
+                    _ => None,
+                })
+                .collect()
+        };
+        let labels = |s: &mut MenyooState, sub: SubmenuId| -> Vec<String> {
+            s.current_sub = sub;
+            s.build_items().into_iter().map(|it| it.label).collect()
+        };
+        let moved = [
+            (SubmenuId::TestingPlayer, SubmenuId::PlayerOptions, SubmenuId::BodyProfiles),
+            (SubmenuId::TestingPlayer, SubmenuId::PlayerOptions, SubmenuId::SurvivalCores),
+            (SubmenuId::TestingPlayer, SubmenuId::PlayerOptions, SubmenuId::PlayerAnimations),
+            (SubmenuId::TestingPlayer, SubmenuId::PlayerOptions, SubmenuId::PedSpawner),
+            (SubmenuId::TestingPlayer, SubmenuId::WardrobeOutfits, SubmenuId::WardrobePartTransfer),
+            (SubmenuId::TestingPlayer, SubmenuId::WardrobeOutfits, SubmenuId::TattooStudio),
+            (SubmenuId::TestingVehicles, SubmenuId::VehicleOptions, SubmenuId::VehicleTechSystems),
+            (SubmenuId::TestingVehicles, SubmenuId::VehicleOptions, SubmenuId::VehicleTuningIds),
+            (SubmenuId::TestingVehicles, SubmenuId::VehicleOptions, SubmenuId::VehicleLscMods),
+            (SubmenuId::TestingVehicles, SubmenuId::VehicleOptions, SubmenuId::VehicleExtras),
+            (SubmenuId::TestingWeapons, SubmenuId::WeaponOptions, SubmenuId::GravityGun),
+            (SubmenuId::TestingWeapons, SubmenuId::WeaponOptions, SubmenuId::VehicleLaunchGun),
+            (SubmenuId::TestingWeapons, SubmenuId::WeaponOptions, SubmenuId::WeaponAttachments),
+            (SubmenuId::TestingWorld, SubmenuId::MiscOptions, SubmenuId::MissionLauncher),
+            (SubmenuId::TestingWorld, SubmenuId::Testing, SubmenuId::WaterSeaLevel),
+        ];
+        let areas = links(&mut s, SubmenuId::Testing);
+        for (area, old_parent, feature) in moved {
+            assert!(areas.contains(&area), "Testing should link {area:?}");
+            assert!(links(&mut s, area).contains(&feature), "{area:?} should link {feature:?}");
+            assert!(!links(&mut s, old_parent).contains(&feature), "{old_parent:?} should no longer link {feature:?}");
+        }
+        // Camera roll and dolly moved; FreeCam, First-Person and FOV stayed.
+        let cam = labels(&mut s, SubmenuId::TestingCamera);
+        let fp = labels(&mut s, SubmenuId::PlayerControls);
+        for l in ["Camera Roll (Dutch Tilt)", "Play Smooth Dolly Path"] {
+            assert!(cam.iter().any(|x| x == l) && !fp.iter().any(|x| x == l), "{l}");
+        }
+        for l in ["Mouse Look", "First-Person FOV", "Camera Vertical FOV"] {
+            assert!(fp.iter().any(|x| x == l), "{l}");
+        }
+        // Fun Gun Mods is gone; its rows that existed nowhere else live in Testing > Weapons.
+        let wep = labels(&mut s, SubmenuId::TestingWeapons);
+        for l in ["Start World Fire At Crosshair (20s)", "Extinguish Self & Nearby Fire"] {
+            assert!(wep.iter().any(|x| x == l), "{l}");
+        }
+        assert!(labels(&mut s, SubmenuId::WeaponOptions).iter().any(|x| x == "Fun Gun Mode (22 Guns)"));
+    }
+
+    #[test]
     fn wave9_saved_outfits_bookmarks_and_cinema_dolly_ui_actions() {
         let dir = std::env::temp_dir().join("menyoo_wave9_ui_test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -17655,7 +17691,7 @@ mod tests {
 
         s.enter_sub(SubmenuId::VehicleLscMods);
         assert!(s.build_items().iter().any(|it| it.label.contains("Max Out Vehicle")));
-        s.enter_sub(SubmenuId::WeaponFunMods);
+        s.enter_sub(SubmenuId::WeaponOptions);
         assert!(s.build_items().iter().any(|it| it.label.contains("Engine Rapid Fire")));
 
         // Wave 10: Spooner Maps (Maps/*.json), Scripts, TRUE Rainbomizer & Language UI actions

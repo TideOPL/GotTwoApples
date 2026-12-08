@@ -2579,7 +2579,7 @@ impl MenyooRenderer {
         // draw one clean 90px `Gradient_Nav` titlebox flush against the options list!
         let shop_banner = if cfg.category_banners && !cfg.rainbow_mode {
             match state.current_sub {
-                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments | SubmenuId::WeaponFunMods => Some(1u8), // shopui_title_gunclub (AMMU-NATION)
+                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments => Some(1u8), // shopui_title_gunclub (AMMU-NATION)
                 SubmenuId::VehicleCustoms
                 | SubmenuId::VehicleLscMods
                 | SubmenuId::VehicleExtras
@@ -3146,7 +3146,7 @@ impl MenyooRenderer {
         // Header: small eyebrow over the submenu title.
         let eyebrow: &str = if cfg.category_banners {
             match state.current_sub {
-                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments | SubmenuId::WeaponFunMods => "TIDE'S TRAINER  /  ARMORY",
+                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments => "TIDE'S TRAINER  /  ARMORY",
                 SubmenuId::VehicleCustoms
                 | SubmenuId::VehicleLscMods
                 | SubmenuId::VehicleExtras
