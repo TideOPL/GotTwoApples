@@ -851,9 +851,7 @@
     "set_ped_desired_move_blend_ratio": "0x0",
     "set_ped_keep_task": "0x0",
     "set_blocking_of_non_temporary_events_h": "0x0",
-    "task_wander_standard_h": "0x0",
-    "ped_delete_record": "0x0",
-    "veh_delete_record": "0x0"
+    "task_wander_standard_h": "0x0"
   },
   "builtin_cheat_vehicles": [],
   "veh_mod_categories": {

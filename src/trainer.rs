@@ -1838,10 +1838,6 @@ pub struct RvaTable {
     pub fn_set_blocking_of_non_temporary_events_h: u64,
     /// `(&ScriptHandle ped, f32 heading, i32 flags)`: wander about like ambient people.
     pub fn_task_wander_standard_h: u64,
-    /// `(u32 ped id) -> record or 0`: a person's delete record (NOTES 2.7); 0 = torn down.
-    pub fn_ped_delete_record: u64,
-    /// `(u32 vehicle id) -> record or 0`: a car's delete record (NOTES 2.7).
-    pub fn_veh_delete_record: u64,
     /// Globals: this frame's random and parked vehicle densities (reset to 1.0 by the game every frame).
     pub veh_density_random_frame: u64,
     pub veh_density_parked_frame: u64,
@@ -2968,8 +2964,6 @@ impl RvaTable {
         t.fn_set_blocking_of_non_temporary_events_h =
             parse_json_hex(&text, "set_blocking_of_non_temporary_events_h").unwrap_or(0);
         t.fn_task_wander_standard_h = parse_json_hex(&text, "task_wander_standard_h").unwrap_or(0);
-        t.fn_ped_delete_record = parse_json_hex(&text, "ped_delete_record").unwrap_or(0);
-        t.fn_veh_delete_record = parse_json_hex(&text, "veh_delete_record").unwrap_or(0);
         t.veh_density_random_frame = parse_json_hex(&text, "veh_density_random_frame").unwrap_or(0);
         t.veh_density_parked_frame = parse_json_hex(&text, "veh_density_parked_frame").unwrap_or(0);
         t.veh_density_cap_random = parse_json_hex(&text, "veh_density_cap_random").unwrap_or(0);
@@ -3873,8 +3867,6 @@ impl RvaTable {
             self.fn_set_ped_keep_task,
             self.fn_set_blocking_of_non_temporary_events_h,
             self.fn_task_wander_standard_h,
-            self.fn_ped_delete_record,
-            self.fn_veh_delete_record,
             self.veh_density_random_frame,
             self.veh_density_parked_frame,
             self.veh_density_cap_random,
