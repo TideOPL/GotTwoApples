@@ -23,7 +23,7 @@ use windows::core::PCWSTR;
 
 use super::config::{MenuFont, Rgba};
 use super::menu::{
-    ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, MenyooState, SubmenuId,
+    Action, ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, MenyooState, SubmenuId,
     TextPromptKind,
 };
 use super::postfx::{PostFxParams, apply_cpu_postfx};
@@ -1195,6 +1195,40 @@ impl Canvas {
     pub fn draw_tick(&mut self, cx: f32, cy: f32, size: f32, c: Rgba) {
         self.draw_line(cx - size * 0.55, cy + size * 0.05, cx - size * 0.12, cy + size * 0.48, 2.5, c);
         self.draw_line(cx - size * 0.12, cy + size * 0.48, cx + size * 0.60, cy - size * 0.42, 2.5, c);
+    }
+
+    /// Anti-aliased 5-point star glyph for the Favorites category and starred menu options.
+    pub fn draw_star(&mut self, cx: f32, cy: f32, outer_r: f32, c: Rgba) {
+        let inner_r = outer_r * 0.42;
+        let min_x = (cx - outer_r - 1.5).floor() as i32;
+        let max_x = (cx + outer_r + 1.5).ceil() as i32;
+        let min_y = (cy - outer_r - 1.5).floor() as i32;
+        let max_y = (cy + outer_r + 1.5).ceil() as i32;
+        self.mark_dirty(min_x, min_y, max_x + 1, max_y + 1);
+        let mut pts = [(0.0f32, 0.0f32); 10];
+        for (i, slot) in pts.iter_mut().enumerate() {
+            let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+            let r = if i % 2 == 0 { outer_r } else { inner_r };
+            *slot = (cx + r * ang.cos(), cy + r * ang.sin());
+        }
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                let mut best = f32::MAX;
+                for k in 0..5 {
+                    let tip = pts[k * 2];
+                    let left = pts[(k * 2 + 9) % 10];
+                    let right = pts[(k * 2 + 1) % 10];
+                    best = best.min(sd_tri(fx, fy, tip, right, (cx, cy)));
+                    best = best.min(sd_tri(fx, fy, tip, (cx, cy), left));
+                }
+                let cov = (0.5 - best).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(px, py, c.r, c.g, c.b, (f32::from(c.a) * cov) as u8);
+                }
+            }
+        }
     }
 
     pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, c: Rgba) {
@@ -2988,8 +3022,22 @@ impl MenyooRenderer {
                 }
             };
 
-            let span_left = menu_x + 12;
-            let span_right = (right_edge - right_reserved - 6).max(span_left + 48);
+            let show_star = matches!(item.action, Action::OpenSub(SubmenuId::Favorites))
+                || state.is_item_favorited(state.current_sub, item);
+            let is_modified = state.item_is_modified(item);
+            let mod_reserve = if is_modified { 12 } else { 0 };
+            let mut span_left = menu_x + 12;
+            let cy = ry as f32 + row_h as f32 * 0.5;
+            if show_star {
+                let star_col = if is_sel && cfg.selectionhi.r > 200 && cfg.selectionhi.g > 200 {
+                    Rgba::new(196, 136, 12, 255)
+                } else {
+                    Rgba::new(250, 204, 60, 255)
+                };
+                self.canvas.draw_star((span_left + 7) as f32, cy, 6.2, star_col);
+                span_left += 18;
+            }
+            let span_right = (right_edge - right_reserved - mod_reserve - 6).max(span_left + 48);
             let max_label_w = (span_right - span_left).max(48);
             let tr_label = crate::i18n::tr(&item.label);
             let label_shown = fit_text_ellipsis(
@@ -3015,8 +3063,13 @@ impl MenyooRenderer {
                 None,
             );
 
+            if is_modified {
+                let dot_col = Rgba::new(250, 180, 50, 235);
+                let dot_x = (right_edge - right_reserved - 6) as f32;
+                self.canvas.fill_circle(dot_x, cy, 3.0, dot_col);
+            }
+
             // Right-side indicator (Submenu `"  ~b~>"`, `rankglobe_21x21_colour`, Tick, `< Value >`, Tag).
-            let cy = ry as f32 + row_h as f32 * 0.5;
             match &item.right {
                 ItemRight::None => {}
                 ItemRight::SubmenuArrow => {
@@ -3503,8 +3556,21 @@ impl MenyooRenderer {
                 }
             };
 
-            let span_left = menu_x + inset;
-            let span_right = (right_edge - right_reserved - 10).max(span_left + 60);
+            let show_star = matches!(item.action, Action::OpenSub(SubmenuId::Favorites))
+                || state.is_item_favorited(state.current_sub, item);
+            let is_modified = state.item_is_modified(item);
+            let mod_reserve = if is_modified { 12 } else { 0 };
+            let mut span_left = menu_x + inset;
+            if show_star {
+                let star_col = if is_sel && pal.sel_bg.r > 200 && pal.sel_bg.g > 200 {
+                    Rgba::new(196, 136, 12, 255)
+                } else {
+                    Rgba::new(250, 204, 60, 255)
+                };
+                self.canvas.draw_star((span_left + 7) as f32, cy, 6.2, star_col);
+                span_left += 18;
+            }
+            let span_right = (right_edge - right_reserved - mod_reserve - 10).max(span_left + 60);
             let max_label_w = (span_right - span_left).max(60);
             let tr_label = crate::i18n::tr(&item.label);
             let label_shown = fit_text_ellipsis(
@@ -3529,6 +3595,16 @@ impl MenyooRenderer {
                 text_col,
                 None,
             );
+
+            if is_modified {
+                let dot_col = if is_sel {
+                    Rgba::new(250, 195, 65, 255)
+                } else {
+                    Rgba::new(245, 175, 55, 230)
+                };
+                let dot_x = (right_edge - right_reserved - 6) as f32;
+                self.canvas.fill_circle(dot_x, cy, 3.0, dot_col);
+            }
 
             match &item.right {
                 ItemRight::None => {}
@@ -4174,9 +4250,13 @@ impl MenyooRenderer {
         };
         let items = state.build_items();
         let total = items.len();
-        let on_slider = items
-            .get(state.current_op)
+        let sel_item = items.get(state.current_op);
+        let on_slider = sel_item
             .is_some_and(|i| matches!(i.right, ItemRight::Slider { adjustable: true, .. }));
+        let can_fav = sel_item.is_some_and(|i| state.item_is_favoritable(state.current_sub, i));
+        let is_fav = sel_item.is_some_and(|i| state.is_item_favorited(state.current_sub, i));
+        let can_reset = sel_item.is_some_and(|i| state.item_is_resettable(i));
+        let fav_lbl = if is_fav { "Unfavorite" } else { "Favorite" };
         let use_ps = state_use_playstation_glyphs(state);
 
         let pairs: Vec<(&str, PromptBadge<'_>)> = if state.using_controller {
@@ -4186,6 +4266,12 @@ impl MenyooRenderer {
                     v.push(("Adjust", PromptBadge::Pill("◄ ►")));
                 } else {
                     v.push(("Select", PromptBadge::Ps(PsGlyph::Cross)));
+                }
+                if can_fav {
+                    v.push((fav_lbl, PromptBadge::Ps(PsGlyph::Triangle)));
+                }
+                if can_reset {
+                    v.push(("Reset", PromptBadge::Ps(PsGlyph::Square)));
                 }
                 if total > MENU_MAXOP {
                     v.push(("Page", PromptBadge::Pill("L1 / R1")));
@@ -4207,6 +4293,18 @@ impl MenyooRenderer {
                         PromptBadge::Xbox("A", Rgba::new(114, 204, 114, 255)),
                     ));
                 }
+                if can_fav {
+                    v.push((
+                        fav_lbl,
+                        PromptBadge::Xbox("Y", Rgba::new(240, 200, 60, 255)),
+                    ));
+                }
+                if can_reset {
+                    v.push((
+                        "Reset",
+                        PromptBadge::Xbox("X", Rgba::new(70, 150, 240, 255)),
+                    ));
+                }
                 if total > MENU_MAXOP {
                     v.push(("Page", PromptBadge::Pill("LB / RB")));
                 }
@@ -4221,6 +4319,12 @@ impl MenyooRenderer {
                 v.push(("Adjust", PromptBadge::Pill("◄ ►")));
             } else {
                 v.push(("Select", PromptBadge::Pill("ENTER")));
+            }
+            if can_fav {
+                v.push((fav_lbl, PromptBadge::Pill("F")));
+            }
+            if can_reset {
+                v.push(("Reset", PromptBadge::Pill("R")));
             }
             v
         };
@@ -5917,6 +6021,38 @@ mod tests {
             renderer.render(&state);
             assert!(renderer.canvas.pixels.iter().any(|&p| p != 0));
             assert!(crate::i18n::set_language("en"));
+        }
+    }
+
+    #[test]
+    fn favorites_star_and_modified_indicator_render_in_modern_and_classic() {
+        let mut renderer = MenyooRenderer::new();
+        let mut state = MenyooState::new();
+        state.is_open = true;
+        state.using_controller = true;
+        state.cfg.controller_glyphs = 2; // PlayStation Triangle/Square badges
+        state.current_sub = SubmenuId::PlayerOptions;
+        let items = state.build_items();
+        let god_idx = items.iter().position(|it| it.label.contains("Invincibility")).unwrap();
+        state.current_op = god_idx;
+        state.player_invincible = true; // modified from default
+        state.favorites.push(crate::menu::FavoriteEntry {
+            sub_key: SubmenuId::PlayerOptions.key_name(),
+            action_key: MenyooState::item_action_key(items[god_idx].action),
+            label: items[god_idx].label.clone(),
+        });
+
+        for modern in [true, false] {
+            state.cfg.modern_ui = modern;
+            state.current_sub = SubmenuId::MainMenu;
+            state.current_op = 0;
+            renderer.render(&state);
+            assert!(renderer.canvas.pixels.iter().any(|&p| p != 0));
+
+            state.current_sub = SubmenuId::Favorites;
+            state.current_op = 0;
+            renderer.render(&state);
+            assert!(renderer.canvas.pixels.iter().any(|&p| p != 0));
         }
     }
 }

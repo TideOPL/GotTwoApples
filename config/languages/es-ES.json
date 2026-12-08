@@ -372,6 +372,11 @@
     "World Pools": "Pools del Mundo",
     "World Time Scale": "Escala de Tiempo",
     "Zombie Apocalypse": "Apocalipsis Zombi",
-    "Zombie Apocalypse Mode": "Modo Apocalipsis Zombi"
+    "Zombie Apocalypse Mode": "Modo Apocalipsis Zombi",
+    "Favorites": "Favoritos",
+    "Favorite": "Favorito",
+    "Unfavorite": "Quitar Favorito",
+    "Reset": "Restablecer",
+    "No Favorites Yet": "Sin Favoritos"
   }
 }
