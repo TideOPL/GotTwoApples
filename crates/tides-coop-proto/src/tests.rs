@@ -496,3 +496,115 @@ fn a_car_looks_kit_and_preset_are_an_optional_tail_both_build_generations_read()
     let got = VehLooks::from_bytes(ext::find(&s.vehicles[0].ext, ext::TAG_VEH_LOOKS).unwrap()).unwrap();
     assert_eq!(got.kit, Some(VehKit { kit: 0x1234_5678, preset: 0x9ABC_DEF0 }));
 }
+
+fn ped_status() -> PedStatus {
+    PedStatus { health: 63.5, max_health: 150.0 }
+}
+
+fn veh_status() -> VehStatus {
+    VehStatus {
+        have: vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE,
+        steer: -0.6125,
+        engine: health_to_u8(0.75),
+        body: health_to_u8(0.5),
+        petrol: 255,
+        light_state: 5,
+    }
+}
+
+#[test]
+fn status_records_roundtrip_through_states_and_snapshots() {
+    // The bytes are laid out as documented.
+    let p = ped_status();
+    let pb = p.to_bytes();
+    assert_eq!(pb.len(), PedStatus::SIZE);
+    assert_eq!(&pb[..4], &63.5f32.to_le_bytes());
+    assert_eq!(PedStatus::from_bytes(&pb), Some(p));
+    assert_eq!(p.fraction(), Some(63.5 / 150.0));
+    assert_eq!(PedStatus { max_health: 0.0, ..p }.fraction(), None);
+    let v = veh_status();
+    let vb = v.to_bytes();
+    assert_eq!(vb.len(), VehStatus::SIZE);
+    assert_eq!((vb[0], &vb[1..5], vb[8]), (v.have, &(-0.6125f32).to_le_bytes()[..], 5));
+    assert_eq!(VehStatus::from_bytes(&vb), Some(v));
+    let [engine, body, petrol] = v.damage();
+    assert!((engine - 0.75).abs() < 0.003 && (body - 0.5).abs() < 0.003 && petrol == 1.0);
+
+    // Through a STATE, a VEHICLE_STATE and a snapshot, next to the older records.
+    let mut pe = Vec::new();
+    ext::push(&mut pe, ext::TAG_ACTIONS, &actions().to_bytes());
+    ext::push(&mut pe, ext::TAG_PED_STATUS, &pb);
+    let st = roundtrip(Packet::State(StateMsg { session: 1, seq: 2, world: World::default(), state: player(1), ext: pe.clone() }));
+    let Packet::State(st) = st else { panic!() };
+    assert_eq!(PedStatus::from_bytes(ext::find(&st.ext, ext::TAG_PED_STATUS).unwrap()), Some(p));
+    assert_eq!(ActionState::from_bytes(ext::find(&st.ext, ext::TAG_ACTIONS).unwrap()), Some(actions()));
+    let mut ve = veh_looks_ext();
+    ext::push(&mut ve, ext::TAG_VEH_STATUS, &vb);
+    let car_state = VehicleState { steering: steering_to_i8(v.steer), health: engine_health_to_i16(0.75), flags: vflag::ENGINE_ON | vflag::HIGH_BEAMS, ..car(3) };
+    roundtrip(Packet::VehicleState(VehicleMsg { session: 1, seq: 9, vehicle_id: 3, local_id: 0, state: car_state, ext: ve.clone() }));
+    let snap = roundtrip(Packet::Snapshot(Snapshot {
+        tick: 5,
+        parts: 1,
+        players: vec![PlayerEntry { id: 2, seq: 2, name: "Ann".into(), state: player(2), ext: pe }],
+        vehicles: vec![VehicleEntry { id: 3, controller: 2, seq: 9, state: car_state, ext: ve }],
+        ..Snapshot::default()
+    }));
+    let Packet::Snapshot(s) = snap else { panic!() };
+    assert_eq!(VehStatus::from_bytes(ext::find(&s.vehicles[0].ext, ext::TAG_VEH_STATUS).unwrap()), Some(v));
+    assert!(VehLooks::from_bytes(ext::find(&s.vehicles[0].ext, ext::TAG_VEH_LOOKS).unwrap()).is_some(), "the looks still read");
+    assert_eq!(s.vehicles[0].state.flags & vflag::HIGH_BEAMS, vflag::HIGH_BEAMS);
+}
+
+#[test]
+fn status_records_are_skipped_by_older_builds_and_may_grow() {
+    // An older build knows tags 1-3 only: it finds its records and skips the new ones.
+    let mut e = Vec::new();
+    ext::push(&mut e, ext::TAG_PED_STATUS, &ped_status().to_bytes());
+    ext::push(&mut e, ext::TAG_ACTIONS, &actions().to_bytes());
+    ext::push(&mut e, ext::TAG_VEH_STATUS, &veh_status().to_bytes());
+    let known: Vec<u8> = ext::records(&e).map(|(t, _)| t).filter(|t| (1..=3).contains(t)).collect();
+    assert_eq!(known, [ext::TAG_ACTIONS]);
+    assert_eq!(ActionState::from_bytes(ext::find(&e, ext::TAG_ACTIONS).unwrap()), Some(actions()));
+    // New action bits are just more bits in the same 36-byte record.
+    let a = ActionState { flags: act::SHOOTING | act::SWIMMING | act::UNDER_WATER | act::DEAD | act::RAGDOLL, ..actions() };
+    assert_eq!(a.to_bytes().len(), 36);
+    assert_eq!(ActionState::from_bytes(&a.to_bytes()), Some(a));
+    // A future build adding fields at the end: this build still reads what it knows.
+    let mut longer = veh_status().to_bytes();
+    longer.extend_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(VehStatus::from_bytes(&longer), Some(veh_status()));
+    let mut longer = ped_status().to_bytes();
+    longer.push(9);
+    assert_eq!(PedStatus::from_bytes(&longer), Some(ped_status()));
+    // Cut short, or not a number: no record.
+    assert_eq!(VehStatus::from_bytes(&veh_status().to_bytes()[..8]), None);
+    assert_eq!(PedStatus::from_bytes(&ped_status().to_bytes()[..7]), None);
+    let nan = PedStatus { health: f32::NAN, max_health: 1.0 }.to_bytes();
+    assert_eq!(PedStatus::from_bytes(&nan), None);
+    // The server's merge keeps the newest of each.
+    let mut acc = e.clone();
+    let mut newer = Vec::new();
+    ext::push(&mut newer, ext::TAG_PED_STATUS, &PedStatus { health: 0.0, max_health: 150.0 }.to_bytes());
+    ext::merge(&mut acc, &newer);
+    assert_eq!(PedStatus::from_bytes(ext::find(&acc, ext::TAG_PED_STATUS).unwrap()).unwrap().health, 0.0);
+}
+
+#[test]
+fn steering_and_health_fit_the_vehicle_state_fields() {
+    assert_eq!(steering_to_i8(1.0), 127);
+    assert_eq!(steering_to_i8(-1.0), -127);
+    assert_eq!(steering_to_i8(-3.0), -127, "clamped");
+    assert_eq!(steering_to_i8(0.5), 64);
+    assert_eq!(steering_to_i8(f32::NAN), 0);
+    assert_eq!(engine_health_to_i16(1.0), 1000);
+    assert_eq!(engine_health_to_i16(0.4567), 457);
+    assert_eq!(engine_health_to_i16(-0.2), 0);
+    assert_eq!(health_to_u8(1.0), 255);
+    assert_eq!(health_to_u8(0.0), 0);
+    assert_eq!(health_to_u8(f32::INFINITY), 0);
+    assert_eq!(health_from_u8(255), 1.0);
+    // A default status says nothing was read, and full health.
+    let d = VehStatus::default();
+    assert!(!d.has(vstat::ENGINE) && !d.has(vstat::DAMAGE));
+    assert_eq!(d.damage(), [1.0, 1.0, 1.0]);
+}

@@ -33,8 +33,11 @@
 //!   1 and up passengers). In a car the server does not know yet: [`pflag::IN_VEHICLE`] with vehicle
 //!   id 0 (others draw the player where they are).
 //! - [`VehicleState`] (52 bytes): model u64 (the hash the game uses), position 3×f32, rotation
-//!   quaternion 4×f32 (x, y, z, w), velocity 3×f32, health i16, steering i8 (127 full left, -127
-//!   full right), flags u8 ([`vflag`]: engine, lights, siren, horn, destroyed).
+//!   quaternion 4×f32 (x, y, z, w), velocity 3×f32, health i16 (engine health × 1000: 1000 new, 0
+//!   broken), steering i8 (the game's steering angle clamped to ±1, × 127), flags u8 ([`vflag`]:
+//!   engine, headlights, siren, horn, destroyed, high beams). Which of these were read from the
+//!   game (and not left at their defaults) is in the car's [`VehStatus`] record: without one,
+//!   receivers apply none of them.
 //! - Snapshot player entry: player id u16, seq u16 (their last accepted `STATE`), name (u8 length +
 //!   UTF-8), [`PlayerState`], extension records (u16 length + bytes).
 //! - Snapshot vehicle entry: vehicle id u16, controller u16 (the player who simulates it, 0 =
@@ -43,7 +46,10 @@
 //! - Extension records ([`ext`]): `[tag u8][len u8][len bytes]`, unknown tags skipped. Tags:
 //!   [`ActionState`] (every `STATE`), [`PedLooks`] (about once a second, on `STATE`), [`VehLooks`]
 //!   (about once a second, on `VEHICLE_STATE`; its optional kit and preset at the end are read only
-//!   by builds that know them). At most [`MAX_EXT`] bytes per state, cut at a record.
+//!   by builds that know them), [`PedStatus`] (every `STATE` whose health could be read) and
+//!   [`VehStatus`] (every `VEHICLE_STATE`). At most [`MAX_EXT`] bytes per state, cut at a record.
+//!   Records are read field by field and bytes after the known fields are ignored, so a record can
+//!   grow at its end (like the kit tail of [`VehLooks`]) without breaking any v2 build.
 //!
 //! A snapshot too big for one packet is split into `parts` packets with the same tick, each a
 //! complete packet with some of the entries ([`Snapshot::encode_split`]); every part can be used on
@@ -76,6 +82,9 @@
 //! - Every tick (20 Hz) each player gets a snapshot: the server time (ms since the server started),
 //!   the world (time and weather, when theirs is to be set), the other players within the stream
 //!   radius (500 m by default) and the cars within it, plus every car they control.
+//! - Extension records are relayed as they came. The newest [`ActionState`] and [`PedStatus`] of a
+//!   player and the newest [`VehStatus`] of a car go in every snapshot (they are states); looks go
+//!   out once each time they arrive.
 //! - A player silent for 10 s is dropped and sent `KICK` (timed out).
 //!
 //! # Client rules
@@ -152,10 +161,14 @@ pub mod pflag {
 /// [`VehicleState::flags`] bits.
 pub mod vflag {
     pub const ENGINE_ON: u8 = 1 << 0;
+    /// Headlights on.
     pub const LIGHTS: u8 = 1 << 1;
     pub const SIREN: u8 = 1 << 2;
+    /// The driver is pressing the horn.
     pub const HORN: u8 = 1 << 3;
     pub const DESTROYED: u8 = 1 << 4;
+    /// High beams on (builds before it never set it).
+    pub const HIGH_BEAMS: u8 = 1 << 5;
 }
 
 /// True if sequence number `a` is newer than `b`, allowing for the 16-bit counter wrapping.
@@ -330,8 +343,10 @@ pub struct VehicleState {
     /// Rotation quaternion (x, y, z, w).
     pub rot: [f32; 4],
     pub vel: [f32; 3],
+    /// Engine health × 1000 (1000 new, 0 broken): [`engine_health_to_i16`].
     pub health: i16,
-    /// 127 full left, -127 full right.
+    /// The game's steering angle clamped to ±1, × 127 ([`steering_to_i8`]); the exact angle is
+    /// in [`VehStatus::steer`].
     pub steering: i8,
     /// [`vflag`] bits.
     pub flags: u8,
@@ -721,6 +736,10 @@ pub mod ext {
     pub const TAG_PED_LOOKS: u8 = 2;
     /// How a car looks: [`crate::VehLooks`] (on `VEHICLE_STATE`).
     pub const TAG_VEH_LOOKS: u8 = 3;
+    /// The player's health: [`crate::PedStatus`] (every `STATE`).
+    pub const TAG_PED_STATUS: u8 = 4;
+    /// What was read from a car's game state: [`crate::VehStatus`] (every `VEHICLE_STATE`).
+    pub const TAG_VEH_STATUS: u8 = 5;
 
     /// Appends one record (payloads over 255 bytes are not allowed and are dropped).
     pub fn push(ext: &mut Vec<u8>, tag: u8, payload: &[u8]) {
@@ -881,14 +900,22 @@ impl R<'_> {
     }
 }
 
-/// Action bits in [`ActionState::flags`].
+/// Action bits in [`ActionState::flags`]. Builds that do not know a bit ignore it.
 pub mod act {
     /// Aiming a weapon (at [`crate::ActionState::aim_at`]).
     pub const AIMING: u32 = 1 << 0;
-    /// Knocked over and flopping about.
+    /// Knocked over and flopping about (the game's own ragdoll state, in builds that read it).
     pub const RAGDOLL: u32 = 1 << 1;
     /// In the air after a jump.
     pub const IN_AIR: u32 = 1 << 2;
+    /// The game says the player is firing (held for as long as its shooting flag is).
+    pub const SHOOTING: u32 = 1 << 3;
+    /// Swimming (on the surface or under water).
+    pub const SWIMMING: u32 = 1 << 4;
+    /// Swimming under water.
+    pub const UNDER_WATER: u32 = 1 << 5;
+    /// Dead (until they respawn).
+    pub const DEAD: u32 = 1 << 6;
 }
 
 /// Emote bits in [`ActionState::anim_flags`].
@@ -906,11 +933,14 @@ pub struct ActionState {
     pub flags: u32,
     /// Where they aim (world position), while aiming.
     pub aim_at: [f32; 3],
+    /// Shots fired (the game's shooting flag coming on, or the weapon's next-shot timer moving on).
     pub shots: u16,
     pub jumps: u8,
+    /// Times they fell over (the game's ragdoll state coming on).
     pub ragdolls: u8,
     pub melees: u8,
-    /// 0 standing, 1 crouched, 2 low stealth, 3 alert, 4 prone.
+    /// 0 standing, 1 crouched, 2 low stealth, 3 alert, 4 prone (the stance the game's locomotion
+    /// is in or going to, in builds that read it).
     pub stance: u8,
     /// Emote playing: clip dictionary and clip (0 = none), [`anim`] bits, and a counter that
     /// changes each time one is started (so the same emote twice plays twice).
@@ -1049,6 +1079,119 @@ impl VehLooks {
     pub fn parts_complete(&self) -> bool {
         self.kit.is_some() && self.mods.len() < Self::MAX_MODS
     }
+}
+
+/// A player's health as the game has it (sent with every `STATE` whose health could be read; no
+/// record means "not read", never "dead").
+///
+/// Layout: health f32, max health f32. Bytes after them are ignored, so fields can be added at
+/// the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PedStatus {
+    pub health: f32,
+    pub max_health: f32,
+}
+
+impl PedStatus {
+    pub const SIZE: usize = 8;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = W(Vec::with_capacity(Self::SIZE));
+        w.f32(self.health).f32(self.max_health);
+        w.0
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = R(b, 0);
+        Some(Self { health: r.f32()?, max_health: r.f32()? })
+    }
+
+    /// Health as a share of the maximum (0..=1); None when the maximum is not positive.
+    pub fn fraction(&self) -> Option<f32> {
+        (self.max_health > 0.0).then(|| (self.health / self.max_health).clamp(0.0, 1.0))
+    }
+}
+
+/// [`VehStatus::have`] bits: what the sender read from the game.
+pub mod vstat {
+    /// [`crate::vflag::ENGINE_ON`] is the engine's real state.
+    pub const ENGINE: u8 = 1 << 0;
+    /// [`crate::vflag::LIGHTS`], [`crate::vflag::HIGH_BEAMS`] and the raw light state were read.
+    pub const LIGHTS: u8 = 1 << 1;
+    /// [`crate::vflag::SIREN`] was read.
+    pub const SIREN: u8 = 1 << 2;
+    /// [`crate::vflag::HORN`] was read (only for a car with the sender at the wheel).
+    pub const HORN: u8 = 1 << 3;
+    /// The steering angle was read.
+    pub const STEER: u8 = 1 << 4;
+    /// Engine, body and petrol tank health were read.
+    pub const DAMAGE: u8 = 1 << 5;
+}
+
+/// What a car's sender read from the game (sent with every `VEHICLE_STATE`): which parts of the
+/// [`VehicleState`] are real, and what does not fit in it.
+///
+/// Layout: have u8 ([`vstat`] bits), steering angle f32 (as the game gives it, not clamped),
+/// engine, body and petrol tank health u8 each (0..=255 for 0..=1), raw headlight state u8 (the
+/// game's 3-bit value). Bytes after them are ignored, so fields can be added at the end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehStatus {
+    pub have: u8,
+    pub steer: f32,
+    pub engine: u8,
+    pub body: u8,
+    pub petrol: u8,
+    pub light_state: u8,
+}
+
+impl Default for VehStatus {
+    fn default() -> Self {
+        Self { have: 0, steer: 0.0, engine: 255, body: 255, petrol: 255, light_state: 0 }
+    }
+}
+
+impl VehStatus {
+    pub const SIZE: usize = 9;
+
+    pub fn has(&self, bit: u8) -> bool {
+        self.have & bit != 0
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = W(Vec::with_capacity(Self::SIZE));
+        w.u8(self.have).f32(self.steer).u8(self.engine).u8(self.body).u8(self.petrol).u8(self.light_state);
+        w.0
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = R(b, 0);
+        Some(Self { have: r.u8()?, steer: r.f32()?, engine: r.u8()?, body: r.u8()?, petrol: r.u8()?, light_state: r.u8()? })
+    }
+
+    /// Engine, body and petrol tank health (0..=1).
+    pub fn damage(&self) -> [f32; 3] {
+        [self.engine, self.body, self.petrol].map(health_from_u8)
+    }
+}
+
+/// A health share (0..=1) as one byte.
+pub fn health_to_u8(h: f32) -> u8 {
+    if h.is_finite() { (h.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 }
+}
+
+/// One byte back to a health share (0..=1).
+pub fn health_from_u8(b: u8) -> f32 {
+    f32::from(b) / 255.0
+}
+
+/// The game's steering angle as [`VehicleState::steering`]: clamped to ±1, × 127.
+pub fn steering_to_i8(angle: f32) -> i8 {
+    if angle.is_finite() { (angle.clamp(-1.0, 1.0) * 127.0).round() as i8 } else { 0 }
+}
+
+/// An engine health share (0..=1) as [`VehicleState::health`] (0..=1000).
+pub fn engine_health_to_i16(h: f32) -> i16 {
+    if h.is_finite() { (h.clamp(0.0, 1.0) * 1000.0).round() as i16 } else { 0 }
 }
 
 /// A version number for a look: changes when anything in it changes (never 0).

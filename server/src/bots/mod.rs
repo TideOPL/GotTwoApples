@@ -30,7 +30,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use tides_coop_proto::client::Closed;
-use tides_coop_proto::{ActionState, DEFAULT_COOP_PORT, PlayerState};
+use tides_coop_proto::{ActionState, DEFAULT_COOP_PORT, PedStatus, PlayerState};
 
 pub use bot::{Bot, BotStats};
 use net::{Impairment, Rng};
@@ -126,6 +126,8 @@ pub struct SentState {
     /// The car whose driver's seat it claimed (0 = none).
     pub claim: u16,
     pub actions: ActionState,
+    /// The health record sent with it.
+    pub health: PedStatus,
     /// Someone saw the server pass this state on with the claim refused (on foot).
     pub refusal_seen: bool,
 }
@@ -157,6 +159,8 @@ pub struct Shared {
     /// Bots whose looks someone got intact, and cars whose looks someone got intact.
     pub ped_looks_ok: HashSet<usize>,
     pub veh_looks_ok: HashSet<u16>,
+    /// Cars whose status record someone got with the state it was sent with.
+    pub veh_status_ok: HashSet<u16>,
     /// Seat claims the server passed on as on foot, per claiming bot.
     pub refused_relays: Vec<u64>,
     /// Snapshot entries checked: a driven car's controller, a car's controller in a tick.
@@ -486,6 +490,8 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
                     problems.push(format!("{} never saw {}", b.name, bots[j].name));
                 } else if !st.actions_from.contains(&pid) {
                     problems.push(format!("{} saw {} but never got its actions record intact", b.name, bots[j].name));
+                } else if !st.health_from.contains(&pid) {
+                    problems.push(format!("{} saw {} but never got its health record intact", b.name, bots[j].name));
                 }
             }
         }
@@ -509,6 +515,9 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
     for (vid, &by) in cars {
         if joined.len() > 1 && elapsed >= Duration::from_secs(4) && !sh.veh_looks_ok.contains(vid) {
             problems.push(format!("the looks (VehLooks) of {}'s car {vid} never reached another bot intact", bots[by].name));
+        }
+        if joined.len() > 1 && elapsed >= Duration::from_secs(4) && !sh.veh_status_ok.contains(vid) {
+            problems.push(format!("the status (VehStatus) of {}'s car {vid} never reached another bot with its state", bots[by].name));
         }
     }
     for (_, count, msg) in &sh.problems {

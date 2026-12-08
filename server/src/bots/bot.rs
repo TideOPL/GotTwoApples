@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tides_coop_proto::client::{Client, ClientEvent, Closed, ENTITY_TIMEOUT, Interpolator, RENDER_DELAY_MS};
 use tides_coop_proto::{
-    ActionState, Packet, PedLooks, PlayerState, Snapshot, TICK_RATE, VehLooks, VehicleState, World, act, ext, pflag, seq_newer,
+    ActionState, Packet, PedLooks, PedStatus, PlayerState, Snapshot, TICK_RATE, VehLooks, VehStatus, VehicleState, World, act, ext, pflag, seq_newer,
 };
 
 use super::mover::{self, Drive, Walker};
@@ -68,6 +68,8 @@ pub struct BotStats {
     pub cars_replaced: u64,
     /// Players whose actions record arrived (and matched what they sent).
     pub actions_from: HashSet<u16>,
+    /// Players whose health record arrived (and matched what they sent).
+    pub health_from: HashSet<u16>,
     /// Players whose looks arrived intact.
     pub ped_looks_from: HashSet<u16>,
     pub veh_looks_for: HashSet<u16>,
@@ -403,6 +405,21 @@ impl Bot {
                 Some(None) => sh.problem("actions-malformed", format!("{} got an unreadable actions record from {}", self.name, e.name)),
                 None => {}
             }
+            match ext::find(&e.ext, ext::TAG_PED_STATUS).map(PedStatus::from_bytes) {
+                Some(Some(h)) => match sender.and_then(|b| sh.sent_state(b, e.seq)) {
+                    Some(sent) if sent.health == h => {
+                        self.stats.health_from.insert(e.id);
+                    }
+                    Some(_) => sh.problem("health-changed", format!("{} got {}'s health for seq {} changed in transit", self.name, e.name, e.seq)),
+                    None => {
+                        if sender.is_none() {
+                            self.stats.health_from.insert(e.id);
+                        }
+                    }
+                },
+                Some(None) => sh.problem("health-malformed", format!("{} got an unreadable health record from {}", self.name, e.name)),
+                None => {}
+            }
             if let Some(b) = ext::find(&e.ext, ext::TAG_PED_LOOKS) {
                 match (PedLooks::from_bytes(b), sender) {
                     (Some(l), Some(bot)) if l == mover::ped_looks_for(bot) => {
@@ -421,6 +438,15 @@ impl Bot {
         for v in &s.vehicles {
             self.stats.seen_cars.insert(v.id);
             sh.on_car_in_tick(s.tick, v.id, v.controller, &self.name);
+            // A car's status goes with the state it was sent with (the server keeps the newest of
+            // both): it must match that state.
+            if let Some(b) = ext::find(&v.ext, ext::TAG_VEH_STATUS) {
+                if VehStatus::from_bytes(b) == Some(mover::veh_status_for(&v.state)) {
+                    sh.veh_status_ok.insert(v.id);
+                } else if sh.bot_models.contains(&v.state.model) {
+                    sh.problem("veh-status-changed", format!("{} got car {}'s status not matching its state", self.name, v.id));
+                }
+            }
             if let Some(b) = ext::find(&v.ext, ext::TAG_VEH_LOOKS) {
                 if VehLooks::from_bytes(b) == Some(mover::veh_looks_for(v.state.model)) {
                     self.stats.veh_looks_for.insert(v.id);
@@ -564,15 +590,17 @@ impl Bot {
             walk_style: 0,
             ..ActionState::default()
         };
+        let health = mover::ped_status_at(elapsed);
         let mut ext_bytes = Vec::new();
         ext::push(&mut ext_bytes, ext::TAG_ACTIONS, &actions.to_bytes());
+        ext::push(&mut ext_bytes, ext::TAG_PED_STATUS, &health.to_bytes());
         if now >= self.next_looks {
             self.next_looks = now + LOOKS_EVERY;
             ext::push(&mut ext_bytes, ext::TAG_PED_LOOKS, &mover::ped_looks_for(self.idx).to_bytes());
         }
         if let Some(bytes) = self.client.state(World::default(), &state, &ext_bytes) {
             if let Ok(Packet::State(m)) = Packet::decode(&bytes) {
-                sh.log_sent(self.idx, SentState { seq: m.seq, at: now, claim, actions, refusal_seen: false });
+                sh.log_sent(self.idx, SentState { seq: m.seq, at: now, claim, actions, health, refusal_seen: false });
             }
             self.link.send(bytes, now);
         }
@@ -588,6 +616,7 @@ impl Bot {
         for vid in mine {
             let (car, driving) = self.car_state(vid);
             let mut e = Vec::new();
+            ext::push(&mut e, ext::TAG_VEH_STATUS, &mover::veh_status_for(&car).to_bytes());
             if driving && looks_due {
                 ext::push(&mut e, ext::TAG_VEH_LOOKS, &mover::veh_looks_for(car.model).to_bytes());
             }
@@ -602,6 +631,7 @@ impl Bot {
         {
             let car = *car;
             let mut e = Vec::new();
+            ext::push(&mut e, ext::TAG_VEH_STATUS, &mover::veh_status_for(&car).to_bytes());
             if looks_due {
                 ext::push(&mut e, ext::TAG_VEH_LOOKS, &mover::veh_looks_for(car.model).to_bytes());
             }

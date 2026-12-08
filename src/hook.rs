@@ -2463,6 +2463,18 @@ struct CoopPeerSide {
     dress_applied: usize,
     /// Item by item does not show on this copy: it gets their outfit only from now on.
     items_off: bool,
+    /// Dying and coming back, and their health on the copy (`coop::sync`).
+    life: crate::coop::sync::PeerLife,
+    health: crate::coop::sync::PeerHealth,
+    /// When the copy was last knocked over, and whether "knocked over again" was logged for this fall.
+    ragdoll_at: Option<Instant>,
+    ragdoll_again_logged: bool,
+    /// Swimming as last logged.
+    swim_logged: bool,
+    /// When this copy was first looked at (a fresh copy's health is not trusted to say "dead"
+    /// for 3 s), and how many of their copies died here on their own (kept across copies).
+    born: Option<Instant>,
+    copy_deaths: u8,
 }
 
 /// What has been done to a car shown for co-op (its look), per car.
@@ -2473,6 +2485,28 @@ struct CoopCarSide {
     looks_tries: u8,
     looks_at: Option<Instant>,
     looks_done: bool,
+    /// Lights, siren, engine, horn, damage and steering set on it (`coop::sync::plan_car`).
+    applied: crate::coop::sync::CarApplied,
+    /// A wheeled road car (its steering is copied); worked out once.
+    wheeled: Option<bool>,
+    horn_logged: bool,
+    damage_logged: Option<[f32; 3]>,
+}
+
+impl CoopCarSide {
+    fn new(entity: u64) -> Self {
+        Self {
+            entity,
+            looks_ver: 0,
+            looks_tries: 0,
+            looks_at: None,
+            looks_done: false,
+            applied: crate::coop::sync::CarApplied::default(),
+            wheeled: None,
+            horn_logged: false,
+            damage_logged: None,
+        }
+    }
 }
 
 impl CoopPeerSide {
@@ -2514,6 +2548,13 @@ impl CoopPeerSide {
             dress_worn_first: 0,
             dress_applied: 0,
             items_off: false,
+            life: crate::coop::sync::PeerLife::default(),
+            health: crate::coop::sync::PeerHealth::default(),
+            ragdoll_at: None,
+            ragdoll_again_logged: false,
+            swim_logged: false,
+            born: None,
+            copy_deaths: 0,
         }
     }
 }
@@ -2586,16 +2627,19 @@ fn drive_coop_car(base: u64, rvas: &RvaTable, car: &crate::coop::CoopCarRender) 
 static COOP_CAR_MOTION: Mutex<Vec<(u64, [f32; 3], Instant, [f32; 3])>> = Mutex::new(Vec::new());
 
 /// The states of the cars you report (read only when a send is due, 20 times a second): position,
-/// full rotation from the car's own axes, and velocity (yours for the car you sit in, otherwise
-/// from how the car moved). A car gone from the game is reported to co-op instead.
+/// full rotation from the car's own axes, velocity (yours for the car you sit in, otherwise from
+/// how the car moved), and what the game says about its engine, lights, siren, steering, damage
+/// and (the car you drive) horn. A car gone from the game is reported to co-op instead.
+#[allow(clippy::too_many_arguments)]
 fn read_coop_car_states(
     base: u64,
     rvas: &RvaTable,
     ents: &[u64],
     cur_veh: Option<u64>,
+    driver_ped: Option<u64>,
     local_vel: [f32; 3],
     now: Instant,
-) -> Vec<(u64, crate::coop::VehicleState)> {
+) -> Vec<(u64, crate::coop::VehicleState, crate::coop::VehStatus)> {
     let mut motion = COOP_CAR_MOTION.lock().unwrap_or_else(|e| e.into_inner());
     motion.retain(|m| ents.contains(&m.0));
     let mut out = Vec::with_capacity(ents.len());
@@ -2631,6 +2675,9 @@ fn read_coop_car_states(
                 [0.0; 3]
             }
         };
+        let reading = read_coop_car_reading(base, rvas, veh, driver_ped.filter(|_| mine));
+        let (flags, health, steering, status) = reading.encode();
+        log_coop_car_reading(veh, model, flags, &status, now);
         out.push((
             veh,
             crate::coop::VehicleState {
@@ -2638,12 +2685,400 @@ fn read_coop_car_states(
                 pos: p,
                 rot: crate::coop::interp::quat_from_basis(r, f, u),
                 vel: if mine { local_vel } else { measured },
-                flags: if mine { crate::coop::vflag::ENGINE_ON } else { 0 },
-                ..crate::coop::VehicleState::default()
+                health,
+                steering,
+                flags,
             },
+            status,
         ));
     }
     out
+}
+
+// ---- Co-op: what the game says about people and cars ----------------------------------------
+//
+// Readers and setters from docs/research/sync-state/NOTES.md (exe 1.0.2.1), each behind its
+// rvas.json key: a missing key (0) leaves just that part out (read as `None`, never set). Offsets
+// are the ones NOTES.md quotes with their disassembly.
+
+/// Locomotion component (`get_ped_loco_comp`): current and target stance (0..=4).
+const LOCO_STANCE_CURRENT_OFF: u64 = 0x14;
+const LOCO_STANCE_TARGET_OFF: u64 = 0x18;
+/// Ragdoll state component (`ped_ragdoll_state_comp`): state word, low nibble 6 = ragdolling.
+const RAGDOLL_STATE_OFF: u64 = 0x4ac;
+/// Ragdoll component (`get_ped_ragdoll_comp`): flags byte, bit 6 = swimming (`IS_PED_SWIMMING`).
+const PED_SWIM_FLAGS_OFF: u64 = 0x234;
+const PED_SWIM_FLAG: u8 = 0x40;
+/// Fuel component (`get_veh_fuel_comp`): flags byte, bit 2 = engine running.
+const VEH_ENGINE_RUNNING_OFF: u64 = 0x10;
+const VEH_ENGINE_RUNNING: u8 = 0x04;
+/// Door lock component (`get_veh_door_lock_comp`): bits 0-2 headlight state, bits 3-5 siren. The
+/// trainer's door unlock rewrites the u32 here (C7b); co-op only reads it.
+const VEH_LIGHT_STATE_OFF: u64 = 0x60;
+const VEH_SIREN_BITS: u8 = 0x38;
+/// Engine component (`get_veh_engine_comp`): the lights buffer the headlight and high-beam setters
+/// write (byte 0 headlights, byte 1 high beams; see `apply_vehicle_light_channel`).
+const VEH_LIGHT_REQUEST_OFF: u64 = 0x278;
+
+/// A steady millisecond clock for the co-op sync logic.
+fn coop_ms(now: Instant) -> f64 {
+    now.saturating_duration_since(*MONO_EPOCH.get_or_init(Instant::now)).as_secs_f64() * 1000.0
+}
+
+/// The entity id (`u32` at `+0x9c`) of a ped or car.
+fn coop_entity_id(rvas: &RvaTable, ent: u64) -> Option<u32> {
+    if ent <= 0x10000 || rvas.ped_entity_id == 0 {
+        return None;
+    }
+    trainer::safe_read::<u32>((ent + rvas.ped_entity_id) as usize).filter(|&id| id != 0)
+}
+
+/// An ECS component of `ent` by its entity id (`fn_rva(u32 id) -> comp`), None when the key is
+/// missing or the entity has none.
+fn coop_comp(base: u64, rvas: &RvaTable, fn_rva: u64, ent: u64) -> Option<u64> {
+    if fn_rva == 0 {
+        return None;
+    }
+    let id = coop_entity_id(rvas, ent)?;
+    // SAFETY: verified 1-arg ECS getters `(u32 entity_id) -> component*` (NOTES.md).
+    let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+    let comp = get(id);
+    (comp > 0x10000).then_some(comp)
+}
+
+/// A `(CPed*) -> bool` reader (null-checked inside the game function), None without its key.
+fn coop_ped_bool(base: u64, fn_rva: u64, ped: u64) -> Option<bool> {
+    if fn_rva == 0 || ped <= 0x10000 {
+        return None;
+    }
+    // SAFETY: verified 1-arg `(CPed*) -> bool` (NOTES.md: ped_is_shooting, ped_is_swimming_under_water,
+    // ped_is_pressing_horn; each null-checks its argument and component).
+    let f: extern "system" fn(u64) -> u8 = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+    Some(f(ped) != 0)
+}
+
+/// The raw ragdoll state word of a ped (low nibble 6 = ragdolling).
+fn read_ped_ragdoll_state(base: u64, rvas: &RvaTable, ped: u64) -> Option<u32> {
+    let comp = coop_comp(base, rvas, rvas.fn_ped_ragdoll_state_comp, ped)?;
+    trainer::safe_read::<u32>((comp + RAGDOLL_STATE_OFF) as usize)
+}
+
+fn read_ped_ragdolling(base: u64, rvas: &RvaTable, ped: u64) -> Option<bool> {
+    read_ped_ragdoll_state(base, rvas, ped).map(crate::coop::sync::is_ragdoll_state)
+}
+
+fn read_ped_swimming(base: u64, rvas: &RvaTable, ped: u64) -> Option<bool> {
+    let comp = coop_comp(base, rvas, rvas.fn_get_ped_ragdoll_comp, ped)?;
+    trainer::safe_read::<u8>((comp + PED_SWIM_FLAGS_OFF) as usize).map(|b| b & PED_SWIM_FLAG != 0)
+}
+
+/// Current and target stance of a ped's locomotion.
+fn read_ped_loco_stance(base: u64, rvas: &RvaTable, ped: u64) -> Option<(u32, u32)> {
+    let comp = coop_comp(base, rvas, rvas.fn_get_ped_loco_comp, ped)?;
+    Some((
+        trainer::safe_read::<u32>((comp + LOCO_STANCE_CURRENT_OFF) as usize)?,
+        trainer::safe_read::<u32>((comp + LOCO_STANCE_TARGET_OFF) as usize)?,
+    ))
+}
+
+/// Sets a ped's health (`health_comp_set_health`, which runs the game's own death when it is 0).
+fn set_ped_health_value(base: u64, rvas: &RvaTable, ped: u64, hp: f32) -> bool {
+    if ped <= 0x10000 || !hp.is_finite() || rvas.fn_get_ped_health_comp == 0 || rvas.fn_health_comp_set_health == 0 {
+        return false;
+    }
+    // SAFETY: verified `get_ped_health_comp(CPed*, create) -> CHealthComponent*` and
+    // `health_comp_set_health(comp, f32, 0)` (as `apply_ped_health_damage`).
+    let get_hc: extern "system" fn(u64, u8) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
+    let hc = get_hc(ped, 1);
+    if hc <= 0x10000 {
+        return false;
+    }
+    let set_hp: extern "system" fn(u64, f32, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
+    set_hp(hc, hp.max(0.0), 0);
+    true
+}
+
+/// What the game says about a car you report. `horn_ped`: you, when you are at its wheel.
+fn read_coop_car_reading(base: u64, rvas: &RvaTable, veh: u64, horn_ped: Option<u64>) -> crate::coop::sync::CarReading {
+    let mut r = crate::coop::sync::CarReading::default();
+    if let Some(c) = coop_comp(base, rvas, rvas.fn_get_veh_fuel_comp, veh) {
+        r.engine_on = trainer::safe_read::<u8>((c + VEH_ENGINE_RUNNING_OFF) as usize).map(|b| b & VEH_ENGINE_RUNNING != 0);
+    }
+    let state = coop_comp(base, rvas, rvas.fn_get_veh_door_lock_comp, veh)
+        .and_then(|c| trainer::safe_read::<u8>((c + VEH_LIGHT_STATE_OFF) as usize));
+    if let Some(b) = state {
+        r.siren = Some(b & VEH_SIREN_BITS != 0);
+    }
+    let request = coop_comp(base, rvas, rvas.fn_get_veh_engine_comp, veh)
+        .and_then(|c| trainer::safe_read::<[u8; 2]>((c + VEH_LIGHT_REQUEST_OFF) as usize));
+    if let (Some([head, high]), Some(b)) = (request, state) {
+        r.lights = Some((head, high, b & 7));
+    }
+    if let Some(ped) = horn_ped {
+        r.horn = coop_ped_bool(base, rvas.fn_ped_is_pressing_horn, ped);
+    }
+    if rvas.fn_veh_get_steering_from_comp != 0
+        && let Some(c) = coop_comp(base, rvas, rvas.fn_veh_steer_comp, veh)
+    {
+        // SAFETY: verified `veh_get_steering_from_comp(steer_comp*) -> f32` (NOTES.md §10).
+        let f: extern "system" fn(u64) -> f32 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_get_steering_from_comp) as usize) };
+        r.steer = Some(f(c)).filter(|a| a.is_finite());
+    }
+    if rvas.fn_veh_get_engine_health_h != 0
+        && rvas.fn_veh_get_body_health_h != 0
+        && rvas.fn_veh_get_petrol_tank_health_h != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        // SAFETY: verified `(*const ScriptHandle) -> f32` part health getters; each resolves the
+        // handle and the damage component and returns full health when either is missing.
+        let get = |rva: u64| {
+            let f: extern "system" fn(*const trainer::ScriptHandle) -> f32 =
+                unsafe { std::mem::transmute((base + rva) as usize) };
+            f(&h)
+        };
+        let d = [get(rvas.fn_veh_get_engine_health_h), get(rvas.fn_veh_get_body_health_h), get(rvas.fn_veh_get_petrol_tank_health_h)];
+        if d.iter().all(|v| v.is_finite()) {
+            r.damage = Some(d.map(|v| v.clamp(0.0, 1.0)));
+        }
+    }
+    r
+}
+
+/// What was last logged about each car you report: switches, raw light state, steering range.
+struct CoopCarReadLog {
+    veh: u64,
+    switches: Option<(u8, u8)>,
+    steer_min: f32,
+    steer_max: f32,
+    steer_logged: (f32, f32),
+    steer_at: Option<Instant>,
+}
+
+static COOP_CAR_READ_LOG: Mutex<Vec<CoopCarReadLog>> = Mutex::new(Vec::new());
+
+/// Logs a car's switches when they change, and the range its steering angle has covered (at
+/// most every 10 s, when it grew), so a test drive shows what is sent.
+fn log_coop_car_reading(veh: u64, model: u64, flags: u8, status: &crate::coop::VehStatus, now: Instant) {
+    use crate::coop::vstat;
+    let mut logs = COOP_CAR_READ_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if logs.len() > 32 {
+        logs.clear();
+    }
+    let i = match logs.iter().position(|l| l.veh == veh) {
+        Some(i) => i,
+        None => {
+            logs.push(CoopCarReadLog { veh, switches: None, steer_min: 0.0, steer_max: 0.0, steer_logged: (0.0, 0.0), steer_at: None });
+            logs.len() - 1
+        }
+    };
+    let l = &mut logs[i];
+    let sw = (flags, status.light_state);
+    if l.switches != Some(sw) {
+        l.switches = Some(sw);
+        crate::coop::coop_log(&format!("my car {model:#x}: {}", crate::coop::sync::describe_car_switches(flags, status)));
+    }
+    if status.has(vstat::STEER) {
+        l.steer_min = l.steer_min.min(status.steer);
+        l.steer_max = l.steer_max.max(status.steer);
+        let grew = l.steer_min < l.steer_logged.0 - 0.05 || l.steer_max > l.steer_logged.1 + 0.05;
+        if grew && l.steer_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10)) {
+            l.steer_at = Some(now);
+            l.steer_logged = (l.steer_min, l.steer_max);
+            crate::coop::coop_log(&format!(
+                "my car {model:#x}: steering angle seen from {:.3} to {:.3} (now {:.3})",
+                l.steer_min, l.steer_max, status.steer
+            ));
+        }
+    }
+}
+
+/// Sets on a car copy what its controller's game says (lights, siren, engine, horn, damage,
+/// steering), as `coop::sync::plan_car` says: switches when they change, the horn while held.
+fn apply_coop_car_status(base: u64, rvas: &RvaTable, side: &mut CoopCarSide, car: &crate::coop::CoopCarRender, now: Instant) {
+    use crate::coop::sync::{CarPlan, HornAction, plan_car};
+    let Some(status) = car.status else {
+        return;
+    };
+    let wheeled = *side.wheeled.get_or_insert_with(|| {
+        let w = vehicle_is_road_class_safe(car.entity, rvas);
+        crate::coop::coop_log(&format!(
+            "car #{}: {}",
+            car.vehicle_id,
+            if w { "a wheeled road car, its steering is copied" } else { "not a wheeled road car, its steering is left alone" }
+        ));
+        w
+    });
+    let before = side.applied;
+    let plan = plan_car(&mut side.applied, car.flags, Some(&status), wheeled, coop_ms(now));
+    if plan == CarPlan::NOTHING {
+        return;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, car.entity) else {
+        // Not set: try again next frame.
+        side.applied = before;
+        return;
+    };
+    let call_u8 = |rva: u64, v: bool| {
+        if rva != 0 {
+            // SAFETY: verified `(*const ScriptHandle, u8)` setters: veh_set_headlights_native,
+            // veh_set_highbeams_native (as `apply_vehicle_light_channel`), veh_set_siren_h.
+            let f: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe { std::mem::transmute((base + rva) as usize) };
+            f(&h, u8::from(v));
+        }
+    };
+    let onoff = |b: bool| if b { "on" } else { "off" };
+    let mut said = Vec::new();
+    if let Some(on) = plan.engine
+        && rvas.fn_veh_set_engine_on_h != 0
+    {
+        // SAFETY: verified `veh_set_engine_on_h(&h, on, instantly, disable_autostart)`; the copy is
+        // a live car (checked by the caller), which the function needs.
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_on_h) as usize) };
+        f(&h, u8::from(on), 1, 1);
+        said.push(format!("engine {}", onoff(on)));
+    }
+    if let Some(on) = plan.lights {
+        call_u8(rvas.fn_veh_set_headlights_native, on);
+        said.push(format!("headlights {}", onoff(on)));
+    }
+    if let Some(on) = plan.high_beams {
+        call_u8(rvas.fn_veh_set_highbeams_native, on);
+        said.push(format!("high beams {}", onoff(on)));
+    }
+    if let Some(on) = plan.siren {
+        call_u8(rvas.fn_veh_set_siren_h, on);
+        said.push(format!("siren {}", onoff(on)));
+    }
+    match plan.horn {
+        HornAction::Play(d) if rvas.fn_veh_play_horn_for_duration_h != 0 => {
+            // SAFETY: verified `veh_play_horn_for_duration_h(&h, i32)` (null-checks the car).
+            let f: extern "system" fn(*const trainer::ScriptHandle, i32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_play_horn_for_duration_h) as usize) };
+            f(&h, d);
+            if !side.horn_logged {
+                side.horn_logged = true;
+                said.push(format!("horn sounding while its driver holds it ({d} at a time)"));
+            }
+        }
+        HornAction::Stop if rvas.fn_veh_stop_horn_h != 0 => {
+            // SAFETY: verified `veh_stop_horn_h(&h)` (null-checks the car).
+            let f: extern "system" fn(*const trainer::ScriptHandle) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_stop_horn_h) as usize) };
+            f(&h);
+        }
+        _ => {}
+    }
+    if let Some([engine, body, petrol]) = plan.damage {
+        for (rva, v) in [
+            (rvas.fn_veh_set_engine_health_h, engine),
+            (rvas.fn_veh_set_body_health_h, body),
+            (rvas.fn_veh_set_petrol_tank_health_h, petrol),
+        ] {
+            if rva != 0 {
+                // SAFETY: verified `(*const ScriptHandle, f32 health 0..1)` part health setters.
+                let f: extern "system" fn(*const trainer::ScriptHandle, f32) = unsafe { std::mem::transmute((base + rva) as usize) };
+                f(&h, v);
+            }
+        }
+        let big = side.damage_logged.is_none_or(|d| d.iter().zip([engine, body, petrol]).any(|(a, b)| (a - b).abs() >= 0.1));
+        if big {
+            side.damage_logged = Some([engine, body, petrol]);
+            said.push(format!("damage set: engine {engine:.2}, body {body:.2}, petrol tank {petrol:.2}"));
+        }
+    }
+    if let Some(s) = plan.steer
+        && rvas.fn_veh_set_steer_bias_h != 0
+        && coop_comp(base, rvas, rvas.fn_veh_steer_comp, car.entity).is_some()
+    {
+        // SAFETY: verified `veh_set_steer_bias_h(&h, f32)`; it does not null-check the steering
+        // component, so it is only called when `veh_steer_comp` found one.
+        let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_steer_bias_h) as usize) };
+        f(&h, s);
+    }
+    if plan.engine.is_some() || plan.lights.is_some() || plan.high_beams.is_some() || plan.siren.is_some() {
+        let copy_state = coop_comp(base, rvas, rvas.fn_get_veh_door_lock_comp, car.entity)
+            .and_then(|c| trainer::safe_read::<u8>((c + VEH_LIGHT_STATE_OFF) as usize))
+            .map_or_else(|| "?".to_owned(), |b| (b & 7).to_string());
+        said.push(format!("(game light state: theirs {}, this copy's {copy_state} before)", status.light_state));
+    }
+    if !said.is_empty() {
+        crate::coop::coop_log(&format!("car #{}: {}", car.vehicle_id, said.join(", ")));
+    }
+}
+
+/// What happens to a player's copy as they die and come back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoopLife {
+    Alive,
+    /// Dead: left lying (no movement, weapon or actions).
+    Dead,
+    /// To be replaced by a fresh copy (they came back).
+    Replace,
+}
+
+/// Kills a player's copy when they die and asks for a fresh one when they are back
+/// (`coop::sync::PeerLife`); keeps its health at their share of their maximum meanwhile.
+fn apply_coop_peer_life(base: u64, rvas: &RvaTable, st: &mut CoopPeerSide, p_ptr: u64, peer: &crate::coop::RemotePeerRenderState, now: Instant) -> CoopLife {
+    use crate::coop::act;
+    use crate::coop::sync::LifeStep;
+    let Some(a) = peer.actions else {
+        return CoopLife::Alive;
+    };
+    let ms = coop_ms(now);
+    let sender_dead = a.flags & act::DEAD != 0;
+    let copy_hp = ensure_read_ped_health(base, rvas, p_ptr);
+    // A copy that reads dead while its player lives counts only once it has been there 3 s.
+    let settled = now.duration_since(*st.born.get_or_insert(now)) >= Duration::from_secs(3);
+    let copy_dead = copy_hp.map(|(cur, _)| cur <= 0.0).filter(|&d| !d || settled || sender_dead);
+    match st.life.step(sender_dead, copy_dead, ms) {
+        LifeStep::Kill => {
+            let ok = set_ped_health_value(base, rvas, p_ptr, 0.0);
+            crate::coop::coop_log(&format!(
+                "{} died: {}",
+                peer.name,
+                if ok { "their copy is killed too" } else { "could not kill their copy (get_ped_health_comp or health_comp_set_health missing)" }
+            ));
+        }
+        LifeStep::GiveUp => {
+            crate::coop::coop_log(&format!(
+                "{} is dead but their copy would not die (health {:?}): it stays standing until they are back",
+                peer.name,
+                copy_hp.map(|h| h.0)
+            ));
+        }
+        LifeStep::Revive => {
+            crate::coop::coop_log(&format!("{} is alive again: replacing their copy with a fresh one", peer.name));
+            return CoopLife::Replace;
+        }
+        LifeStep::Replace => {
+            // Died here while they live (an explosion, a fall): a fresh copy, three times at most.
+            st.copy_deaths = st.copy_deaths.saturating_add(1);
+            if st.copy_deaths <= 3 {
+                crate::coop::coop_log(&format!("{}'s copy died here while they live: replacing it with a fresh one", peer.name));
+                return CoopLife::Replace;
+            }
+            if st.copy_deaths == 4 {
+                crate::coop::coop_log(&format!("{}'s copies keep dying here: leaving this one as it is", peer.name));
+            }
+        }
+        LifeStep::None => {}
+    }
+    if sender_dead {
+        return if st.life.holding() { CoopLife::Dead } else { CoopLife::Alive };
+    }
+    if let (Some(frac), Some((cur, max))) = (peer.ped_status.and_then(|s| s.fraction()), copy_hp)
+        && max > 0.0
+        && cur > 0.0
+        && let Some(f) = st.health.step(frac, ms)
+    {
+        let _ = set_ped_health_value(base, rvas, p_ptr, f * max);
+    }
+    CoopLife::Alive
 }
 
 // ---- Co-op: actions and looks ---------------------------------------------------------------
@@ -2672,11 +3107,26 @@ struct CoopActSender {
     looks_at: Option<Instant>,
     ped_looks: Option<crate::coop::PedLooks>,
     veh_looks: Option<crate::coop::VehLooks>,
+    /// What the game said last frame (`coop::sync::PedSender`).
+    ped: crate::coop::sync::PedSender,
+    /// A burst of fire, for one log line when it ends: since when, last activity, frames the
+    /// game's shooting flag was on, times it came on, times the weapon timer moved.
+    fire_since: Option<Instant>,
+    fire_last: Option<Instant>,
+    fire_frames: u32,
+    fire_edges: u32,
+    fire_timer: u32,
+    fire_was_on: bool,
+    /// Which of the game readers were missing, logged once.
+    missing_logged: bool,
 }
 
 static COOP_ACT_SENDER: Mutex<Option<CoopActSender>> = Mutex::new(None);
 
-/// Your actions this frame, and your looks (read every 2 seconds).
+/// Your actions this frame, your health, and your looks (read every 2 seconds). Falling over,
+/// stance, swimming, death and shooting come from the game (NOTES.md readers); where a reader's
+/// rvas.json key is missing, the older guesses stand in (tilt and the trainer's own knock-over
+/// for falling over, the trainer's stance option for stance, the weapon timer for shots).
 #[allow(clippy::too_many_arguments)]
 fn coop_local_actions_and_looks(
     base: u64,
@@ -2688,8 +3138,14 @@ fn coop_local_actions_and_looks(
     weapon_hash: u32,
     vel: [f32; 3],
     cam: Option<([f32; 3], [f32; 3])>,
-) -> (crate::coop::ActionState, Option<crate::coop::PedLooks>, Option<crate::coop::VehLooks>) {
+) -> (
+    crate::coop::ActionState,
+    Option<crate::coop::PedStatus>,
+    Option<crate::coop::PedLooks>,
+    Option<crate::coop::VehLooks>,
+) {
     use crate::coop::act;
+    use crate::coop::sync::{PedEvent, PedReading, stance_from_loco};
     let now = Instant::now();
     let mut g = COOP_ACT_SENDER.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(CoopActSender::default);
@@ -2705,13 +3161,86 @@ fn coop_local_actions_and_looks(
             a.aim_at = p;
         }
     }
-    // Shots (the weapon's own cooldown timer moving on), and punches (attack with bare hands).
-    if on_foot && detect_weapon_shot_rising_edge(base, rvas, ped, &COOP_SHOT_WEP, &COOP_SHOT_NEXT) && weapon_hash != 0 {
-        a.shots = a.shots.wrapping_add(1);
-        if let Some(p) = aim_point {
-            a.aim_at = p;
-        }
+    // What the game says this frame. Shots: the game's shooting flag coming on, or the weapon's
+    // own cooldown timer moving on (once a frame at most).
+    let shot_timer = on_foot && detect_weapon_shot_rising_edge(base, rvas, ped, &COOP_SHOT_WEP, &COOP_SHOT_NEXT) && weapon_hash != 0;
+    let loco = read_ped_loco_stance(base, rvas, ped);
+    let ragdoll_word = read_ped_ragdoll_state(base, rvas, ped);
+    let health = read_ped_health(base, rvas, ped);
+    let reading = PedReading {
+        ragdoll: ragdoll_word.map(crate::coop::sync::is_ragdoll_state),
+        stance: loco.and_then(|(c, t)| stance_from_loco(c, t)),
+        swimming: read_ped_swimming(base, rvas, ped),
+        under_water: coop_ped_bool(base, rvas.fn_ped_is_swimming_under_water, ped),
+        shooting: coop_ped_bool(base, rvas.fn_ped_is_shooting, ped),
+        shot_timer,
+        dead: health.filter(|&(_, max)| max > 0.0).map(|(cur, _)| cur <= 0.0),
+    };
+    if !s.missing_logged {
+        s.missing_logged = true;
+        let missing: Vec<&str> = [
+            (reading.ragdoll.is_none(), "falling over (ped_ragdoll_state_comp)"),
+            (loco.is_none(), "stance (get_ped_loco_comp)"),
+            (reading.swimming.is_none(), "swimming (get_ped_ragdoll_comp)"),
+            (reading.under_water.is_none(), "under water (ped_is_swimming_under_water)"),
+            (reading.shooting.is_none(), "shooting (ped_is_shooting)"),
+            (health.is_none(), "health and death (get_ped_health_comp, health_comp_cur_off, health_comp_max_off)"),
+        ]
+        .into_iter()
+        .filter_map(|(m, what)| m.then_some(what))
+        .collect();
+        crate::coop::coop_log(&if missing.is_empty() {
+            "reading falling over, stance, swimming, shooting and health from the game".to_owned()
+        } else {
+            format!("not read from the game (rvas.json keys missing or nothing there yet): {}", missing.join("; "))
+        });
     }
+    let shots_before = a.shots;
+    for ev in s.ped.step(&reading, a) {
+        let line = match ev {
+            PedEvent::Ragdoll(true) => format!("I fell over (ragdoll state {:#x})", ragdoll_word.unwrap_or(0)),
+            PedEvent::Ragdoll(false) => format!("I am up again (ragdoll state {:#x})", ragdoll_word.unwrap_or(0)),
+            PedEvent::Swimming(on) => (if on { "I am swimming" } else { "I am out of the water" }).to_owned(),
+            PedEvent::UnderWater(on) => (if on { "I am under water" } else { "I am at the surface" }).to_owned(),
+            PedEvent::Died => format!("I died (health {:?})", health),
+            PedEvent::Alive => format!("I am alive (health {:?})", health),
+            PedEvent::Stance(st) => {
+                let (c, t) = loco.unwrap_or((0, 0));
+                format!("my stance is {st} (locomotion current {c}, target {t})")
+            }
+        };
+        crate::coop::coop_log(&line);
+    }
+    if a.shots != shots_before
+        && let Some(p) = aim_point
+    {
+        a.aim_at = p;
+    }
+    // One line per burst of fire: how the game's shooting flag and the weapon timer behaved.
+    let flag_on = reading.shooting == Some(true);
+    if flag_on || shot_timer {
+        s.fire_since.get_or_insert(now);
+        s.fire_last = Some(now);
+        s.fire_frames += u32::from(flag_on);
+        s.fire_edges += u32::from(flag_on && !s.fire_was_on);
+        s.fire_timer += u32::from(shot_timer);
+    } else if let (Some(since), Some(last)) = (s.fire_since, s.fire_last)
+        && now.duration_since(last) >= Duration::from_secs(1)
+    {
+        crate::coop::coop_log(&format!(
+            "I fired for {:.1} s: shooting flag on {} frames, came on {} times; weapon timer moved {} times",
+            last.duration_since(since).as_secs_f32(),
+            s.fire_frames,
+            s.fire_edges,
+            s.fire_timer
+        ));
+        s.fire_since = None;
+        s.fire_last = None;
+        s.fire_frames = 0;
+        s.fire_edges = 0;
+        s.fire_timer = 0;
+    }
+    s.fire_was_on = flag_on;
     let fire = input_fire_held();
     if fire && !s.fire_was_down && on_foot && !menu && weapon_hash == 0 {
         a.melees = a.melees.wrapping_add(1);
@@ -2735,25 +3264,30 @@ fn coop_local_actions_and_looks(
     if s.in_air_until.is_some_and(|t| now < t) {
         a.flags |= act::IN_AIR;
     }
-    // Falling over: knocked over by the trainer, or the body tipped well over.
+    // Without the game's ragdoll reader: knocked over by the trainer, or the body tipped well over.
     let events = COOP_LOCAL_RAGDOLLS.load(Ordering::Relaxed);
-    let tilted = on_foot && up_z < 0.5;
-    if events != s.ragdolls_seen {
-        s.ragdolls_seen = events;
-        a.ragdolls = a.ragdolls.wrapping_add(1);
-        s.tilt_quiet_until = Some(now + Duration::from_secs(4));
-    } else if tilted && !s.tilted && s.tilt_quiet_until.is_none_or(|t| now >= t) {
-        a.ragdolls = a.ragdolls.wrapping_add(1);
+    if reading.ragdoll.is_none() {
+        let tilted = on_foot && up_z < 0.5;
+        if events != s.ragdolls_seen {
+            a.ragdolls = a.ragdolls.wrapping_add(1);
+            s.tilt_quiet_until = Some(now + Duration::from_secs(4));
+        } else if tilted && !s.tilted && s.tilt_quiet_until.is_none_or(|t| now >= t) {
+            a.ragdolls = a.ragdolls.wrapping_add(1);
+        }
+        s.tilted = tilted;
+        if tilted {
+            a.flags |= act::RAGDOLL;
+        }
     }
-    s.tilted = tilted;
-    if tilted {
-        a.flags |= act::RAGDOLL;
-    }
-    // A stance the trainer set ends when you sprint or jump (the game stands you back up).
+    s.ragdolls_seen = events;
+    // Without the game's stance reader: the stance the trainer set, which ends when you sprint or
+    // jump (the game stands you back up).
     if (vel[0].powi(2) + vel[1].powi(2)).sqrt() > 5.0 || a.flags & act::IN_AIR != 0 || !on_foot {
         COOP_LOCAL_STANCE.store(0, Ordering::Relaxed);
     }
-    a.stance = COOP_LOCAL_STANCE.load(Ordering::Relaxed);
+    if reading.stance.is_none() {
+        a.stance = COOP_LOCAL_STANCE.load(Ordering::Relaxed);
+    }
     let (d, c, f, q) = *COOP_LOCAL_ANIM.lock().unwrap_or_else(|e| e.into_inner());
     a.anim_dict = d;
     a.anim_clip = c;
@@ -2791,7 +3325,8 @@ fn coop_local_actions_and_looks(
     if driving.is_none() {
         s.veh_looks = None;
     }
-    (acts, s.ped_looks.clone(), s.veh_looks.clone())
+    let ped_status = health.map(|(cur, max)| crate::coop::PedStatus { health: cur, max_health: max });
+    (acts, ped_status, s.ped_looks.clone(), s.veh_looks.clone())
 }
 
 /// A person's outfit and the clothing on it (`None` for animals).
@@ -3191,7 +3726,20 @@ fn apply_coop_peer_actions(
     let fell = a.ragdolls != seen.ragdolls;
     let punched = a.melees != seen.melees;
     let shot = a.shots != seen.shots;
+    // Their game's shooting flag held (full auto): keeps a burst a shot started going.
+    let firing_held = a.flags & act::SHOOTING != 0;
     let speed = (peer.vel[0].powi(2) + peer.vel[1].powi(2)).sqrt();
+    // Swimming: the water moves the copy (nothing to set); logged with whether the copy swims too.
+    let swimming = a.flags & act::SWIMMING != 0;
+    if swimming != st.swim_logged {
+        st.swim_logged = swimming;
+        let copy = read_ped_swimming(base, rvas, p_ptr).map_or("unknown", |b| if b { "yes" } else { "not yet" });
+        crate::coop::coop_log(&if swimming {
+            format!("{} is swimming{} (their copy swims here: {copy})", peer.name, if a.flags & act::UNDER_WATER != 0 { " under water" } else { "" })
+        } else {
+            format!("{} is out of the water", peer.name)
+        });
+    }
     let (sn, cs) = peer.interp_heading_deg.to_radians().sin_cos();
     let fwd = [-sn, cs];
     let pos = peer.interp_pos;
@@ -3206,12 +3754,24 @@ fn apply_coop_peer_actions(
 
     if fell {
         trigger_ped_nm_ragdoll(base, rvas, p_ptr, 1500, 4000);
+        st.ragdoll_at = Some(now);
+        st.ragdoll_again_logged = false;
         st.busy_until = Some(now + Duration::from_secs(3));
         st.combat_until = None;
         st.combat_at = None;
         st.anim_on = 0;
         st.pace = 0;
     } else if a.flags & act::RAGDOLL != 0 {
+        // Still down there; a copy that got up too soon is knocked over again.
+        let since = st.ragdoll_at.map(|t| now.duration_since(t).as_secs_f64() * 1000.0);
+        if crate::coop::sync::ragdoll_retrigger(true, read_ped_ragdolling(base, rvas, p_ptr), since) {
+            trigger_ped_nm_ragdoll(base, rvas, p_ptr, 1000, 2500);
+            st.ragdoll_at = Some(now);
+            if !st.ragdoll_again_logged {
+                st.ragdoll_again_logged = true;
+                crate::coop::coop_log(&format!("{} is still down: knocking their copy over again", peer.name));
+            }
+        }
         st.busy_until = Some(st.busy_until.map_or(now, |t| t.max(now)) + Duration::from_millis(100));
     }
     if jumped && !fell {
@@ -3255,6 +3815,9 @@ fn apply_coop_peer_actions(
                 }
             }
         }
+    }
+    if firing_held && !fell && st.combat_at.is_some() {
+        st.combat_until = Some(now + Duration::from_millis(1200));
     }
     if st.combat_at.is_some() {
         if st.combat_until.is_some_and(|t| now < t) {
@@ -29876,7 +30439,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         -1
     };
 
-    let (my_actions, my_looks, my_car_looks) = coop_local_actions_and_looks(
+    let (my_actions, my_status, my_looks, my_car_looks) = coop_local_actions_and_looks(
         base,
         rvas,
         ped,
@@ -29888,8 +30451,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         cam_mat.map(|(_, cf, _, cp)| (cf, cp)),
     );
     // The cars you simulate for everyone, read only when their states are due (20 times a second).
+    let driver_ped = cur_veh.filter(|_| local_seat.is_none()).map(|_| ped);
     let car_states = crate::coop::cars_to_report()
-        .map_or_else(Vec::new, |ents| read_coop_car_states(base, rvas, &ents, cur_veh, vel, now));
+        .map_or_else(Vec::new, |ents| read_coop_car_states(base, rvas, &ents, cur_veh, driver_ped, vel, now));
     let local_frame = crate::coop::LocalCoopFrame {
         ped_model,
         pos,
@@ -29903,6 +30467,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         hour,
         minute,
         actions: my_actions,
+        ped_status: my_status,
         ped_looks: my_looks,
         veh_looks: my_car_looks,
         car_states,
@@ -29982,16 +30547,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 continue;
             }
             drive_coop_car(base, rvas, car);
+            let i = match car_side.iter().position(|c| c.entity == car.entity) {
+                Some(i) => i,
+                None => {
+                    car_side.push(CoopCarSide::new(car.entity));
+                    car_side.len() - 1
+                }
+            };
             if let Some(l) = &car.looks {
-                let i = match car_side.iter().position(|c| c.entity == car.entity) {
-                    Some(i) => i,
-                    None => {
-                        car_side.push(CoopCarSide { entity: car.entity, looks_ver: 0, looks_tries: 0, looks_at: None, looks_done: false });
-                        car_side.len() - 1
-                    }
-                };
                 apply_coop_car_looks(base, rvas, &mut car_side[i], l, now);
             }
+            apply_coop_car_status(base, rvas, &mut car_side[i], car, now);
         }
     }
     if let Some(sp) = actions.spawn_cars.first() {
@@ -30054,9 +30620,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         let st = &mut side[idx];
         if st.ped != p_ptr {
             // A new person was spawned for them: nothing has been done to this one yet.
-            let aim_target = st.aim_target;
+            let (aim_target, copy_deaths) = (st.aim_target, st.copy_deaths);
             *st = CoopPeerSide::new(peer.peer_id, p_ptr, st.leader);
             st.aim_target = aim_target;
+            st.copy_deaths = copy_deaths;
         }
 
         // In a car: in its seat (the server says which), never moved by hand meanwhile.
@@ -30085,10 +30652,28 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
         };
 
-        // Their actions (shots, jumps, emotes...): may hold back the movement code below.
-        let hold = apply_coop_peer_actions(base, rvas, st, p_ptr, &peer, !seated && !peer.in_vehicle, ped, now);
+        // Dead: the copy dies too and lies there; back: a fresh copy (spawned on a later tick).
+        let life = apply_coop_peer_life(base, rvas, st, p_ptr, &peer, now);
+        if life == CoopLife::Replace {
+            if rvas.fn_destroy_entity != 0 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p_ptr) {
+                let destroy: extern "system" fn(u64, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+                destroy(p_ptr, 0);
+                crate::coop::set_peer_ped_ptr(peer.peer_id, 0);
+            } else {
+                crate::coop::coop_log("cannot replace the copy: destroy_entity is missing from rvas.json");
+            }
+            continue;
+        }
+        let dead = life == CoopLife::Dead;
+        let swimming = peer.actions.is_some_and(|a| a.flags & crate::coop::act::SWIMMING != 0);
 
-        if !seated && peer.in_vehicle {
+        // Their actions (shots, jumps, emotes...): may hold back the movement code below.
+        let hold = if dead { 0 } else { apply_coop_peer_actions(base, rvas, st, p_ptr, &peer, !seated && !peer.in_vehicle, ped, now) };
+
+        if dead {
+            // Lying where they died.
+        } else if !seated && peer.in_vehicle {
             // In a car not shown here (yet): kept with it, lightly (no task reset, no velocity).
             let _ = set_entity_position_light(p_ptr, target_pos);
         } else if !seated {
@@ -30167,7 +30752,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     let k = if pace == 0 { 0.15 } else { 0.1 };
                     let _ = set_entity_position_light(p_ptr, [here[0] + err[0] * k, here[1] + err[1] * k, here[2] + err[2] * k]);
                 }
-                if hold == 0 && pace == 0 && dist < 0.8 && due(st.face_at, 1.5) {
+                if hold == 0 && pace == 0 && dist < 0.8 && !swimming && due(st.face_at, 1.5) {
                     // Standing: turn to face the way they face (only when clearly off, as this resets
                     // what the person is doing).
                     let cur_heading = here_basis.map_or(target_heading, |b| (-b.1[0]).atan2(b.1[1]).to_degrees());
@@ -30192,7 +30777,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
 
         // Their weapon, in their hands (fists when they hold nothing).
-        if st.weapon != peer.weapon_hash && due(st.weapon_try, 1.0) {
+        if !dead && st.weapon != peer.weapon_hash && due(st.weapon_try, 1.0) {
             st.weapon_try = Some(now);
             if peer.weapon_hash == 0 {
                 sync_ped_default_unarmed_weapon(base, rvas, p_ptr);

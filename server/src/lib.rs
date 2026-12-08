@@ -169,6 +169,15 @@ fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum()
 }
 
+/// Drops every extension record but those with the given tags.
+fn keep_only(e: &mut Vec<u8>, tags: &[u8]) {
+    let kept: Vec<(u8, Vec<u8>)> = ext::records(e).filter(|(t, _)| tags.contains(t)).map(|(t, b)| (t, b.to_vec())).collect();
+    e.clear();
+    for (t, b) in kept {
+        ext::push(e, t, &b);
+    }
+}
+
 /// The next id after `last` that is not 0 and not taken.
 fn next_id(last: &mut u16, taken: impl Fn(u16) -> bool) -> u16 {
     loop {
@@ -636,16 +645,13 @@ impl Server {
             let addr = self.players[i].addr;
             out.extend(self.snapshot_for(i, now).encode_split().into_iter().map(|b| (addr, b)));
         }
-        // Looks go out once per time they arrive; what the player is doing goes in every snapshot.
+        // Looks go out once per time they arrive; states (what the player is doing, their health,
+        // what a car's game says) go in every snapshot.
         for p in &mut self.players {
-            let actions = ext::find(&p.ext, ext::TAG_ACTIONS).map(<[u8]>::to_vec);
-            p.ext.clear();
-            if let Some(a) = actions {
-                ext::push(&mut p.ext, ext::TAG_ACTIONS, &a);
-            }
+            keep_only(&mut p.ext, &[ext::TAG_ACTIONS, ext::TAG_PED_STATUS]);
         }
         for v in &mut self.vehicles {
-            v.ext.clear();
+            keep_only(&mut v.ext, &[ext::TAG_VEH_STATUS]);
         }
         let second = self.second(now);
         self.refused.retain(|_, (last, _)| now.saturating_duration_since(*last) < Duration::from_secs(60));
@@ -1514,7 +1520,44 @@ mod tests {
         let second = snapshot(&s.tick(t), addr(2));
         assert!(ext::find(&second.players[0].ext, ext::TAG_ACTIONS).is_some(), "actions repeat");
         assert!(ext::find(&second.players[0].ext, ext::TAG_PED_LOOKS).is_none(), "looks once");
-        assert!(second.vehicles[0].ext.is_empty());
+        assert!(second.vehicles[0].ext.is_empty(), "no status was sent for it, and its looks went once");
+    }
+
+    #[test]
+    fn health_and_car_status_go_in_every_snapshot_unchanged() {
+        use tides_coop_proto::{PedStatus, VehStatus, vflag, vstat};
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let mut ann = Tc::join(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join(&mut s, 2, "Bob", t);
+        bob.at(&mut s, on_foot(0.0), t);
+        let dead = ActionState { flags: tides_coop_proto::act::DEAD | tides_coop_proto::act::SWIMMING, ragdolls: 4, ..ActionState::default() };
+        let hp = PedStatus { health: 0.0, max_health: 150.0 };
+        let mut e = Vec::new();
+        ext::push(&mut e, ext::TAG_ACTIONS, &dead.to_bytes());
+        ext::push(&mut e, ext::TAG_PED_STATUS, &hp.to_bytes());
+        ext::push(&mut e, ext::TAG_PED_LOOKS, &PedLooks { version: 2, outfit: 0x55, items: vec![1, 2] }.to_bytes());
+        ann.send(&mut s, on_foot(1.0), NOON, &e, t);
+        let id = ann.register(&mut s, 1, car(1.0, 0xAA), t);
+        let st = VehStatus { have: vstat::LIGHTS | vstat::STEER | vstat::DAMAGE, steer: -0.42, engine: 100, body: 200, petrol: 255, light_state: 3 };
+        let mut ce = Vec::new();
+        ext::push(&mut ce, ext::TAG_VEH_STATUS, &st.to_bytes());
+        ext::push(&mut ce, ext::TAG_VEH_LOOKS, &VehLooks { version: 4, livery: 2, mods: vec![(1, 2)], kit: None }.to_bytes());
+        let mut moving = car(1.0, 0xAA);
+        moving.flags = vflag::ENGINE_ON | vflag::LIGHTS | vflag::HIGH_BEAMS;
+        moving.steering = -53;
+        ann.car(&mut s, id, 1, moving, &ce, t);
+        for (n, snap) in [snapshot(&s.tick(t), addr(2)), snapshot(&s.tick(t), addr(2))].into_iter().enumerate() {
+            let p = &snap.players[0];
+            assert_eq!(ActionState::from_bytes(ext::find(&p.ext, ext::TAG_ACTIONS).unwrap()), Some(dead), "snapshot {n}");
+            assert_eq!(PedStatus::from_bytes(ext::find(&p.ext, ext::TAG_PED_STATUS).unwrap()), Some(hp), "snapshot {n}");
+            let v = &snap.vehicles[0];
+            assert_eq!(VehStatus::from_bytes(ext::find(&v.ext, ext::TAG_VEH_STATUS).unwrap()), Some(st), "snapshot {n}");
+            assert_eq!((v.state.flags, v.state.steering), (moving.flags, -53));
+            // Looks only once.
+            assert_eq!(ext::find(&p.ext, ext::TAG_PED_LOOKS).is_some(), n == 0);
+            assert_eq!(ext::find(&v.ext, ext::TAG_VEH_LOOKS).is_some(), n == 0);
+        }
     }
 
     #[test]

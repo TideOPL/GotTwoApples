@@ -1770,6 +1770,40 @@ pub struct RvaTable {
     pub fn_veh_door_lock_set_state: u64,
     pub fn_veh_clear_exclusive_drivers: u64,
     pub fn_set_max_wanted_level: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (u32 entity id) -> ragdoll state component or 0; state u32 at +0x4AC (low nibble 6 = ragdolling).
+    pub fn_ped_ragdoll_state_comp: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (CPed*) -> bool: swimming fully under water.
+    pub fn_ped_is_swimming_under_water: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (CPed*) -> bool: the game's shooting flag.
+    pub fn_ped_is_shooting: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (CPed*) -> bool: horn control pressed in the last 250 ms.
+    pub fn_ped_is_pressing_horn: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, u8 on, u8 instantly, u8 disable_autostart); the handle must be a live car.
+    pub fn_veh_set_engine_on_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, u8 on).
+    pub fn_veh_set_siren_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, i32 duration).
+    pub fn_veh_play_horn_for_duration_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle).
+    pub fn_veh_stop_horn_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (u32 entity id) -> steering component or 0.
+    pub fn_veh_steer_comp: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (steering component) -> f32 steering angle.
+    pub fn_veh_get_steering_from_comp: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, f32); no null check on the steering component: check veh_steer_comp first.
+    pub fn_veh_set_steer_bias_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle) -> f32 0..1.
+    pub fn_veh_get_engine_health_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle) -> f32 0..1.
+    pub fn_veh_get_body_health_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle) -> f32 0..1.
+    pub fn_veh_get_petrol_tank_health_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, f32 0..1).
+    pub fn_veh_set_engine_health_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, f32 0..1).
+    pub fn_veh_set_body_health_h: u64,
+    /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, f32 0..1).
+    pub fn_veh_set_petrol_tank_health_h: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -2847,6 +2881,24 @@ impl RvaTable {
         t.fn_veh_clear_exclusive_drivers =
             parse_json_hex(&text, "veh_clear_exclusive_drivers").unwrap_or(0);
         t.fn_set_max_wanted_level = parse_json_hex(&text, "set_max_wanted_level").unwrap_or(0);
+        // Co-op state sync (stance, ragdoll, swimming, health, shooting, car switches and damage).
+        t.fn_ped_ragdoll_state_comp = parse_json_hex(&text, "ped_ragdoll_state_comp").unwrap_or(0);
+        t.fn_ped_is_swimming_under_water = parse_json_hex(&text, "ped_is_swimming_under_water").unwrap_or(0);
+        t.fn_ped_is_shooting = parse_json_hex(&text, "ped_is_shooting").unwrap_or(0);
+        t.fn_ped_is_pressing_horn = parse_json_hex(&text, "ped_is_pressing_horn").unwrap_or(0);
+        t.fn_veh_set_engine_on_h = parse_json_hex(&text, "veh_set_engine_on_h").unwrap_or(0);
+        t.fn_veh_set_siren_h = parse_json_hex(&text, "veh_set_siren_h").unwrap_or(0);
+        t.fn_veh_play_horn_for_duration_h = parse_json_hex(&text, "veh_play_horn_for_duration_h").unwrap_or(0);
+        t.fn_veh_stop_horn_h = parse_json_hex(&text, "veh_stop_horn_h").unwrap_or(0);
+        t.fn_veh_steer_comp = parse_json_hex(&text, "veh_steer_comp").unwrap_or(0);
+        t.fn_veh_get_steering_from_comp = parse_json_hex(&text, "veh_get_steering_from_comp").unwrap_or(0);
+        t.fn_veh_set_steer_bias_h = parse_json_hex(&text, "veh_set_steer_bias_h").unwrap_or(0);
+        t.fn_veh_get_engine_health_h = parse_json_hex(&text, "veh_get_engine_health_h").unwrap_or(0);
+        t.fn_veh_get_body_health_h = parse_json_hex(&text, "veh_get_body_health_h").unwrap_or(0);
+        t.fn_veh_get_petrol_tank_health_h = parse_json_hex(&text, "veh_get_petrol_tank_health_h").unwrap_or(0);
+        t.fn_veh_set_engine_health_h = parse_json_hex(&text, "veh_set_engine_health_h").unwrap_or(0);
+        t.fn_veh_set_body_health_h = parse_json_hex(&text, "veh_set_body_health_h").unwrap_or(0);
+        t.fn_veh_set_petrol_tank_health_h = parse_json_hex(&text, "veh_set_petrol_tank_health_h").unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -3710,6 +3762,23 @@ impl RvaTable {
             self.fn_veh_door_lock_set_state,
             self.fn_veh_clear_exclusive_drivers,
             self.fn_set_max_wanted_level,
+            self.fn_ped_ragdoll_state_comp,
+            self.fn_ped_is_swimming_under_water,
+            self.fn_ped_is_shooting,
+            self.fn_ped_is_pressing_horn,
+            self.fn_veh_set_engine_on_h,
+            self.fn_veh_set_siren_h,
+            self.fn_veh_play_horn_for_duration_h,
+            self.fn_veh_stop_horn_h,
+            self.fn_veh_steer_comp,
+            self.fn_veh_get_steering_from_comp,
+            self.fn_veh_set_steer_bias_h,
+            self.fn_veh_get_engine_health_h,
+            self.fn_veh_get_body_health_h,
+            self.fn_veh_get_petrol_tank_health_h,
+            self.fn_veh_set_engine_health_h,
+            self.fn_veh_set_body_health_h,
+            self.fn_veh_set_petrol_tank_health_h,
         ]
         .into_iter()
         .filter(|&v| v != 0)

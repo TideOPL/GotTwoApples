@@ -2,7 +2,7 @@
 //! Headings are degrees, 0 = north (+y), turning counter-clockwise, as the game has them.
 
 use tides_coop_proto::client::{heading_from_quat, quat_from_heading};
-use tides_coop_proto::{PedLooks, VehKit, VehLooks, VehicleState, looks_version, vflag};
+use tides_coop_proto::{PedLooks, PedStatus, VehKit, VehLooks, VehStatus, VehicleState, health_to_u8, looks_version, vflag, vstat};
 
 use super::net::Rng;
 
@@ -159,6 +159,24 @@ pub fn ped_looks_for(bot: usize) -> PedLooks {
     PedLooks { version, outfit, items }
 }
 
+/// The health a bot reports, from its seconds in the run (so whoever gets it can check it).
+pub fn ped_status_at(elapsed: f32) -> PedStatus {
+    PedStatus { health: 100.0 + (elapsed * 7.0).round() % 100.0, max_health: 200.0 }
+}
+
+/// The status record sent with a bot car's state, worked out from that state (so whoever gets
+/// both can check they belong together).
+pub fn veh_status_for(car: &VehicleState) -> VehStatus {
+    VehStatus {
+        have: vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::STEER | vstat::DAMAGE,
+        steer: f32::from(car.steering) / 127.0,
+        engine: health_to_u8(f32::from(car.health) / 1000.0),
+        body: 255,
+        petrol: 255,
+        light_state: car.flags & 7,
+    }
+}
+
 /// The look of a bot car, from its model (so it is the same whoever drives it).
 pub fn veh_looks_for(model: u64) -> VehLooks {
     let mods = vec![(0, (model & 0xF) as u32), (11, 3), (48, (model % 7) as u32)];
@@ -209,5 +227,10 @@ mod tests {
         let b = ped_looks_for(1).to_bytes();
         assert_eq!(PedLooks::from_bytes(&b), Some(ped_looks_for(1)));
         assert_eq!(VehLooks::from_bytes(&veh_looks_for(77).to_bytes()), Some(veh_looks_for(77)));
+        let car = VehicleState { steering: -40, health: 640, flags: vflag::ENGINE_ON | vflag::LIGHTS, ..VehicleState::default() };
+        let st = veh_status_for(&car);
+        assert_eq!(VehStatus::from_bytes(&st.to_bytes()), Some(st));
+        assert_eq!((st.light_state, st.engine), (3, health_to_u8(0.64)));
+        assert_eq!(PedStatus::from_bytes(&ped_status_at(3.0).to_bytes()), Some(ped_status_at(3.0)));
     }
 }

@@ -15,7 +15,7 @@
 //! ([`Pending`]) until `VEHICLE_ASSIGN` says which vehicle id it got. Nothing here touches the
 //! game: hook.rs spawns, moves and reads the entities.
 
-use tides_coop_proto::{VehKit, VehLooks, VehicleEntry, VehicleState, ext, seq_newer};
+use tides_coop_proto::{VehKit, VehLooks, VehStatus, VehicleEntry, VehicleState, ext, seq_newer};
 
 use super::interp::{Sampled, Track};
 
@@ -62,6 +62,9 @@ pub struct Car {
     pub looks: Option<VehLooks>,
     /// Version and server time of the look last sent for it.
     pub looks_sent: Option<(u32, f64)>,
+    /// What its controller read from the game (from the snapshots when drawn): which parts of
+    /// its state are real, the exact steering angle and the damage.
+    pub status: Option<VehStatus>,
     /// Yours, but gone from your game: not reported and not spawned again. Its local id is used
     /// again for your next car, which tells the server it is gone.
     pub lost: bool,
@@ -86,6 +89,7 @@ impl Car {
             track: Track::default(),
             looks: None,
             looks_sent: None,
+            status: None,
             lost: false,
             seq: None,
             first_ms: now_ms,
@@ -129,6 +133,7 @@ pub struct CarDraw {
     pub entity: u64,
     pub sampled: Sampled<VehicleState>,
     pub looks: Option<VehLooks>,
+    pub status: Option<VehStatus>,
 }
 
 /// Every car of the session.
@@ -302,6 +307,17 @@ impl CarBook {
                 && let Some(l) = ext::find(&e.ext, ext::TAG_VEH_LOOKS).and_then(VehLooks::from_bytes)
             {
                 c.looks = Some(l);
+            }
+            // The status that came with the newest state (servers repeat it in later snapshots
+            // of the same state). A new state without one: its controller does not send it (an
+            // older build), so nothing is set on the copy from its state.
+            if c.role == Role::Draw {
+                let status = ext::find(&e.ext, ext::TAG_VEH_STATUS).and_then(VehStatus::from_bytes);
+                if newer {
+                    c.status = status;
+                } else if status.is_some() && c.seq == Some((e.controller, e.seq)) {
+                    c.status = status;
+                }
             }
         }
         destroy
@@ -546,7 +562,7 @@ impl CarBook {
             .filter(|c| c.role == Role::Draw)
             .filter_map(|c| {
                 let sampled = c.track.sample(clock_now)?;
-                Some(CarDraw { id: c.id, model: c.model, entity: c.entity, sampled, looks: c.looks.clone() })
+                Some(CarDraw { id: c.id, model: c.model, entity: c.entity, sampled, looks: c.looks.clone(), status: c.status })
             })
             .collect()
     }

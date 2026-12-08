@@ -18,6 +18,7 @@
 
 pub mod cars;
 pub mod interp;
+pub mod sync;
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -72,10 +73,13 @@ pub struct LocalCoopFrame {
     pub minute: u8,
     /// What the player is doing, and how they and the car they drive look (`None` when not read).
     pub actions: ActionState,
+    /// The player's health as the game has it (`None` when it could not be read).
+    pub ped_status: Option<PedStatus>,
     pub ped_looks: Option<PedLooks>,
     pub veh_looks: Option<VehLooks>,
-    /// States of the cars [`cars_to_report`] asked for: (entity, state).
-    pub car_states: Vec<(u64, VehicleState)>,
+    /// States of the cars [`cars_to_report`] asked for: (entity, state, what was read from the
+    /// game for it).
+    pub car_states: Vec<(u64, VehicleState, VehStatus)>,
 }
 
 /// Another player as `hook.rs` should show them this frame.
@@ -98,6 +102,8 @@ pub struct RemotePeerRenderState {
     /// The car shown here that they sit in, and their seat (0 = driver).
     pub seat_in: Option<(u64, u8)>,
     pub actions: Option<ActionState>,
+    /// Their health, when their build sends it.
+    pub ped_status: Option<PedStatus>,
     pub ped_looks: Option<PedLooks>,
 }
 
@@ -114,6 +120,12 @@ pub struct CoopCarRender {
     /// Put it there (it jumped, or just appeared) rather than driving it.
     pub snapped: bool,
     pub looks: Option<VehLooks>,
+    /// [`vflag`] bits, engine health × 1000 and steering of the drawn state.
+    pub flags: u8,
+    pub health: i16,
+    pub steering: i8,
+    /// What its controller read from the game (None: an older build, set nothing from `flags`).
+    pub status: Option<VehStatus>,
 }
 
 /// A car that needs a copy in this game, and where to put it.
@@ -247,6 +259,7 @@ struct RemotePlayer {
     last_ms: f64,
     ped_ptr: u64,
     actions: Option<ActionState>,
+    ped_status: Option<PedStatus>,
     ped_looks: Option<PedLooks>,
 }
 
@@ -756,6 +769,7 @@ impl Session {
                     last_ms: server_ms,
                     ped_ptr: 0,
                     actions: None,
+                    ped_status: None,
                     ped_looks: None,
                 });
                 self.players.len() - 1
@@ -775,6 +789,9 @@ impl Session {
         }
         if let Some(a) = ext::find(&e.ext, ext::TAG_ACTIONS).and_then(ActionState::from_bytes) {
             p.actions = Some(a);
+        }
+        if let Some(h) = ext::find(&e.ext, ext::TAG_PED_STATUS).and_then(PedStatus::from_bytes) {
+            p.ped_status = Some(h);
         }
         if let Some(l) = ext::find(&e.ext, ext::TAG_PED_LOOKS).and_then(PedLooks::from_bytes) {
             p.ped_looks = Some(l);
@@ -843,7 +860,11 @@ impl Session {
             state.seat = seat_no;
         }
         let mut e = Vec::with_capacity(320);
+        // States first, looks last: a state too big for MAX_EXT loses its looks, never these.
         ext::push(&mut e, ext::TAG_ACTIONS, &local.actions.to_bytes());
+        if let Some(h) = &local.ped_status {
+            ext::push(&mut e, ext::TAG_PED_STATUS, &h.to_bytes());
+        }
         if let Some(l) = &local.ped_looks
             && self.looks_sent.is_none_or(|(v, t)| v != l.version || now.duration_since(t) >= Duration::from_secs(1))
         {
@@ -855,10 +876,11 @@ impl Session {
             self.send(&b);
         }
         for r in self.book.reports() {
-            let Some(st) = local.car_states.iter().find(|(ent, _)| *ent == r.entity).map(|x| x.1) else {
+            let Some((st, status)) = local.car_states.iter().find(|(ent, _, _)| *ent == r.entity).map(|x| (x.1, x.2)) else {
                 continue;
             };
             let mut ve = Vec::new();
+            ext::push(&mut ve, ext::TAG_VEH_STATUS, &status.to_bytes());
             let driving_this = seat.is_some_and(|(s, n)| s.entity == r.entity && n == 0);
             if r.vehicle_id != 0
                 && let Some(l) = self.book.looks_to_send(r.vehicle_id, if driving_this { local.veh_looks.as_ref() } else { None }, now_ms)
@@ -903,6 +925,7 @@ impl Session {
                 in_vehicle: st.in_vehicle(),
                 seat_in,
                 actions: p.actions,
+                ped_status: p.ped_status,
                 ped_looks: p.ped_looks.clone(),
             });
         }
@@ -920,6 +943,10 @@ impl Session {
                 vel: st.vel,
                 snapped: d.sampled.snapped,
                 looks: d.looks,
+                flags: st.flags,
+                health: st.health,
+                steering: st.steering,
+                status: d.status,
             });
         }
         for c in &self.book.cars {
@@ -1227,16 +1254,24 @@ fn run_loopback_player(sock: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool
             let vel = [-a.sin() * r * w, a.cos() * r * w, 0.0];
             let heading = interp::heading_of(vel);
             let mut ps = PlayerState { pos, vel, heading_deg: heading, ped_model, ..PlayerState::default() };
+            // It acts out a round of states (sync::test_player_ped / test_player_car) so the
+            // receiving side can be checked in game; driving, it only drives.
+            let (actions, health) = if car_model != 0 { (ActionState::default(), PedStatus { health: 200.0, max_health: 200.0 }) } else { sync::test_player_ped(t) };
             if car_model != 0 {
                 ps.flags = pflag::IN_VEHICLE;
                 ps.vehicle_id = client.vehicle_id_for(1).unwrap_or(0);
-                let vs = VehicleState { model: car_model, pos, rot: quat_from_heading(heading), vel, flags: vflag::ENGINE_ON, ..VehicleState::default() };
-                if let Some(b) = client.vehicle(0, 1, &vs, &[]) {
+                // Going round counter-clockwise: the wheel turned a little to the left.
+                let (flags, health, steering, status) = sync::test_player_car(t, 0.3).encode();
+                let vs = VehicleState { model: car_model, pos, rot: quat_from_heading(heading), vel, health, steering, flags };
+                let mut ve = Vec::new();
+                ext::push(&mut ve, ext::TAG_VEH_STATUS, &status.to_bytes());
+                if let Some(b) = client.vehicle(0, 1, &vs, &ve) {
                     send(&b);
                 }
             }
             let mut e = Vec::new();
-            ext::push(&mut e, ext::TAG_ACTIONS, &ActionState::default().to_bytes());
+            ext::push(&mut e, ext::TAG_ACTIONS, &actions.to_bytes());
+            ext::push(&mut e, ext::TAG_PED_STATUS, &health.to_bytes());
             if let Some(b) = client.state(World { hour: 12, minute: 0, weather: -1 }, &ps, &e) {
                 send(&b);
             }
@@ -1572,7 +1607,7 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < until {
             if let Some(ents) = cars_to_report() {
-                local.car_states.retain(|(e, _)| ents.contains(e) || *e == local.vehicle);
+                local.car_states.retain(|(e, _, _)| ents.contains(e) || *e == local.vehicle);
             }
             let a = tick_network_and_peers(local);
             if done(&a, local) {
@@ -1731,6 +1766,17 @@ mod tests {
             seen_seated && a.cars.iter().any(|c| c.entity == spawned && c.model == 0xCAFE)
         });
         assert!(ok, "the test player's car is drawn with them at the wheel");
+        // What their game says comes along through the server: the car's status (which parts
+        // are real, the exact steering angle, damage) and the player's health.
+        let all = vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE;
+        let ok = tick_until(&mut local, 3, |a, _| {
+            let car_ok = a.cars.iter().any(|c| {
+                c.entity == spawned && c.steering == 38 && c.status.is_some_and(|st| st.have == all && st.steer == 0.3 && st.engine < 255)
+            });
+            let peer_ok = a.peers.iter().any(|p| p.name == "LoopbackP2" && p.ped_status.is_some_and(|h| h.max_health == 200.0));
+            car_ok && peer_ok
+        });
+        assert!(ok, "the car's status and the player's health arrive with their states");
         let st = status();
         assert_eq!(st.peer_count, 1);
         assert_eq!(st.cars_shown, 1);
@@ -1753,7 +1799,7 @@ mod tests {
         // You get in your own car and drive: registered, then reported as yours; never a copy.
         local.vehicle = 0x6000_0000;
         local.vehicle_model = 0xD00D;
-        local.car_states = vec![(local.vehicle, VehicleState { model: 0xD00D, pos: local.pos, ..VehicleState::default() })];
+        local.car_states = vec![(local.vehicle, VehicleState { model: 0xD00D, pos: local.pos, ..VehicleState::default() }, VehStatus::default())];
         let ok = tick_until(&mut local, 5, |a, _| {
             assert!(!a.spawn_cars.iter().any(|s| s.model == 0xD00D), "your own car is never copied");
             status().cars_controlled == 1
