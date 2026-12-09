@@ -548,6 +548,9 @@ pub struct MenyooConfig {
     pub reveal_full_map: bool,
     pub npc_animal_attack_hotkey: bool,
     pub animal_jump: bool,
+    /// Customizable Super Run speed & Super Jump height multipliers (`1.00..=5.00`, default `2.00`).
+    pub super_run_mult: f32,
+    pub super_jump_mult: f32,
     /// FreeCam Mouse-Look toggle & sensitivity (`0.2..=3.0`, default `1.0`) under `[camera]`.
     pub freecam_mouse_look: bool,
     pub freecam_mouse_sens: f32,
@@ -865,6 +868,8 @@ impl Default for MenyooConfig {
             reveal_full_map: false,
             npc_animal_attack_hotkey: true,
             animal_jump: true,
+            super_run_mult: 2.0,
+            super_jump_mult: 2.0,
             freecam_mouse_look: true,
             freecam_mouse_sens: 1.0,
             photo_mode_unrestricted: false,
@@ -1329,6 +1334,24 @@ impl MenyooConfig {
                 | ("settings", "freecam_mouse_look") => {
                     cfg.freecam_mouse_look = b();
                 }
+                ("gameplay", "super_run_mult")
+                | ("player", "super_run_mult")
+                | ("settings", "super_run_mult") => {
+                    if let Ok(val) = v.parse::<f32>()
+                        && val.is_finite()
+                    {
+                        cfg.super_run_mult = val.clamp(1.0, 5.0);
+                    }
+                }
+                ("gameplay", "super_jump_mult")
+                | ("player", "super_jump_mult")
+                | ("settings", "super_jump_mult") => {
+                    if let Ok(val) = v.parse::<f32>()
+                        && val.is_finite()
+                    {
+                        cfg.super_jump_mult = val.clamp(1.0, 5.0);
+                    }
+                }
                 ("camera", "freecam_mouse_sens")
                 | ("freecam", "mouse_sens")
                 | ("settings", "freecam_mouse_sens") => {
@@ -1713,7 +1736,9 @@ impl MenyooConfig {
              [gameplay]\n\
              keep_weapons_on_model_change = {}\n\
              npc_animal_attack_hotkey = {}\n\
-             animal_jump = {}\n\n\
+             animal_jump = {}\n\
+             super_run_mult = {:.2}\n\
+             super_jump_mult = {:.2}\n\n\
              [camera]\n\
              freecam_mouse_look = {}\n\
              freecam_mouse_sens = {:.1}\n\
@@ -1849,6 +1874,8 @@ impl MenyooConfig {
             b(self.keep_weapons_on_model_change),
             b(self.npc_animal_attack_hotkey),
             b(self.animal_jump),
+            self.super_run_mult.clamp(1.0, 5.0),
+            self.super_jump_mult.clamp(1.0, 5.0),
             b(self.freecam_mouse_look),
             self.freecam_mouse_sens.clamp(0.2, 3.0),
             b(self.photo_mode_unrestricted),
@@ -2669,5 +2696,34 @@ mod tests {
 
         let parsed_off = MenyooConfig::parse_ini("[camera]\nphoto_mode_unrestricted = false\n");
         assert!(!parsed_off.photo_mode_unrestricted);
+    }
+
+    #[test]
+    fn super_run_and_super_jump_multipliers_round_trip_and_clamp() {
+        let mut cfg = MenyooConfig::default();
+        assert!((cfg.super_run_mult - 2.0).abs() < 1e-6);
+        assert!((cfg.super_jump_mult - 2.0).abs() < 1e-6);
+
+        cfg.super_run_mult = 3.5;
+        cfg.super_jump_mult = 4.25;
+        let ini = cfg.format_ini();
+        assert!(ini.contains("super_run_mult = 3.50"));
+        assert!(ini.contains("super_jump_mult = 4.25"));
+
+        let parsed = MenyooConfig::parse_ini(&ini);
+        assert!((parsed.super_run_mult - 3.5).abs() < 1e-5);
+        assert!((parsed.super_jump_mult - 4.25).abs() < 1e-5);
+
+        let clamped = MenyooConfig::parse_ini(
+            "[gameplay]\nsuper_run_mult = 99.0\nsuper_jump_mult = 0.1\n",
+        );
+        assert!((clamped.super_run_mult - 5.0).abs() < 1e-6);
+        assert!((clamped.super_jump_mult - 1.0).abs() < 1e-6);
+
+        let nan = MenyooConfig::parse_ini(
+            "[gameplay]\nsuper_run_mult = NaN\nsuper_jump_mult = inf\n",
+        );
+        assert!((nan.super_run_mult - 2.0).abs() < 1e-6);
+        assert!((nan.super_jump_mult - 2.0).abs() < 1e-6);
     }
 }

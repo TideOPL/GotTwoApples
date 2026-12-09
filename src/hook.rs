@@ -5023,6 +5023,42 @@ static ANIMAL_JUMP_FX_BITS: AtomicU32 = AtomicU32::new(0);
 static ANIMAL_JUMP_FY_BITS: AtomicU32 = AtomicU32::new(0);
 static ANIMAL_JUMP_EPOCH: OnceLock<Instant> = OnceLock::new();
 static DIAG_ANIMAL_JUMPS: AtomicU32 = AtomicU32::new(0);
+
+// Customizable Super Run & Super Jump tuning multipliers (persisted in TidesTrainer.ini).
+pub const SUPER_RUN_MULT_MIN: f32 = 1.0;
+pub const SUPER_RUN_MULT_MAX: f32 = 5.0;
+pub const SUPER_RUN_MULT_DEFAULT: f32 = 2.0;
+
+pub const SUPER_JUMP_MULT_MIN: f32 = 1.0;
+pub const SUPER_JUMP_MULT_MAX: f32 = 5.0;
+pub const SUPER_JUMP_MULT_DEFAULT: f32 = 2.0;
+
+static SUPER_RUN_MULT_BITS: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0f32
+static SUPER_JUMP_MULT_BITS: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0f32
+
+static SUPER_RUN_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SUPER_RUN_RAMP_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_RUN_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_RUN_SPRINT_BTN_AT_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_RUN_LAST_VX_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_RUN_LAST_VY_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_RUN_LAST_MOVE_MS: AtomicU64 = AtomicU64::new(0);
+
+static SUPER_JUMP_PREV_TRIGGER: AtomicBool = AtomicBool::new(false);
+static SUPER_JUMP_PREV_BTN: AtomicBool = AtomicBool::new(false);
+static SUPER_JUMP_BTN_AT_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_ARC_START_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_START_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_VX_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_VY_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_LAUNCH_VZ_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_LAND_SHIELD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SUPER_JUMP_SHIELD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_SAW_AIRBORNE: AtomicBool = AtomicBool::new(false);
+static SUPER_JUMP_GROUNDED_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+const DPF_COLLISIONS_IDX: u32 = 2;
 static ACTIVE_MELEE_BURST_TICKS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_MELEE_TARGET: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_MELEE_PULSE_IDX: AtomicU32 = AtomicU32::new(0);
@@ -5323,6 +5359,180 @@ pub fn animal_jump_enabled() -> bool {
 /// Returns total animal jumps triggered in this session (telemetry & verification).
 pub fn animal_jump_count() -> u32 {
     DIAG_ANIMAL_JUMPS.load(Ordering::Relaxed)
+}
+
+/// Sets the customizable Super Run speed multiplier (`1.00x`..=`5.00x`, default `2.00x`).
+pub fn set_super_run_mult(mult: f32) {
+    let v = if mult.is_finite() {
+        mult.clamp(SUPER_RUN_MULT_MIN, SUPER_RUN_MULT_MAX)
+    } else {
+        SUPER_RUN_MULT_DEFAULT
+    };
+    SUPER_RUN_MULT_BITS.store(v.to_bits(), Ordering::Relaxed);
+}
+
+pub fn super_run_mult() -> f32 {
+    f32::from_bits(SUPER_RUN_MULT_BITS.load(Ordering::Relaxed))
+}
+
+/// Sets the customizable Super Jump height multiplier (`1.00x`..=`5.00x`, default `2.00x`).
+pub fn set_super_jump_mult(mult: f32) {
+    let v = if mult.is_finite() {
+        mult.clamp(SUPER_JUMP_MULT_MIN, SUPER_JUMP_MULT_MAX)
+    } else {
+        SUPER_JUMP_MULT_DEFAULT
+    };
+    SUPER_JUMP_MULT_BITS.store(v.to_bits(), Ordering::Relaxed);
+}
+
+pub fn super_jump_mult() -> f32 {
+    f32::from_bits(SUPER_JUMP_MULT_BITS.load(Ordering::Relaxed))
+}
+
+/// Maps `super_run_mult` (`1.00x`..=`5.00x`) to extra horizontal speed added on top of native
+/// ~6.5 m/s sprint (`1.00x` = +4.0 m/s [~10.5 m/s total], default `2.00x` = +10.0 m/s [~16.5 m/s],
+/// `5.00x` = +28.0 m/s [~34.5 m/s]).
+#[inline]
+pub(crate) fn super_run_extra_speed(mult: f32) -> f32 {
+    let m = if mult.is_finite() {
+        mult.clamp(SUPER_RUN_MULT_MIN, SUPER_RUN_MULT_MAX)
+    } else {
+        SUPER_RUN_MULT_DEFAULT
+    };
+    4.0 + (m - 1.0) * 6.0
+}
+
+/// Projects desired horizontal direction `dir` onto the tangent of a steep obstacle normal `nrm`
+/// so running diagonally into a wall slides smoothly along it instead of clipping or stopping dead.
+#[inline]
+pub(crate) fn super_run_wall_slide_dir(dir: [f32; 2], nrm: [f32; 2]) -> Option<[f32; 2]> {
+    let nlen = nrm[0].hypot(nrm[1]);
+    if !nlen.is_finite() || nlen < 1e-3 {
+        return None;
+    }
+    let nx = nrm[0] / nlen;
+    let ny = nrm[1] / nlen;
+    let dot = dir[0] * nx + dir[1] * ny;
+    if dot >= 0.0 {
+        return Some(dir);
+    }
+    let sx = dir[0] - nx * dot;
+    let sy = dir[1] - ny * dot;
+    let slen = sx.hypot(sy);
+    if slen < 0.22 {
+        return None; // Head-on impact with wall: stop cleanly.
+    }
+    Some([sx / slen, sy / slen])
+}
+
+/// Computes the slope/stair-following target Z for a Super Run step from `ground_here_z` to
+/// `ground_next_z`. Returns `None` if `ground_next_z` rises sheerly (`> 0.65 m`, a vertical wall
+/// or ledge), follows walkable slopes/stairs smoothly within `[-0.75, +0.65] m`, and preserves
+/// `cur_z` on drop-offs (`< -0.75 m`) so gravity takes over cleanly off ledges/roofs.
+#[inline]
+pub(crate) fn super_run_resolve_slope_z(
+    cur_z: f32,
+    ground_here_z: Option<f32>,
+    ground_next_z: Option<f32>,
+) -> Option<f32> {
+    match (ground_here_z, ground_next_z) {
+        (Some(gh), Some(gn)) if gh.is_finite() && gn.is_finite() => {
+            let dz = gn - gh;
+            if dz > 0.65 {
+                None
+            } else if dz >= -0.75 {
+                Some(cur_z + dz)
+            } else {
+                Some(cur_z)
+            }
+        }
+        _ => Some(cur_z),
+    }
+}
+
+/// Maps `super_run_mult` (`1.00x`..=`5.00x`) to total approximate target sprint speed in m/s.
+#[cfg(test)]
+#[inline]
+pub(crate) fn super_run_target_speed(mult: f32) -> f32 {
+    6.5 + super_run_extra_speed(mult)
+}
+
+/// Maps `super_run_mult` (`1.00x`..=`5.00x`) to native locomotion animation stride rate
+/// (`loco + 0x1d1c`), capped at `2.35x` so animations stay crisp and natural.
+#[inline]
+pub(crate) fn super_run_anim_rate(mult: f32) -> f32 {
+    let m = if mult.is_finite() {
+        mult.clamp(SUPER_RUN_MULT_MIN, SUPER_RUN_MULT_MAX)
+    } else {
+        SUPER_RUN_MULT_DEFAULT
+    };
+    (1.15 + (m - 1.0) * 0.35).clamp(1.15, 2.35)
+}
+
+/// Framerate-independent smooth ramp toward `target` over ~0.25 s.
+#[inline]
+pub(crate) fn super_run_ramp_speed(cur_speed: f32, target: f32, dt_s: f32) -> f32 {
+    let cur = if cur_speed.is_finite() && cur_speed > 0.0 {
+        cur_speed
+    } else {
+        0.0
+    };
+    let tgt = if target.is_finite() && target > 0.0 {
+        target
+    } else {
+        0.0
+    };
+    let dt = if dt_s.is_finite() {
+        dt_s.clamp(0.001, 0.05)
+    } else {
+        0.016
+    };
+    let step = (tgt * 4.0 * dt).max(0.25);
+    if cur < tgt {
+        (cur + step).min(tgt)
+    } else {
+        (cur - step).max(tgt)
+    }
+}
+
+/// Maps `super_jump_mult` (`1.00x`..=`5.00x`) to upward launch velocity in m/s
+/// (`1.00x` = 9.5 m/s ~4.5m, default `2.00x` = 14.0 m/s ~10m, `5.00x` = 27.5 m/s ~38m).
+#[inline]
+pub(crate) fn super_jump_launch_vz(mult: f32) -> f32 {
+    let m = if mult.is_finite() {
+        mult.clamp(SUPER_JUMP_MULT_MIN, SUPER_JUMP_MULT_MAX)
+    } else {
+        SUPER_JUMP_MULT_DEFAULT
+    };
+    9.5 + (m - 1.0) * 4.5
+}
+
+/// Rising-phase ballistic assist envelope `(min_dz_above_start, expected_vz)` over the first
+/// `0.22 s` after liftoff so `CTaskJump` cannot squash the initial launch velocity back down;
+/// returns `None` after `0.22 s` so 100% real engine gravity governs apex and descent.
+#[inline]
+pub(crate) fn super_jump_assist_kinematics(elapsed_s: f32, launch_vz: f32) -> Option<(f32, f32)> {
+    if !elapsed_s.is_finite()
+        || !launch_vz.is_finite()
+        || launch_vz <= 0.0
+        || !(0.0..=0.22).contains(&elapsed_s)
+    {
+        return None;
+    }
+    let min_dz = launch_vz * elapsed_s - 4.9 * elapsed_s * elapsed_s;
+    let expected_vz = (launch_vz - 9.8 * elapsed_s).max(2.0);
+    Some((min_dz, expected_vz))
+}
+
+/// Maximum safety timeout (ms) for temporary Super Jump landing protection scaled to jump height.
+#[inline]
+pub(crate) fn super_jump_shield_max_ms(launch_vz: f32) -> u64 {
+    let v = if launch_vz.is_finite() && launch_vz > 0.0 {
+        launch_vz
+    } else {
+        14.0
+    };
+    ((v / 4.9 * 1.5 + 1.5).clamp(4.0, 12.0) * 1000.0) as u64
 }
 
 fn animal_jump_now_ms() -> u64 {
@@ -7430,6 +7640,22 @@ pub fn uninstall() -> Result<(), &'static str> {
     ANIMAL_JUMP_LAST_MS.store(0, Ordering::Relaxed);
     ANIMAL_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
     DIAG_ANIMAL_JUMPS.store(0, Ordering::Relaxed);
+    SUPER_RUN_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    SUPER_RUN_RAMP_BITS.store(0, Ordering::Relaxed);
+    SUPER_RUN_LAST_MS.store(0, Ordering::Relaxed);
+    SUPER_RUN_SPRINT_BTN_AT_MS.store(0, Ordering::Relaxed);
+    SUPER_RUN_LAST_VX_BITS.store(0, Ordering::Relaxed);
+    SUPER_RUN_LAST_VY_BITS.store(0, Ordering::Relaxed);
+    SUPER_RUN_LAST_MOVE_MS.store(0, Ordering::Relaxed);
+    SUPER_JUMP_PREV_TRIGGER.store(false, Ordering::Relaxed);
+    SUPER_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
+    SUPER_JUMP_BTN_AT_MS.store(0, Ordering::Relaxed);
+    SUPER_JUMP_LAST_MS.store(0, Ordering::Relaxed);
+    SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+    SUPER_JUMP_LAND_SHIELD_ACTIVE.store(false, Ordering::Relaxed);
+    SUPER_JUMP_SHIELD_UNTIL_MS.store(0, Ordering::Relaxed);
+    SUPER_JUMP_SAW_AIRBORNE.store(false, Ordering::Relaxed);
+    SUPER_JUMP_GROUNDED_SINCE_MS.store(0, Ordering::Relaxed);
     DOLLY_PLAYING.store(false, Ordering::Relaxed);
     DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
     if let Ok(mut kf) = DOLLY_KEYFRAMES.lock() {
@@ -7904,6 +8130,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         | LOOP_FIRE_AMMO
         | LOOP_EXPLOSIVE_MELEE
         | LOOP_SUPER_JUMP
+        | LOOP_NO_RAGDOLL
         | LOOP_FREECAM_NOCLIP
         | LOOP_SUPER_RUN
         | LOOP_VEH_HORN_BOOST
@@ -7993,6 +8220,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
         || EXPLOSIVE_MELEE_PROOF_TICKS.load(Ordering::Relaxed) > 0
+        || SUPER_RUN_WAS_ACTIVE.load(Ordering::Relaxed)
+        || SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0
+        || SUPER_JUMP_LAND_SHIELD_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
         || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
@@ -8178,6 +8408,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
 
     // 4. Per-tick 3D physics, movement & Spooner keyboard manipulation (only when menu closed!).
     let menu_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    if (loops & LOOP_NO_RAGDOLL) != 0 {
+        step_no_ragdoll_guard(base, &rvas);
+    }
     if (loops & (LOOP_EXPLOSIVE_AMMO | LOOP_FIRE_AMMO | LOOP_EXPLOSIVE_MELEE)) != 0
         || EXPLOSIVE_MELEE_PROOF_TICKS.load(Ordering::Relaxed) > 0
     {
@@ -8190,47 +8423,60 @@ extern "system" fn menyoo_main_tick_trampoline() {
     if freecam_active || FREECAM_LOOK_SEEDED.load(Ordering::Relaxed) {
         step_freecam_mouse_look(base, &rvas, freecam_active, menu_open);
     }
+    if (loops & LOOP_SUPER_JUMP) != 0
+        || SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0
+        || SUPER_JUMP_LAND_SHIELD_ACTIVE.load(Ordering::Relaxed)
+    {
+        step_super_jump(base, &rvas, loops, menu_open);
+    } else if SUPER_JUMP_PREV_TRIGGER.load(Ordering::Relaxed) {
+        SUPER_JUMP_PREV_TRIGGER.store(false, Ordering::Relaxed);
+    }
     if (loops & LOOP_FREECAM_NOCLIP) != 0 {
+        if SUPER_RUN_WAS_ACTIVE.load(Ordering::Relaxed) {
+            reset_super_run_state(base, &rvas);
+        }
         step_noclip_flight(base, &rvas, menu_open);
-    } else if !menu_open {
-        if (loops & LOOP_SUPER_RUN) != 0 {
-            step_super_run(base, &rvas);
+    } else {
+        if (loops & LOOP_SUPER_RUN) != 0 || SUPER_RUN_WAS_ACTIVE.load(Ordering::Relaxed) {
+            step_super_run(base, &rvas, loops, menu_open);
         }
-        if (loops & LOOP_VEH_HORN_BOOST) != 0 {
-            step_veh_horn_boost(base, &rvas);
-        }
-        if (loops & LOOP_VEH_FLY) != 0 {
-            step_veh_fly(base, &rvas);
-        }
-        if (loops & LOOP_VEH_POWER) != 0 {
-            step_veh_power_boost(base, &rvas);
-        }
-        if (loops & LOOP_VEH_WEAPONS) != 0 {
-            step_veh_weapons(base, &rvas);
-        }
-        if (loops & LOOP_FUN_GUN) != 0 {
-            step_fun_gun(base, &rvas);
-        }
-        if (loops & LOOP_VEH_CAR_JUMP) != 0 {
-            step_veh_car_jump(base, &rvas);
-        }
-        if (loops & LOOP_VEH_SUPER_BRAKE) != 0 {
-            step_veh_super_brake(base, &rvas);
-        }
-        if (loops & LOOP_VEH_STICKY_TIRES) != 0 {
-            step_veh_sticky_tires(base, &rvas);
-        }
-        if (loops & LOOP_VEH_SUPER_DOWNFORCE) != 0 {
-            step_veh_super_downforce(base, &rvas);
-        }
-        if (loops & LOOP_AIMBOT) != 0 {
-            step_soft_aimbot(base, &rvas);
-        }
-        if (loops & LOOP_DRUNK_MODE) != 0 && tick % 4 == 0 {
-            step_drunk_mode(base, &rvas, tick);
-        }
-        if (loops & LOOP_SUPER_SWIM) != 0 {
-            step_super_swim(base, &rvas);
+        if !menu_open {
+            if (loops & LOOP_VEH_HORN_BOOST) != 0 {
+                step_veh_horn_boost(base, &rvas);
+            }
+            if (loops & LOOP_VEH_FLY) != 0 {
+                step_veh_fly(base, &rvas);
+            }
+            if (loops & LOOP_VEH_POWER) != 0 {
+                step_veh_power_boost(base, &rvas);
+            }
+            if (loops & LOOP_VEH_WEAPONS) != 0 {
+                step_veh_weapons(base, &rvas);
+            }
+            if (loops & LOOP_FUN_GUN) != 0 {
+                step_fun_gun(base, &rvas);
+            }
+            if (loops & LOOP_VEH_CAR_JUMP) != 0 {
+                step_veh_car_jump(base, &rvas);
+            }
+            if (loops & LOOP_VEH_SUPER_BRAKE) != 0 {
+                step_veh_super_brake(base, &rvas);
+            }
+            if (loops & LOOP_VEH_STICKY_TIRES) != 0 {
+                step_veh_sticky_tires(base, &rvas);
+            }
+            if (loops & LOOP_VEH_SUPER_DOWNFORCE) != 0 {
+                step_veh_super_downforce(base, &rvas);
+            }
+            if (loops & LOOP_AIMBOT) != 0 {
+                step_soft_aimbot(base, &rvas);
+            }
+            if (loops & LOOP_DRUNK_MODE) != 0 && tick % 4 == 0 {
+                step_drunk_mode(base, &rvas, tick);
+            }
+            if (loops & LOOP_SUPER_SWIM) != 0 {
+                step_super_swim(base, &rvas);
+            }
         }
     }
     if (loops & LOOP_VEH_DRIVE_ON_WATER) != 0 {
@@ -8948,12 +9194,22 @@ fn step_explosive_and_fire_combat(base: u64, rvas: &RvaTable, loops: u64, menu_o
 }
 
 fn apply_ped_no_ragdoll(base: u64, rvas: &RvaTable, no_ragdoll: bool) {
-    if rvas.fn_get_ped_ragdoll_comp == 0 {
-        return;
-    }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    // 1. Primary verified native: `PED::SET_PED_CAN_RAGDOLL` inner (`0x04BE1B40`).
+    // Operates on `ped_ragdoll_state_comp` (+0x4AC): passing `0` immediately aborts any
+    // active ragdoll and locks ragdoll state to 0 (disabled); passing `1` restores state 2.
+    if rvas.fn_ped_set_can_ragdoll_direct != 0 {
+        // SAFETY: verified 2-arg `(CPed*, u8 can_ragdoll)` on main simulation thread.
+        let set_can: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_set_can_ragdoll_direct) as usize) };
+        set_can(ped, u8::from(!no_ragdoll));
+    }
+    // 2. Secondary component gate on ECS slot 0x32 (`get_ped_ragdoll_comp + 0x238` bit 29).
+    if rvas.fn_get_ped_ragdoll_comp == 0 {
+        return;
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -8966,7 +9222,6 @@ fn apply_ped_no_ragdoll(base: u64, rvas: &RvaTable, no_ragdoll: bool) {
     DIAG_RAGDOLL_COMP.store(comp, Ordering::Relaxed);
     let addr = (comp + 0x238) as usize;
     if let Some(cur) = trainer::safe_read::<u32>(addr) {
-        // Bit 29 = `can_ragdoll` flag on ped ragdoll component.
         let next = if no_ragdoll {
             cur & !(1u32 << 29)
         } else {
@@ -8974,6 +9229,288 @@ fn apply_ped_no_ragdoll(base: u64, rvas: &RvaTable, no_ragdoll: bool) {
         };
         let _ = trainer::safe_write::<u32>(addr, next);
     }
+}
+
+/// Lightweight per-tick guard while `LOOP_NO_RAGDOLL` is ON: checks the ragdoll state nibble
+/// (`ped_ragdoll_state_comp + 0x4AC`) and immediately re-locks ragdoll OFF on the same tick
+/// if any collision, explosion, or fall tried to re-enable or trigger ragdoll.
+fn step_no_ragdoll_guard(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if let Some(state_word) = read_ped_ragdoll_state(base, rvas, ped) {
+        if (state_word & 0xF) != 0 {
+            apply_ped_no_ragdoll(base, rvas, true);
+        }
+    }
+}
+
+/// Verified `PED::IS_PED_JUMPING` inner (`0x04BE7660(CPed*) -> u8`).
+fn ped_is_jumping_native(base: u64, rvas: &RvaTable, ped: u64) -> Option<bool> {
+    if rvas.fn_ped_is_jumping == 0 || ped < 0x10000 {
+        return None;
+    }
+    let f: extern "system" fn(u64) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_is_jumping) as usize) };
+    Some(f(ped) != 0)
+}
+
+/// Verified `TASK::IS_PED_SPRINTING` inner (`0x020F4420(CPed*) -> u8`).
+fn ped_is_sprinting_native(base: u64, rvas: &RvaTable, ped: u64) -> Option<bool> {
+    if rvas.fn_ped_is_sprinting == 0 || ped < 0x10000 {
+        return None;
+    }
+    let f: extern "system" fn(u64) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_is_sprinting) as usize) };
+    Some(f(ped) != 0)
+}
+
+/// Verified ped in-air bit (`[get_ped_ragdoll_comp(ent_id) + 0x234] & 0x10` from `IS_ENTITY_IN_AIR`).
+fn read_ped_in_air_flag(base: u64, rvas: &RvaTable, ped: u64) -> Option<bool> {
+    let comp = coop_comp(base, rvas, rvas.fn_get_ped_ragdoll_comp, ped)?;
+    trainer::safe_read::<u8>((comp + 0x234) as usize).map(|b| (b & 0x10) != 0)
+}
+
+/// Verified `ENTITY::GET_ENTITY_SPEED_VECTOR` inner (`0x02084AF0(*mut Vec4A, *const ScriptHandle, 0)`):
+/// reads exact live world-space velocity `[vx, vy, vz]` in m/s on the main thread.
+fn read_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64) -> Option<[f32; 3]> {
+    if rvas.fn_get_entity_speed_vector == 0 || ent < 0x10000 {
+        return None;
+    }
+    let handle = get_entity_script_handle(base, rvas, ent)?;
+    let mut out = trainer::Vec4A([0.0; 4]);
+    let f: extern "system" fn(*mut trainer::Vec4A, *const trainer::ScriptHandle, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_get_entity_speed_vector) as usize) };
+    f(&mut out, &handle, 0);
+    if out.0[0].is_finite() && out.0[1].is_finite() && out.0[2].is_finite() {
+        Some([out.0[0], out.0[1], out.0[2]])
+    } else {
+        None
+    }
+}
+
+/// Sets or clears the native locomotion move-rate override (`loco + 0x1D1C` / `+0x1D20`,
+/// verified from `PED::SET_PED_MOVE_RATE_OVERRIDE` `0x04BE35C0`).
+fn set_ped_loco_move_rate(base: u64, rvas: &RvaTable, ped: u64, rate: Option<f32>) {
+    let Some(loco) = coop_comp(base, rvas, rvas.fn_get_ped_loco_comp, ped) else {
+        return;
+    };
+    match rate {
+        Some(r) if r.is_finite() => {
+            let _ = trainer::safe_write::<u8>((loco + 0x1d20) as usize, 1);
+            let _ = trainer::safe_write::<f32>((loco + 0x1d1c) as usize, r.clamp(0.5, 2.5));
+        }
+        _ => {
+            let _ = trainer::safe_write::<u8>((loco + 0x1d20) as usize, 0);
+            let _ = trainer::safe_write::<f32>((loco + 0x1d1c) as usize, 1.0);
+        }
+    }
+}
+
+fn restore_super_jump_landing_shield(base: u64, rvas: &RvaTable, loops: u64) {
+    if !SUPER_JUMP_LAND_SHIELD_ACTIVE.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    SUPER_JUMP_SHIELD_UNTIL_MS.store(0, Ordering::Relaxed);
+    SUPER_JUMP_SAW_AIRBORNE.store(false, Ordering::Relaxed);
+    SUPER_JUMP_GROUNDED_SINCE_MS.store(0, Ordering::Relaxed);
+    if (loops & LOOP_PLAYER_GOD) == 0 {
+        let manual = USER_MANUAL_PROOF_MASK.load(Ordering::Relaxed);
+        if (manual & (1u32 << DPF_COLLISIONS_IDX)) == 0 {
+            apply_player_single_proof(base, rvas, DPF_COLLISIONS_IDX, false);
+        }
+    }
+    let seatbelt_in_veh =
+        (loops & LOOP_SEATBELT) != 0 && read_current_vehicle(base, rvas).is_some();
+    if (loops & LOOP_NO_RAGDOLL) == 0 && !seatbelt_in_veh {
+        apply_ped_no_ragdoll(base, rvas, false);
+    }
+}
+
+/// Live Super Jump handler: detects native `PED::IS_PED_JUMPING` rising edges (supporting
+/// Keyboard, Xbox, PlayStation, and custom bindings without misfiring on melee), applies a
+/// customizable gravity-driven velocity launch + brief rising-phase assist, and temporarily
+/// protects the player from fall damage / splat ragdoll on touchdown.
+fn step_super_jump(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
+    let now_ms = animal_jump_now_ms();
+    let in_vehicle = read_current_vehicle(base, rvas).is_some();
+    let ped = read_local_ped(base, rvas);
+    let in_air = ped
+        .and_then(|p| read_ped_in_air_flag(base, rvas, p))
+        .unwrap_or(false);
+    let is_jumping = ped
+        .and_then(|p| ped_is_jumping_native(base, rvas, p))
+        .unwrap_or(false);
+
+    // 1. Maintain / expire automatic Super Jump landing protection.
+    if SUPER_JUMP_LAND_SHIELD_ACTIVE.load(Ordering::Relaxed) {
+        let until_ms = SUPER_JUMP_SHIELD_UNTIL_MS.load(Ordering::Relaxed);
+        if in_vehicle || ped.is_none() || now_ms >= until_ms {
+            restore_super_jump_landing_shield(base, rvas, loops);
+        } else if let Some(p) = ped {
+            let start_z = f32::from_bits(SUPER_JUMP_START_Z_BITS.load(Ordering::Relaxed));
+            let cur_z = trainer::read_entity_basis_and_pos(p, rvas)
+                .map(|(_, _, _, pos)| pos[2])
+                .unwrap_or(start_z);
+            let airborne_now = in_air || is_jumping || cur_z > start_z + 0.65;
+            if airborne_now {
+                SUPER_JUMP_SAW_AIRBORNE.store(true, Ordering::Relaxed);
+                SUPER_JUMP_GROUNDED_SINCE_MS.store(0, Ordering::Relaxed);
+            } else if SUPER_JUMP_SAW_AIRBORNE.load(Ordering::Relaxed) {
+                let gs = SUPER_JUMP_GROUNDED_SINCE_MS.load(Ordering::Relaxed);
+                if gs == 0 {
+                    SUPER_JUMP_GROUNDED_SINCE_MS.store(now_ms, Ordering::Relaxed);
+                } else if now_ms.saturating_sub(gs) >= 500 {
+                    restore_super_jump_landing_shield(base, rvas, loops);
+                }
+            }
+            if SUPER_JUMP_LAND_SHIELD_ACTIVE.load(Ordering::Relaxed) {
+                if let Some(state_word) = read_ped_ragdoll_state(base, rvas, p)
+                    && (state_word & 0xF) != 0
+                {
+                    apply_ped_no_ragdoll(base, rvas, true);
+                }
+            }
+        }
+    }
+
+    // 2. Step rising-phase ballistic velocity assist (first 0.22 s after liftoff only).
+    let arc_start = SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed);
+    if arc_start != 0 {
+        if in_vehicle || ped.is_none() {
+            SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+        } else if let Some(p) = ped {
+            let elapsed_s = now_ms.saturating_sub(arc_start) as f32 * 0.001;
+            let launch_vz = f32::from_bits(SUPER_JUMP_LAUNCH_VZ_BITS.load(Ordering::Relaxed));
+            if let Some((min_dz, expected_vz)) = super_jump_assist_kinematics(elapsed_s, launch_vz)
+            {
+                if let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(p, rvas) {
+                    let cur_vel = read_entity_velocity_native(base, rvas, p);
+                    let start_z = f32::from_bits(SUPER_JUMP_START_Z_BITS.load(Ordering::Relaxed));
+                    let lv_x = f32::from_bits(SUPER_JUMP_VX_BITS.load(Ordering::Relaxed));
+                    let lv_y = f32::from_bits(SUPER_JUMP_VY_BITS.load(Ordering::Relaxed));
+                    let cur_vz = cur_vel.map(|v| v[2]).unwrap_or(0.0);
+                    if cur_vz < expected_vz - 1.5 || ppos[2] < start_z + min_dz * 0.45 {
+                        // Tiny one-time ground detach only if grounded physics is holding Z down.
+                        if elapsed_s <= 0.08 && ppos[2] < start_z + 0.12 {
+                            let _ = teleport_entity_native(
+                                base,
+                                rvas,
+                                p,
+                                [ppos[0], ppos[1], start_z + 0.16],
+                                None,
+                                false,
+                            );
+                        }
+                        let (vx, vy) = match cur_vel {
+                            Some(v) if v[0].hypot(v[1]) > lv_x.hypot(lv_y) => (v[0], v[1]),
+                            _ => (lv_x, lv_y),
+                        };
+                        set_entity_velocity_native(base, rvas, p, [vx, vy, expected_vz]);
+                    }
+                }
+            } else {
+                SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // 3. Detect new jump trigger while Super Jump is enabled.
+    if (loops & LOOP_SUPER_JUMP) == 0
+        || menu_open
+        || (loops & LOOP_FREECAM_NOCLIP) != 0
+        || in_vehicle
+    {
+        SUPER_JUMP_PREV_TRIGGER.store(false, Ordering::Relaxed);
+        return;
+    }
+    let Some(p) = ped else {
+        SUPER_JUMP_PREV_TRIGGER.store(false, Ordering::Relaxed);
+        return;
+    };
+    if read_ped_swimming(base, rvas, p).unwrap_or(false)
+        || read_ped_ragdolling(base, rvas, p).unwrap_or(false)
+    {
+        SUPER_JUMP_PREV_TRIGGER.store(false, Ordering::Relaxed);
+        return;
+    }
+
+    // Trigger sources (works on Keyboard, Xbox, PlayStation & custom binds without misfiring on melee):
+    // 1. Native `PED::IS_PED_JUMPING(ped)` rising edge.
+    // 2. Grounded keyboard Space (`0x20`, never melee).
+    // 3. Controller jump button (`PAD_X` = Xbox X / PS Square) pressed within the last 320 ms
+    //    AND the ped actually left the ground or gained upward velocity (`vz > 1.8 m/s`).
+    let btn_now = input_jump_held();
+    let btn_prev = SUPER_JUMP_PREV_BTN.swap(btn_now, Ordering::Relaxed);
+    if btn_now && !btn_prev && !in_air {
+        SUPER_JUMP_BTN_AT_MS.store(now_ms, Ordering::Relaxed);
+    }
+    let btn_at = SUPER_JUMP_BTN_AT_MS.load(Ordering::Relaxed);
+    let recent_jump_btn = btn_at != 0 && now_ms.saturating_sub(btn_at) <= 320;
+    let live_vz = read_entity_velocity_native(base, rvas, p)
+        .map(|v| v[2])
+        .unwrap_or(0.0);
+    let trigger = is_jumping
+        || (key_down(0x20) && !in_air)
+        || (recent_jump_btn && (in_air || live_vz > 1.8));
+    let prev = SUPER_JUMP_PREV_TRIGGER.swap(trigger, Ordering::Relaxed);
+    if !trigger || prev {
+        return;
+    }
+    SUPER_JUMP_BTN_AT_MS.store(0, Ordering::Relaxed);
+    let last_ms = SUPER_JUMP_LAST_MS.load(Ordering::Relaxed);
+    if last_ms != 0 && now_ms.saturating_sub(last_ms) < 650 {
+        return;
+    }
+    let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(p, rvas) else {
+        return;
+    };
+
+    let mult = super_jump_mult();
+    let launch_vz = super_jump_launch_vz(mult);
+    let cur_vel = read_entity_velocity_native(base, rvas, p).unwrap_or([0.0, 0.0, 0.0]);
+    let mut h_vx = cur_vel[0];
+    let mut h_vy = cur_vel[1];
+    // Carry full Super Run horizontal momentum into a running Super Jump!
+    let sr_ms = SUPER_RUN_LAST_MOVE_MS.load(Ordering::Relaxed);
+    if sr_ms != 0 && now_ms.saturating_sub(sr_ms) <= 150 {
+        let srvx = f32::from_bits(SUPER_RUN_LAST_VX_BITS.load(Ordering::Relaxed));
+        let srvy = f32::from_bits(SUPER_RUN_LAST_VY_BITS.load(Ordering::Relaxed));
+        if srvx.hypot(srvy) > h_vx.hypot(h_vy) {
+            h_vx = srvx;
+            h_vy = srvy;
+        }
+    }
+    let h_spd = h_vx.hypot(h_vy);
+    let (vx, vy) = if h_spd >= 1.0 {
+        let boosted = (h_spd * 1.15).clamp(4.0, 22.0);
+        (h_vx / h_spd * boosted, h_vy / h_spd * boosted)
+    } else if input_moving_on_foot() {
+        let flen = pfwd[0].hypot(pfwd[1]).max(1e-4);
+        (pfwd[0] / flen * 3.5, pfwd[1] / flen * 3.5)
+    } else {
+        (h_vx, h_vy)
+    };
+
+    // Enable temporary collision-proof + no-ragdoll landing shield before launch.
+    apply_player_single_proof(base, rvas, DPF_COLLISIONS_IDX, true);
+    apply_ped_no_ragdoll(base, rvas, true);
+    SUPER_JUMP_LAND_SHIELD_ACTIVE.store(true, Ordering::Relaxed);
+    SUPER_JUMP_SHIELD_UNTIL_MS.store(
+        now_ms.saturating_add(super_jump_shield_max_ms(launch_vz)),
+        Ordering::Relaxed,
+    );
+    SUPER_JUMP_SAW_AIRBORNE.store(false, Ordering::Relaxed);
+    SUPER_JUMP_GROUNDED_SINCE_MS.store(0, Ordering::Relaxed);
+
+    SUPER_JUMP_START_Z_BITS.store(ppos[2].to_bits(), Ordering::Relaxed);
+    SUPER_JUMP_VX_BITS.store(vx.to_bits(), Ordering::Relaxed);
+    SUPER_JUMP_VY_BITS.store(vy.to_bits(), Ordering::Relaxed);
+    SUPER_JUMP_LAUNCH_VZ_BITS.store(launch_vz.to_bits(), Ordering::Relaxed);
+    SUPER_JUMP_ARC_START_MS.store(now_ms, Ordering::Relaxed);
+    SUPER_JUMP_LAST_MS.store(now_ms, Ordering::Relaxed);
+
+    set_entity_velocity_native(base, rvas, p, [vx, vy, launch_vz]);
 }
 
 fn apply_entity_freeze(base: u64, rvas: &RvaTable, freeze: bool) {
@@ -8994,9 +9531,27 @@ fn apply_entity_freeze(base: u64, rvas: &RvaTable, freeze: bool) {
     }
 }
 
-/// Sets an entity's 3D physics velocity via `CPhysical::SetVelocity`.
+/// Sets an entity's 3D physics velocity via native `ENTITY::SET_ENTITY_VELOCITY` (`0x05DAA7E0`),
+/// which resolves the universal entity physics component (`0x050BB780`) and works on Peds, Vehicles,
+/// and Objects alike. Falls back to legacy `set_entity_velocity` (`0x0028B690`, vehicles only)
+/// if `set_entity_velocity_h` is absent from `rvas.json`.
 fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3]) {
-    if rvas.fn_set_entity_velocity == 0 || ent < 0x10000 {
+    if ent < 0x10000 || !vel.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let v = trainer::Vec4A([vel[0], vel[1], vel[2], 0.0]);
+    if rvas.fn_set_entity_velocity_h != 0
+        && let Some(handle) = get_entity_script_handle(base, rvas, ent)
+    {
+        // SAFETY: verified 2-arg `ENTITY::SET_ENTITY_VELOCITY(&ScriptHandle, &Vec4A)` on main thread.
+        let f: extern "system" fn(*const trainer::ScriptHandle, *const trainer::Vec4A) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_velocity_h) as usize) };
+        f(&handle, &v);
+        DIAG_VEL_WRITES.fetch_add(1, Ordering::Relaxed);
+        crate::profiler::count(crate::profiler::Count::SetVelocity);
+        return;
+    }
+    if rvas.fn_set_entity_velocity == 0 {
         return;
     }
     let Some(ph_inst) = trainer::safe_read::<u64>((ent + rvas.entity_ph_inst) as usize) else {
@@ -9008,8 +9563,7 @@ fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3
     if ph_inst < 0x10000 {
         return;
     }
-    let v = trainer::Vec4A([vel[0], vel[1], vel[2], 0.0]);
-    // SAFETY: verified 4-arg `SetEntityVelocity(ph_inst, ent_id, &Vec4A, 1)` on main simulation thread.
+    // SAFETY: legacy 4-arg `SetEntityVelocity(ph_inst, ent_id, &Vec4A, 1)` fallback (vehicles).
     let f: extern "system" fn(u64, u32, *const trainer::Vec4A, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_set_entity_velocity) as usize) };
     f(ph_inst, ent_id, &v, 1);
@@ -9300,27 +9854,215 @@ fn hold_player_for_freecam(base: u64, rvas: &RvaTable, on: bool) {
     }
 }
 
-fn step_super_run(base: u64, rvas: &RvaTable) {
-    if read_current_vehicle(base, rvas).is_some() {
-        return;
+fn reset_super_run_state(base: u64, rvas: &RvaTable) {
+    SUPER_RUN_RAMP_BITS.store(0, Ordering::Relaxed);
+    SUPER_RUN_LAST_MS.store(0, Ordering::Relaxed);
+    SUPER_RUN_SPRINT_BTN_AT_MS.store(0, Ordering::Relaxed);
+    if SUPER_RUN_WAS_ACTIVE.swap(false, Ordering::Relaxed)
+        && let Some(ped) = read_local_ped(base, rvas)
+    {
+        set_ped_loco_move_rate(base, rvas, ped, None);
     }
-    if !(input_forward_on_foot() && input_sprint_held()) {
-        return; // Requires W+Shift or Left Stick Forward + A held
+}
+
+/// Probes waist and chest horizontal rays via `worldprobe_raycast_camera` to detect steep walls,
+/// vehicles, fences, and props ahead of the ped. Returns `(hit_dist, hit_normal)` of the nearest
+/// steep obstacle (`normal.z < 0.55`).
+fn probe_super_run_obstacle(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    pos: [f32; 3],
+    ground_here_z: Option<f32>,
+    dir: [f32; 2],
+    max_dist: f32,
+) -> Option<(f32, [f32; 3])> {
+    let heights = if let Some(gz) = ground_here_z {
+        [gz + 0.65, gz + 1.35]
+    } else {
+        [pos[2] - 0.15, pos[2] + 0.35]
+    };
+    let mut nearest: Option<(f32, [f32; 3])> = None;
+    for z in heights {
+        let origin = [pos[0], pos[1], z];
+        if let Some((hp, hn)) =
+            worldprobe_raycast_camera(base, rvas, ped, origin, [dir[0], dir[1], 0.0], max_dist)
+        {
+            // Ignore walkable ramps/stairs (`hn[2] >= 0.55`); only block/slide on steep walls/obstacles.
+            if hn[2] < 0.55 {
+                let d = (hp[0] - pos[0]).hypot(hp[1] - pos[1]);
+                if nearest.is_none_or(|(best, _)| d < best) {
+                    nearest = Some((d, hn));
+                }
+            }
+        }
+    }
+    nearest
+}
+
+/// Collision-safe, slope-following, framerate-independent Super Run.
+///
+/// Grounded peds in RAGE v9 are driven by kinematic locomotion root-motion (which overwrites
+/// grounded `SetVelocity`), while `CPed::TeleportInner` resets animations/IK/camera portals.
+/// Instead, we use `set_entity_position_light` (`CEntity::SetPosition(..., bWarp=0)` — zero
+/// animation or portal reset!) guarded by 3D `WorldProbe` obstacle/wall-slide raycasts and
+/// downward terrain/stair slope-following probes.
+fn step_super_run(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
+    if (loops & LOOP_SUPER_RUN) == 0
+        || menu_open
+        || read_current_vehicle(base, rvas).is_some()
+    {
+        reset_super_run_state(base, rvas);
+        return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
+        reset_super_run_state(base, rvas);
         return;
     };
-    let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+    if read_ped_swimming(base, rvas, ped).unwrap_or(false)
+        || read_ped_ragdolling(base, rvas, ped).unwrap_or(false)
+    {
+        reset_super_run_state(base, rvas);
+        return;
+    }
+
+    let now_ms = animal_jump_now_ms();
+    let moving = input_moving_on_foot();
+    if input_sprint_held() && moving {
+        SUPER_RUN_SPRINT_BTN_AT_MS.store(now_ms, Ordering::Relaxed);
+    }
+    let sprint_btn_at = SUPER_RUN_SPRINT_BTN_AT_MS.load(Ordering::Relaxed);
+    // 350 ms tap-sprint grace so controller tap-to-sprint stays 100% smooth between taps!
+    let sprint_tap_active =
+        moving && sprint_btn_at != 0 && now_ms.saturating_sub(sprint_btn_at) <= 350;
+    let sprinting = ped_is_sprinting_native(base, rvas, ped).unwrap_or(false) || sprint_tap_active;
+    if !sprinting {
+        reset_super_run_state(base, rvas);
+        return;
+    }
+
+    // Keep stamina topped off while Super Running so sprint never drops out mid-stride.
+    apply_ped_replenish_stamina_only(base, rvas);
+
+    let mult = super_run_mult();
+    SUPER_RUN_WAS_ACTIVE.store(true, Ordering::Relaxed);
+    set_ped_loco_move_rate(base, rvas, ped, Some(super_run_anim_rate(mult)));
+
+    let prev_ms = SUPER_RUN_LAST_MS.swap(now_ms, Ordering::Relaxed);
+    let dt_s = if prev_ms == 0 {
+        0.016
+    } else {
+        (now_ms.saturating_sub(prev_ms) as f32 * 0.001).clamp(0.001, 0.05)
+    };
+
+    // Never interfere with airborne / Super Jump / falling physics!
+    let airborne = read_ped_in_air_flag(base, rvas, ped).unwrap_or(false)
+        || ped_is_jumping_native(base, rvas, ped).unwrap_or(false)
+        || SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0;
+    if airborne {
+        return;
+    }
+
+    let Some((_right, pfwd, _up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
-    let len = fwd[0].hypot(fwd[1]);
-    if len > 0.1 {
-        let nx = fwd[0] / len;
-        let ny = fwd[1] / len;
-        pos[0] += nx * 0.34;
-        pos[1] += ny * 0.34;
-        let _ = teleport_entity_native(base, rvas, ped, pos, None, false);
-        set_entity_velocity_native(base, rvas, ped, [nx * 14.0, ny * 14.0, 0.0]);
+    let cur_vel = read_entity_velocity_native(base, rvas, ped);
+    let h_spd = cur_vel.map(|v| v[0].hypot(v[1])).unwrap_or(0.0);
+
+    // Follow live horizontal movement direction (360° steering), falling back to ped forward.
+    let mut dir = if let Some(v) = cur_vel
+        && h_spd > 0.6
+    {
+        [v[0] / h_spd, v[1] / h_spd]
+    } else {
+        let flen = pfwd[0].hypot(pfwd[1]);
+        if flen <= 0.1 {
+            return;
+        }
+        [pfwd[0] / flen, pfwd[1] / flen]
+    };
+
+    let target_extra = super_run_extra_speed(mult);
+    let cur_ramp = f32::from_bits(SUPER_RUN_RAMP_BITS.load(Ordering::Relaxed));
+    let next_extra = super_run_ramp_speed(cur_ramp, target_extra, dt_s);
+    SUPER_RUN_RAMP_BITS.store(next_extra.to_bits(), Ordering::Relaxed);
+
+    // Cap per-frame step at 0.85 m so even low-FPS spikes can never tunnel through thin walls/cars.
+    let mut step_dist = (next_extra * dt_s).clamp(0.0, 0.85);
+    if step_dist < 0.005 {
+        return;
+    }
+
+    // 1. Measure current ground elevation under the ped.
+    let ground_here_z = worldprobe_raycast_camera(
+        base,
+        rvas,
+        ped,
+        [pos[0], pos[1], pos[2] + 0.85],
+        [0.0, 0.0, -1.0],
+        2.40,
+    )
+    .map(|(hp, _)| hp[2]);
+
+    // 2. Check forward knee & chest rays for steep walls/vehicles/fences; slide cleanly along walls!
+    let probe_dist = step_dist + 0.65;
+    if let Some((hit_dist, hit_nrm)) =
+        probe_super_run_obstacle(base, rvas, ped, pos, ground_here_z, dir, probe_dist)
+    {
+        let clearance = (hit_dist - 0.52).max(0.0);
+        if clearance < step_dist {
+            if let Some(slide_dir) = super_run_wall_slide_dir(dir, [hit_nrm[0], hit_nrm[1]]) {
+                let slide_step = step_dist * 0.75;
+                if probe_super_run_obstacle(
+                    base,
+                    rvas,
+                    ped,
+                    pos,
+                    ground_here_z,
+                    slide_dir,
+                    slide_step + 0.55,
+                )
+                .is_none()
+                {
+                    dir = slide_dir;
+                    step_dist = slide_step;
+                } else {
+                    step_dist = clearance;
+                }
+            } else {
+                step_dist = clearance;
+            }
+        }
+    }
+    if step_dist < 0.005 {
+        SUPER_RUN_RAMP_BITS.store(0, Ordering::Relaxed);
+        return;
+    }
+
+    let next_x = pos[0] + dir[0] * step_dist;
+    let next_y = pos[1] + dir[1] * step_dist;
+
+    // 3. Follow uphill/downhill terrain & stairs smoothly (block sheer cliffs > 0.65 m).
+    let ground_next_z = worldprobe_raycast_camera(
+        base,
+        rvas,
+        ped,
+        [next_x, next_y, pos[2] + 0.85],
+        [0.0, 0.0, -1.0],
+        2.40,
+    )
+    .map(|(hp, _)| hp[2]);
+    let Some(next_z) = super_run_resolve_slope_z(pos[2], ground_here_z, ground_next_z) else {
+        SUPER_RUN_RAMP_BITS.store(0, Ordering::Relaxed);
+        return;
+    };
+
+    // 4. Move smoothly via `CEntity::SetPosition(..., bWarp=0)` — zero animation/IK/portal reset!
+    if set_entity_position_light(ped, [next_x, next_y, next_z]) {
+        let total_spd = h_spd.max(6.5) + next_extra;
+        SUPER_RUN_LAST_VX_BITS.store((dir[0] * total_spd).to_bits(), Ordering::Relaxed);
+        SUPER_RUN_LAST_VY_BITS.store((dir[1] * total_spd).to_bits(), Ordering::Relaxed);
+        SUPER_RUN_LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
     }
 }
 
@@ -17163,6 +17905,11 @@ fn apply_fix_world_prompts(base: u64, rvas: &RvaTable) {
 fn trigger_ped_nm_ragdoll(base: u64, rvas: &RvaTable, ped: u64, min_ms: i32, max_ms: i32) {
     if ped < 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
         return;
+    }
+    if rvas.fn_ped_set_can_ragdoll_direct != 0 {
+        let set_can: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_set_can_ragdoll_direct) as usize) };
+        set_can(ped, 1);
     }
     if rvas.fn_set_ped_can_ragdoll != 0
         && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
@@ -38252,6 +38999,72 @@ mod tests {
         assert!(dz_peak > 1.2, "expected animal jump arc peak > 1.2m, got {dz_peak}");
         assert!(animal_jump_arc_height(0.40).is_none());
         assert!(animal_jump_arc_height(-0.1).is_none());
+    }
+
+    #[test]
+    fn super_run_and_super_jump_tuning_and_kinematics_are_bounded() {
+        // 1. Multiplier setters clamp safely & reject NaN/inf.
+        set_super_run_mult(f32::NAN);
+        assert!((super_run_mult() - SUPER_RUN_MULT_DEFAULT).abs() < 1e-6);
+        set_super_run_mult(99.0);
+        assert!((super_run_mult() - SUPER_RUN_MULT_MAX).abs() < 1e-6);
+        set_super_run_mult(0.1);
+        assert!((super_run_mult() - SUPER_RUN_MULT_MIN).abs() < 1e-6);
+        set_super_run_mult(SUPER_RUN_MULT_DEFAULT);
+
+        set_super_jump_mult(f32::INFINITY);
+        assert!((super_jump_mult() - SUPER_JUMP_MULT_DEFAULT).abs() < 1e-6);
+        set_super_jump_mult(99.0);
+        assert!((super_jump_mult() - SUPER_JUMP_MULT_MAX).abs() < 1e-6);
+        set_super_jump_mult(-3.0);
+        assert!((super_jump_mult() - SUPER_JUMP_MULT_MIN).abs() < 1e-6);
+        set_super_jump_mult(SUPER_JUMP_MULT_DEFAULT);
+
+        // 2. Super Run speed, wall-slide, slope-following & anim rate scale monotonically.
+        let s1 = super_run_target_speed(1.0);
+        let s2 = super_run_target_speed(2.0);
+        let s5 = super_run_target_speed(5.0);
+        assert!((s1 - 10.5).abs() < 1e-5);
+        assert!((s2 - 16.5).abs() < 1e-5);
+        assert!((s5 - 34.5).abs() < 1e-5);
+        assert!(super_run_anim_rate(1.0) >= 1.15);
+        assert!(super_run_anim_rate(5.0) <= 2.35);
+
+        // Head-on wall stops cleanly; diagonal wall slides along tangent.
+        assert!(super_run_wall_slide_dir([1.0, 0.0], [-1.0, 0.0]).is_none());
+        let slide = super_run_wall_slide_dir([0.707, 0.707], [-1.0, 0.0]).expect("diagonal slide");
+        assert!(slide[0].abs() < 1e-4 && (slide[1] - 1.0).abs() < 1e-4);
+
+        // Slope-following tracks uphill/downhill stairs, blocks sheer cliffs, preserves ledge drop-offs.
+        assert_eq!(super_run_resolve_slope_z(10.0, Some(9.0), Some(9.25)), Some(10.25));
+        assert_eq!(super_run_resolve_slope_z(10.0, Some(9.0), Some(8.60)), Some(9.60));
+        assert_eq!(super_run_resolve_slope_z(10.0, Some(9.0), Some(10.20)), None);
+        assert_eq!(super_run_resolve_slope_z(10.0, Some(9.0), Some(7.0)), Some(10.0));
+
+        let r_60fps = super_run_ramp_speed(6.0, s2, 1.0 / 60.0);
+        assert!(r_60fps > 6.0 && r_60fps <= s2);
+        let mut ramp = 0.0f32;
+        for _ in 0..20 {
+            ramp = super_run_ramp_speed(ramp, s2, 1.0 / 60.0);
+        }
+        assert!((ramp - s2).abs() < 1e-4, "expected ramp to converge to {s2}, got {ramp}");
+
+        // 3. Super Jump launch vz scales with multiplier, rising assist expires cleanly at 0.22s.
+        let vz1 = super_jump_launch_vz(1.0);
+        let vz2 = super_jump_launch_vz(2.0);
+        let vz5 = super_jump_launch_vz(5.0);
+        assert!((vz1 - 9.5).abs() < 1e-5);
+        assert!((vz2 - 14.0).abs() < 1e-5);
+        assert!((vz5 - 27.5).abs() < 1e-5);
+
+        let (dz0, evz0) = super_jump_assist_kinematics(0.0, vz2).expect("t=0 active");
+        assert!(dz0.abs() < 1e-5 && (evz0 - vz2).abs() < 1e-5);
+        let (dz_mid, evz_mid) = super_jump_assist_kinematics(0.20, vz2).expect("t=0.20 active");
+        assert!(dz_mid > 2.0 && evz_mid < vz2 && evz_mid >= 2.0);
+        assert!(super_jump_assist_kinematics(0.25, vz2).is_none());
+        assert!(super_jump_assist_kinematics(-0.01, vz2).is_none());
+        assert!(super_jump_shield_max_ms(vz5) > super_jump_shield_max_ms(vz1));
+        assert!(super_jump_shield_max_ms(vz5) <= 12_000);
     }
 
     #[test]
