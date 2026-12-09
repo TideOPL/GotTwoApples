@@ -3235,6 +3235,25 @@ impl MenyooRenderer {
             let (lw, lh) = self.text.measure(&label_shown, row_font, opt_px, false);
             let lx = compute_row_text_x(span_left, span_right, lw, cfg.centre_options);
             let ly = ry + (row_h - lh) / 2;
+            let label_col = if let Some(c) = item.label_colour {
+                if is_sel
+                    && (u16::from(cfg.selectionhi.r)
+                        + u16::from(cfg.selectionhi.g)
+                        + u16::from(cfg.selectionhi.b))
+                        > 480
+                {
+                    Rgba::new(
+                        ((u16::from(c.r) * 4) / 5) as u8,
+                        ((u16::from(c.g) * 3) / 5) as u8,
+                        ((u16::from(c.b) * 3) / 5) as u8,
+                        c.a,
+                    )
+                } else {
+                    c
+                }
+            } else {
+                text_col
+            };
             self.text.draw(
                 &mut self.canvas,
                 &label_shown,
@@ -3243,7 +3262,7 @@ impl MenyooRenderer {
                 row_font,
                 opt_px,
                 false,
-                text_col,
+                label_col,
                 None,
             );
 
@@ -3776,6 +3795,25 @@ impl MenyooRenderer {
             let (lw, lh) = self.text.measure(&label_shown, row_font, opt_px, false);
             let lx = compute_row_text_x(span_left, span_right, lw, cfg.centre_options);
             let ly = ry + (row_h - lh) / 2;
+            let label_col = if let Some(c) = item.label_colour {
+                if is_sel
+                    && (u16::from(pal.sel_bg.r)
+                        + u16::from(pal.sel_bg.g)
+                        + u16::from(pal.sel_bg.b))
+                        > 480
+                {
+                    Rgba::new(
+                        ((u16::from(c.r) * 4) / 5) as u8,
+                        ((u16::from(c.g) * 3) / 5) as u8,
+                        ((u16::from(c.b) * 3) / 5) as u8,
+                        c.a,
+                    )
+                } else {
+                    c
+                }
+            } else {
+                text_col
+            };
             self.text.draw(
                 &mut self.canvas,
                 &label_shown,
@@ -3784,7 +3822,7 @@ impl MenyooRenderer {
                 row_font,
                 opt_px,
                 false,
-                text_col,
+                label_col,
                 None,
             );
 

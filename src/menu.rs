@@ -1532,6 +1532,7 @@ pub struct MenuItem {
     pub is_live: bool,
     pub preview_colour: Option<Rgba>,
     pub preview_spec: Option<PreviewSpec>,
+    pub label_colour: Option<Rgba>,
     pub action: Action,
 }
 
@@ -1545,6 +1546,7 @@ impl MenuItem {
             is_live,
             preview_colour: None,
             preview_spec: None,
+            label_colour: None,
             action: Action::OpenSub(sub),
         }
     }
@@ -1558,6 +1560,7 @@ impl MenuItem {
             is_live,
             preview_colour: None,
             preview_spec: None,
+            label_colour: None,
             action,
         }
     }
@@ -1571,6 +1574,7 @@ impl MenuItem {
             is_live,
             preview_colour: None,
             preview_spec: None,
+            label_colour: None,
             action,
         }
     }
@@ -1584,6 +1588,7 @@ impl MenuItem {
             is_live,
             preview_colour: None,
             preview_spec: None,
+            label_colour: None,
             action,
         }
     }
@@ -1600,6 +1605,7 @@ impl MenuItem {
             is_live,
             preview_colour: None,
             preview_spec: None,
+            label_colour: None,
             action,
         }
     }
@@ -1613,6 +1619,7 @@ impl MenuItem {
             is_live,
             preview_colour: None,
             preview_spec: None,
+            label_colour: None,
             action: Action::None,
         }
     }
@@ -1626,6 +1633,7 @@ impl MenuItem {
             is_live: false,
             preview_colour: None,
             preview_spec: None,
+            label_colour: None,
             action: Action::None,
         }
     }
@@ -1642,6 +1650,11 @@ impl MenuItem {
 
     fn with_preview_spec(mut self, spec: PreviewSpec) -> Self {
         self.preview_spec = Some(spec);
+        self
+    }
+
+    fn with_label_colour(mut self, c: Rgba) -> Self {
+        self.label_colour = Some(c);
         self
     }
 }
@@ -6568,21 +6581,6 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Player No-Clip", self.player_noclip, Action::TogglePlayerNoclip, "Disable player collision and hover in place while FreeCam is ON (fly through walls & floors).", true));
                 items.push(MenuItem::slider("Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "How fast FreeCam flies (0.25x - 5.00x; Shift/L3 fast, Ctrl/R3 slow)", true));
                 items.push(MenuItem::submenu("FreeCam Keys", SubmenuId::SettingsFreeCamBinds, "Change the FreeCam fly key (default G), fast key and quick toggle", true));
-                items.push(MenuItem::sep("---Superpowers & Scale---"));
-                items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Drops a 5-stage sky-to-ground orbital beam directly on your crosshair target", true));
-                items.push(MenuItem::option("Hulk Ground Slam Now", Action::HulkGroundSlamNow, "Blasts a 44m radial shockwave + perimeter impact ring launching cars & NPCs skyward", true));
-                items.push(MenuItem::toggle("Hulk Slam Hotkey (Space+E / LB+X)", self.hulk_slam_loop, Action::ToggleHulkSlamLoop, "Press Space+E or LB+X on foot anytime to unleash a Hulk Ground Slam", true));
-                items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic GotTwoApples dragon breath: hold F or Gamepad RB on foot to breathe flame streams", true));
-                items.push(MenuItem::toggle("Ghost Rider Mode", self.player_ghost_rider, Action::ToggleGhostRider, "Flaming player aura & blazing rear wheel trail when driving", true));
-                items.push(MenuItem::toggle("Player Forcefield Aura", self.player_forcefield, Action::TogglePlayerForcefield, "Continuously repels nearby NPCs & vehicles radially outward", true));
-                items.push(MenuItem::toggle("PTFX Hand Flame Trails", self.player_hand_flame_ptfx, Action::ToggleHandFlamePtfx, "Twin flame particle trails streaming from both hands", true));
-                items.push(MenuItem::slider("Player Scale (Tiny..Giant)", format!("{:.2}x", self.player_scale), Action::AdjustPlayerScale, "CPed 3D basis scale (0.45x Tiny - 2.00x Giant)", true));
-                items.push(MenuItem::slider("Player Opacity (Alpha)", format!("{}", self.player_alpha), Action::AdjustPlayerAlpha, "SetEntityAlpha transparency (0 Invisible - 255 Solid)", true));
-                items.push(MenuItem::option("Ignite Self (Flame Burst)", Action::IgniteSelfOrNearby(false), "Spawns a flame burst on local player (God Mode recommended)", true));
-                items.push(MenuItem::option("Ignite Nearby Enemies", Action::IgniteSelfOrNearby(true), "Ignites up to 8 nearby hostile NPCs within 32m", true));
-                items.push(MenuItem::option("Sky-Launch + Parachute (+180m)", Action::SkyLaunchParachute, "Warps +180m into the sky with controlled forward glide impulse", true));
-                items.push(MenuItem::toggle("Parachute Glide Mode", self.player_parachute_glide, Action::ToggleParachuteGlide, "Smooth controlled aerodynamic glide whenever airborne above 20m", true));
-                items.push(MenuItem::toggle("Scuba / Deep Dive Mode", self.player_scuba_dive, Action::ToggleScubaDive, "Unlimited underwater breath + W underwater jet propulsion", true));
                 items.push(MenuItem::sep("---Abilities, Wardrobe & Physics---"));
                 items.push(MenuItem::toggle("Super Run", self.player_super_run, Action::ToggleSuperRun, "Collision-safe, slope-safe 360° sprint boost on foot (Shift / A / X) — tune speed below", true));
                 items.push(MenuItem::slider("Super Run Speed", format!("{:.2}x", self.cfg.super_run_mult), Action::AdjustSuperRunSpeed, "Customize Super Run speed multiplier (1.00x - 5.00x, default 2.00x; saved automatically)", true));
@@ -6594,6 +6592,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Ignored By Everyone", self.player_ignored, Action::ToggleIgnored, "Police & everyone ignore you (SET_POLICE_IGNORE_PLAYER + SET_EVERYONE_IGNORE_PLAYER) + ped AI flags; off: cops are dispatched again", true));
                 items.push(MenuItem::toggle("Auto-Clean", self.player_auto_clean, Action::ToggleAutoClean, "Continuously cleans dirt and damage decals", true));
                 items.push(MenuItem::option("Randomize Wardrobe", Action::RandomizeWardrobe, "Native SetPedRandomVariation on local player ped", true));
+                items.push(MenuItem::option("Sky-Launch + Parachute (+180m)", Action::SkyLaunchParachute, "Warps +180m into the sky with controlled forward glide impulse", true));
                 items.push(MenuItem::option("Skyfall Launch (+26 m/s)", Action::ForcePlayerSkyfall, "Unfreezes & launches player skyward for instant skydiving", true));
                 items.push(MenuItem::option("Clone Player (Defender Twin)", Action::ClonePlayerPed(1), "Spawns an armed invincible twin of your player ped who fights for you", true));
                 items.push(MenuItem::option("Clone Player (Evil Attacker)", Action::ClonePlayerPed(2), "Spawns an armed hostile clone of your player ped who attacks you", true));
@@ -10660,13 +10659,16 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Zombie Apocalypse", SubmenuId::ZombieApocalypse, "Turns nearby people into zombies", true));
                 items.push(MenuItem::submenu("Chaos Randomizer", SubmenuId::ChaosRandomizer, "Random cars, paint, weapons and police", true));
                 items.push(MenuItem::sep("---Superpower Chaos Modes---"));
-                items.push(MenuItem::toggle(
-                    "Red Hulk",
-                    self.red_hulk_mode,
-                    Action::ToggleRedHulk,
-                    "Story Character (M) #4C60 + 1.5x Super Run & 1.75x Super Jump + lighter explosive melee + Punch knockback (crouch disabled; resets on OFF)",
-                    true,
-                ));
+                items.push(
+                    MenuItem::toggle(
+                        "Red Hulk",
+                        self.red_hulk_mode,
+                        Action::ToggleRedHulk,
+                        "Story Character (M) #4C60 + 1.5x Super Run & 1.75x Super Jump + lighter explosive melee + Punch knockback (crouch disabled; resets on OFF)",
+                        true,
+                    )
+                    .with_label_colour(Rgba::new(235, 55, 55, 255)),
+                );
                 items.push(MenuItem::toggle(
                     "Punch (Heavy Knockback)",
                     self.super_punch_mode || self.red_hulk_mode,
@@ -10674,6 +10676,17 @@ impl MenyooState {
                     "Melee punches send vehicles and peds flying (auto-enabled while Red Hulk is ON)",
                     true,
                 ));
+                items.push(MenuItem::sep("---Superpowers---"));
+                items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Drops a 5-stage sky-to-ground orbital beam directly on your crosshair target", true));
+                items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic GotTwoApples dragon breath: hold F or Gamepad RB on foot to breathe flame streams", true));
+                items.push(MenuItem::toggle("Ghost Rider Mode", self.player_ghost_rider, Action::ToggleGhostRider, "Flaming player aura & blazing rear wheel trail when driving", true));
+                items.push(MenuItem::toggle("Player Forcefield Aura", self.player_forcefield, Action::TogglePlayerForcefield, "Continuously repels nearby NPCs & vehicles radially outward", true));
+                items.push(MenuItem::toggle("PTFX Hand Flame Trails", self.player_hand_flame_ptfx, Action::ToggleHandFlamePtfx, "Twin flame particle trails streaming from both hands", true));
+                items.push(MenuItem::slider("Player Opacity (Alpha)", format!("{}", self.player_alpha), Action::AdjustPlayerAlpha, "SetEntityAlpha transparency (0 Invisible - 255 Solid)", true));
+                items.push(MenuItem::option("Ignite Self (Flame Burst)", Action::IgniteSelfOrNearby(false), "Spawns a flame burst on local player (God Mode recommended)", true));
+                items.push(MenuItem::option("Ignite Nearby Enemies", Action::IgniteSelfOrNearby(true), "Ignites up to 8 nearby hostile NPCs within 32m", true));
+                items.push(MenuItem::toggle("Parachute Glide Mode", self.player_parachute_glide, Action::ToggleParachuteGlide, "Smooth controlled aerodynamic glide whenever airborne above 20m", true));
+                items.push(MenuItem::toggle("Scuba / Deep Dive Mode", self.player_scuba_dive, Action::ToggleScubaDive, "Unlimited underwater breath + W underwater jet propulsion", true));
                 items.push(MenuItem::sep("---Explosions & Launching---"));
                 items.push(MenuItem::option("Explode Nearby Vehicles", Action::ExplodeNearbyVehicles, "Within 65m; not your car", true));
                 items.push(MenuItem::option("Launch Nearby Vehicles", Action::LaunchNearbyVehicles, "Within range; not your car", true));
@@ -10693,7 +10706,7 @@ impl MenyooState {
 
             SubmenuId::Testing => {
                 items.push(MenuItem::sep("---Not tested yet: may not work---"));
-                items.push(MenuItem::submenu("Player", SubmenuId::TestingPlayer, "Body & nutrition, survival, animations, peds & pets, clothing part saver, tattoos", true));
+                items.push(MenuItem::submenu("Player", SubmenuId::TestingPlayer, "Body & nutrition, survival, animations, peds & pets, clothing part saver, tattoos, ground slam, player scale", true));
                 items.push(MenuItem::submenu("Vehicles", SubmenuId::TestingVehicles, "Fuel & lights, tuning IDs, LSC mods, extras", true));
                 items.push(MenuItem::submenu("Weapons", SubmenuId::TestingWeapons, "Gravity gun, vehicle launch gun, attachments, fire at crosshair", true));
                 items.push(MenuItem::submenu("Camera", SubmenuId::TestingCamera, "Camera roll and dolly cam", true));
@@ -10730,6 +10743,10 @@ impl MenyooState {
                     "Apply any of 1,458 catalog tattoos across 13 zones or 1-click atomic Remove ALL Tattoos on Player or Nearby NPCs",
                     true,
                 ));
+                items.push(MenuItem::sep("---Experimental Powers & Scale---"));
+                items.push(MenuItem::option("Ground Slam", Action::HulkGroundSlamNow, "Blasts a 44m radial shockwave + perimeter impact ring launching cars & NPCs skyward", true));
+                items.push(MenuItem::toggle("Slam Hotkey (Space+E / LB+X)", self.hulk_slam_loop, Action::ToggleHulkSlamLoop, "Press Space+E or LB+X on foot anytime to unleash a Ground Slam", true));
+                items.push(MenuItem::slider("Player Scale (Tiny..Giant)", format!("{:.2}x", self.player_scale), Action::AdjustPlayerScale, "CPed 3D basis scale (0.45x Tiny - 2.00x Giant)", true));
             }
 
             SubmenuId::TestingVehicles => {
@@ -18110,15 +18127,15 @@ impl MenyooState {
             }
             Action::HulkGroundSlamNow => {
                 hook::enqueue(MainThreadCmd::HulkGroundSlam);
-                self.push_toast("Superpowers", "Hulk Slam", "Unleashed 44m shockwave & perimeter blast", Duration::from_secs(3), true);
+                self.push_toast("Superpowers", "Ground Slam", "Unleashed 44m shockwave & perimeter blast", Duration::from_secs(3), true);
             }
             Action::ToggleHulkSlamLoop => {
                 self.hulk_slam_loop = !self.hulk_slam_loop;
                 self.sync_hook_loops();
                 self.push_toast(
                     "Superpowers",
-                    if self.hulk_slam_loop { "Hulk Slam ON" } else { "Hulk Slam OFF" },
-                    if self.hulk_slam_loop { "Press Space+E or LB+X to slam anytime" } else { "Disabled Hulk Slam hotkey." },
+                    if self.hulk_slam_loop { "Slam Hotkey ON" } else { "Slam Hotkey OFF" },
+                    if self.hulk_slam_loop { "Press Space+E or LB+X to slam anytime" } else { "Disabled Slam hotkey." },
                     Duration::from_secs(3),
                     self.hulk_slam_loop,
                 );
@@ -19014,6 +19031,24 @@ mod tests {
             assert!(wep.iter().any(|x| x == l), "{l}");
         }
         assert!(labels(&mut s, SubmenuId::WeaponOptions).iter().any(|x| x == "Fun Gun Mode (22 Guns)"));
+
+        // Superpowers moved from Player to Fun & Chaos; Ground Slam, Slam Hotkey & Player Scale moved to Testing > Player; Sky-Launch stayed under Player.
+        let po_lbls = labels(&mut s, SubmenuId::PlayerOptions);
+        let fc_lbls = labels(&mut s, SubmenuId::FunChaos);
+        let tp_lbls = labels(&mut s, SubmenuId::TestingPlayer);
+        assert!(po_lbls.iter().any(|x| x == "Sky-Launch + Parachute (+180m)"));
+        for l in ["Orbital Strike At Crosshair", "Breathe Fire (Hold F / RB)", "Ghost Rider Mode", "Player Forcefield Aura"] {
+            assert!(fc_lbls.iter().any(|x| x == l) && !po_lbls.iter().any(|x| x == l), "{l}");
+        }
+        for l in ["Ground Slam", "Slam Hotkey (Space+E / LB+X)", "Player Scale (Tiny..Giant)"] {
+            assert!(
+                tp_lbls.iter().any(|x| x == l)
+                    && !po_lbls.iter().any(|x| x == l)
+                    && !fc_lbls.iter().any(|x| x == l),
+                "{l}"
+            );
+        }
+        assert!(!tp_lbls.iter().any(|x| x.contains("Hulk")));
     }
 
     #[test]
@@ -19429,10 +19464,12 @@ mod tests {
         s.cfg.super_run_mult = 3.25;
         s.cfg.super_jump_mult = 2.75;
 
-        // Visible under Fun & Chaos.
+        // Visible under Fun & Chaos, with red label text on Red Hulk.
         s.enter_sub(SubmenuId::FunChaos);
         let items = s.build_items();
-        assert!(items.iter().any(|it| it.label == "Red Hulk"));
+        let red_hulk_item = items.iter().find(|it| it.label == "Red Hulk").expect("Red Hulk item");
+        let rh_col = red_hulk_item.label_colour.expect("Red Hulk should have red label colour");
+        assert!(rh_col.r >= 200 && rh_col.g <= 80 && rh_col.b <= 80);
         assert!(items.iter().any(|it| it.label == "Punch (Heavy Knockback)"));
 
         // Toggle Red Hulk ON -> sets LOOP_EX_RED_HULK, updates skin label, leaves user multipliers untouched.
