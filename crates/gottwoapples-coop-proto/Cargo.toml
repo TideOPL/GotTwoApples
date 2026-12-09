@@ -1,0 +1,9 @@
+[package]
+name = "gottwoapples-coop-proto"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Wire format shared by GotTwoApples co-op and gottwoapples-server."
+
+[dependencies]

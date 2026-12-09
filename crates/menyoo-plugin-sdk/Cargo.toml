@@ -1,0 +1,11 @@
+[package]
+name = "menyoo-plugin-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Cleanroom C-ABI and safe Rust SDK for authoring native DLL plugins for menyoo-dx12."
+keywords = ["directx12", "overlay", "plugin-sdk", "ffi", "mod-menu"]
+categories = ["api-bindings", "development-tools::ffi"]
+
+[dependencies]
