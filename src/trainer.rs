@@ -882,6 +882,18 @@ impl ExplosionArgs {
 /// Builds a verified 16-byte-aligned `CExplosionArgs` payload for `AddExplosion`.
 /// When `base != 0` and `rvas.fn_expl_substruct_ctor != 0`, initializes the sub-struct at `+0x90`.
 pub fn build_explosion_args(tag: i32, pos: [f32; 3], base: u64, rvas: &RvaTable) -> ExplosionArgs {
+    build_explosion_args_scaled(tag, pos, 1.0, 0.75, base, rvas)
+}
+
+/// Builds a `CExplosionArgs` payload with explicit `damage_scale` (`+0x3C`) and `cam_shake` (`+0x40`).
+pub fn build_explosion_args_scaled(
+    tag: i32,
+    pos: [f32; 3],
+    damage_scale: f32,
+    cam_shake: f32,
+    base: u64,
+    rvas: &RvaTable,
+) -> ExplosionArgs {
     let mut a = ExplosionArgs::default();
     a.put_i32(0x00, tag);
     a.put_f32(0x10, pos[0]);
@@ -889,8 +901,10 @@ pub fn build_explosion_args(tag: i32, pos: [f32; 3], base: u64, rvas: &RvaTable)
     a.put_f32(0x18, pos[2]);
     a.put_f32(0x1c, 0.0);
     // Damage scale & camera shake
-    a.put_f32(0x3c, 1.0);
-    a.put_f32(0x40, 0.75);
+    let ds = if damage_scale.is_finite() { damage_scale.clamp(0.0, 10.0) } else { 1.0 };
+    let cs = if cam_shake.is_finite() { cam_shake.clamp(0.0, 5.0) } else { 0.75 };
+    a.put_f32(0x3c, ds);
+    a.put_f32(0x40, cs);
     a.put_f32(0x48, -1.0);
     a.put_f32(0x4c, -1.0);
     // isAudible = 1, isInvisible = 0

@@ -2339,17 +2339,26 @@ unsafe extern "system" fn hook_hidp_get_usages(
             unsafe {
                 *usage_length = 0;
             }
-        } else if (menyoo_dx12::blocks_game_shoulder_buttons() || menyoo_dx12::is_open()) && !usage_list.is_null() {
+        } else if (menyoo_dx12::blocks_game_shoulder_buttons()
+            || menyoo_dx12::blocks_game_crouch()
+            || menyoo_dx12::is_open())
+            && !usage_list.is_null()
+        {
             // Grapple FreeCam: drop DualSense/DS4 L1 (5) & R1 (6) so L1 + R1 never opens the weapon wheel.
+            // Red Hulk on foot: drop DualSense/DS4 Circle (3) so crouch never bugs out the non-protagonist skin.
             // Menu open: drop Square (1) & Triangle (4) (Reset Default / Favorite).
             let shoulders = menyoo_dx12::blocks_game_shoulder_buttons();
+            let crouch = menyoo_dx12::blocks_game_crouch();
             let menu = menyoo_dx12::is_open();
             unsafe {
                 let len = *usage_length as usize;
                 let mut write = 0usize;
                 for read in 0..len {
                     let u = *usage_list.add(read);
-                    if !((shoulders && (u == 5 || u == 6)) || (menu && (u == 1 || u == 4))) {
+                    if !((shoulders && (u == 5 || u == 6))
+                        || (crouch && u == 3)
+                        || (menu && (u == 1 || u == 4)))
+                    {
                         *usage_list.add(write) = u;
                         write += 1;
                     }

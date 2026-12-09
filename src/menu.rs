@@ -1036,6 +1036,8 @@ pub enum Action {
     StealNearestVehicle,
     HulkGroundSlamNow,
     ToggleHulkSlamLoop,
+    ToggleRedHulk,
+    ToggleSuperPunch,
     ToggleGrapplePull,
     OrbitalStrikeAtCrosshair,
     ToggleFreezeWorldPhoto,
@@ -2118,6 +2120,9 @@ pub struct MenyooState {
     pub detached_cam_mode: bool,
     pub mayhem_traffic: bool,
     pub hulk_slam_loop: bool,
+    pub red_hulk_mode: bool,
+    pub super_punch_mode: bool,
+    red_hulk_prev_skin_label: Option<String>,
     pub grapple_pull_mode: bool,
     pub freeze_world_photo: bool,
     // Schema v13 community features: Skin Changer, Body Fat/Muscle, LOD Scale, Disable NPCs/Traffic
@@ -2587,6 +2592,9 @@ impl MenyooState {
             detached_cam_mode: false,
             mayhem_traffic: false,
             hulk_slam_loop: false,
+            red_hulk_mode: false,
+            super_punch_mode: false,
+            red_hulk_prev_skin_label: None,
             grapple_pull_mode: false,
             freeze_world_photo: false,
             disable_all_npcs,
@@ -3046,6 +3054,8 @@ impl MenyooState {
         if self.detached_cam_mode { mask_ex |= hook::LOOP_EX_DETACHED_CAM; }
         if self.mayhem_traffic { mask_ex |= hook::LOOP_EX_MAYHEM_TRAFFIC; }
         if self.hulk_slam_loop { mask_ex |= hook::LOOP_EX_HULK_SLAM; }
+        if self.red_hulk_mode { mask_ex |= hook::LOOP_EX_RED_HULK; }
+        if self.super_punch_mode { mask_ex |= hook::LOOP_EX_SUPER_PUNCH; }
         if self.freecam_enabled || self.grapple_pull_mode { mask_ex |= hook::LOOP_EX_GRAPPLE_PULL; }
         if self.freecam_enabled && self.player_noclip { mask_ex |= hook::LOOP_EX_PLAYER_NOCLIP; }
         if self.freeze_world_photo { mask_ex |= hook::LOOP_EX_FREEZE_WORLD; }
@@ -10534,6 +10544,21 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Rainbomizer", SubmenuId::Rainbomizer, "Randomise the traffic and people that spawn", true));
                 items.push(MenuItem::submenu("Zombie Apocalypse", SubmenuId::ZombieApocalypse, "Turns nearby people into zombies", true));
                 items.push(MenuItem::submenu("Chaos Randomizer", SubmenuId::ChaosRandomizer, "Random cars, paint, weapons and police", true));
+                items.push(MenuItem::sep("---Superpower Chaos Modes---"));
+                items.push(MenuItem::toggle(
+                    "Red Hulk",
+                    self.red_hulk_mode,
+                    Action::ToggleRedHulk,
+                    "Story Character (M) #4C60 + 1.5x Super Run & 1.75x Super Jump + lighter explosive melee + Punch knockback (crouch disabled; resets on OFF)",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Punch (Heavy Knockback)",
+                    self.super_punch_mode || self.red_hulk_mode,
+                    Action::ToggleSuperPunch,
+                    "Melee punches send vehicles and peds flying (auto-enabled while Red Hulk is ON)",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Explosions & Launching---"));
                 items.push(MenuItem::option("Explode Nearby Vehicles", Action::ExplodeNearbyVehicles, "Within 65m; not your car", true));
                 items.push(MenuItem::option("Launch Nearby Vehicles", Action::LaunchNearbyVehicles, "Within range; not your car", true));
@@ -17957,6 +17982,50 @@ impl MenyooState {
                     self.hulk_slam_loop,
                 );
             }
+            Action::ToggleRedHulk => {
+                self.red_hulk_mode = !self.red_hulk_mode;
+                if self.red_hulk_mode {
+                    if self.red_hulk_prev_skin_label.is_none() {
+                        self.red_hulk_prev_skin_label = Some(self.active_skin_label.clone());
+                    }
+                    self.active_skin_label = "Story Character (M) #4C60 (Red Hulk)".into();
+                } else {
+                    self.active_skin_label = self
+                        .red_hulk_prev_skin_label
+                        .take()
+                        .unwrap_or_else(|| "Original Story Character".into());
+                }
+                self.sync_hook_loops();
+                let _ = hook::enqueue(MainThreadCmd::SetRedHulkMode(self.red_hulk_mode));
+                self.push_toast(
+                    "Fun & Chaos",
+                    if self.red_hulk_mode { "RED HULK ON" } else { "Red Hulk OFF" },
+                    if self.red_hulk_mode {
+                        "Story Character (M) #4C60 + 1.5x Super Run & 1.75x Super Jump + lighter explosive melee + Punch (crouch disabled)"
+                    } else {
+                        "Restored original player model and reset powers back to default."
+                    },
+                    Duration::from_secs(4),
+                    self.red_hulk_mode,
+                );
+            }
+            Action::ToggleSuperPunch => {
+                self.super_punch_mode = !self.super_punch_mode;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Fun & Chaos",
+                    if self.super_punch_mode { "PUNCH ON" } else { "Punch OFF" },
+                    if self.super_punch_mode {
+                        "Heavy knockback enabled — melee punches send vehicles & peds flying"
+                    } else if self.red_hulk_mode {
+                        "Standalone Punch OFF (still active while Red Hulk is ON)."
+                    } else {
+                        "Heavy melee knockback disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.super_punch_mode,
+                );
+            }
             Action::ToggleGrapplePull => {
                 self.execute(Action::ToggleFreeCam, 0);
             }
@@ -19169,6 +19238,46 @@ mod tests {
         s.execute(Action::RevertCharacterAppearance, 1);
         s.execute(Action::ToggleWearAppearanceMode, 1);
         assert!(!s.wear_appearance_mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_hulk_and_punch_toggle_sets_and_clears_loop_flags_cleanly() {
+        let dir = std::env::temp_dir().join(format!("menyoo_red_hulk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = MenyooState::new();
+        s.stuff_dir = dir.clone();
+        s.cfg.super_run_mult = 3.25;
+        s.cfg.super_jump_mult = 2.75;
+
+        // Visible under Fun & Chaos.
+        s.enter_sub(SubmenuId::FunChaos);
+        let items = s.build_items();
+        assert!(items.iter().any(|it| it.label == "Red Hulk"));
+        assert!(items.iter().any(|it| it.label == "Punch (Heavy Knockback)"));
+
+        // Toggle Red Hulk ON -> sets LOOP_EX_RED_HULK, updates skin label, leaves user multipliers untouched.
+        s.execute(Action::ToggleRedHulk, 1);
+        assert!(s.red_hulk_mode);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_RED_HULK, 0);
+        assert!(s.active_skin_label.contains("#4C60"));
+        assert!((s.cfg.super_run_mult - 3.25).abs() < 1e-6);
+        assert!((s.cfg.super_jump_mult - 2.75).abs() < 1e-6);
+
+        // Toggle Red Hulk OFF -> clears LOOP_EX_RED_HULK and restores original skin label.
+        s.execute(Action::ToggleRedHulk, 1);
+        assert!(!s.red_hulk_mode);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_RED_HULK, 0);
+        assert_eq!(s.active_skin_label, "Original Story Character");
+
+        // Standalone Punch toggle sets & clears LOOP_EX_SUPER_PUNCH cleanly.
+        s.execute(Action::ToggleSuperPunch, 1);
+        assert!(s.super_punch_mode);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_SUPER_PUNCH, 0);
+        s.execute(Action::ToggleSuperPunch, 1);
+        assert!(!s.super_punch_mode);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_SUPER_PUNCH, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

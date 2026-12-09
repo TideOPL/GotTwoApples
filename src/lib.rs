@@ -2063,6 +2063,9 @@ pub fn blocks_game_vk(vk: u32) -> bool {
         return true;
     }
     if !BRIDGE.menu_open.load(Ordering::Relaxed) {
+        if blocks_game_crouch() && matches!(vk, 0x11 | 0xA2 | 0x43) {
+            return true;
+        }
         return freecam_blocks_vk(vk);
     }
     matches!(vk, 0x25..=0x28 | 0x46 | 0x52)
@@ -2211,7 +2214,16 @@ pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> 
     if blocks_game_shoulder_buttons() {
         mask |= XINPUT_SHOULDERS_MASK;
     }
+    if blocks_game_crouch() {
+        mask |= 0x2000; // XINPUT_GAMEPAD_B (Xbox B / PlayStation Circle = Crouch)
+    }
     mask
+}
+
+/// Returns `true` when on-foot crouch inputs (`Circle`/`B`, `Ctrl`/`C`) should be suppressed
+/// while Red Hulk Mode is active so the non-protagonist model never enters a broken crouch state.
+pub fn blocks_game_crouch() -> bool {
+    enabled() && !BRIDGE.menu_open.load(Ordering::Relaxed) && hook::red_hulk_blocks_crouch()
 }
 
 /// Returns `true` when LB/RB (L1/R1) should be suppressed from the host game so holding
