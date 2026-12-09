@@ -6428,7 +6428,7 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Main-Thread Cheats---"));
                 items.push(MenuItem::option("Replenish Player", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
                 items.push(MenuItem::option("Max All Player Stats", Action::MaxAllPlayerStats, "Maxes Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags", true));
-                items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
+                items.push(MenuItem::toggle("Player Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
                 items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes player stamina & health silently", true));
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)", true));
@@ -8467,7 +8467,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Explode Looked-At Car", Action::ExplodeLookedAtVehicle, "Raycasts your crosshair and detonates the vehicle you're looking at", true));
                 items.push(MenuItem::option("Toggle Vehicle Engine", Action::ToggleVehicleEngine, "Toggles vehicle engine state flag & callback on main thread", true));
                 items.push(MenuItem::option("Delete Current Vehicle", Action::DeleteCurrentVehicle, "Safely exits & removes current/last spawned vehicle via DestroyEntity", true));
-                items.push(MenuItem::toggle("Invincibility (God Mode)", self.veh_invincible, Action::ToggleVehInvincible, "True native DPF_NotDamagedByAnything + auto-repair on vehicle", true));
+                items.push(MenuItem::toggle("Vehicle Invincibility (God Mode)", self.veh_invincible, Action::ToggleVehInvincible, "True native DPF_NotDamagedByAnything + auto-repair on vehicle", true));
                 items.push(MenuItem::toggle("Invisible Vehicle", self.veh_invisible, Action::ToggleVehInvisible, "SetEntityAlpha(0) / ResetEntityAlpha on your current vehicle", true));
                 items.push(MenuItem::toggle("Freeze Vehicle Position", self.veh_frozen, Action::ToggleVehFrozen, "Freezes or unfreezes vehicle physics immediately", true));
                 items.push(MenuItem::toggle("Auto-Flip Upright Loop", self.veh_auto_flip, Action::ToggleVehAutoFlip, "Automatically flips your car upright if it rolls upside-down", true));
@@ -19002,8 +19002,17 @@ mod tests {
         s.enter_sub(SubmenuId::Favorites);
         let fav_items = s.build_items();
         assert_eq!(fav_items.len(), 2);
-        assert!(fav_items[0].label.contains("Invincibility"));
+        assert_eq!(fav_items[0].label, "Player Invincibility (God Mode)");
         assert_eq!(fav_items[1].label, "Fly Speed");
+
+        // Player & Vehicle God Mode remain clearly distinguishable when both are favorited.
+        let vo = s.build_items_for(SubmenuId::VehicleOptions);
+        let vgod = vo
+            .iter()
+            .find(|it| matches!(it.action, Action::ToggleVehInvincible))
+            .unwrap();
+        assert_eq!(vgod.label, "Vehicle Invincibility (God Mode)");
+        assert_ne!(fav_items[0].label, vgod.label);
 
         // Toggle God Mode ON from inside Favorites -> marked modified -> Square/R resets back to OFF!
         s.current_op = 0;
