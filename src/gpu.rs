@@ -495,6 +495,10 @@ const UPLOAD_RING: usize = 4;
 
 struct GpuSurface {
     device_ptr: usize,
+    width: usize,
+    height: usize,
+    #[allow(dead_code)]
+    row_pitch: u32,
     texture: ID3D12Resource,
     uploads: [ID3D12Resource; UPLOAD_RING],
     mapped: [*mut u8; UPLOAD_RING],
@@ -507,33 +511,43 @@ struct GpuSurface {
 unsafe impl Send for GpuSurface {}
 
 static SURFACE: Mutex<Option<GpuSurface>> = Mutex::new(None);
+/// Keeps replaced `GpuSurface` instances alive for a few frames after a live swapchain
+/// resolution change so any in-flight GPU command list referencing the previous texture
+/// or upload ring finishes safely before COM release.
+static RETIRED_SURFACES: Mutex<Vec<(GpuSurface, u8)>> = Mutex::new(Vec::new());
 
-/// Returns `true` if `GpuSurface` has not yet been created for `device` (e.g. first frame
-/// or after a game recreated its DX12 device) so the caller forces a fresh texture upload.
-pub(crate) fn surface_needs_upload(device: &ID3D12Device) -> bool {
+/// Returns `true` if `GpuSurface` has not yet been created for `(device, width, height)`
+/// (e.g. first frame, device reset, or live swapchain resolution change) so the caller
+/// forces a fresh full-frame texture upload.
+pub(crate) fn surface_needs_upload(device: &ID3D12Device, width: usize, height: usize) -> bool {
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .is_none_or(|s| s.device_ptr != dev_ptr || !s.initialized)
+    guard.as_ref().is_none_or(|s| {
+        s.device_ptr != dev_ptr || s.width != width || s.height != height || !s.initialized
+    })
 }
 
-/// Clamps an optional dirty rect `[x0, y0, x1, y1]` to canvas bounds and computes the
-/// D3D12 256-byte-aligned sub-rect upload footprint `(x0, y0, width, height, row_pitch)`.
+/// Clamps an optional dirty rect `[x0, y0, x1, y1]` to `(canvas_w, canvas_h)` bounds and
+/// computes the D3D12 256-byte-aligned sub-rect upload footprint `(x0, y0, width, height, row_pitch)`.
 /// Forces full-frame upload whenever `!initialized` or `dirty_rect` is `None`.
 fn resolve_upload_rect(
     dirty_rect: Option<[usize; 4]>,
     initialized: bool,
+    canvas_w: usize,
+    canvas_h: usize,
 ) -> Option<(usize, usize, usize, usize, u32)> {
+    if canvas_w == 0 || canvas_h == 0 {
+        return None;
+    }
     let [rx0, ry0, rx1, ry1] = if initialized {
-        dirty_rect.unwrap_or([0, 0, CANVAS_W, CANVAS_H])
+        dirty_rect.unwrap_or([0, 0, canvas_w, canvas_h])
     } else {
-        [0, 0, CANVAS_W, CANVAS_H]
+        [0, 0, canvas_w, canvas_h]
     };
-    let x0 = rx0.min(CANVAS_W);
-    let y0 = ry0.min(CANVAS_H);
-    let x1 = rx1.min(CANVAS_W);
-    let y1 = ry1.min(CANVAS_H);
+    let x0 = rx0.min(canvas_w);
+    let y0 = ry0.min(canvas_h);
+    let x1 = rx1.min(canvas_w);
+    let y1 = ry1.min(canvas_h);
     if x0 >= x1 || y0 >= y1 {
         return None;
     }
@@ -546,11 +560,11 @@ fn resolve_upload_rect(
 }
 
 impl GpuSurface {
-    fn create(device: &ID3D12Device) -> windows::core::Result<Self> {
+    fn create(device: &ID3D12Device, width: usize, height: usize) -> windows::core::Result<Self> {
         let device_ptr = windows::core::Interface::as_raw(device) as usize;
-        let row_pitch = ((CANVAS_W as u32 * 4).div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))
+        let row_pitch = ((width as u32 * 4).div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))
             * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-        let upload_bytes = u64::from(row_pitch) * CANVAS_H as u64;
+        let upload_bytes = u64::from(row_pitch) * height as u64;
 
         let default_heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -562,8 +576,8 @@ impl GpuSurface {
         };
         let tex_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: CANVAS_W as u64,
-            Height: CANVAS_H as u32,
+            Width: width as u64,
+            Height: height as u32,
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -627,6 +641,9 @@ impl GpuSurface {
                 .map_err(|_| windows::core::Error::empty())?;
             Ok(Self {
                 device_ptr,
+                width,
+                height,
+                row_pitch,
                 texture: texture.ok_or_else(windows::core::Error::empty)?,
                 uploads,
                 mapped: mapped_arr,
@@ -656,26 +673,50 @@ fn barrier(
     }
 }
 
-/// Ring-buffered, dirty-rect partial overlay uploader (`UPLOAD_RING = 4`).
+/// Ring-buffered, dirty-rect partial overlay uploader (`UPLOAD_RING = 4`) sized dynamically
+/// to `canvas_size` (matching the live swapchain resolution for 1:1 HiDPI sharpness).
 ///
 /// When `dirty_pixels` is `Some` and the GPU texture has already been initialized, copies
 /// ONLY `dirty_rect = [x0, y0, x1, y1]` into the next ring staging buffer and issues a
-/// tight `D3D12_BOX` `CopyTextureRegion` (cutting upload traffic by 85-98% vs full 1080p!).
-/// Automatically falls back to a full-frame upload on first initialization or `dirty_rect == None`.
+/// tight `D3D12_BOX` `CopyTextureRegion` (cutting upload traffic by 85-98% vs full-frame!).
+/// Automatically falls back to a full-frame upload on first initialization, resize, or `dirty_rect == None`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_overlay_rect(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     format: DXGI_FORMAT,
     size: (u32, u32),
+    canvas_size: (usize, usize),
     dirty_pixels: Option<&[u32]>,
     dirty_rect: Option<[usize; 4]>,
 ) -> bool {
+    let (canvas_w, canvas_h) = canvas_size;
+    if canvas_w == 0 || canvas_h == 0 {
+        return false;
+    }
+    {
+        let mut retired = RETIRED_SURFACES.lock().unwrap_or_else(|e| e.into_inner());
+        retired.retain_mut(|(_, left)| {
+            *left = left.saturating_sub(1);
+            *left > 0
+        });
+    }
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let mut guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_none_or(|s| s.device_ptr != dev_ptr) {
-        *guard = match GpuSurface::create(device) {
-            Ok(s) => Some(s),
+    if guard
+        .as_ref()
+        .is_none_or(|s| s.device_ptr != dev_ptr || s.width != canvas_w || s.height != canvas_h)
+    {
+        match GpuSurface::create(device, canvas_w, canvas_h) {
+            Ok(new_surface) => {
+                if let Some(old) = guard.replace(new_surface)
+                    && old.device_ptr == dev_ptr
+                {
+                    let mut retired = RETIRED_SURFACES.lock().unwrap_or_else(|e| e.into_inner());
+                    retired.push((old, (UPLOAD_RING as u8) + 2));
+                }
+            }
             Err(e) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
@@ -683,29 +724,29 @@ pub(crate) fn record_overlay_rect(
                 });
                 return false;
             }
-        };
+        }
     }
     let Some(s) = guard.as_mut() else {
         return false;
     };
 
     if let Some(pixels) = dirty_pixels
-        && pixels.len() >= CANVAS_W * CANVAS_H
+        && pixels.len() >= canvas_w * canvas_h
         && let Some((x0, y0, rect_w, rect_h, sub_row_pitch)) =
-            resolve_upload_rect(dirty_rect, s.initialized)
+            resolve_upload_rect(dirty_rect, s.initialized, canvas_w, canvas_h)
     {
         let ring_slot = s.frame_idx % UPLOAD_RING;
         let mapped = s.mapped[ring_slot];
-        let src_stride = CANVAS_W * 4;
+        let src_stride = canvas_w * 4;
         let dst_stride = sub_row_pitch as usize;
         let copy_row_bytes = rect_w * 4;
 
-        // SAFETY: persistently mapped ring upload buffer sized for `s.row_pitch * CANVAS_H`,
-        // and `sub_row_pitch <= s.row_pitch`, `rect_h <= CANVAS_H`.
+        // SAFETY: persistently mapped ring upload buffer sized for `s.row_pitch * canvas_h`,
+        // and `sub_row_pitch <= s.row_pitch`, `rect_h <= canvas_h`.
         unsafe {
             let src_bytes =
                 std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4);
-            if x0 == 0 && rect_w == CANVAS_W && dst_stride == src_stride {
+            if x0 == 0 && rect_w == canvas_w && dst_stride == src_stride {
                 std::ptr::copy_nonoverlapping(
                     src_bytes.as_ptr().add(y0 * src_stride),
                     mapped,
@@ -934,7 +975,8 @@ mod tests {
     #[test]
     fn resolve_upload_rect_forces_full_frame_until_initialized_and_aligns_pitch() {
         // Before first initialization, even a tiny dirty rect promotes to full 1920x1080.
-        let full = resolve_upload_rect(Some([100, 100, 200, 200]), false).expect("full");
+        let full =
+            resolve_upload_rect(Some([100, 100, 200, 200]), false, CANVAS_W, CANVAS_H).expect("full");
         assert_eq!(full.0, 0);
         assert_eq!(full.1, 0);
         assert_eq!(full.2, CANVAS_W);
@@ -943,16 +985,35 @@ mod tests {
         assert!(full.4 >= (CANVAS_W * 4) as u32);
 
         // After initialization, tight menu-panel sub-rect uses 256B-aligned sub-pitch (< 16% of full).
-        let sub = resolve_upload_rect(Some([95, 70, 520, 820]), true).expect("sub");
+        let sub =
+            resolve_upload_rect(Some([95, 70, 520, 820]), true, CANVAS_W, CANVAS_H).expect("sub");
         assert_eq!((sub.0, sub.1, sub.2, sub.3), (95, 70, 425, 750));
         assert_eq!(sub.4 % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 0);
         assert!(sub.4 >= (425 * 4) as u32);
         assert!((sub.4 as usize) * sub.3 < (full.4 as usize) * full.3 / 5);
 
+        // Native 1440p (2560x1440) and 4K (3840x2160) surfaces preserve full & sub-rect bounds.
+        let full_1440 =
+            resolve_upload_rect(Some([10, 10, 80, 80]), false, 2560, 1440).expect("1440p full");
+        assert_eq!((full_1440.0, full_1440.1, full_1440.2, full_1440.3), (0, 0, 2560, 1440));
+        assert_eq!(full_1440.4, 2560 * 4);
+        assert_eq!(full_1440.4 % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 0);
+
+        let sub_1440 =
+            resolve_upload_rect(Some([120, 90, 700, 1100]), true, 2560, 1440).expect("1440p sub");
+        assert_eq!((sub_1440.0, sub_1440.1, sub_1440.2, sub_1440.3), (120, 90, 580, 1010));
+        assert_eq!(sub_1440.4 % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 0);
+
+        let full_4k = resolve_upload_rect(None, true, 3840, 2160).expect("4k full");
+        assert_eq!((full_4k.0, full_4k.1, full_4k.2, full_4k.3), (0, 0, 3840, 2160));
+        assert_eq!(full_4k.4, 3840 * 4);
+
         // Out-of-bounds rects clamp safely; empty/inverted rects yield None (0 bytes uploaded).
-        let clamped = resolve_upload_rect(Some([1800, 1000, 2500, 1400]), true).expect("clamped");
+        let clamped = resolve_upload_rect(Some([1800, 1000, 2500, 1400]), true, CANVAS_W, CANVAS_H)
+            .expect("clamped");
         assert_eq!((clamped.0, clamped.1, clamped.2, clamped.3), (1800, 1000, 120, 80));
-        assert_eq!(resolve_upload_rect(Some([300, 300, 300, 400]), true), None);
-        assert_eq!(resolve_upload_rect(Some([400, 300, 200, 400]), true), None);
+        assert_eq!(resolve_upload_rect(Some([300, 300, 300, 400]), true, CANVAS_W, CANVAS_H), None);
+        assert_eq!(resolve_upload_rect(Some([400, 300, 200, 400]), true, CANVAS_W, CANVAS_H), None);
+        assert_eq!(resolve_upload_rect(None, false, 0, 0), None);
     }
 }
