@@ -7814,6 +7814,8 @@ pub fn uninstall() -> Result<(), &'static str> {
     AMMO_FX_LAST_NEXT_MS.store(0, Ordering::Relaxed);
     AMMO_FX_CLIP_WEP.store(0, Ordering::Relaxed);
     AMMO_FX_PREV_CLIP.store(u32::MAX, Ordering::Relaxed);
+    AMMO_FX_PREV_SHOOTING.store(false, Ordering::Relaxed);
+    AMMO_FX_LAST_FIRE_MS.store(0, Ordering::Relaxed);
     EXPLOSIVE_MELEE_PREV_BTN.store(false, Ordering::Relaxed);
     EXPLOSIVE_MELEE_COOLDOWN.store(0, Ordering::Relaxed);
     EXPLOSIVE_MELEE_SWING_TICKS.store(0, Ordering::Relaxed);
@@ -8961,6 +8963,8 @@ static AMMO_FX_LAST_WEP: AtomicU64 = AtomicU64::new(0);
 static AMMO_FX_LAST_NEXT_MS: AtomicU32 = AtomicU32::new(0);
 static AMMO_FX_CLIP_WEP: AtomicU64 = AtomicU64::new(0);
 static AMMO_FX_PREV_CLIP: AtomicU32 = AtomicU32::new(u32::MAX);
+static AMMO_FX_PREV_SHOOTING: AtomicBool = AtomicBool::new(false);
+static AMMO_FX_LAST_FIRE_MS: AtomicU64 = AtomicU64::new(0);
 static EXPLOSIVE_MELEE_PREV_BTN: AtomicBool = AtomicBool::new(false);
 static EXPLOSIVE_MELEE_COOLDOWN: AtomicU32 = AtomicU32::new(0);
 static EXPLOSIVE_MELEE_SWING_TICKS: AtomicU32 = AtomicU32::new(0);
@@ -8984,6 +8988,12 @@ fn reset_ammo_melee_fx_detectors() {
         AMMO_FX_CLIP_WEP.store(0, Ordering::Relaxed);
         AMMO_FX_PREV_CLIP.store(u32::MAX, Ordering::Relaxed);
     }
+    if AMMO_FX_PREV_SHOOTING.load(Ordering::Relaxed) {
+        AMMO_FX_PREV_SHOOTING.store(false, Ordering::Relaxed);
+    }
+    if AMMO_FX_LAST_FIRE_MS.load(Ordering::Relaxed) != 0 {
+        AMMO_FX_LAST_FIRE_MS.store(0, Ordering::Relaxed);
+    }
     if EXPLOSIVE_MELEE_PREV_BTN.load(Ordering::Relaxed) {
         EXPLOSIVE_MELEE_PREV_BTN.store(false, Ordering::Relaxed);
     }
@@ -8996,9 +9006,44 @@ fn reset_ammo_melee_fx_detectors() {
 }
 
 /// Pure helper deciding whether Explosive/Fire Ammo should detonate on the current tick.
+/// Supports normal clip drops, `CWeapon` cooldown timer edges, AND `PED::IS_PED_SHOOTING`
+/// + fire-rate cadence so Explosive/Fire Ammo works reliably with Infinite Ammo & No Reload.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn should_fire_ammo_fx(shot_edge: bool, clip_dropped: bool, holding_firearm: bool) -> bool {
-    holding_firearm && (shot_edge || clip_dropped)
+pub(crate) fn decide_ammo_fx_shot(
+    raw_shot_edge: bool,
+    clip_dropped: bool,
+    is_shooting: bool,
+    prev_shooting: bool,
+    holding_firearm: bool,
+    now_ms: u64,
+    last_fire_ms: u64,
+    cadence_ms: u64,
+) -> bool {
+    if !holding_firearm {
+        return false;
+    }
+    let cadence = cadence_ms.clamp(45, 900);
+    let dedup_ms = ((cadence as f32) * 0.65).round().clamp(35.0, 95.0) as u64;
+    let since_last = now_ms.saturating_sub(last_fire_ms);
+    let shooting_rising = is_shooting && !prev_shooting;
+    let shooting_sustained = is_shooting && last_fire_ms != 0 && since_last >= cadence;
+
+    if raw_shot_edge || clip_dropped || shooting_rising {
+        last_fire_ms == 0 || since_last >= dedup_ms
+    } else {
+        shooting_sustained
+    }
+}
+
+fn read_active_weapon_cadence_ms(base: u64, rvas: &RvaTable) -> u64 {
+    let Some(wep_info) = read_active_weapon_info_ptr(base, rvas) else {
+        return 135;
+    };
+    let tbs = trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize)
+        .filter(|v| v.is_finite() && *v > 0.01 && *v < 5.0)
+        .unwrap_or(0.135);
+    (tbs * 1000.0).round().clamp(65.0, 900.0) as u64
 }
 
 /// Pure helper computing a safe, punch-aligned Explosive Melee blast coordinate on a struck
@@ -9396,7 +9441,23 @@ fn step_explosive_and_fire_combat(
     let active_wep = get_active_weapon_mgr_and_cur(base, rvas)
         .map(|(_, cur)| cur)
         .filter(|&w| w > 0x10000);
-    let mut holding_firearm = cur_veh.is_some();
+    let mut is_shooting = coop_ped_bool(base, rvas.fn_ped_is_shooting, ped).unwrap_or(false);
+    // Infinite Ammo / No Reload keep the clip topped up and can mask the engine shot flags, so
+    // fall back to the live fire trigger while a loaded firearm is aimed (or driving).
+    if (explosive_ammo || fire_ammo)
+        && (loops & (LOOP_NO_RELOAD | LOOP_INF_AMMO)) != 0
+        && !menu_open
+        && input_fire_held()
+        && (cur_veh.is_some() || is_player_aiming_live(base, rvas, ped))
+        && active_wep.is_some_and(|w| {
+            let (clip, max_clip) = read_weapon_clip_counts(w, rvas);
+            max_clip > 0 && clip > 0
+        })
+    {
+        is_shooting = true;
+    }
+    let prev_shooting = AMMO_FX_PREV_SHOOTING.swap(is_shooting, Ordering::Relaxed);
+    let mut holding_firearm = cur_veh.is_some() || is_shooting || active_wep.is_some();
     let mut clip_dropped = false;
     if let Some(wep) = active_wep {
         let (clip_now, max_clip) = read_weapon_clip_counts(wep, rvas);
@@ -9421,11 +9482,24 @@ fn step_explosive_and_fire_combat(
         &AMMO_FX_LAST_WEP,
         &AMMO_FX_LAST_NEXT_MS,
     );
+    let now_ms = animal_jump_now_ms();
+    let last_fire_ms = AMMO_FX_LAST_FIRE_MS.load(Ordering::Relaxed);
+    let cadence_ms = read_active_weapon_cadence_ms(base, rvas);
 
     if (explosive_ammo || fire_ammo)
         && !menu_open
-        && should_fire_ammo_fx(raw_shot_edge, clip_dropped, holding_firearm)
+        && decide_ammo_fx_shot(
+            raw_shot_edge,
+            clip_dropped,
+            is_shooting,
+            prev_shooting,
+            holding_firearm,
+            now_ms,
+            last_fire_ms,
+            cadence_ms,
+        )
     {
+        AMMO_FX_LAST_FIRE_MS.store(now_ms.max(1), Ordering::Relaxed);
         let (impact_pt, impact_nrm) =
             resolve_bullet_impact(base, rvas, ped, cur_veh, ppos, pfwd);
         if explosive_ammo && FUN_GUN_MODE.load(Ordering::Relaxed) != 2 {
@@ -38397,11 +38471,15 @@ mod tests {
 
     #[test]
     fn explosive_and_fire_ammo_and_melee_blast_point_guards() {
-        // Ammo FX triggers on firearm shot edges (either CWeapon timer or clip drop), never unarmed.
-        assert!(should_fire_ammo_fx(true, false, true));
-        assert!(should_fire_ammo_fx(false, true, true));
-        assert!(!should_fire_ammo_fx(false, false, true));
-        assert!(!should_fire_ammo_fx(true, true, false));
+        // Ammo FX triggers on CWeapon timer, clip drop, OR PED::IS_PED_SHOOTING (for Infinite Ammo + No Reload), never unarmed.
+        assert!(decide_ammo_fx_shot(true, false, false, false, true, 1000, 0, 135));
+        assert!(decide_ammo_fx_shot(false, true, false, false, true, 1000, 0, 135));
+        assert!(decide_ammo_fx_shot(false, false, true, false, true, 1000, 0, 135)); // No Reload + IS_PED_SHOOTING rising edge
+        assert!(decide_ammo_fx_shot(false, false, true, true, true, 1140, 1000, 135)); // Full-auto sustained cadence
+        assert!(!decide_ammo_fx_shot(false, false, true, true, true, 1050, 1000, 135)); // Throttled inside cadence
+        assert!(!decide_ammo_fx_shot(true, false, true, false, true, 1020, 1000, 135)); // Deduplicated double-blast
+        assert!(!decide_ammo_fx_shot(false, false, false, false, true, 1000, 0, 135));
+        assert!(!decide_ammo_fx_shot(true, true, true, false, false, 1000, 0, 135)); // Unarmed rejected
 
         let ppos = [10.0, 20.0, 5.0];
         let fwd_east = [1.0, 0.0];
