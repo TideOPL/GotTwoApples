@@ -34,6 +34,7 @@
 //! | [`PKT_DISPATCH_REPORT`] 13 | client → server (police only) | session u32, seq u16, then the traffic lists of the player's own dispatched units (sets in parts) |
 //! | [`PKT_DISPATCH`] 14 | server → client (police only) | server time u32, the player the units were sent for u16, seq u16, then their traffic lists (sets in parts) |
 //! | [`PKT_PLAYER_UPDATE`] 15 | server → client (only to clients whose `HELLO` has [`caps::PLAYER_UPDATES`]) | server time u32 (when the state arrived), player id u16, seq u16, [`PlayerState`], then extension records to the end |
+//! | [`PKT_LIFE`] 16 | both (only clients whose `HELLO` has [`caps::LIFE_EVENTS`], to a server whose `WELCOME` has it) | session u32 (0 from the server), player id u16 (who saw it; 0 from a client), u8 count of [`LifeEvent`]s (id u16, kind u8, model u64, position 3×f32: 23 bytes) |
 //!
 //! Records:
 //!
@@ -54,7 +55,8 @@
 //!   nobody), seq u16 (the controller's last accepted `VEHICLE_STATE`), [`VehicleState`],
 //!   extension records (u16 length + bytes).
 //! - Extension records ([`ext`]): `[tag u8][len u8][len bytes]`, unknown tags skipped. Tags:
-//!   [`ActionState`] (every `STATE`), [`PedLooks`] (about once a second, on `STATE`), [`VehLooks`]
+//!   [`ActionState`] (every `STATE`; builds that read the wanted level add it at the end,
+//!   [`WantedLevel`]), [`PedLooks`] (about once a second, on `STATE`), [`VehLooks`]
 //!   (about once a second, on `VEHICLE_STATE`; its optional kit and preset at the end are read only
 //!   by builds that know them), [`PedStatus`] (every `STATE` whose health could be read) and
 //!   [`VehStatus`] (every `VEHICLE_STATE`). At most [`MAX_EXT`] bytes per state, cut at a record.
@@ -122,6 +124,13 @@
 //!   next snapshot has them). Snapshots are unchanged: they still carry every player, for every
 //!   client, 20 times a second.
 //! - A player silent for 10 s is dropped and sent `KICK` (timed out).
+//! - Kill / wreck events ([`PKT_LIFE`], server [`caps::LIFE_EVENTS`]): a client tells what its
+//!   player killed or wrecked of its own game's people and cars (not copies of shared traffic) with
+//!   the model and where; the server passes each event (at most [`LIFE_EVENTS_PER_SECOND`] a
+//!   second per player) to every other player whose `HELLO` asked for them and who is within
+//!   [`LIFE_RANGE_M`] of it, stamped with the sender's id. The receiver applies it to its own nearest
+//!   person or car of that model within a few metres (the fallback when traffic is not shared
+//!   between them, docs/research/leonida/NOTES.md proposal 7).
 //! - Traffic ([`traffic`]), only for clients whose `STATE` carries [`ext::TAG_TRAFFIC`] (older
 //!   builds never get the new packets). Sharing players are grouped: a sharing player within 80 m
 //!   of a group member (or of another sharing player) joins that group; a follower further than
@@ -188,6 +197,9 @@
 //!   arrives with another model is a different car: remove the old one, spawn the new one.
 //! - Drop a player or car missing from snapshots for 1 s (out of range or gone). Give up on the
 //!   server after 10 s without a packet. Send `BYE` when leaving.
+//! - Kill / wreck events: send them only when the server's `WELCOME` has [`caps::LIFE_EVENTS`];
+//!   each event has an id of the sender's (the same id for a resend), so a receiver applies it once.
+//!   Ignore events from players whose traffic you share (their kills reach you as traffic).
 //! - Traffic: a follower hides its own traffic and shows the newest list of its current owner
 //!   (lists of another owner are ignored, so the old copies stay until the new owner's first list
 //!   arrives); an owner reports every 100 ms. A follower that becomes owner or solo keeps its
@@ -261,6 +273,16 @@ pub const PKT_DISPATCH: u8 = 14;
 /// server → client, only to clients whose `HELLO` asked for it ([`caps::PLAYER_UPDATES`]): another
 /// player's state, passed on the moment it arrived ([`PlayerUpdate`]).
 pub const PKT_PLAYER_UPDATE: u8 = 15;
+/// both: kill / wreck events with a position ([`LifeEvents`]).
+pub const PKT_LIFE: u8 = 16;
+/// Kill / wreck events at most this many in one packet.
+pub const MAX_LIFE_EVENTS: usize = 16;
+/// The server passes a kill / wreck event to the players within this distance of it (m).
+pub const LIFE_RANGE_M: f32 = 300.0;
+/// Kill / wreck events a second the server takes from one player (resends included).
+pub const LIFE_EVENTS_PER_SECOND: u32 = 30;
+/// The most stars a wanted level has ([`WantedLevel`]).
+pub const MAX_WANTED_STARS: u8 = 6;
 
 /// Capability bits of the byte at the end of `HELLO` ([`Hello::caps`]: what the client asks for)
 /// and of `WELCOME` ([`Welcome::caps`]: what the server does). Builds before them neither send
@@ -270,6 +292,9 @@ pub mod caps {
     /// `WELCOME`: this server passes player states on at once, so send yours at
     /// [`crate::Welcome::player_rate`] a second.
     pub const PLAYER_UPDATES: u8 = 1 << 0;
+    /// `HELLO`: send me other players' kill / wreck events ([`crate::PKT_LIFE`]). `WELCOME`: this
+    /// server passes them on, so send yours.
+    pub const LIFE_EVENTS: u8 = 1 << 1;
 }
 
 /// [`PlayerState::flags`] bits.
@@ -562,6 +587,92 @@ pub struct PlayerUpdate {
     pub ext: Vec<u8>,
 }
 
+/// What a kill / wreck event says happened ([`LifeEvent::kind`]).
+pub mod life {
+    /// A person killed.
+    pub const KILLED: u8 = 1;
+    /// A car wrecked (its engine dead).
+    pub const WRECKED: u8 = 2;
+    /// A car blown up.
+    pub const EXPLODED: u8 = 3;
+
+    /// A kind this build knows (others are dropped by readers, so kinds can be added).
+    pub fn known(kind: u8) -> bool {
+        matches!(kind, KILLED | WRECKED | EXPLODED)
+    }
+
+    /// The kind is about a car.
+    pub fn is_car(kind: u8) -> bool {
+        matches!(kind, WRECKED | EXPLODED)
+    }
+}
+
+/// One kill or wreck the sender's player did to its own game's people or cars (not copies of
+/// shared traffic): what, of which model, where.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LifeEvent {
+    /// The sender's id for it, the same in a resend (receivers apply each id once).
+    pub id: u16,
+    /// [`life`] kind.
+    pub kind: u8,
+    /// The person's or car's model hash.
+    pub model: u64,
+    pub pos: [f32; 3],
+}
+
+impl LifeEvent {
+    pub const SIZE: usize = 23;
+
+    /// A kind this build knows, a model, and a finite position in range.
+    pub fn is_valid(&self) -> bool {
+        life::known(self.kind) && self.model != 0 && self.pos.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+    }
+
+    fn write(&self, w: &mut W) {
+        w.u16(self.id).u8(self.kind).u64(self.model).f32s(&self.pos);
+    }
+
+    fn read(r: &mut R) -> Option<Self> {
+        Some(Self { id: r.u16()?, kind: r.u8()?, model: r.u64()?, pos: r.f32s()? })
+    }
+}
+
+/// [`PKT_LIFE`]: kill / wreck events. From a client: its session and `from` 0; from the server:
+/// session 0 and `from` = the player who saw them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LifeEvents {
+    pub session: u32,
+    pub from: u16,
+    pub events: Vec<LifeEvent>,
+}
+
+impl LifeEvents {
+    fn write(&self, w: &mut W) {
+        let n = self.events.len().min(MAX_LIFE_EVENTS);
+        w.u32(self.session).u16(self.from).u8(n as u8);
+        for e in &self.events[..n] {
+            e.write(w);
+        }
+    }
+
+    /// Events of kinds this build does not know, or with impossible numbers, are left out.
+    fn read(r: &mut R) -> Option<Self> {
+        let (session, from, n) = (r.u32()?, r.u16()?, usize::from(r.u8()?));
+        if n > MAX_LIFE_EVENTS {
+            return None;
+        }
+        let mut events = Vec::with_capacity(n);
+        for _ in 0..n {
+            // Not `?` on the position alone: a non-finite float ends the read (malformed).
+            let e = LifeEvent::read(r)?;
+            if e.is_valid() {
+                events.push(e);
+            }
+        }
+        Some(Self { session, from, events })
+    }
+}
+
 /// client → server: the player's state, every tick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StateMsg {
@@ -763,6 +874,8 @@ pub enum Packet {
     Dispatch(TrafficMsg),
     /// Another player's state, passed on at once (to clients that asked).
     PlayerUpdate(PlayerUpdate),
+    /// Kill / wreck events (both ways, only with [`caps::LIFE_EVENTS`]).
+    Life(LifeEvents),
 }
 
 /// The version byte of a `MYCP` packet of any version.
@@ -788,6 +901,7 @@ impl Packet {
             Self::DispatchReport(_) => PKT_DISPATCH_REPORT,
             Self::Dispatch(_) => PKT_DISPATCH,
             Self::PlayerUpdate(_) => PKT_PLAYER_UPDATE,
+            Self::Life(_) => PKT_LIFE,
         }
     }
 
@@ -861,6 +975,7 @@ impl Packet {
                 u.state.write(&mut w);
                 w.bytes(ext::fit(&u.ext, MAX_EXT));
             }
+            Self::Life(l) => l.write(&mut w),
             Self::Snapshot(_) => unreachable!(),
         }
         w.0
@@ -936,6 +1051,7 @@ impl Packet {
                     let state = PlayerState::read(&mut r)?;
                     Self::PlayerUpdate(PlayerUpdate { server_time, id, seq, state, ext: rest(&r) })
                 }
+                PKT_LIFE => Self::Life(LifeEvents::read(&mut r)?),
                 _ => return None,
             })
         })();
@@ -1180,6 +1296,32 @@ pub struct ActionState {
     pub anim_seq: u8,
     /// Walk style (movement style hash), 0 = the character's own.
     pub walk_style: u32,
+    /// The player's wanted level, from builds that read it (None: an older build, or not read:
+    /// unknown, never "not wanted"). Sent as one byte after the fields above, which builds before
+    /// it never read.
+    pub wanted: Option<WantedLevel>,
+}
+
+/// A player's wanted level as sent in [`ActionState::wanted`]: one byte, the stars (0 to
+/// [`MAX_WANTED_STARS`]) in bits 0-6 and [`WantedLevel::COPIED`] in bit 7.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WantedLevel {
+    pub stars: u8,
+    /// These stars were copied from a friend (not earned in the sender's own game): others do
+    /// not copy them on, so two friends never keep each other wanted.
+    pub copied: bool,
+}
+
+impl WantedLevel {
+    pub const COPIED: u8 = 0x80;
+
+    pub fn to_byte(self) -> u8 {
+        self.stars.min(MAX_WANTED_STARS) | if self.copied { Self::COPIED } else { 0 }
+    }
+
+    pub fn from_byte(b: u8) -> Self {
+        Self { stars: (b & !Self::COPIED).min(MAX_WANTED_STARS), copied: b & Self::COPIED != 0 }
+    }
 }
 
 impl ActionState {
@@ -1188,6 +1330,9 @@ impl ActionState {
         w.u32(self.flags).f32(self.aim_at[0]).f32(self.aim_at[1]).f32(self.aim_at[2]);
         w.u16(self.shots).u8(self.jumps).u8(self.ragdolls).u8(self.melees).u8(self.stance);
         w.u32(self.anim_dict).u32(self.anim_clip).u8(self.anim_flags).u8(self.anim_seq).u32(self.walk_style);
+        if let Some(l) = self.wanted {
+            w.u8(l.to_byte());
+        }
         w.0
     }
 
@@ -1206,6 +1351,8 @@ impl ActionState {
             anim_flags: r.u8()?,
             anim_seq: r.u8()?,
             walk_style: r.u32()?,
+            // Missing from builds before it: unknown.
+            wanted: r.u8().map(WantedLevel::from_byte),
         })
     }
 }

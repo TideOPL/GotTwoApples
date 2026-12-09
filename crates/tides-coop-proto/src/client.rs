@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::{
     COOP_PROTO_VER, DecodeError, DisconnectReason, Hello, MAX_PLAYER_RATE, Packet, PlayerState, PlayerUpdate, Snapshot, StateMsg, TICK_RATE,
     TrafficCar, TrafficHit, TrafficHits, TrafficMsg, TrafficPed, TrafficReport, TrafficRole, VehicleMsg, VehicleState, Welcome, World, caps,
+    LifeEvent, LifeEvents, MAX_LIFE_EVENTS,
     v1, version_mismatch_message,
 };
 
@@ -86,6 +87,9 @@ pub enum ClientEvent {
     /// Another player's state, passed on by the server the moment it arrived (only when our
     /// `HELLO` asked for them: [`Client::with_caps`]).
     PlayerUpdate(PlayerUpdate),
+    /// Kill / wreck events another player saw (`from`), passed on by the server (only when our
+    /// `HELLO` asked for them).
+    Life(LifeEvents),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +131,7 @@ impl Client {
     pub fn new(name: &str, now: Instant) -> Self {
         Self {
             name: name.to_owned(),
-            caps: caps::PLAYER_UPDATES,
+            caps: caps::PLAYER_UPDATES | caps::LIFE_EVENTS,
             nonce: random_u32(),
             probe_id: random_u32(),
             phase: Phase::Joining,
@@ -167,6 +171,12 @@ impl Client {
     /// we asked, and its `WELCOME` says it does.
     pub fn player_updates(&self) -> bool {
         self.caps & caps::PLAYER_UPDATES != 0 && self.welcome.as_ref().is_some_and(|w| w.caps & caps::PLAYER_UPDATES != 0)
+    }
+
+    /// The server takes and passes on kill / wreck events, and our `HELLO` asked for them: send
+    /// ours ([`Client::life_events`]).
+    pub fn life_events_on(&self) -> bool {
+        self.caps & caps::LIFE_EVENTS != 0 && self.welcome.as_ref().is_some_and(|w| w.caps & caps::LIFE_EVENTS != 0)
     }
 
     /// How many `STATE`s a second to send: the rate the server asks for when it passes them on at
@@ -315,6 +325,10 @@ impl Client {
                 self.last_rx = Some(now);
                 Some(ClientEvent::PlayerUpdate(u))
             }
+            Packet::Life(l) if self.phase == Phase::Joined && self.caps & caps::LIFE_EVENTS != 0 => {
+                self.last_rx = Some(now);
+                Some(ClientEvent::Life(l))
+            }
             _ => None,
         }
     }
@@ -392,6 +406,13 @@ impl Client {
         (!hits.is_empty()).then(|| {
             Packet::TrafficHits(TrafficHits { session, hits: hits.iter().take(crate::traffic::MAX_HITS).copied().collect() }).encode()
         })
+    }
+
+    /// Our kill / wreck events (None until joined, with none, or when the server does not take
+    /// them: [`Client::life_events_on`]). At most [`MAX_LIFE_EVENTS`] go in one packet.
+    pub fn life_events(&mut self, events: &[LifeEvent]) -> Option<Vec<u8>> {
+        let session = self.welcome.as_ref().filter(|_| self.phase == Phase::Joined && self.life_events_on())?.session;
+        (!events.is_empty()).then(|| Packet::Life(LifeEvents { session, from: 0, events: events.iter().take(MAX_LIFE_EVENTS).copied().collect() }).encode())
     }
 
     /// Forgets a car we registered (it is gone from our game), so its local id can be used again.

@@ -14,6 +14,10 @@
 //!   once reported, unless the game's own wanted level already got there.
 //! - [`Guard`]: if the follower is wanted and the game still sends no unit, the population hold
 //!   is lifted until the stars are gone (and at once on later wanted levels if that helped).
+//! - [`WantedCopy`] (any role, docs/research/leonida/NOTES.md proposal 5): a co-op friend within
+//!   `[coop] wanted_share_m` (200 m) with more stars than you raises yours to theirs, the fallback
+//!   for what the stand-in misses. Only ever raised, never from stars that were copied
+//!   themselves, so two friends never keep each other wanted.
 //!
 //! Nothing here touches the game.
 
@@ -381,9 +385,161 @@ impl Guard {
     }
 }
 
+/// A friend's stars are copied within this distance by default (m; `[coop] wanted_share_m`,
+/// 0 = off), like ViceOnline's 200 m.
+pub const DEFAULT_WANTED_SHARE_M: u16 = 200;
+/// At most one copy (try) this often.
+pub const WANTED_COPY_GAP_MS: u64 = 3_000;
+
+/// A co-op friend as the copy sees them: player id, where they are drawn, their wanted level
+/// (None: an older build that does not send it, unknown).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FriendWanted {
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub wanted: Option<tides_coop_proto::WantedLevel>,
+}
+
+/// Raise ours to `stars`, copied from player `from`, `dist_m` away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CopyOrder {
+    pub from: u32,
+    pub stars: i32,
+    pub dist_m: f32,
+}
+
+/// Copies a near friend's stars when they have more ([`WantedCopy::due`]), and says which of
+/// ours were copied ([`WantedCopy::level`]).
+#[derive(Clone, Debug, Default)]
+pub struct WantedCopy {
+    last_try: Option<u64>,
+    /// The level ours was raised to from a friend, while ours is still no more than it.
+    copied: Option<i32>,
+}
+
+impl WantedCopy {
+    pub const fn new() -> Self {
+        Self { last_try: None, copied: None }
+    }
+
+    /// Our level to send (`mine` stars as the game has them), flagged copied while it is no more
+    /// than what was copied: stars of our own (more than that, or after losing them) are not.
+    pub fn level(&mut self, mine: i32) -> tides_coop_proto::WantedLevel {
+        if mine <= 0 || self.copied.is_some_and(|c| mine > c) {
+            self.copied = None;
+        }
+        tides_coop_proto::WantedLevel { stars: mine.clamp(0, i32::from(tides_coop_proto::MAX_WANTED_STARS)) as u8, copied: self.copied.is_some() }
+    }
+
+    /// Called a few times a second: raise ours (`mine`) to the most stars of a friend within
+    /// `share_m` of us (`me`) that has more, unless their stars were copied themselves, sharing is
+    /// off (`share_m` 0), or `allowed` is false ("Never wanted", "Ignored by all", "No open-carry
+    /// panic"). At most one try every [`WANTED_COPY_GAP_MS`].
+    pub fn due(&mut self, mine: i32, me: [f32; 3], friends: &[FriendWanted], share_m: f32, allowed: bool, now_ms: u64) -> Option<CopyOrder> {
+        if !allowed || share_m <= 0.0 || self.last_try.is_some_and(|t| now_ms.saturating_sub(t) < WANTED_COPY_GAP_MS) {
+            return None;
+        }
+        let best = friends
+            .iter()
+            .filter_map(|f| {
+                let l = f.wanted.filter(|l| !l.copied)?;
+                let d = crate::coop::interp::dist(f.pos, me);
+                (i32::from(l.stars) > mine && d <= share_m).then_some(CopyOrder { from: f.id, stars: i32::from(l.stars), dist_m: d })
+            })
+            .max_by(|a, b| a.stars.cmp(&b.stars).then(b.dist_m.total_cmp(&a.dist_m)))?;
+        self.last_try = Some(now_ms);
+        Some(best)
+    }
+
+    /// What the game's level is (`got`) after the order: copied when it took.
+    pub fn done(&mut self, order: &CopyOrder, got: i32) {
+        if got >= order.stars {
+            self.copied = Some(got);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tides_coop_proto::WantedLevel;
+
+    fn friend(id: u32, x: f32, stars: u8, copied: bool) -> FriendWanted {
+        FriendWanted { id, pos: [x, 0.0, 0.0], wanted: Some(WantedLevel { stars, copied }) }
+    }
+
+    #[test]
+    fn a_near_friend_with_more_stars_raises_ours_never_lowers_it() {
+        let mut w = WantedCopy::new();
+        let me = [0.0; 3];
+        let share = f32::from(DEFAULT_WANTED_SHARE_M);
+        // Nobody has more: nothing.
+        assert_eq!(w.due(2, me, &[friend(1, 10.0, 2, false), friend(2, 10.0, 1, false)], share, true, 0), None);
+        // The most stars within 200 m win (the nearer on a tie); further friends do not count.
+        let fs = [friend(1, 150.0, 3, false), friend(2, 50.0, 3, false), friend(3, 250.0, 5, false), friend(4, 20.0, 1, false)];
+        let o = w.due(1, me, &fs, share, true, 10_000).expect("a copy");
+        assert_eq!((o.from, o.stars), (2, 3));
+        assert!((o.dist_m - 50.0).abs() < 1e-3);
+        // At most one try every WANTED_COPY_GAP_MS.
+        assert_eq!(w.due(1, me, &fs, share, true, 10_000 + WANTED_COPY_GAP_MS - 1), None);
+        w.done(&o, 3);
+        // Ours are copied now: sent flagged, so the friend never copies them back.
+        assert_eq!(w.level(3), WantedLevel { stars: 3, copied: true });
+        // Already as many: nothing more.
+        assert_eq!(w.due(3, me, &fs, share, true, 20_000), None);
+        // Older builds (unknown stars) are never copied.
+        let old = FriendWanted { id: 9, pos: [1.0, 0.0, 0.0], wanted: None };
+        assert_eq!(w.due(0, me, &[old], share, true, 30_000), None);
+    }
+
+    #[test]
+    fn copied_stars_are_not_copied_on_and_options_or_distance_turn_it_off() {
+        let mut w = WantedCopy::new();
+        let me = [0.0; 3];
+        let share = f32::from(DEFAULT_WANTED_SHARE_M);
+        // A friend whose stars were copied from someone (maybe us): left alone.
+        assert_eq!(w.due(0, me, &[friend(1, 10.0, 4, true)], share, true, 0), None);
+        // "Never wanted" / "Ignored by all" / "No open-carry panic", or sharing off (0 m).
+        assert_eq!(w.due(0, me, &[friend(1, 10.0, 4, false)], share, false, 0), None);
+        assert_eq!(w.due(0, me, &[friend(1, 10.0, 4, false)], 0.0, true, 0), None);
+        assert_eq!(w.due(0, me, &[friend(1, 200.5, 4, false)], share, true, 0), None, "just past 200 m");
+        assert!(w.due(0, me, &[friend(1, 199.5, 4, false)], share, true, 0).is_some());
+    }
+
+    #[test]
+    fn our_own_stars_are_not_flagged_and_a_refused_copy_is_not_either() {
+        let mut w = WantedCopy::new();
+        let o = CopyOrder { from: 1, stars: 3, dist_m: 5.0 };
+        // The game kept us lower (wanted levels capped): nothing copied.
+        w.done(&o, 1);
+        assert_eq!(w.level(1), WantedLevel { stars: 1, copied: false });
+        w.done(&o, 3);
+        assert_eq!(w.level(2), WantedLevel { stars: 2, copied: true }, "losing some of the copied stars");
+        // Earning more than was copied: our own now.
+        assert_eq!(w.level(4), WantedLevel { stars: 4, copied: false });
+        assert_eq!(w.level(3), WantedLevel { stars: 3, copied: false });
+        // Lost them all: a new start.
+        w.done(&o, 3);
+        assert_eq!(w.level(0), WantedLevel { stars: 0, copied: false });
+        assert_eq!(w.level(3), WantedLevel { stars: 3, copied: false });
+        // Nonsense levels are capped for the wire.
+        assert_eq!(w.level(9).stars, tides_coop_proto::MAX_WANTED_STARS);
+    }
+
+    #[test]
+    fn two_friends_never_keep_each_other_wanted() {
+        // Ann earns 3 stars; Bob, near, copies them. Ann loses hers: Bob's are flagged copied, so
+        // Ann does not copy them back; Bob keeps his until he loses them himself.
+        let (mut ann, mut bob) = (WantedCopy::new(), WantedCopy::new());
+        let share = f32::from(DEFAULT_WANTED_SHARE_M);
+        let ann_level = ann.level(3);
+        let o = bob.due(0, [0.0; 3], &[FriendWanted { id: 1, pos: [30.0, 0.0, 0.0], wanted: Some(ann_level) }], share, true, 0).expect("Bob copies");
+        bob.done(&o, 3);
+        let bob_level = bob.level(3);
+        assert!(bob_level.copied);
+        assert_eq!(ann.level(0), WantedLevel::default());
+        assert_eq!(ann.due(0, [30.0, 0.0, 0.0], &[FriendWanted { id: 2, pos: [0.0; 3], wanted: Some(bob_level) }], share, true, 10_000), None);
+    }
 
     #[test]
     fn siren_state_is_bits_3_to_5_of_the_door_lock_byte() {

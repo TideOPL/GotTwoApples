@@ -42,6 +42,7 @@ fn actions() -> ActionState {
         anim_flags: anim::LOOP,
         anim_seq: 5,
         walk_style: 12,
+        wanted: Some(WantedLevel { stars: 3, copied: false }),
     }
 }
 
@@ -136,8 +137,9 @@ fn records_keep_their_encoding_and_unknown_ones_are_skipped() {
     ext::push(&mut e, 99, b"from the future");
     ext::push(&mut e, ext::TAG_PED_LOOKS, &looks.to_bytes());
     ext::push(&mut e, ext::TAG_VEH_LOOKS, &car_looks.to_bytes());
-    // The byte layout of the records is the v1 one.
-    assert_eq!(actions().to_bytes().len(), 36);
+    // The byte layout of the records is the v1 one (the wanted level is an optional last byte).
+    assert_eq!(ActionState { wanted: None, ..actions() }.to_bytes().len(), 36);
+    assert_eq!(actions().to_bytes().len(), 37);
     assert_eq!(&actions().to_bytes()[..4], &(act::AIMING | act::IN_AIR).to_le_bytes());
     let p = Packet::State(StateMsg { session: 1, seq: 1, world: World::default(), state: player(0), ext: e.clone() });
     let Packet::State(d) = Packet::decode(&p.encode()).unwrap() else { panic!() };
@@ -151,11 +153,11 @@ fn records_keep_their_encoding_and_unknown_ones_are_skipped() {
     // A cut-off record is ignored, not misread.
     assert!(ext::records(&e[..e.len() - 1]).all(|(t, _)| t != ext::TAG_VEH_LOOKS));
     // Too much is cut at a whole record.
-    // Actions 38 bytes, the unknown record 17, the ped looks 251: 306 bytes.
+    // Actions 39 bytes (with the wanted level), the unknown record 17, the ped looks 251: 307 bytes.
     let fitted = ext::fit(&e, 310);
-    assert_eq!(fitted.len(), 306);
+    assert_eq!(fitted.len(), 307);
     assert_eq!(ext::records(fitted).count(), 3);
-    assert_eq!(ext::records(ext::fit(&e, 305)).count(), 2);
+    assert_eq!(ext::records(ext::fit(&e, 306)).count(), 2);
     // Merging keeps the newest of each tag, in tag order.
     let mut acc = Vec::new();
     ext::merge(&mut acc, &e);
@@ -576,7 +578,7 @@ fn status_records_are_skipped_by_older_builds_and_may_grow() {
     assert_eq!(known, [ext::TAG_ACTIONS]);
     assert_eq!(ActionState::from_bytes(ext::find(&e, ext::TAG_ACTIONS).unwrap()), Some(actions()));
     // New action bits are just more bits in the same 36-byte record.
-    let a = ActionState { flags: act::SHOOTING | act::SWIMMING | act::UNDER_WATER | act::DEAD | act::RAGDOLL, ..actions() };
+    let a = ActionState { flags: act::SHOOTING | act::SWIMMING | act::UNDER_WATER | act::DEAD | act::RAGDOLL, wanted: None, ..actions() };
     assert_eq!(a.to_bytes().len(), 36);
     assert_eq!(ActionState::from_bytes(&a.to_bytes()), Some(a));
     // A future build adding fields at the end: this build still reads what it knows.
@@ -1256,7 +1258,7 @@ fn the_client_asks_for_updates_and_sends_at_the_rate_the_server_says() {
     let t = Instant::now();
     // This build asks for player updates in its HELLO (every resend the same).
     let mut c = Client::new("Tester", t);
-    assert_eq!(c.caps(), caps::PLAYER_UPDATES);
+    assert_eq!(c.caps(), caps::PLAYER_UPDATES | caps::LIFE_EVENTS);
     assert_eq!(c.player_rate(), TICK_RATE, "before joining: the tick rate");
     let w = welcome_for(&mut c, t);
     let Ok(Packet::Hello(h)) = Packet::decode(&old_hello(1, "x")) else { panic!() };
@@ -1323,3 +1325,100 @@ fn player_updates_pass_through_the_client_once_joined() {
     assert_eq!(Packet::decode(&raw[..HEADER_SIZE + 20]), Err(DecodeError::Malformed));
 }
 
+
+#[test]
+fn the_wanted_level_is_an_optional_last_byte_of_the_actions() {
+    // Without it the record is exactly what builds before it sent (36 bytes), and reads as unknown.
+    let old = ActionState { wanted: None, ..actions() };
+    let b = old.to_bytes();
+    assert_eq!(b.len(), 36);
+    assert_eq!(ActionState::from_bytes(&b), Some(old));
+    // With it: one byte more, after every field older builds read (they stop before it).
+    let new = actions();
+    let nb = new.to_bytes();
+    assert_eq!(nb.len(), 37);
+    assert_eq!(&nb[..36], &b[..]);
+    assert_eq!(ActionState::from_bytes(&nb), Some(new));
+    // Stars and the "copied" bit; nonsense levels are capped; bytes after it are ignored.
+    for (l, byte) in [
+        (WantedLevel { stars: 0, copied: false }, 0x00),
+        (WantedLevel { stars: 5, copied: false }, 0x05),
+        (WantedLevel { stars: 2, copied: true }, 0x82),
+    ] {
+        assert_eq!(l.to_byte(), byte);
+        assert_eq!(WantedLevel::from_byte(byte), l);
+    }
+    assert_eq!(WantedLevel::from_byte(0x7F), WantedLevel { stars: MAX_WANTED_STARS, copied: false });
+    assert_eq!(WantedLevel { stars: 9, copied: true }.to_byte(), MAX_WANTED_STARS | WantedLevel::COPIED);
+    let mut longer = nb.clone();
+    longer.extend_from_slice(&[1, 2, 3]);
+    assert_eq!(ActionState::from_bytes(&longer), Some(new));
+    // It rides in STATE and snapshots like the rest of the record.
+    let mut e = Vec::new();
+    ext::push(&mut e, ext::TAG_ACTIONS, &nb);
+    let back = roundtrip(Packet::State(StateMsg { session: 1, seq: 2, world: World::default(), state: player(1), ext: e }));
+    let Packet::State(st) = back else { panic!() };
+    assert_eq!(ext::find(&st.ext, ext::TAG_ACTIONS).and_then(ActionState::from_bytes).and_then(|a| a.wanted), Some(WantedLevel { stars: 3, copied: false }));
+}
+
+fn kill(id: u16, x: f32) -> LifeEvent {
+    LifeEvent { id, kind: life::KILLED, model: 0x1234_5678_9ABC, pos: [x, -20.5, 31.0] }
+}
+
+#[test]
+fn life_events_roundtrip_and_bad_ones_are_left_out() {
+    let all = vec![kill(1, 10.0), LifeEvent { id: 2, kind: life::WRECKED, ..kill(0, 11.0) }, LifeEvent { id: 3, kind: life::EXPLODED, ..kill(0, 12.0) }];
+    let raw = Packet::Life(LifeEvents { session: 77, from: 0, events: all.clone() }).encode();
+    assert_eq!(raw.len(), HEADER_SIZE + 7 + 3 * LifeEvent::SIZE);
+    roundtrip(Packet::Life(LifeEvents { session: 77, from: 0, events: all.clone() }));
+    roundtrip(Packet::Life(LifeEvents { session: 0, from: 4, events: all }));
+    assert!(life::is_car(life::WRECKED) && life::is_car(life::EXPLODED) && !life::is_car(life::KILLED));
+    // A packet holds at most MAX_LIFE_EVENTS (the rest are not written), and fits easily.
+    let many: Vec<LifeEvent> = (0..40).map(|i| kill(i, f32::from(i))).collect();
+    let raw = Packet::Life(LifeEvents { session: 1, from: 0, events: many.clone() }).encode();
+    assert!(raw.len() <= COOP_MAX_PACKET);
+    let Ok(Packet::Life(l)) = Packet::decode(&raw) else { panic!() };
+    assert_eq!(l.events, many[..MAX_LIFE_EVENTS]);
+    // Kinds this build does not know, no model, or out of the world: left out, the rest kept.
+    let odd = vec![LifeEvent { kind: 9, ..kill(1, 0.0) }, LifeEvent { model: 0, ..kill(2, 0.0) }, LifeEvent { pos: [MAX_COORD * 2.0, 0.0, 0.0], ..kill(3, 0.0) }, kill(4, 5.0)];
+    let raw = Packet::Life(LifeEvents { session: 1, from: 0, events: odd }).encode();
+    let Ok(Packet::Life(l)) = Packet::decode(&raw) else { panic!() };
+    assert_eq!(l.events, vec![kill(4, 5.0)]);
+    // A non-finite position, a count over the most, or cut short: the packet is unreadable.
+    let nan = Packet::Life(LifeEvents { session: 1, from: 0, events: vec![LifeEvent { pos: [f32::NAN, 0.0, 0.0], ..kill(1, 0.0) }] }).encode();
+    assert_eq!(Packet::decode(&nan), Err(DecodeError::Malformed));
+    let mut over = Packet::Life(LifeEvents { session: 1, from: 0, events: vec![] }).encode();
+    *over.last_mut().unwrap() = (MAX_LIFE_EVENTS + 1) as u8;
+    assert_eq!(Packet::decode(&over), Err(DecodeError::Malformed));
+    let raw = Packet::Life(LifeEvents { session: 1, from: 0, events: vec![kill(1, 1.0)] }).encode();
+    assert_eq!(Packet::decode(&raw[..raw.len() - 1]), Err(DecodeError::Malformed));
+}
+
+#[test]
+fn the_client_sends_life_events_only_to_a_server_that_takes_them() {
+    let t = Instant::now();
+    // A server that passes them on.
+    let mut c = Client::new("Tester", t);
+    assert_eq!(c.life_events(&[kill(1, 0.0)]), None, "not joined");
+    let w = welcome_for(&mut c, t);
+    let incoming = Packet::Life(LifeEvents { session: 0, from: 2, events: vec![kill(9, 3.0)] }).encode();
+    assert_eq!(c.receive(&incoming, t), None, "not joined yet: not ours to take");
+    c.receive(&Packet::Welcome(Welcome { caps: caps::PLAYER_UPDATES | caps::LIFE_EVENTS, ..w }).encode(), t);
+    assert!(c.life_events_on());
+    let raw = c.life_events(&[kill(1, 0.0), kill(2, 1.0)]).expect("sent");
+    assert_eq!(Packet::decode(&raw), Ok(Packet::Life(LifeEvents { session: 77, from: 0, events: vec![kill(1, 0.0), kill(2, 1.0)] })));
+    assert_eq!(c.life_events(&[]), None, "nothing to send");
+    assert_eq!(c.receive(&incoming, t), Some(ClientEvent::Life(LifeEvents { session: 0, from: 2, events: vec![kill(9, 3.0)] })));
+    // A server that does not (older, or only player updates): nothing is sent.
+    let mut o = Client::new("Tester", t);
+    let w = welcome_for(&mut o, t);
+    o.receive(&Packet::Welcome(w).encode(), t);
+    assert!(!o.life_events_on());
+    assert_eq!(o.life_events(&[kill(1, 0.0)]), None);
+    // A client acting as an older build neither asks for nor takes them.
+    let mut b = Client::new("Old", t).with_caps(caps::PLAYER_UPDATES);
+    let w = welcome_for(&mut b, t);
+    b.receive(&Packet::Welcome(Welcome { caps: caps::PLAYER_UPDATES | caps::LIFE_EVENTS, ..w }).encode(), t);
+    assert!(!b.life_events_on());
+    assert_eq!(b.receive(&incoming, t), None);
+}

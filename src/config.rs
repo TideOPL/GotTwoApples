@@ -578,6 +578,15 @@ pub struct MenyooConfig {
     pub coop_traffic_update_hz: u8,
     pub coop_traffic_grace_ms: u16,
     pub coop_traffic_hits: bool,
+    /// As a follower, your own leftover traffic fades out over this long (ms) before it is removed
+    /// (`[coop] traffic_fade_ms`, 0 = at once, at most 5000).
+    pub coop_traffic_fade_ms: u16,
+    /// A co-op friend within this (m) with more stars raises yours to theirs (`[coop]
+    /// wanted_share_m`, 0 = off, at most 1000).
+    pub coop_wanted_share_m: u16,
+    /// Tell your kills and wrecks of your own people and cars to the players near, and take
+    /// theirs, where traffic is not shared (`[coop] life_events`).
+    pub coop_life_events: bool,
     /// How copies of other players and traffic people are walked (`[coop] loco*`: go-straight
     /// orders a little ahead of them, a continuous pace, turns when standing; `coop::loco`).
     pub coop_loco: crate::coop::loco::Settings,
@@ -872,6 +881,9 @@ impl Default for MenyooConfig {
             coop_traffic_update_hz: 20,
             coop_traffic_grace_ms: 1500,
             coop_traffic_hits: true,
+            coop_traffic_fade_ms: crate::coop::traffic::DEFAULT_FADE_MS as u16,
+            coop_wanted_share_m: crate::coop::police::DEFAULT_WANTED_SHARE_M,
+            coop_life_events: true,
             coop_loco: crate::coop::loco::Settings::DEFAULT,
             coop_player: crate::coop::PlayerTuning::DEFAULT,
             coop_car_inputs: crate::coop::cars::InputTuning::DEFAULT,
@@ -886,6 +898,11 @@ impl Default for MenyooConfig {
 
 impl MenyooConfig {
     /// The shared traffic tuning from `[coop] traffic_*`.
+    /// What is shared with friends besides traffic, from `[coop] wanted_share_m` and `life_events`.
+    pub fn share_tuning(&self) -> crate::coop::ShareTuning {
+        crate::coop::ShareTuning { wanted_m: self.coop_wanted_share_m, life_events: self.coop_life_events }.clamped()
+    }
+
     pub fn traffic_tuning(&self) -> crate::coop::traffic::Settings {
         crate::coop::traffic::Settings {
             radius_m: f32::from(self.coop_traffic_radius),
@@ -897,6 +914,7 @@ impl MenyooConfig {
             update_hz: u32::from(self.coop_traffic_update_hz),
             grace_ms: u32::from(self.coop_traffic_grace_ms),
             hits: self.coop_traffic_hits,
+            fade_ms: u32::from(self.coop_traffic_fade_ms),
             ..crate::coop::traffic::Settings::default()
         }
         .clamped()
@@ -1020,6 +1038,7 @@ impl MenyooConfig {
         crate::coop::loco::set_settings(cfg.coop_loco);
         crate::coop::set_player_tuning(cfg.coop_player);
         crate::coop::cars::set_input_tuning(cfg.coop_car_inputs);
+        crate::coop::set_share_tuning(cfg.share_tuning());
         cfg
     }
 
@@ -1381,6 +1400,20 @@ impl MenyooConfig {
                     }
                 }
                 ("coop", "traffic_hits") => cfg.coop_traffic_hits = b(),
+                ("coop", key @ ("traffic_fade_ms" | "wanted_share_m")) => {
+                    // Out of range or not a number: the default stays.
+                    let hi = if key == "traffic_fade_ms" { crate::coop::traffic::MAX_FADE_MS as u16 } else { crate::coop::ShareTuning::MAX_WANTED_M };
+                    if let Ok(n) = v.trim().parse::<u16>()
+                        && n <= hi
+                    {
+                        if key == "traffic_fade_ms" {
+                            cfg.coop_traffic_fade_ms = n;
+                        } else {
+                            cfg.coop_wanted_share_m = n;
+                        }
+                    }
+                }
+                ("coop", "life_events") => cfg.coop_life_events = b(),
                 ("coop", "loco") => cfg.coop_loco.enabled = b(),
                 ("coop", "loco_game_blend") => cfg.coop_loco.game_blend = b(),
                 ("coop", key @ ("loco_lead_ms" | "loco_lead_speed_ms" | "loco_min_frames" | "loco_stuck_frames" | "loco_orders_per_frame")) => {
@@ -1693,6 +1726,9 @@ impl MenyooConfig {
              traffic_update_hz = {}\n\
              traffic_grace_ms = {}\n\
              traffic_hits = {}\n\
+             traffic_fade_ms = {}\n\
+             wanted_share_m = {}\n\
+             life_events = {}\n\
              {}\n\
              [discord]\n\
              enabled = {}\n\
@@ -1822,6 +1858,9 @@ impl MenyooConfig {
             self.coop_traffic_update_hz,
             self.coop_traffic_grace_ms,
             b(self.coop_traffic_hits),
+            self.coop_traffic_fade_ms.min(crate::coop::traffic::MAX_FADE_MS as u16),
+            self.coop_wanted_share_m.min(crate::coop::ShareTuning::MAX_WANTED_M),
+            b(self.coop_life_events),
             format!("{}{}", self.format_coop_drawing_ini(), self.format_loco_ini()),
             b(self.discord_rpc_enabled),
             if self.discord_app_title.trim().is_empty() {
@@ -2329,6 +2368,27 @@ mod tests {
         assert_eq!((t.cars, t.peds, t.set_hz, t.update_hz, t.grace_ms, t.hits), (48, 12, 5, 15, 0, false));
         let bad = MenyooConfig::parse_ini("[coop]\ntraffic_radius = 5000\ntraffic_cars = 65\ntraffic_hz = 0\ntraffic_peds = x\n");
         assert_eq!(bad.traffic_tuning(), crate::coop::traffic::Settings::default());
+    }
+
+    #[test]
+    fn fade_wanted_share_and_life_events_round_trip_and_bad_values_keep_the_defaults() {
+        let cfg = MenyooConfig::default();
+        assert_eq!(cfg.share_tuning(), crate::coop::ShareTuning::DEFAULT);
+        assert_eq!(cfg.traffic_tuning().fade_ms, crate::coop::traffic::DEFAULT_FADE_MS);
+        let ini = cfg.format_ini();
+        for key in ["traffic_fade_ms = 1000", "wanted_share_m = 200", "life_events = true"] {
+            assert!(ini.contains(key), "{key} missing from:\n{ini}");
+        }
+        let mut c = cfg.clone();
+        (c.coop_traffic_fade_ms, c.coop_wanted_share_m, c.coop_life_events) = (0, 350, false);
+        let back = MenyooConfig::parse_ini(&c.format_ini());
+        assert_eq!((back.coop_traffic_fade_ms, back.coop_wanted_share_m, back.coop_life_events), (0, 350, false));
+        assert_eq!(back.traffic_tuning().fade_ms, 0, "0 = removed at once");
+        assert_eq!(back.share_tuning(), crate::coop::ShareTuning { wanted_m: 350, life_events: false });
+        let bad = MenyooConfig::parse_ini("[coop]\ntraffic_fade_ms = 9000\nwanted_share_m = far\nlife_events = maybe\n");
+        assert_eq!((bad.coop_traffic_fade_ms, bad.coop_wanted_share_m), (1000, 200));
+        let off = MenyooConfig::parse_ini("[coop]\nwanted_share_m = 0\n");
+        assert_eq!(off.share_tuning().wanted_m, 0, "0 = never copied");
     }
 
     #[test]

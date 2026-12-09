@@ -103,6 +103,9 @@ pub struct LocalCoopFrame {
     /// Police: the units this game's wanted level brought, when [`dispatch_scan_request`] asked
     /// (cars with a unit in them, units on foot).
     pub dispatch_seen: Option<(Vec<traffic::SeenCar>, Vec<traffic::SeenPed>)>,
+    /// Kill / wreck events: this game's own people and cars near the player, when
+    /// [`life_scan_request`] asked, and the player then (whose kill it is, [`police::by_player`]).
+    pub life_seen: Option<(Vec<traffic::LifeSeen>, police::PlayerNow)>,
 }
 
 /// Another player as `hook.rs` should show them this frame.
@@ -210,6 +213,9 @@ pub struct TrafficActions {
     /// Police: the server takes police sets and sharing is on, so this game's dispatched units
     /// go on their own path (left out of its traffic).
     pub police: bool,
+    /// Kill / wreck events other players sent (who, what): kill or wreck this game's own nearest
+    /// person / car of that model ([`traffic::life_match`]).
+    pub life_orders: Vec<(u16, LifeEvent)>,
 }
 
 /// A name tag to draw above another player.
@@ -411,6 +417,9 @@ struct Session {
     /// Own traffic cars someone took, waiting for the co-op car to show up: (entity, driver,
     /// vehicle id, since).
     traffic_taken: Vec<(u64, u64, u16, Instant)>,
+    /// Kill / wreck events, ours and other players'.
+    life: traffic::LifeBook,
+    life_said: (Option<Instant>, u32),
 }
 
 /// Seat lines ("you sit in car #N ...") logged at most this many times per 10 s.
@@ -573,6 +582,7 @@ static TRAFFIC_TUNING: Mutex<traffic::Settings> = Mutex::new(traffic::Settings {
     near_m: 150.0,
     grace_ms: 1500,
     hits: true,
+    fade_ms: traffic::DEFAULT_FADE_MS,
 });
 /// Entities a session took over as its own traffic and left behind when it ended: removed by
 /// `hook.rs` once they are far ([`traffic::ADOPTED_DROP_M`]).
@@ -755,6 +765,38 @@ pub fn traffic_tuning() -> traffic::Settings {
     *TRAFFIC_TUNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What is shared with friends besides traffic (`[coop] wanted_share_m`, `life_events`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShareTuning {
+    /// A friend within this (m) with more stars raises yours to theirs (0 = off,
+    /// [`police::WantedCopy`]).
+    pub wanted_m: u16,
+    /// Tell your kills and wrecks of your own people and cars to the players near, and take
+    /// theirs ([`traffic::LifeBook`]), where traffic is not shared.
+    pub life_events: bool,
+}
+
+impl ShareTuning {
+    pub const DEFAULT: Self = Self { wanted_m: police::DEFAULT_WANTED_SHARE_M, life_events: true };
+    /// The furthest a friend's stars are copied from (m).
+    pub const MAX_WANTED_M: u16 = 1000;
+
+    pub fn clamped(self) -> Self {
+        Self { wanted_m: self.wanted_m.min(Self::MAX_WANTED_M), ..self }
+    }
+}
+
+static SHARE_TUNING: Mutex<ShareTuning> = Mutex::new(ShareTuning::DEFAULT);
+
+/// From the config; takes effect on the next frame.
+pub fn set_share_tuning(t: ShareTuning) {
+    *SHARE_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = t.clamped();
+}
+
+pub fn share_tuning() -> ShareTuning {
+    *SHARE_TUNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The population value to write into traffic copies (0 = keep the spawn's).
 pub fn traffic_copy_pop() -> u8 {
     TRAFFIC_COPY_POP.load(Ordering::Relaxed)
@@ -919,6 +961,8 @@ impl Session {
             seat_log: (now, 0, 0),
             traffic: traffic::TrafficBook::default(),
             traffic_taken: Vec::new(),
+            life: traffic::LifeBook::default(),
+            life_said: (None, 0),
         })
     }
 
@@ -1009,7 +1053,7 @@ impl Session {
         self.traffic.settings = traffic_tuning();
         if let Some((cars, peds)) = &local.traffic_seen {
             let mut points = vec![local.pos];
-            points.extend(self.traffic.role.members.iter().filter_map(|m| self.players.iter().find(|p| p.id == *m).map(|p| p.latest.pos)));
+            points.extend(self.group_points());
             if !self.traffic.role.round2 {
                 // An older server: one whole list (16 cars, 12 people at most).
                 let (cars, peds) = self.traffic.build_report(cars, peds.as_deref(), &points, now);
@@ -1041,6 +1085,7 @@ impl Session {
                 self.send(&b);
             }
         }
+        self.life_frame(now, local);
         if self.traffic.hits_on() {
             let hits = self.traffic.take_hits(now);
             if !hits.is_empty()
@@ -1124,6 +1169,78 @@ impl Session {
                 traffic_destroy_later(self.traffic.on_dispatch(&m, server_ms, clock_now, at));
                 None
             }
+            ClientEvent::Life(l) => {
+                let shared = self.shares_traffic_with(l.from);
+                let taken = self.life.accept(l.from, &l.events, shared, at);
+                if shared && !l.events.is_empty() {
+                    self.say_life(at, &format!("life: {} kill / wreck event(s) from player #{} left alone: you share traffic with them, so their kills reach you as traffic", l.events.len(), l.from));
+                }
+                out.traffic.life_orders.extend(taken.into_iter().map(|e| (l.from, e)));
+                None
+            }
+        }
+    }
+
+    /// The other players of our traffic group, where they are (an owner's traffic is nearest to
+    /// the nearest of them first).
+    fn group_points(&self) -> Vec<[f32; 3]> {
+        self.traffic.role.members.iter().filter_map(|m| self.players.iter().find(|p| p.id == *m).map(|p| p.latest.pos)).collect()
+    }
+
+    /// We share traffic with player `id` (we own or follow, and they are of the group): their
+    /// kills of their traffic reach us as traffic.
+    fn shares_traffic_with(&self, id: u16) -> bool {
+        let r = &self.traffic.role;
+        share_traffic() && matches!(r.role, RoleKind::Owner | RoleKind::Follower) && (r.owner == id || r.members.contains(&id))
+    }
+
+    /// A "Co-op: life: ..." line, at most 20 a minute.
+    fn say_life(&mut self, now: Instant, msg: &str) {
+        let (since, n) = &mut self.life_said;
+        if since.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60)) {
+            *since = Some(now);
+            *n = 0;
+        }
+        if *n < 20 {
+            *n += 1;
+            coop_log(msg);
+        }
+    }
+
+    /// Kill / wreck events: what the player did to this game's own people and cars (read by
+    /// `hook.rs`), told to the players near (each event twice, one id), when the server takes them.
+    fn life_frame(&mut self, now: Instant, local: &LocalCoopFrame) {
+        if !self.client.life_events_on() || !share_tuning().life_events {
+            return;
+        }
+        if let Some((seen, me)) = &local.life_seen {
+            let mine = |kind: u8, pos: [f32; 3]| {
+                let what = match kind {
+                    life::EXPLODED => police::CopyCrime::CarBlownUp,
+                    _ => police::CopyCrime::Killed,
+                };
+                police::by_player(&police::CrimeSeen { what, law: false, id: 0, pos }, me)
+            };
+            for e in self.life.observe(seen, mine, now) {
+                let what = match e.kind {
+                    life::KILLED => "killed a person",
+                    life::WRECKED => "wrecked a car",
+                    _ => "blew up a car",
+                };
+                self.say_life(
+                    now,
+                    &format!(
+                        "life: you {what} (model {:#x}) {:.0} m from you: told the players near (event {}), whose games do the same to their own nearest one",
+                        e.model,
+                        interp::dist(e.pos, me.pos),
+                        e.id
+                    ),
+                );
+            }
+        }
+        let out = self.life.take_out(now);
+        if let Some(b) = self.client.life_events(&out) {
+            self.send(&b);
         }
     }
 
@@ -1937,13 +2054,36 @@ pub fn car_entity_gone(entity: u64, seated: bool) {
 /// For an owner, when its traffic is to be read now: Some(a whole set, with the pedestrians) or
 /// Some(false): only the cars, for an update (round 2) or a cars-only list (older servers).
 /// `hook.rs` reads it into [`LocalCoopFrame::traffic_seen`].
-pub fn traffic_scan_request() -> Option<bool> {
+/// With it, where the other players of the group are: the scan covers them too, and keeps what
+/// is nearest to the nearest of them ([`traffic::rank_for_group`]).
+pub fn traffic_scan_request() -> Option<(bool, Vec<[f32; 3]>)> {
     if !is_active() {
         return None;
     }
     let mut rt = COOP_RUNTIME.try_lock().ok()?;
     let s = rt.session.as_mut().filter(|s| s.client.is_joined())?;
-    s.traffic.scan_due(Instant::now())
+    let with_peds = s.traffic.scan_due(Instant::now())?;
+    Some((with_peds, s.group_points()))
+}
+
+/// Another player's kill / wreck event was applied to `entity` (one of this game's own): what
+/// happens to it is not told back as ours.
+pub fn life_applied(entity: u64) {
+    if let Some(s) = runtime().session.as_mut() {
+        s.life.applied_to(entity, Instant::now());
+    }
+}
+
+/// Kill / wreck events: whether to read this game's own people and cars near the player now
+/// ([`LocalCoopFrame::life_seen`]): joined to a server that passes them on, `[coop] life_events`
+/// on, four times a second.
+pub fn life_scan_request() -> bool {
+    if !is_active() || !share_tuning().life_events {
+        return false;
+    }
+    let Ok(mut rt) = COOP_RUNTIME.try_lock() else { return false };
+    let Some(s) = rt.session.as_mut().filter(|s| s.client.is_joined() && s.client.life_events_on()) else { return false };
+    s.life.scan_due(Instant::now())
 }
 
 /// Police: whether to read this game's dispatched units now ([`LocalCoopFrame::dispatch_seen`]):

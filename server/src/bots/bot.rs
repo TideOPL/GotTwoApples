@@ -486,6 +486,15 @@ impl Bot {
                     }
                 }
             }
+            ClientEvent::Life(l) => {
+                // Bots kill nothing: the server must never invent events, or send one back to
+                // the player who saw it.
+                if l.from == self.me() {
+                    sh.problem("life-echo", format!("{} was sent its own kill / wreck events back", self.name));
+                } else {
+                    sh.problem("life-unsent", format!("{} was sent {} kill / wreck events from player {} although no bot sends any", self.name, l.events.len(), l.from));
+                }
+            }
             ClientEvent::Dispatch(m) => {
                 if !self.traffic_on {
                     sh.problem("traffic-unasked", format!("{} was sent police units without saying it shares traffic", self.name));

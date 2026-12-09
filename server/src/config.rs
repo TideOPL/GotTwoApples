@@ -69,6 +69,10 @@ pub struct Config {
     /// how many states a second each trainer is asked to send (10 to 60).
     pub player_updates: bool,
     pub player_rate: u8,
+    /// Pass each player's kill / wreck events (with a position) on to the players near them, so
+    /// a person shot dead in one game dies in the others too when traffic is not shared between
+    /// them (`[players] life_events`).
+    pub life_events: bool,
 }
 
 impl Default for Config {
@@ -90,6 +94,7 @@ impl Default for Config {
             traffic_kbps: 48,
             player_updates: true,
             player_rate: DEFAULT_PLAYER_RATE,
+            life_events: true,
         }
     }
 }
@@ -150,6 +155,10 @@ traffic_kbps = 48
 player_rate = 30
 ; false = player states only go out with everything else, 20 times a second (as before).
 player_updates = true
+; Kills and wrecks a player does are passed on (with where and which model) to the players within
+; 300 m, whose games then kill or wreck their own nearest one of that model, when traffic is not
+; shared between them. false = not passed on.
+life_events = true
 ";
 
 pub fn parse_time(s: &str) -> Option<(u8, u8)> {
@@ -232,6 +241,7 @@ impl Config {
             }
             "upnp" => self.upnp = parse_bool(v).ok_or(format!("upnp: true or false, not {v}"))?,
             "player_updates" => self.player_updates = parse_bool(v).ok_or(format!("player_updates: true or false, not {v}"))?,
+            "life_events" => self.life_events = parse_bool(v).ok_or(format!("life_events: true or false, not {v}"))?,
             "player_rate" => {
                 let n: u8 = v.parse().map_err(|_| format!("player_rate: not a number: {v}"))?;
                 if !(MIN_PLAYER_RATE..=MAX_PLAYER_RATE).contains(&n) {
@@ -342,6 +352,18 @@ upnp = maybe").len(), 1);
         let p = c.apply_ini("player_rate = 9\nplayer_rate = 61\nplayer_rate = fast\nplayer_updates = maybe");
         assert_eq!(p.len(), 4, "{p:?}");
         assert_eq!((c.player_updates, c.player_rate), (false, 60), "bad values leave the settings alone");
+    }
+
+    #[test]
+    fn life_events_are_on_by_default_and_can_be_turned_off() {
+        assert!(Config::default().life_events);
+        assert!(DEFAULT_INI.contains("life_events = true"));
+        let mut c = Config::default();
+        assert!(c.apply_ini("[players]
+life_events = false").is_empty());
+        assert!(!c.life_events);
+        assert_eq!(c.apply_ini("life_events = sometimes").len(), 1);
+        assert!(!c.life_events, "a bad value leaves it alone");
     }
 
     #[test]
