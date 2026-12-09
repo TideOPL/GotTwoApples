@@ -1009,7 +1009,12 @@
     "set_blocking_of_non_temporary_events_h": "0x013CE0A0",
     "task_wander_standard_h": "0x05E52770",
     "ped_delete_record": "0x04E59150",
-    "veh_delete_record": "0x04DB6340"
+    "veh_delete_record": "0x04DB6340",
+    "ped_set_can_ragdoll_direct": "0x04BE1B40",
+    "ped_is_jumping": "0x04BE7660",
+    "ped_is_sprinting": "0x020F4420",
+    "get_entity_speed_vector": "0x02084AF0",
+    "set_entity_velocity_h": "0x05DAA7E0"
   },
   "builtin_cheat_vehicles": [],
   "veh_mod_categories": {

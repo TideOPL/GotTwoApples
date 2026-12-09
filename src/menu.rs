@@ -850,7 +850,9 @@ pub enum Action {
     ToggleNoRagdoll,
     ToggleSeatbelt,
     ToggleSuperRun,
+    AdjustSuperRunSpeed,
     ToggleSuperJump,
+    AdjustSuperJumpHeight,
     ToggleNeverWanted,
     AdjustWantedLevel,
     ToggleAutoClean,
@@ -2759,6 +2761,8 @@ impl MenyooState {
         crate::coop::set_traffic_tuning(state.cfg.traffic_tuning());
         hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
         hook::set_animal_jump(state.cfg.animal_jump);
+        hook::set_super_run_mult(state.cfg.super_run_mult);
+        hook::set_super_jump_mult(state.cfg.super_jump_mult);
         hook::set_freecam_mouse_look(state.cfg.freecam_mouse_look, state.cfg.freecam_mouse_sens);
         if state.cfg.reveal_full_map {
             let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(true));
@@ -3077,6 +3081,8 @@ impl MenyooState {
         hook::set_veh_max_speed(self.veh_max_speed);
         hook::set_veh_slam_z(self.veh_slam_z);
         hook::set_noclip_speed(self.noclip_speed);
+        hook::set_super_run_mult(self.cfg.super_run_mult);
+        hook::set_super_jump_mult(self.cfg.super_jump_mult);
         hook::set_weapon_damage_mult(self.wep_damage_mult);
         hook::set_veh_power_mult(self.veh_power_mult);
         hook::set_fun_gun_mode(self.fun_gun_mode as u32);
@@ -5544,6 +5550,8 @@ impl MenyooState {
         Some(match action {
             Action::AdjustWantedLevel => self.player_wanted_level != 0,
             Action::AdjustNoclipSpeed => neq_f(self.noclip_speed, 1.0),
+            Action::AdjustSuperRunSpeed => neq_f(self.cfg.super_run_mult, def_cfg.super_run_mult),
+            Action::AdjustSuperJumpHeight => neq_f(self.cfg.super_jump_mult, def_cfg.super_jump_mult),
             Action::AdjustPlayerScale => neq_f(self.player_scale, 1.0),
             Action::AdjustPlayerAlpha => self.player_alpha != 255,
             Action::AdjustVehPowerMult => neq_f(self.veh_power_mult, 1.0),
@@ -5666,6 +5674,16 @@ impl MenyooState {
             Action::AdjustNoclipSpeed => {
                 self.noclip_speed = 1.0;
                 self.sync_hook_loops();
+            }
+            Action::AdjustSuperRunSpeed => {
+                self.cfg.super_run_mult = def_cfg.super_run_mult;
+                hook::set_super_run_mult(self.cfg.super_run_mult);
+                save_cfg = true;
+            }
+            Action::AdjustSuperJumpHeight => {
+                self.cfg.super_jump_mult = def_cfg.super_jump_mult;
+                hook::set_super_jump_mult(self.cfg.super_jump_mult);
+                save_cfg = true;
             }
             Action::AdjustPlayerScale => {
                 self.player_scale = 1.0;
@@ -6455,9 +6473,11 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Parachute Glide Mode", self.player_parachute_glide, Action::ToggleParachuteGlide, "Smooth controlled aerodynamic glide whenever airborne above 20m", true));
                 items.push(MenuItem::toggle("Scuba / Deep Dive Mode", self.player_scuba_dive, Action::ToggleScubaDive, "Unlimited underwater breath + W underwater jet propulsion", true));
                 items.push(MenuItem::sep("---Abilities, Wardrobe & Physics---"));
-                items.push(MenuItem::toggle("Super Run (Shift+W / LS+A)", self.player_super_run, Action::ToggleSuperRun, "Hold W+Shift or Left Stick + A on foot for superhuman Metro sprint boost", true));
-                items.push(MenuItem::toggle("Super Jump", self.player_super_jump, Action::ToggleSuperJump, "Sets native PLAYER_RESET_FLAG_SUPER_JUMP_ON every frame", true));
-                items.push(MenuItem::toggle("No Ragdoll", self.player_no_ragdoll, Action::ToggleNoRagdoll, "Disables ped ragdoll flag bit on CPed component", true));
+                items.push(MenuItem::toggle("Super Run", self.player_super_run, Action::ToggleSuperRun, "Collision-safe, slope-safe 360° sprint boost on foot (Shift / A / X) — tune speed below", true));
+                items.push(MenuItem::slider("Super Run Speed", format!("{:.2}x", self.cfg.super_run_mult), Action::AdjustSuperRunSpeed, "Customize Super Run speed multiplier (1.00x - 5.00x, default 2.00x; saved automatically)", true));
+                items.push(MenuItem::toggle("Super Jump", self.player_super_jump, Action::ToggleSuperJump, "High-leap Super Jump on Space / Square / X with automatic landing protection — tune height below", true));
+                items.push(MenuItem::slider("Super Jump Height", format!("{:.2}x", self.cfg.super_jump_mult), Action::AdjustSuperJumpHeight, "Customize Super Jump height multiplier (1.00x - 5.00x, default 2.00x; saved automatically)", true));
+                items.push(MenuItem::toggle("No Ragdoll", self.player_no_ragdoll, Action::ToggleNoRagdoll, "Native PED::SET_PED_CAN_RAGDOLL lock + per-tick anti-ragdoll guard on local player ped", true));
                 items.push(MenuItem::toggle("Invisibility", self.player_invisible, Action::TogglePlayerInvisible, "Native SetEntityAlpha(0) / ResetEntityAlpha on local player ped", true));
                 items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "CPedScriptConfigFlags + in-vehicle anti-eject / anti-ragdoll", true));
                 items.push(MenuItem::toggle("Ignored By Everyone", self.player_ignored, Action::ToggleIgnored, "Police & everyone ignore you (SET_POLICE_IGNORE_PLAYER + SET_EVERYONE_IGNORE_PLAYER) + ped AI flags; off: cops are dispatched again", true));
@@ -11319,13 +11339,21 @@ impl MenyooState {
                     "",
                     "",
                     if self.player_super_run {
-                        "Super Run ON — Hold W + Shift on foot for Metro Flash speed"
+                        "Super Run ON — Sprint on foot in any direction (tune Super Run Speed below)."
                     } else {
                         "Super Run OFF."
                     },
                     Duration::from_secs(4),
                     false,
                 );
+            }
+            Action::AdjustSuperRunSpeed => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let next = (((self.cfg.super_run_mult + d as f32 * 0.25) * 4.0).round() / 4.0)
+                    .clamp(hook::SUPER_RUN_MULT_MIN, hook::SUPER_RUN_MULT_MAX);
+                self.cfg.super_run_mult = next;
+                hook::set_super_run_mult(next);
+                let _ = self.cfg.save(&self.stuff_dir);
             }
             Action::ToggleSuperJump => {
                 self.player_super_jump = !self.player_super_jump;
@@ -11334,13 +11362,21 @@ impl MenyooState {
                     "",
                     "",
                     if self.player_super_jump {
-                        "Super Jump ON — Native PLAYER_RESET_FLAG_SUPER_JUMP_ON active"
+                        "Super Jump ON — Press Jump on foot (tune Super Jump Height below)."
                     } else {
                         "Super Jump OFF."
                     },
                     Duration::from_secs(3),
                     false,
                 );
+            }
+            Action::AdjustSuperJumpHeight => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let next = (((self.cfg.super_jump_mult + d as f32 * 0.25) * 4.0).round() / 4.0)
+                    .clamp(hook::SUPER_JUMP_MULT_MIN, hook::SUPER_JUMP_MULT_MAX);
+                self.cfg.super_jump_mult = next;
+                hook::set_super_jump_mult(next);
+                let _ = self.cfg.save(&self.stuff_dir);
             }
             Action::ToggleNeverWanted => {
                 self.player_never_wanted = !self.player_never_wanted;

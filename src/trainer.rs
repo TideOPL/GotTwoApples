@@ -1909,6 +1909,19 @@ pub struct RvaTable {
     pub fn_ped_delete_record: u64,
     /// `(u32 vehicle id) -> record or 0`: a car's delete record (NOTES 2.7).
     pub fn_veh_delete_record: u64,
+    /// `(CPed*, u8 can_ragdoll)`: inner of `PED::SET_PED_CAN_RAGDOLL` (0x04BD83B0); operates on
+    /// `ped_ragdoll_state_comp` (+0x4AC state nibble: 0 = disabled, 2 = normal, 6 = ragdolling)
+    /// and immediately exits any active ragdoll when passed `0`.
+    pub fn_ped_set_can_ragdoll_direct: u64,
+    /// `(CPed*) -> u8`: inner of `PED::IS_PED_JUMPING` (0x04BD0EA0).
+    pub fn_ped_is_jumping: u64,
+    /// `(CPed*) -> u8`: inner of `TASK::IS_PED_SPRINTING` (0x044C14B0).
+    pub fn_ped_is_sprinting: u64,
+    /// `(*mut Vec4A out, *const ScriptHandle, u8 relative)`: inner of `ENTITY::GET_ENTITY_SPEED_VECTOR` (0x03C0A880).
+    pub fn_get_entity_speed_vector: u64,
+    /// `(*const ScriptHandle, *const Vec4A vel)`: inner of `ENTITY::SET_ENTITY_VELOCITY` (0x03C14F10);
+    /// resolves the universal entity physics component (`0x050BB780`) so it works on Peds, Vehicles, and Objects.
+    pub fn_set_entity_velocity_h: u64,
     /// Globals: this frame's random and parked vehicle densities (reset to 1.0 by the game every frame).
     pub veh_density_random_frame: u64,
     pub veh_density_parked_frame: u64,
@@ -3065,6 +3078,13 @@ impl RvaTable {
         t.fn_task_wander_standard_h = parse_json_hex(&text, "task_wander_standard_h").unwrap_or(0);
         t.fn_ped_delete_record = parse_json_hex(&text, "ped_delete_record").unwrap_or(0);
         t.fn_veh_delete_record = parse_json_hex(&text, "veh_delete_record").unwrap_or(0);
+        t.fn_ped_set_can_ragdoll_direct =
+            parse_json_hex(&text, "ped_set_can_ragdoll_direct").unwrap_or(0);
+        t.fn_ped_is_jumping = parse_json_hex(&text, "ped_is_jumping").unwrap_or(0);
+        t.fn_ped_is_sprinting = parse_json_hex(&text, "ped_is_sprinting").unwrap_or(0);
+        t.fn_get_entity_speed_vector =
+            parse_json_hex(&text, "get_entity_speed_vector").unwrap_or(0);
+        t.fn_set_entity_velocity_h = parse_json_hex(&text, "set_entity_velocity_h").unwrap_or(0);
         t.veh_density_random_frame = parse_json_hex(&text, "veh_density_random_frame").unwrap_or(0);
         t.veh_density_parked_frame = parse_json_hex(&text, "veh_density_parked_frame").unwrap_or(0);
         t.veh_density_cap_random = parse_json_hex(&text, "veh_density_cap_random").unwrap_or(0);
@@ -3996,6 +4016,11 @@ impl RvaTable {
             self.fn_task_wander_standard_h,
             self.fn_ped_delete_record,
             self.fn_veh_delete_record,
+            self.fn_ped_set_can_ragdoll_direct,
+            self.fn_ped_is_jumping,
+            self.fn_ped_is_sprinting,
+            self.fn_get_entity_speed_vector,
+            self.fn_set_entity_velocity_h,
             self.veh_density_random_frame,
             self.veh_density_parked_frame,
             self.veh_density_cap_random,
@@ -10767,5 +10792,17 @@ mod tests {
         assert_eq!(wp, ([-777.5, 1234.25, 0.0], true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shipped_rvas_include_ped_ragdoll_jump_sprint_and_velocity_natives() {
+        let cfg_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config");
+        let rvas = RvaTable::load(&cfg_dir);
+        assert!(rvas.loaded, "config/rvas.json failed to load");
+        assert_eq!(rvas.fn_ped_set_can_ragdoll_direct, 0x04BE_1B40);
+        assert_eq!(rvas.fn_ped_is_jumping, 0x04BE_7660);
+        assert_eq!(rvas.fn_ped_is_sprinting, 0x020F_4420);
+        assert_eq!(rvas.fn_get_entity_speed_vector, 0x0208_4AF0);
+        assert_eq!(rvas.fn_set_entity_velocity_h, 0x05DA_A7E0);
     }
 }
