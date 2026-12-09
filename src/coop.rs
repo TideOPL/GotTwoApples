@@ -20,6 +20,7 @@
 
 pub mod cars;
 pub mod interp;
+pub mod loco;
 pub mod police;
 pub mod removal;
 pub mod sync;
