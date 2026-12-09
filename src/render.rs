@@ -32,8 +32,29 @@ use super::previews::{PREVIEW_H, PREVIEW_W, PreviewCache, PreviewSpec};
 pub const CANVAS_W: usize = 1920;
 pub const CANVAS_H: usize = 1080;
 
-const TEXT_SCRATCH_W: usize = 720;
-const TEXT_SCRATCH_H: usize = 128;
+const TEXT_SCRATCH_W: usize = 1600;
+const TEXT_SCRATCH_H: usize = 256;
+
+/// Resolves a live swapchain `(w, h)` to a safe native-resolution overlay backing size.
+/// Standard displays (`1280x720`, `1920x1080`, `2560x1440`, `3440x1440`, `3840x2160`) pass
+/// through 1:1 with zero upscaling blur; invalid or extreme sizes clamp safely preserving aspect.
+pub fn resolve_target_canvas_size(w: u32, h: u32) -> (usize, usize) {
+    if w < 320 || h < 200 {
+        return (CANVAS_W, CANVAS_H);
+    }
+    let mut fw = w as f64;
+    let mut fh = h as f64;
+    const MAX_W: f64 = 5120.0;
+    const MAX_H: f64 = 2160.0;
+    if fw > MAX_W || fh > MAX_H {
+        let s = (MAX_W / fw).min(MAX_H / fh);
+        fw = (fw * s).round();
+        fh = (fh * s).round();
+    }
+    let out_w = (fw as usize).clamp(640, 5120);
+    let out_h = (fh as usize).clamp(360, 2160);
+    (out_w, out_h)
+}
 
 /// Premultiplied BGRA pixel packed as `0xAA_RR_GG_BB` (little-endian `[B, G, R, A]`).
 #[inline(always)]
@@ -235,6 +256,9 @@ struct TextRasterizer {
     measure_cache: HashMap<u64, CachedMeasure>,
     glyph_cache: HashMap<u64, CachedGlyphRun>,
     use_seq: u64,
+    scale_x: f32,
+    scale_y: f32,
+    scale: f32,
     #[cfg(test)]
     glyph_cache_hits: u64,
     #[cfg(test)]
@@ -304,10 +328,25 @@ impl TextRasterizer {
             measure_cache: HashMap::with_capacity(256),
             glyph_cache: HashMap::with_capacity(128),
             use_seq: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            scale: 1.0,
             #[cfg(test)]
             glyph_cache_hits: 0,
             #[cfg(test)]
             glyph_cache_misses: 0,
+        }
+    }
+
+    fn set_scale(&mut self, scale_x: f32, scale_y: f32, scale: f32) {
+        if (self.scale_x - scale_x).abs() > 1e-4
+            || (self.scale_y - scale_y).abs() > 1e-4
+            || (self.scale - scale).abs() > 1e-4
+        {
+            self.scale_x = scale_x;
+            self.scale_y = scale_y;
+            self.scale = scale;
+            self.clear_cache();
         }
     }
 
@@ -412,7 +451,8 @@ impl TextRasterizer {
             return (hit.w, hit.h);
         }
 
-        let f = self.font(style, px_h, bold);
+        let phys_h = ((px_h as f32) * self.scale).round().max(1.0) as i32;
+        let f = self.font(style, phys_h, bold);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut sz = SIZE::default();
         // SAFETY: measuring text into stack `SIZE` using our private memory DC.
@@ -421,8 +461,14 @@ impl TextRasterizer {
             let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
             SelectObject(self.hdc, old);
         }
-        let w = sz.cx;
-        let h = sz.cy.max(px_h);
+        let (w, h) = if (self.scale - 1.0).abs() < 1e-4 && (self.scale_x - 1.0).abs() < 1e-4 {
+            (sz.cx, sz.cy.max(px_h))
+        } else {
+            (
+                ((sz.cx as f32) / self.scale_x).ceil() as i32,
+                ((sz.cy.max(phys_h) as f32) / self.scale_y).ceil() as i32,
+            )
+        };
         if text.len() <= 160 {
             self.evict_measure_cache_if_full();
             self.measure_cache.insert(
@@ -445,15 +491,17 @@ impl TextRasterizer {
     fn composite_cached_run(
         canvas: &mut Canvas,
         run: &CachedGlyphRun,
-        x: i32,
-        y: i32,
+        phys_x: i32,
+        phys_y: i32,
         color: Rgba,
         outline_col: Option<Rgba>,
     ) {
-        let ox = x - run.pad;
-        let oy = y - run.pad;
+        let ox = phys_x - run.pad;
+        let oy = phys_y - run.pad;
         let bw = run.bw;
         let bh = run.bh;
+        let cw = canvas.width;
+        let ch = canvas.height;
         canvas.mark_dirty(ox, oy, ox + bw as i32, oy + bh as i32);
 
         if let Some(oc) = outline_col
@@ -462,18 +510,18 @@ impl TextRasterizer {
             let oca = u32::from(oc.a);
             for row in 0..bh {
                 let py = oy + row as i32;
-                if py < 0 || py >= CANVAS_H as i32 {
+                if py < 0 || py >= ch as i32 {
                     continue;
                 }
                 let row_off = row * bw;
-                let dst_row = py as usize * CANVAS_W;
+                let dst_row = py as usize * cw;
                 for col in 0..bw {
                     let m = run.outline[row_off + col];
                     if m == 0 {
                         continue;
                     }
                     let px = ox + col as i32;
-                    if px < 0 || px >= CANVAS_W as i32 {
+                    if px < 0 || px >= cw as i32 {
                         continue;
                     }
                     let a = ((oca * u32::from(m) + 127) / 255) as u8;
@@ -486,18 +534,18 @@ impl TextRasterizer {
         let ca = u32::from(color.a);
         for row in 0..bh {
             let py = oy + row as i32;
-            if py < 0 || py >= CANVAS_H as i32 {
+            if py < 0 || py >= ch as i32 {
                 continue;
             }
             let row_off = row * bw;
-            let dst_row = py as usize * CANVAS_W;
+            let dst_row = py as usize * cw;
             for col in 0..bw {
                 let m = run.mask[row_off + col];
                 if m == 0 {
                     continue;
                 }
                 let px = ox + col as i32;
-                if px < 0 || px >= CANVAS_W as i32 {
+                if px < 0 || px >= cw as i32 {
                     continue;
                 }
                 let a = ((ca * u32::from(m) + 127) / 255) as u8;
@@ -523,16 +571,25 @@ impl TextRasterizer {
         if self.hdc.is_invalid() || self.bits.is_null() || text.is_empty() || color.a == 0 {
             return 0;
         }
+        let phys_x = canvas.px_x(x);
+        let phys_y = canvas.px_y(y);
+        let phys_h = ((px_h as f32) * self.scale).round().max(1.0) as i32;
         let style_id = style as u8;
-        let outline_rad = outline.map_or(0, |(_, r)| r.max(0));
+        let outline_rad = outline.map_or(0, |(_, r)| {
+            if r > 0 {
+                ((r as f32) * self.scale).round().max(1.0) as i32
+            } else {
+                0
+            }
+        });
         let outline_col = outline.map(|(oc, _)| oc);
-        let key = fnv1a_text_key(style_id, px_h, bold, outline_rad, text);
+        let key = fnv1a_text_key(style_id, phys_h, bold, outline_rad, text);
         self.use_seq = self.use_seq.wrapping_add(1);
         let seq = self.use_seq;
 
         if let Some(hit) = self.glyph_cache.get_mut(&key)
             && hit.style == style_id
-            && hit.px_h == px_h
+            && hit.px_h == phys_h
             && hit.bold == bold
             && hit.outline_rad == outline_rad
             && hit.text == text
@@ -543,7 +600,7 @@ impl TextRasterizer {
                 self.glyph_cache_hits += 1;
             }
             let adv = hit.advance_x;
-            Self::composite_cached_run(canvas, hit, x, y, color, outline_col);
+            Self::composite_cached_run(canvas, hit, phys_x, phys_y, color, outline_col);
             return adv;
         }
 
@@ -551,8 +608,8 @@ impl TextRasterizer {
         {
             self.glyph_cache_misses += 1;
         }
-        let pad = outline.map_or(2, |(_, r)| r + 2);
-        let f = self.font(style, px_h, bold);
+        let pad = if outline_rad > 0 { outline_rad + 2 } else { 2 };
+        let f = self.font(style, phys_h, bold);
         let display: String = if matches!(style, MenuFont::Caps) {
             text.to_uppercase()
         } else {
@@ -586,6 +643,11 @@ impl TextRasterizer {
             );
             SelectObject(self.hdc, old);
             (bw, bh)
+        };
+        let logical_adv = if (self.scale_x - 1.0).abs() < 1e-4 {
+            sz.cx
+        } else {
+            ((sz.cx as f32) / self.scale_x).round() as i32
         };
 
         // Extract clean 0..255 anti-aliased luminance coverage mask.
@@ -639,7 +701,7 @@ impl TextRasterizer {
         }
 
         // Pack tight `bw * bh` alpha buffers and cache for zero-GDI subsequent frames.
-        if text.len() <= 160 && bw * bh <= 65_536 {
+        if text.len() <= 160 && bw * bh <= 262_144 {
             let mut packed_mask = vec![0u8; bw * bh];
             for row in 0..bh {
                 let src_off = row * TEXT_SCRATCH_W;
@@ -661,24 +723,26 @@ impl TextRasterizer {
             let run = CachedGlyphRun {
                 text: text.to_owned(),
                 style: style_id,
-                px_h,
+                px_h: phys_h,
                 bold,
                 outline_rad,
                 bw,
                 bh,
                 pad,
-                advance_x: sz.cx,
+                advance_x: logical_adv,
                 mask: packed_mask,
                 outline: packed_outline,
                 last_use: seq,
             };
-            Self::composite_cached_run(canvas, &run, x, y, color, outline_col);
+            Self::composite_cached_run(canvas, &run, phys_x, phys_y, color, outline_col);
             self.glyph_cache.insert(key, run);
-            return sz.cx;
+            return logical_adv;
         }
 
-        let ox = x - pad;
-        let oy = y - pad;
+        let cw = canvas.width;
+        let ch = canvas.height;
+        let ox = phys_x - pad;
+        let oy = phys_y - pad;
         canvas.mark_dirty(ox, oy, ox + bw as i32, oy + bh as i32);
 
         if let Some(oc) = outline_col
@@ -686,18 +750,18 @@ impl TextRasterizer {
         {
             for row in 0..bh {
                 let py = oy + row as i32;
-                if py < 0 || py >= CANVAS_H as i32 {
+                if py < 0 || py >= ch as i32 {
                     continue;
                 }
                 let row_off = row * TEXT_SCRATCH_W;
-                let dst_row = py as usize * CANVAS_W;
+                let dst_row = py as usize * cw;
                 for col in 0..bw {
                     let m = self.outline[row_off + col];
                     if m == 0 {
                         continue;
                     }
                     let px = ox + col as i32;
-                    if px < 0 || px >= CANVAS_W as i32 {
+                    if px < 0 || px >= cw as i32 {
                         continue;
                     }
                     let a = ((u32::from(oc.a) * u32::from(m) + 127) / 255) as u8;
@@ -710,18 +774,18 @@ impl TextRasterizer {
         // Composite main anti-aliased glyph coverage.
         for row in 0..bh {
             let py = oy + row as i32;
-            if py < 0 || py >= CANVAS_H as i32 {
+            if py < 0 || py >= ch as i32 {
                 continue;
             }
             let row_off = row * TEXT_SCRATCH_W;
-            let dst_row = py as usize * CANVAS_W;
+            let dst_row = py as usize * cw;
             for col in 0..bw {
                 let m = self.mask[row_off + col];
                 if m == 0 {
                     continue;
                 }
                 let px = ox + col as i32;
-                if px < 0 || px >= CANVAS_W as i32 {
+                if px < 0 || px >= cw as i32 {
                     continue;
                 }
                 let a = ((u32::from(color.a) * u32::from(m) + 127) / 255) as u8;
@@ -730,7 +794,7 @@ impl TextRasterizer {
             }
         }
 
-        sz.cx
+        logical_adv
     }
 }
 
@@ -756,9 +820,14 @@ fn union_rects(a: Option<[usize; 4]>, b: Option<[usize; 4]>) -> Option<[usize; 4
     }
 }
 
-/// 1920x1080 premultiplied-BGRA drawing surface with smooth vector primitives
-/// and exact dirty-rect tracking for minimal CPU clear & GPU partial upload.
+/// Premultiplied-BGRA drawing surface with logical `1920x1080` coordinates mapped directly
+/// onto a native-resolution physical pixel buffer (`width x height`) and exact dirty-rect tracking.
 pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    scale_x: f32,
+    scale_y: f32,
+    scale: f32,
     pub pixels: Vec<u32>,
     dirty_rect: Option<[usize; 4]>,
     shadow_cache: Vec<CachedShadowMask>,
@@ -766,11 +835,79 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new() -> Self {
+        Self::new_sized(CANVAS_W, CANVAS_H)
+    }
+
+    pub fn new_sized(width: usize, height: usize) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let sx = w as f32 / CANVAS_W as f32;
+        let sy = h as f32 / CANVAS_H as f32;
         Self {
-            pixels: vec![0u32; CANVAS_W * CANVAS_H],
+            width: w,
+            height: h,
+            scale_x: sx,
+            scale_y: sy,
+            scale: sx.min(sy),
+            pixels: vec![0u32; w * h],
             dirty_rect: None,
             shadow_cache: Vec::with_capacity(MAX_SHADOW_CACHE),
         }
+    }
+
+    /// Resizes the physical backing buffer if `(width, height)` changed. Returns `true` if resized.
+    pub fn resize(&mut self, width: usize, height: usize) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width == w && self.height == h {
+            return false;
+        }
+        self.width = w;
+        self.height = h;
+        self.scale_x = w as f32 / CANVAS_W as f32;
+        self.scale_y = h as f32 / CANVAS_H as f32;
+        self.scale = self.scale_x.min(self.scale_y);
+        self.pixels = vec![0u32; w * h];
+        self.dirty_rect = None;
+        self.shadow_cache.clear();
+        true
+    }
+
+    #[inline(always)]
+    fn px_x(&self, x: i32) -> i32 {
+        (x as f32 * self.scale_x).round() as i32
+    }
+
+    #[inline(always)]
+    fn px_y(&self, y: i32) -> i32 {
+        (y as f32 * self.scale_y).round() as i32
+    }
+
+    #[inline(always)]
+    fn px_xf(&self, x: f32) -> f32 {
+        x * self.scale_x
+    }
+
+    #[inline(always)]
+    fn px_yf(&self, y: f32) -> f32 {
+        y * self.scale_y
+    }
+
+    /// Maps logical `(x, y, w, h)` by snapping both edges independently so adjacent panels/rows
+    /// meet seamlessly with zero 1-pixel gaps at fractional resolutions (e.g. 1440p `4/3` scale).
+    #[inline(always)]
+    fn px_rect(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let rx0 = self.px_x(x);
+        let ry0 = self.px_y(y);
+        let mut rx1 = self.px_x(x + w);
+        let mut ry1 = self.px_y(y + h);
+        if w > 0 && rx1 <= rx0 {
+            rx1 = rx0 + 1;
+        }
+        if h > 0 && ry1 <= ry0 {
+            ry1 = ry0 + 1;
+        }
+        (rx0, ry0, rx1 - rx0, ry1 - ry0)
     }
 
     pub fn clear(&mut self) {
@@ -778,32 +915,34 @@ impl Canvas {
         self.dirty_rect = None;
     }
 
-    /// Clears only `[x0, y0, x1, y1]` (half-open pixels) to transparent black.
+    /// Clears only `[x0, y0, x1, y1]` (half-open physical pixels) to transparent black.
     pub fn clear_rect(&mut self, [x0, y0, x1, y1]: [usize; 4]) {
-        let x0 = x0.min(CANVAS_W);
-        let y0 = y0.min(CANVAS_H);
-        let x1 = x1.min(CANVAS_W);
-        let y1 = y1.min(CANVAS_H);
+        let cw = self.width;
+        let ch = self.height;
+        let x0 = x0.min(cw);
+        let y0 = y0.min(ch);
+        let x1 = x1.min(cw);
+        let y1 = y1.min(ch);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        if x0 == 0 && x1 == CANVAS_W {
-            self.pixels[y0 * CANVAS_W..y1 * CANVAS_W].fill(0);
+        if x0 == 0 && x1 == cw {
+            self.pixels[y0 * cw..y1 * cw].fill(0);
         } else {
             for py in y0..y1 {
-                let row = py * CANVAS_W;
+                let row = py * cw;
                 self.pixels[row + x0..row + x1].fill(0);
             }
         }
     }
 
-    /// Expands this frame's dirty bounding rectangle by half-open `[x0, y0, x1, y1]`.
+    /// Expands this frame's dirty bounding rectangle by half-open physical `[x0, y0, x1, y1]`.
     #[inline]
     pub fn mark_dirty(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let cx0 = x0.clamp(0, CANVAS_W as i32) as usize;
-        let cy0 = y0.clamp(0, CANVAS_H as i32) as usize;
-        let cx1 = x1.clamp(0, CANVAS_W as i32) as usize;
-        let cy1 = y1.clamp(0, CANVAS_H as i32) as usize;
+        let cx0 = x0.clamp(0, self.width as i32) as usize;
+        let cy0 = y0.clamp(0, self.height as i32) as usize;
+        let cx1 = x1.clamp(0, self.width as i32) as usize;
+        let cy1 = y1.clamp(0, self.height as i32) as usize;
         if cx0 >= cx1 || cy0 >= cy1 {
             return;
         }
@@ -815,10 +954,10 @@ impl Canvas {
 
     #[inline(always)]
     fn blend_px(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
-        if x < 0 || y < 0 || x >= CANVAS_W as i32 || y >= CANVAS_H as i32 || a == 0 {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || a == 0 {
             return;
         }
-        let idx = y as usize * CANVAS_W + x as usize;
+        let idx = y as usize * self.width + x as usize;
         self.pixels[idx] = blend_premul(self.pixels[idx], r, g, b, a);
     }
 
@@ -826,47 +965,89 @@ impl Canvas {
         if c.a == 0 || w <= 0 || h <= 0 {
             return;
         }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x + w).min(CANVAS_W as i32).max(0) as usize;
-        let y1 = (y + h).min(CANVAS_H as i32).max(0) as usize;
+        let (px, py, pw, ph) = self.px_rect(x, y, w, h);
+        let cw = self.width;
+        let x0 = px.max(0).min(cw as i32) as usize;
+        let y0 = py.max(0).min(self.height as i32) as usize;
+        let x1 = (px + pw).clamp(0, cw as i32) as usize;
+        let y1 = (py + ph).clamp(0, self.height as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         self.mark_dirty(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
         let premul = pack_premul(c.r, c.g, c.b, c.a);
-        for py in y0..y1 {
-            let row = &mut self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1];
+        for row_y in y0..y1 {
+            let row = &mut self.pixels[row_y * cw + x0..row_y * cw + x1];
             if c.a == 255 {
                 row.fill(premul);
             } else {
-                for px in row {
-                    *px = if *px == 0 {
+                for px_val in row {
+                    *px_val = if *px_val == 0 {
                         premul
                     } else {
-                        blend_premul(*px, c.r, c.g, c.b, c.a)
+                        blend_premul(*px_val, c.r, c.g, c.b, c.a)
                     };
                 }
             }
         }
     }
 
-    /// Fast clipped opaque blit of a `w x h` `0xFF_RR_GG_BB` image into the canvas.
+    /// Fast clipped opaque blit of a logical `w x h` `0xFF_RR_GG_BB` image into the canvas
+    /// (1:1 copy at 1080p; smooth bilinear resample into the scaled physical rect at HiDPI).
     pub fn blit_argb_opaque(&mut self, x: i32, y: i32, w: usize, h: usize, src: &[u32]) {
         if w == 0 || h == 0 || src.len() < w * h {
             return;
         }
-        self.mark_dirty(x, y, x + w as i32, y + h as i32);
-        for sy in 0..h {
-            let dy = y + sy as i32;
-            if dy < 0 || dy >= CANVAS_H as i32 {
-                continue;
-            }
-            let src_row = sy * w;
-            let dst_row = dy as usize * CANVAS_W;
-            for sx in 0..w {
-                let dx = x + sx as i32;
-                if dx < 0 || dx >= CANVAS_W as i32 {
+        let (dx0, dy0, dw, dh) = self.px_rect(x, y, w as i32, h as i32);
+        if dw <= 0 || dh <= 0 {
+            return;
+        }
+        let cw = self.width;
+        let ch = self.height;
+        self.mark_dirty(dx0, dy0, dx0 + dw, dy0 + dh);
+        if dw as usize == w && dh as usize == h {
+            for sy in 0..h {
+                let dy = dy0 + sy as i32;
+                if dy < 0 || dy >= ch as i32 {
                     continue;
                 }
-                self.pixels[dst_row + dx as usize] = src[src_row + sx] | 0xFF00_0000;
+                let src_row = sy * w;
+                let dst_row = dy as usize * cw;
+                for sx in 0..w {
+                    let dx = dx0 + sx as i32;
+                    if dx < 0 || dx >= cw as i32 {
+                        continue;
+                    }
+                    self.pixels[dst_row + dx as usize] = src[src_row + sx] | 0xFF00_0000;
+                }
+            }
+            return;
+        }
+        let dw_u = dw as usize;
+        let dh_u = dh as usize;
+        let sx_step = w as f32 / dw_u as f32;
+        let sy_step = h as f32 / dh_u as f32;
+        for ry in 0..dh_u {
+            let dy = dy0 + ry as i32;
+            if dy < 0 || dy >= ch as i32 {
+                continue;
+            }
+            let fy = (ry as f32 + 0.5) * sy_step - 0.5;
+            let sy0 = (fy.floor() as isize).clamp(0, h as isize - 1) as usize;
+            let sy1 = (sy0 + 1).min(h - 1);
+            let wy = (fy - fy.floor()).clamp(0.0, 1.0);
+            let dst_row = dy as usize * cw;
+            for rx in 0..dw_u {
+                let dx = dx0 + rx as i32;
+                if dx < 0 || dx >= cw as i32 {
+                    continue;
+                }
+                let fx = (rx as f32 + 0.5) * sx_step - 0.5;
+                let sx0 = (fx.floor() as isize).clamp(0, w as isize - 1) as usize;
+                let sx1 = (sx0 + 1).min(w - 1);
+                let wx = (fx - fx.floor()).clamp(0.0, 1.0);
+                self.pixels[dst_row + dx as usize] =
+                    sample_argb_bilinear(src, w, sx0, sy0, sx1, sy1, wx, wy) | 0xFF00_0000;
             }
         }
     }
@@ -877,22 +1058,27 @@ impl Canvas {
             self.fill_rect(x, y, w, h, base);
             return;
         }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x + w).min(CANVAS_W as i32).max(0) as usize;
-        let y1 = (y + h).min(CANVAS_H as i32).max(0) as usize;
+        let (px, py, pw, ph) = self.px_rect(x, y, w, h);
+        let cw = self.width;
+        let x0 = px.max(0).min(cw as i32) as usize;
+        let y0 = py.max(0).min(self.height as i32) as usize;
+        let x1 = (px + pw).clamp(0, cw as i32) as usize;
+        let y1 = (py + ph).clamp(0, self.height as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         self.mark_dirty(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
-        let hf = h.max(1) as f32;
-        for py in y0..y1 {
-            let t = ((py as i32 - y) as f32 / hf).clamp(0.0, 1.0);
+        let hf = ph.max(1) as f32;
+        for row_y in y0..y1 {
+            let t = ((row_y as i32 - py) as f32 / hf).clamp(0.0, 1.0);
             // CommonMenu/Gradient_Nav reads almost flat in-game: a gentle 1.00x -> 0.86x falloff.
             let mul = 1.0 - 0.14 * t;
             let r = (f32::from(base.r) * mul).clamp(0.0, 255.0) as u8;
             let g = (f32::from(base.g) * mul).clamp(0.0, 255.0) as u8;
             let b = (f32::from(base.b) * mul).clamp(0.0, 255.0) as u8;
-            let row = &mut self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1];
-            for px in row {
-                *px = blend_premul(*px, r, g, b, base.a);
+            let row = &mut self.pixels[row_y * cw + x0..row_y * cw + x1];
+            for px_val in row {
+                *px_val = blend_premul(*px_val, r, g, b, base.a);
             }
         }
     }
@@ -903,20 +1089,25 @@ impl Canvas {
             self.fill_rect(x, y, w, h, base);
             return;
         }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x + w).min(CANVAS_W as i32).max(0) as usize;
-        let y1 = (y + h).min(CANVAS_H as i32).max(0) as usize;
+        let (px, py, pw, ph) = self.px_rect(x, y, w, h);
+        let cw = self.width;
+        let x0 = px.max(0).min(cw as i32) as usize;
+        let y0 = py.max(0).min(self.height as i32) as usize;
+        let x1 = (px + pw).clamp(0, cw as i32) as usize;
+        let y1 = (py + ph).clamp(0, self.height as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         self.mark_dirty(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
-        let hf = h.max(1) as f32;
-        for py in y0..y1 {
-            let t = ((py as i32 - y) as f32 / hf).clamp(0.0, 1.0);
+        let hf = ph.max(1) as f32;
+        for row_y in y0..y1 {
+            let t = ((row_y as i32 - py) as f32 / hf).clamp(0.0, 1.0);
             // CommonMenu/Gradient_Bgd carries its own alpha: the world stays clearly visible
             // through the list in real Tide's Trainer (~70% at the top easing to ~60% at the bottom).
             let a = (f32::from(base.a) * (0.90 - 0.14 * t)).clamp(0.0, 255.0) as u8;
-            let row = &mut self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1];
-            for px in row {
-                *px = blend_premul(*px, 0, 0, 0, a);
+            let row = &mut self.pixels[row_y * cw + x0..row_y * cw + x1];
+            for px_val in row {
+                *px_val = blend_premul(*px_val, 0, 0, 0, a);
             }
         }
     }
@@ -926,10 +1117,11 @@ impl Canvas {
     /// sitting right of centre and clipped by the box, under a soft diagonal sheen.
     /// The meridians turn slowly (in-game they follow the camera heading).
     pub fn draw_titlebox_glare(&mut self, x: i32, y: i32, w: i32, h: i32, phase: f32) {
+        let (x, y, w, h) = self.px_rect(x, y, w, h);
         let x0 = x.max(0);
         let y0 = y.max(0);
-        let x1 = (x + w).min(CANVAS_W as i32);
-        let y1 = (y + h).min(CANVAS_H as i32);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -940,7 +1132,7 @@ impl Canvas {
         let gx = x as f32 + wf * 0.80;
         let gy = y as f32 + hf * 0.47;
         let gr = hf * 0.64;
-        let half_stroke = (hf * 0.026).max(1.2);
+        let half_stroke = (hf * 0.026).max(1.2 * self.scale);
         let max_r = gr + half_stroke + 1.0;
         let max_r_sq = max_r * max_r;
         let spin = (phase / 0.15).floor() * 0.15 * 0.25;
@@ -1002,6 +1194,9 @@ impl Canvas {
 
     /// Anti-aliased filled circle (for Tide's Trainer's iconic green/red rank-globe toggle & Gamepad buttons).
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba) {
+        let cx = self.px_xf(cx);
+        let cy = self.px_yf(cy);
+        let radius = radius * self.scale;
         let x0 = (cx - radius - 1.5).floor() as i32;
         let y0 = (cy - radius - 1.5).floor() as i32;
         let x1 = (cx + radius + 1.5).ceil() as i32;
@@ -1024,15 +1219,18 @@ impl Canvas {
     /// The square 21x21 texture is stretched into Tide's Trainer's 0.022 x 0.030 sprite box, so the
     /// globe reads as a slightly wide oval: a solid tinted disc with darker grid lines.
     pub fn draw_rank_globe(&mut self, cx: f32, cy: f32, radius: f32, on: bool) {
+        let cx = self.px_xf(cx);
+        let cy = self.px_yf(cy);
+        let sc = self.scale;
         let (r, g, b): (u8, u8, u8) = if on { (102, 255, 102) } else { (255, 102, 102) };
         let (lr, lg, lb) = (
             (f32::from(r) * 0.58) as u8,
             (f32::from(g) * 0.58) as u8,
             (f32::from(b) * 0.58) as u8,
         );
-        let ry = radius;
-        let rx = radius * 1.3;
-        let half_line = 0.85f32; // px
+        let ry = radius * sc;
+        let rx = radius * 1.3 * sc;
+        let half_line = 0.85f32 * sc; // physical px
         let x0 = (cx - rx - 1.5).floor() as i32;
         let y0 = (cy - ry - 1.5).floor() as i32;
         let x1 = (cx + rx + 1.5).ceil() as i32;
@@ -1070,13 +1268,17 @@ impl Canvas {
 
     /// Analytical vector PlayStation (DualSense / DualShock) face-button badge centered on `(cx, cy)`.
     /// Renders a dark circular cap with subtle rim + anti-aliased SDF Cross/Circle/Square/Triangle glyph
-    /// (zero font dependency, razor-sharp at 1080p & 4K).
+    /// (zero font dependency, razor-sharp at 1080p, 1440p & 4K).
     pub(crate) fn draw_ps_button(&mut self, cx: f32, cy: f32, kind: PsGlyph) {
+        let cx = self.px_xf(cx);
+        let cy = self.px_yf(cy);
+        let sc = self.scale;
         const CAP_R: f32 = 11.0;
-        let x0 = (cx - CAP_R - 2.0).floor() as i32;
-        let y0 = (cy - CAP_R - 2.0).floor() as i32;
-        let x1 = (cx + CAP_R + 2.0).ceil() as i32;
-        let y1 = (cy + CAP_R + 2.0).ceil() as i32;
+        let cap_r_phys = CAP_R * sc;
+        let x0 = (cx - cap_r_phys - 2.0).floor() as i32;
+        let y0 = (cy - cap_r_phys - 2.0).floor() as i32;
+        let x1 = (cx + cap_r_phys + 2.0).ceil() as i32;
+        let y1 = (cy + cap_r_phys + 2.0).ceil() as i32;
         self.mark_dirty(x0, y0, x1 + 1, y1 + 1);
 
         let (ir, ig, ib) = match kind {
@@ -1086,22 +1288,27 @@ impl Canvas {
             PsGlyph::Triangle => (74u8, 222u8, 165u8),  // PlayStation Mint Triangle
         };
 
+        let inv_sc = 1.0 / sc;
         for py in y0..=y1 {
             for px in x0..=x1 {
-                let lx = (px as f32 + 0.5) - cx;
-                let ly = (py as f32 + 0.5) - cy;
-                let dist_c = lx.hypot(ly);
-                let cap_cov = (CAP_R + 0.5 - dist_c).clamp(0.0, 1.0);
+                let lx_p = (px as f32 + 0.5) - cx;
+                let ly_p = (py as f32 + 0.5) - cy;
+                let dist_c = lx_p.hypot(ly_p);
+                let cap_cov = (cap_r_phys + 0.5 - dist_c).clamp(0.0, 1.0);
                 if cap_cov <= 0.0 {
                     continue;
                 }
                 // Dark obsidian DualSense cap with crisp subtle rim highlight.
                 self.blend_px(px, py, 20, 25, 38, (246.0 * cap_cov) as u8);
-                let rim_cov = (0.95 - (dist_c - (CAP_R - 0.85)).abs()).clamp(0.0, 1.0) * cap_cov;
+                let rim_cov = (0.95 * sc - (dist_c - (cap_r_phys - 0.85 * sc)).abs())
+                    .clamp(0.0, 1.0)
+                    * cap_cov;
                 if rim_cov > 0.0 {
                     self.blend_px(px, py, 226, 232, 240, (92.0 * rim_cov) as u8);
                 }
 
+                let lx = lx_p * inv_sc;
+                let ly = ly_p * inv_sc;
                 let sd = match kind {
                     PsGlyph::Cross => {
                         let d1 = sd_seg(lx, ly, -4.3, -4.3, 4.3, 4.3, 1.15);
@@ -1122,7 +1329,7 @@ impl Canvas {
                             .min(sd_seg(lx, ly, b.0, b.1, c.0, c.1, 1.05))
                             .min(sd_seg(lx, ly, c.0, c.1, a.0, a.1, 1.05))
                     }
-                };
+                } * sc;
                 let ink_cov = (0.5 - sd).clamp(0.0, 1.0) * cap_cov;
                 if ink_cov > 0.0 {
                     self.blend_px(px, py, ir, ig, ib, (255.0 * ink_cov) as u8);
@@ -1150,6 +1357,9 @@ impl Canvas {
         if c.a == 0 {
             return;
         }
+        let p0 = (self.px_xf(p0.0), self.px_yf(p0.1));
+        let p1 = (self.px_xf(p1.0), self.px_yf(p1.1));
+        let p2 = (self.px_xf(p2.0), self.px_yf(p2.1));
         let min_x = p0.0.min(p1.0).min(p2.0).floor() as i32 - 1;
         let max_x = p0.0.max(p1.0).max(p2.0).ceil() as i32 + 1;
         let min_y = p0.1.min(p1.1).min(p2.1).floor() as i32 - 1;
@@ -1190,6 +1400,9 @@ impl Canvas {
 
     /// Anti-aliased 5-point star glyph for the Favorites category and starred menu options.
     pub fn draw_star(&mut self, cx: f32, cy: f32, outer_r: f32, c: Rgba) {
+        let cx = self.px_xf(cx);
+        let cy = self.px_yf(cy);
+        let outer_r = outer_r * self.scale;
         let inner_r = outer_r * 0.42;
         let min_x = (cx - outer_r - 1.5).floor() as i32;
         let max_x = (cx + outer_r + 1.5).ceil() as i32;
@@ -1223,6 +1436,11 @@ impl Canvas {
     }
 
     pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, c: Rgba) {
+        let x0 = self.px_xf(x0);
+        let y0 = self.px_yf(y0);
+        let x1 = self.px_xf(x1);
+        let y1 = self.px_yf(y1);
+        let thickness = (thickness * self.scale).max(1.0);
         let half = thickness * 0.5;
         let min_x = (x0.min(x1) - half - 1.5).floor() as i32;
         let max_x = (x0.max(x1) + half + 1.5).ceil() as i32;
@@ -1298,16 +1516,19 @@ impl Canvas {
         if c.a == 0 || w <= 0 || h <= 0 {
             return;
         }
+        let (x, y, w, h) = self.px_rect(x, y, w, h);
+        let sc = self.scale;
         let max_r = (w.min(h) as f32) * 0.5;
-        let tl = tl.clamp(0.0, max_r);
-        let tr = tr.clamp(0.0, max_r);
-        let br = br.clamp(0.0, max_r);
-        let bl = bl.clamp(0.0, max_r);
+        let tl = (tl * sc).clamp(0.0, max_r);
+        let tr = (tr * sc).clamp(0.0, max_r);
+        let br = (br * sc).clamp(0.0, max_r);
+        let bl = (bl * sc).clamp(0.0, max_r);
 
+        let cw = self.width;
         let x0 = x.max(0);
         let y0 = y.max(0);
-        let x1 = (x + w).min(CANVAS_W as i32);
-        let y1 = (y + h).min(CANVAS_H as i32);
+        let x1 = (x + w).min(cw as i32);
+        let y1 = (y + h).min(self.height as i32);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -1323,22 +1544,22 @@ impl Canvas {
 
         for py in y0..y1 {
             if py >= top_band && py < bot_band {
-                let row = &mut self.pixels[py as usize * CANVAS_W + x0 as usize..py as usize * CANVAS_W + x1 as usize];
+                let row = &mut self.pixels[py as usize * cw + x0 as usize..py as usize * cw + x1 as usize];
                 if c.a == 255 {
                     row.fill(premul);
                 } else {
-                    for px in row {
-                        *px = if *px == 0 {
+                    for px_val in row {
+                        *px_val = if *px_val == 0 {
                             premul
                         } else {
-                            blend_premul(*px, c.r, c.g, c.b, c.a)
+                            blend_premul(*px_val, c.r, c.g, c.b, c.a)
                         };
                     }
                 }
                 continue;
             }
             let pfy = py as f32 + 0.5;
-            let row_off = py as usize * CANVAS_W;
+            let row_off = py as usize * cw;
             for px in x0..x1 {
                 let sdf = rounded_box_sdf(px as f32 + 0.5, pfy, fx, fy, fw, fh, tl, tr, br, bl);
                 let cov = (0.5 - sdf).clamp(0.0, 1.0);
@@ -1371,16 +1592,19 @@ impl Canvas {
         if (c0.a == 0 && c1.a == 0) || w <= 0 || h <= 0 {
             return;
         }
+        let (x, y, w, h) = self.px_rect(x, y, w, h);
+        let sc = self.scale;
         let max_r = (w.min(h) as f32) * 0.5;
-        let tl = tl.clamp(0.0, max_r);
-        let tr = tr.clamp(0.0, max_r);
-        let br = br.clamp(0.0, max_r);
-        let bl = bl.clamp(0.0, max_r);
+        let tl = (tl * sc).clamp(0.0, max_r);
+        let tr = (tr * sc).clamp(0.0, max_r);
+        let br = (br * sc).clamp(0.0, max_r);
+        let bl = (bl * sc).clamp(0.0, max_r);
 
+        let cw = self.width;
         let x0 = x.max(0);
         let y0 = y.max(0);
-        let x1 = (x + w).min(CANVAS_W as i32);
-        let y1 = (y + h).min(CANVAS_H as i32);
+        let x1 = (x + w).min(cw as i32);
+        let y1 = (y + h).min(self.height as i32);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -1396,7 +1620,7 @@ impl Canvas {
         for py in y0..y1 {
             let pfy = py as f32 + 0.5;
             let v = ((pfy - fy) / fh).clamp(0.0, 1.0);
-            let row_off = py as usize * CANVAS_W;
+            let row_off = py as usize * cw;
             let interior_row = py >= top_band && py < bot_band;
             for px in x0..x1 {
                 let cov = if interior_row {
@@ -1443,16 +1667,20 @@ impl Canvas {
         if c.a == 0 || w <= 0 || h <= 0 || thickness <= 0.0 {
             return;
         }
+        let (x, y, w, h) = self.px_rect(x, y, w, h);
+        let sc = self.scale;
+        let thickness = (thickness * sc).max(1.0);
         let max_r = (w.min(h) as f32) * 0.5;
-        let tl = tl.clamp(0.0, max_r);
-        let tr = tr.clamp(0.0, max_r);
-        let br = br.clamp(0.0, max_r);
-        let bl = bl.clamp(0.0, max_r);
+        let tl = (tl * sc).clamp(0.0, max_r);
+        let tr = (tr * sc).clamp(0.0, max_r);
+        let br = (br * sc).clamp(0.0, max_r);
+        let bl = (bl * sc).clamp(0.0, max_r);
 
+        let cw = self.width;
         let x0 = (x - 1).max(0);
         let y0 = (y - 1).max(0);
-        let x1 = (x + w + 1).min(CANVAS_W as i32);
-        let y1 = (y + h + 1).min(CANVAS_H as i32);
+        let x1 = (x + w + 1).min(cw as i32);
+        let y1 = (y + h + 1).min(self.height as i32);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -1470,7 +1698,7 @@ impl Canvas {
 
         for py in y0..y1 {
             let pfy = py as f32 + 0.5;
-            let row_off = py as usize * CANVAS_W;
+            let row_off = py as usize * cw;
             let can_skip_mid = py >= inset_skip_y0 && py < inset_skip_y1 && skip_x0 < skip_x1;
             let mut px = x0;
             while px < x1 {
@@ -1509,13 +1737,21 @@ impl Canvas {
         if max_alpha == 0 || w <= 0 || h <= 0 || blur <= 0.5 {
             return;
         }
+        let (x, y, w, h) = self.px_rect(x, y, w, h);
+        let sc = self.scale;
+        let r = r * sc;
+        let dx = (dx as f32 * self.scale_x).round() as i32;
+        let dy = (dy as f32 * self.scale_y).round() as i32;
+        let blur = blur * sc;
         let sx = x + dx;
         let sy = y + dy;
         let pad = blur.ceil() as i32 + 2;
+        let cw = self.width;
+        let ch = self.height;
         let x0 = (sx - pad).max(0);
         let y0 = (sy - pad).max(0);
-        let x1 = (sx + w + pad).min(CANVAS_W as i32);
-        let y1 = (sy + h + pad).min(CANVAS_H as i32);
+        let x1 = (sx + w + pad).min(cw as i32);
+        let y1 = (sy + h + pad).min(ch as i32);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -1533,15 +1769,15 @@ impl Canvas {
                 let (rx, ry, a) = self.shadow_cache[last].pixels[i];
                 let px = x + i32::from(rx);
                 let py = y + i32::from(ry);
-                if px >= 0 && py >= 0 && px < CANVAS_W as i32 && py < CANVAS_H as i32 {
-                    let idx = py as usize * CANVAS_W + px as usize;
+                if px >= 0 && py >= 0 && px < cw as i32 && py < ch as i32 {
+                    let idx = py as usize * cw + px as usize;
                     self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, a);
                 }
             }
             return;
         }
 
-        // Compute shadow mask once in card-local coordinates `(0, 0, w, h)` and cache it.
+        // Compute shadow mask once in card-local physical coordinates `(0, 0, w, h)` and cache it.
         let fx = dx as f32;
         let fy = dy as f32;
         let fw = w as f32;
@@ -1559,8 +1795,8 @@ impl Canvas {
         for ry in ly0..ly1 {
             let pfy = ry as f32 + 0.5;
             let py = y + ry;
-            let py_ok = py >= 0 && py < CANVAS_H as i32;
-            let row_off = if py_ok { py as usize * CANVAS_W } else { 0 };
+            let py_ok = py >= 0 && py < ch as i32;
+            let row_off = if py_ok { py as usize * cw } else { 0 };
             let skip_row = ry >= card_in_y0 && ry < card_in_y1 && card_in_x0 < card_in_x1;
             let mut rx = lx0;
             while rx < lx1 {
@@ -1579,7 +1815,7 @@ impl Canvas {
                         }
                         if py_ok {
                             let px = x + rx;
-                            if px >= 0 && px < CANVAS_W as i32 {
+                            if px >= 0 && px < cw as i32 {
                                 let idx = row_off + px as usize;
                                 self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, a);
                             }
@@ -1595,34 +1831,61 @@ impl Canvas {
         self.shadow_cache.push(CachedShadowMask { key, pixels: cached });
     }
 
-    /// Rounded-corner opaque blit for 320x180 preview card PNG artwork.
+    /// Rounded-corner opaque blit for 320x180 preview card PNG artwork (bilinearly resampled at HiDPI).
     pub fn blit_argb_rounded(&mut self, x: i32, y: i32, w: usize, h: usize, r: f32, src: &[u32]) {
         if w == 0 || h == 0 || src.len() < w * h {
             return;
         }
-        self.mark_dirty(x, y, x + w as i32, y + h as i32);
-        let fx = x as f32;
-        let fy = y as f32;
-        let fw = w as f32;
-        let fh = h as f32;
-        let rc = r.clamp(0.0, fw.min(fh) * 0.5);
+        let (dx0, dy0, dw, dh) = self.px_rect(x, y, w as i32, h as i32);
+        if dw <= 0 || dh <= 0 {
+            return;
+        }
+        let cw = self.width;
+        let ch = self.height;
+        self.mark_dirty(dx0, dy0, dx0 + dw, dy0 + dh);
+        let dw_u = dw as usize;
+        let dh_u = dh as usize;
+        let fx = dx0 as f32;
+        let fy = dy0 as f32;
+        let fw = dw_u as f32;
+        let fh = dh_u as f32;
+        let rc = (r * self.scale).clamp(0.0, fw.min(fh) * 0.5);
         let rc_i = rc.ceil() as usize + 1;
-        for sy in 0..h {
-            let dy = y + sy as i32;
-            if dy < 0 || dy >= CANVAS_H as i32 {
+        let same_size = dw_u == w && dh_u == h;
+        let sx_step = w as f32 / dw_u as f32;
+        let sy_step = h as f32 / dh_u as f32;
+
+        for ry in 0..dh_u {
+            let dy = dy0 + ry as i32;
+            if dy < 0 || dy >= ch as i32 {
                 continue;
             }
-            let src_row = sy * w;
-            let dst_row = dy as usize * CANVAS_W;
-            let corner_row = sy < rc_i || sy + rc_i >= h;
+            let dst_row = dy as usize * cw;
+            let corner_row = ry < rc_i || ry + rc_i >= dh_u;
             let pfy = dy as f32 + 0.5;
-            for sx in 0..w {
-                let dx = x + sx as i32;
-                if dx < 0 || dx >= CANVAS_W as i32 {
+            let (sy0, sy1, wy) = if same_size {
+                (ry, ry, 0.0)
+            } else {
+                let fy_s = (ry as f32 + 0.5) * sy_step - 0.5;
+                let s0 = (fy_s.floor() as isize).clamp(0, h as isize - 1) as usize;
+                (s0, (s0 + 1).min(h - 1), (fy_s - fy_s.floor()).clamp(0.0, 1.0))
+            };
+            let src_row = sy0 * w;
+            for rx in 0..dw_u {
+                let dx = dx0 + rx as i32;
+                if dx < 0 || dx >= cw as i32 {
                     continue;
                 }
-                let px = src[src_row + sx];
-                if !corner_row || (sx >= rc_i && sx + rc_i < w) {
+                let px = if same_size {
+                    src[src_row + rx]
+                } else {
+                    let fx_s = (rx as f32 + 0.5) * sx_step - 0.5;
+                    let sx0 = (fx_s.floor() as isize).clamp(0, w as isize - 1) as usize;
+                    let sx1 = (sx0 + 1).min(w - 1);
+                    let wx = (fx_s - fx_s.floor()).clamp(0.0, 1.0);
+                    sample_argb_bilinear(src, w, sx0, sy0, sx1, sy1, wx, wy)
+                };
+                if !corner_row || (rx >= rc_i && rx + rc_i < dw_u) {
                     self.pixels[dst_row + dx as usize] = px | 0xFF00_0000;
                 } else {
                     let sdf = rounded_box_sdf(dx as f32 + 0.5, pfy, fx, fy, fw, fh, rc, rc, rc, rc);
@@ -1640,18 +1903,22 @@ impl Canvas {
         }
     }
 
-    /// Blits a square `size x size` alpha-coverage mask tinted with `c` centered at `(cx, cy)`.
+    /// Blits a square `size x size` physical alpha-coverage mask tinted with `c` centered at logical `(cx, cy)`.
     pub fn blit_alpha_mask(&mut self, cx: i32, cy: i32, size: usize, mask: &[u8], c: Rgba) {
         if c.a == 0 || size == 0 || mask.len() < size * size {
             return;
         }
-        let ox = cx - (size as i32) / 2;
-        let oy = cy - (size as i32) / 2;
+        let pcx = self.px_x(cx);
+        let pcy = self.px_y(cy);
+        let ox = pcx - (size as i32) / 2;
+        let oy = pcy - (size as i32) / 2;
+        let cw = self.width as i32;
+        let ch = self.height as i32;
         self.mark_dirty(ox, oy, ox + size as i32, oy + size as i32);
         let ca = u32::from(c.a);
         for sy in 0..size {
             let py = oy + sy as i32;
-            if py < 0 || py >= CANVAS_H as i32 {
+            if py < 0 || py >= ch {
                 continue;
             }
             let row_off = sy * size;
@@ -1661,7 +1928,7 @@ impl Canvas {
                     continue;
                 }
                 let px = ox + sx as i32;
-                if px < 0 || px >= CANVAS_W as i32 {
+                if px < 0 || px >= cw {
                     continue;
                 }
                 let a = ((u32::from(m) * ca + 127) / 255) as u8;
@@ -1671,6 +1938,34 @@ impl Canvas {
             }
         }
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_argb_bilinear(
+    src: &[u32],
+    w: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    wx: f32,
+    wy: f32,
+) -> u32 {
+    let p00 = src[y0 * w + x0];
+    let p10 = src[y0 * w + x1];
+    let p01 = src[y1 * w + x0];
+    let p11 = src[y1 * w + x1];
+    let ch = |shift: u32| -> u32 {
+        let c00 = ((p00 >> shift) & 0xFF) as f32;
+        let c10 = ((p10 >> shift) & 0xFF) as f32;
+        let c01 = ((p01 >> shift) & 0xFF) as f32;
+        let c11 = ((p11 >> shift) & 0xFF) as f32;
+        let top = c00 + (c10 - c00) * wx;
+        let bot = c01 + (c11 - c01) * wx;
+        ((top + (bot - top) * wy + 0.5).clamp(0.0, 255.0)) as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
 /// Exact Inigo Quilez SDF for a rounded rectangle with independent corner radii `(tl, tr, br, bl)`.
@@ -2234,25 +2529,42 @@ fn eval_icon_sdf(icon: MenuIcon, x: f32, y: f32) -> f32 {
     }
 }
 
-/// Rasterizes a built-in geometric icon into a crisp `18x18` analytical-SDF alpha mask.
-fn render_sdf_icon(icon: MenuIcon) -> [u8; ICON_SZ * ICON_SZ] {
-    let mut mask = [0u8; ICON_SZ * ICON_SZ];
-    let half = (ICON_SZ as f32) * 0.5;
-    for py in 0..ICON_SZ {
-        let y = py as f32 + 0.5 - half;
-        for px in 0..ICON_SZ {
-            let x = px as f32 + 0.5 - half;
-            let d = eval_icon_sdf(icon, x, y);
+/// Rasterizes a built-in geometric icon into a crisp `sz x sz` analytical-SDF alpha mask.
+fn render_sdf_icon_sized(icon: MenuIcon, sz: usize) -> Vec<u8> {
+    let mut mask = vec![0u8; sz * sz];
+    if sz == 0 {
+        return mask;
+    }
+    let half = (sz as f32) * 0.5;
+    let scale = (sz as f32) / (ICON_SZ as f32);
+    let inv_scale = 1.0 / scale;
+    for py in 0..sz {
+        let y = (py as f32 + 0.5 - half) * inv_scale;
+        for px in 0..sz {
+            let x = (px as f32 + 0.5 - half) * inv_scale;
+            let d = eval_icon_sdf(icon, x, y) * scale;
             let cov = (0.55 - d).clamp(0.0, 1.0);
-            mask[py * ICON_SZ + px] = (cov * 255.0 + 0.5) as u8;
+            mask[py * sz + px] = (cov * 255.0 + 0.5) as u8;
         }
     }
     mask
 }
 
+/// Rasterizes a built-in geometric icon into a crisp `18x18` analytical-SDF alpha mask.
+#[cfg(test)]
+fn render_sdf_icon(icon: MenuIcon) -> [u8; ICON_SZ * ICON_SZ] {
+    let v = render_sdf_icon_sized(icon, ICON_SZ);
+    let mut mask = [0u8; ICON_SZ * ICON_SZ];
+    mask.copy_from_slice(&v);
+    mask
+}
+
 /// Decodes an optional user-provided 8-bit PNG icon (`<stuff_dir>/icons/<slot>.png`)
-/// into a bilinearly downsampled `18x18` alpha mask (`1px` AA margin around `16x16` glyph).
-fn load_user_icon_png(path: &Path) -> Option<[u8; ICON_SZ * ICON_SZ]> {
+/// into a bilinearly resampled `sz x sz` alpha mask with a clean AA margin.
+fn load_user_icon_png_sized(path: &Path, sz: usize) -> Option<Vec<u8>> {
+    if sz < 4 {
+        return None;
+    }
     let data = std::fs::read(path).ok()?;
     if data.len() < 33 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -2384,9 +2696,10 @@ fn load_user_icon_png(path: &Path) -> Option<[u8; ICON_SZ * ICON_SZ]> {
         };
     }
 
-    // Bilinearly downsample into inner 16x16 box of the 18x18 icon mask.
-    let mut out = [0u8; ICON_SZ * ICON_SZ];
-    let inner = ICON_SZ - 2;
+    // Bilinearly resample into inner box of the `sz x sz` icon mask with AA margin.
+    let mut out = vec![0u8; sz * sz];
+    let margin = ((sz as f32 / ICON_SZ as f32).round() as usize).clamp(1, (sz / 4).max(1));
+    let inner = sz.saturating_sub(margin * 2).max(1);
     let sx_scale = src_w as f32 / inner as f32;
     let sy_scale = src_h as f32 / inner as f32;
     for y in 0..inner {
@@ -2405,17 +2718,27 @@ fn load_user_icon_png(path: &Path) -> Option<[u8; ICON_SZ * ICON_SZ]> {
             let m11 = f32::from(src_mask[y1 * src_w + x1]);
             let top = m00 + (m10 - m00) * wx;
             let bot = m01 + (m11 - m01) * wx;
-            out[(y + 1) * ICON_SZ + (x + 1)] = (top + (bot - top) * wy + 0.5).clamp(0.0, 255.0) as u8;
+            out[(y + margin) * sz + (x + margin)] =
+                (top + (bot - top) * wy + 0.5).clamp(0.0, 255.0) as u8;
         }
     }
     Some(out)
 }
 
-/// Lazily caches 18x18 alpha masks: checks optional `<stuff_dir>/icons/<slot>.png` once
-/// per slot and falls back to the 100% built-in cleanroom SDF vector glyphs (zero per-frame I/O).
-#[derive(Default)]
+/// Lazily caches resolution-scaled alpha masks: checks optional `<stuff_dir>/icons/<slot>.png`
+/// once per slot and falls back to the 100% built-in cleanroom SDF vector glyphs (zero per-frame I/O).
 struct IconPackCache {
-    masks: HashMap<MenuIcon, [u8; ICON_SZ * ICON_SZ]>,
+    phys_size: usize,
+    masks: HashMap<MenuIcon, Vec<u8>>,
+}
+
+impl Default for IconPackCache {
+    fn default() -> Self {
+        Self {
+            phys_size: ICON_SZ,
+            masks: HashMap::new(),
+        }
+    }
 }
 
 impl IconPackCache {
@@ -2423,23 +2746,35 @@ impl IconPackCache {
         self.masks.clear();
     }
 
-    fn resolve(&mut self, stuff_dir: &Path, icon: MenuIcon) -> &[u8; ICON_SZ * ICON_SZ] {
-        self.masks.entry(icon).or_insert_with(|| {
+    fn set_scale(&mut self, scale: f32) {
+        let next = (ICON_SZ as f32 * scale.max(0.25)).round().clamp(12.0, 48.0) as usize;
+        if next != self.phys_size {
+            self.phys_size = next;
+            self.masks.clear();
+        }
+    }
+
+    fn resolve(&mut self, stuff_dir: &Path, icon: MenuIcon) -> (usize, &[u8]) {
+        let sz = self.phys_size;
+        let mask = self.masks.entry(icon).or_insert_with(|| {
             let custom = stuff_dir
                 .join("icons")
                 .join(format!("{}.png", icon.slot_name()));
             if custom.is_file()
-                && let Some(mask) = load_user_icon_png(&custom)
+                && let Some(mask) = load_user_icon_png_sized(&custom, sz)
             {
                 return mask;
             }
-            render_sdf_icon(icon)
-        })
+            render_sdf_icon_sized(icon, sz)
+        });
+        (sz, mask.as_slice())
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ModernCardCacheKey {
+    phys_w: usize,
+    phys_h: usize,
     menu_x: i32,
     header_y: i32,
     menu_w: i32,
@@ -2495,6 +2830,24 @@ impl MenyooRenderer {
         self.text.clear_cache();
         self.canvas.shadow_cache.clear();
         self.modern_card_cache = None;
+    }
+
+    /// Updates the physical overlay canvas resolution to match the live DX12 swapchain
+    /// backbuffer (1:1 at 1080p, 1440p, 4K, ultrawide, etc.) while keeping logical
+    /// `1920x1080` layout coordinates unchanged. Returns `true` if the backing size changed.
+    pub fn set_output_size(&mut self, w: u32, h: u32) -> bool {
+        let (tw, th) = resolve_target_canvas_size(w, h);
+        if self.canvas.resize(tw, th) {
+            self.text
+                .set_scale(self.canvas.scale_x, self.canvas.scale_y, self.canvas.scale);
+            self.icons.set_scale(self.canvas.scale);
+            self.modern_card_cache = None;
+            self.prev_dirty_rect = None;
+            self.last_upload_rect = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Bounding rectangle `[x0, y0, x1, y1]` (half-open pixels) covering every pixel
@@ -3107,7 +3460,11 @@ impl MenyooRenderer {
         let card_h = (footer_y + footer_h) - header_y;
 
         // Static chrome (shadow, panel, header, footer, hairlines, accent strip), cached.
+        let cw_canvas = self.canvas.width;
+        let ch_canvas = self.canvas.height;
         let card_key = ModernCardCacheKey {
+            phys_w: cw_canvas,
+            phys_h: ch_canvas,
             menu_x,
             header_y,
             menu_w,
@@ -3136,7 +3493,7 @@ impl MenyooRenderer {
                 (cached.y0 + cached.h) as i32,
             );
             for dy in 0..cached.h {
-                let dst_off = (cached.y0 + dy) * CANVAS_W + cached.x0;
+                let dst_off = (cached.y0 + dy) * cw_canvas + cached.x0;
                 let src_off = dy * cached.w;
                 self.canvas.pixels[dst_off..dst_off + cached.w]
                     .copy_from_slice(&cached.pixels[src_off..src_off + cached.w]);
@@ -3167,17 +3524,21 @@ impl MenyooRenderer {
             );
 
             if can_cache_card {
-                let pad = 20i32;
-                let x0 = (menu_x - pad).clamp(0, CANVAS_W as i32) as usize;
-                let y0 = (header_y - pad).clamp(0, CANVAS_H as i32) as usize;
-                let x1 = (menu_x + menu_w + pad).clamp(0, CANVAS_W as i32) as usize;
-                let y1 = (header_y + card_h + 10 + pad).clamp(0, CANVAS_H as i32) as usize;
+                let pad_x = (22.0 * self.canvas.scale_x.max(self.canvas.scale_y)).ceil() as i32;
+                let pad_y = (22.0 * self.canvas.scale_y.max(self.canvas.scale_x)).ceil() as i32;
+                let extra_bot = (10.0 * self.canvas.scale_y).ceil() as i32;
+                let x0 = (self.canvas.px_x(menu_x) - pad_x).clamp(0, cw_canvas as i32) as usize;
+                let y0 = (self.canvas.px_y(header_y) - pad_y).clamp(0, ch_canvas as i32) as usize;
+                let x1 =
+                    (self.canvas.px_x(menu_x + menu_w) + pad_x).clamp(0, cw_canvas as i32) as usize;
+                let y1 = (self.canvas.px_y(header_y + card_h) + extra_bot + pad_y)
+                    .clamp(0, ch_canvas as i32) as usize;
                 if x0 < x1 && y0 < y1 {
                     let cw = x1 - x0;
                     let ch = y1 - y0;
                     let mut buf = vec![0u32; cw * ch];
                     for dy in 0..ch {
-                        let src_off = (y0 + dy) * CANVAS_W + x0;
+                        let src_off = (y0 + dy) * cw_canvas + x0;
                         let dst_off = dy * cw;
                         buf[dst_off..dst_off + cw]
                             .copy_from_slice(&self.canvas.pixels[src_off..src_off + cw]);
@@ -4843,9 +5204,12 @@ impl MenyooRenderer {
                     | TextPromptKind::InventorySearch
             );
             let title_x = if is_search {
-                let mask = *self.icons.resolve(stuff_dir, MenuIcon::Search);
+                let (icon_sz, mask) = {
+                    let (sz, m) = self.icons.resolve(stuff_dir, MenuIcon::Search);
+                    (sz, m.to_vec())
+                };
                 self.canvas
-                    .blit_alpha_mask(mx + 26, my + bar_h / 2, ICON_SZ, &mask, pal.foot_text);
+                    .blit_alpha_mask(mx + 26, my + bar_h / 2, icon_sz, &mask, pal.foot_text);
                 mx + 44
             } else {
                 mx + 18
@@ -5380,31 +5744,35 @@ pub fn write_preview_bmp_over(
     postfx: PostFxParams,
     path: &std::path::Path,
 ) -> std::io::Result<()> {
-    let w = CANVAS_W as u32;
-    let h = CANVAS_H as u32;
-    let row_bytes = (w * 3) as usize;
+    let cw = canvas.width;
+    let ch = canvas.height;
+    let w = cw as u32;
+    let h = ch as u32;
+    let raw_row_bytes = cw * 3;
+    let row_pad = (4 - (raw_row_bytes % 4)) % 4;
+    let row_bytes = raw_row_bytes + row_pad;
     let mut bg = if let Some(b) = backdrop
-        && b.len() == CANVAS_W * CANVAS_H
+        && b.len() == cw * ch
     {
         b.to_vec()
     } else {
-        let mut grad = vec![0u32; CANVAS_W * CANVAS_H];
-        for y in 0..CANVAS_H {
-            let vf = y as f32 / CANVAS_H as f32;
+        let mut grad = vec![0u32; cw * ch];
+        for y in 0..ch {
+            let vf = y as f32 / ch as f32;
             let bg_r = (26.0 + 95.0 * (1.0 - (vf - 0.55).abs() * 1.8).max(0.0)) as u32;
             let bg_g = (18.0 + 38.0 * (1.0 - vf)) as u32;
             let bg_b = (48.0 + 68.0 * (1.0 - vf * 0.7)) as u32;
             let px = 0xFF00_0000 | (bg_r << 16) | (bg_g << 8) | bg_b;
-            grad[y * CANVAS_W..(y + 1) * CANVAS_W].fill(px);
+            grad[y * cw..(y + 1) * cw].fill(px);
         }
         grad
     };
     if postfx.is_active() {
-        apply_cpu_postfx(&mut bg, CANVAS_W, CANVAS_H, postfx);
+        apply_cpu_postfx(&mut bg, cw, ch, postfx);
     }
 
-    let mut out = Vec::with_capacity(54 + row_bytes * CANVAS_H);
-    let file_size = (54 + row_bytes * CANVAS_H) as u32;
+    let mut out = Vec::with_capacity(54 + row_bytes * ch);
+    let file_size = (54 + row_bytes * ch) as u32;
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&file_size.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -5415,15 +5783,15 @@ pub fn write_preview_bmp_over(
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&24u16.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&((row_bytes * CANVAS_H) as u32).to_le_bytes());
+    out.extend_from_slice(&((row_bytes * ch) as u32).to_le_bytes());
     out.extend_from_slice(&2835u32.to_le_bytes());
     out.extend_from_slice(&2835u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
 
-    for y in (0..CANVAS_H).rev() {
-        let row_off = y * CANVAS_W;
-        for x in 0..CANVAS_W {
+    for y in (0..ch).rev() {
+        let row_off = y * cw;
+        for x in 0..cw {
             let bg_px = bg[row_off + x];
             let bg_r = (bg_px >> 16) & 0xFF;
             let bg_g = (bg_px >> 8) & 0xFF;
@@ -5440,6 +5808,9 @@ pub fn write_preview_bmp_over(
             out.push(b);
             out.push(g);
             out.push(r);
+        }
+        for _ in 0..row_pad {
+            out.push(0);
         }
     }
     std::fs::write(path, out)
@@ -5864,6 +6235,130 @@ mod tests {
             state.current_op = 0;
             renderer.render(&state);
             assert!(renderer.canvas.pixels.iter().any(|&p| p != 0));
+        }
+    }
+
+    #[test]
+    fn resolve_target_canvas_size_preserves_native_and_clamps_extremes() {
+        // Standard gaming resolutions pass through 1:1 for zero bilinear blur.
+        assert_eq!(resolve_target_canvas_size(1920, 1080), (1920, 1080));
+        assert_eq!(resolve_target_canvas_size(2560, 1440), (2560, 1440));
+        assert_eq!(resolve_target_canvas_size(3840, 2160), (3840, 2160));
+        assert_eq!(resolve_target_canvas_size(3440, 1440), (3440, 1440));
+        assert_eq!(resolve_target_canvas_size(2560, 1600), (2560, 1600));
+        assert_eq!(resolve_target_canvas_size(1280, 720), (1280, 720));
+
+        // Invalid/minimized sizes fall back safely to 1080p.
+        assert_eq!(resolve_target_canvas_size(0, 0), (1920, 1080));
+        assert_eq!(resolve_target_canvas_size(160, 90), (1920, 1080));
+
+        // Super-4K (8K) clamps within 5120x2160 while preserving 16:9 aspect ratio.
+        let (w8k, h8k) = resolve_target_canvas_size(7680, 4320);
+        assert!(w8k <= 5120 && h8k <= 2160);
+        assert_eq!((w8k, h8k), (3840, 2160));
+    }
+
+    #[test]
+    fn native_1440p_4k_and_ultrawide_render_sharp_without_seams_or_drift() {
+        // 1. Seam-free edge snapping at 1440p (non-integer 4/3 scale): adjacent rows must share exact edges.
+        let c1440 = Canvas::new_sized(2560, 1440);
+        let mut prev_y1: Option<i32> = None;
+        for row in 0..16i32 {
+            let (_x0, y0, _pw, ph) = c1440.px_rect(115, 172 + row * 38, 384, 38);
+            assert!(ph > 0);
+            let y1 = y0 + ph;
+            if let Some(py1) = prev_y1 {
+                assert_eq!(y0, py1, "1px seam or overlap between adjacent rows at 1440p");
+            }
+            prev_y1 = Some(y1);
+        }
+
+        // 2. Analytical SDF icons rasterize cleanly at 1440p (24px) and 4K (36px).
+        for sz in [24usize, 36usize] {
+            for icon in MenuIcon::ALL {
+                let mask = render_sdf_icon_sized(icon, sz);
+                assert_eq!(mask.len(), sz * sz);
+                let lit = mask.iter().filter(|&&a| a > 128).count();
+                assert!(lit >= sz, "scaled icon {:?} at {sz}px too sparse ({lit})", icon);
+                assert_eq!(mask[0], 0, "scaled icon {:?} at {sz}px clipped corner", icon);
+            }
+        }
+
+        // 3. Full renderer sweep across 1440p, 4K, and 3440x1440 ultrawide.
+        let mut renderer = MenyooRenderer::new();
+        let mut state = MenyooState::new();
+        state.is_open = true;
+        state.cfg.display_fps = true;
+        state.cfg.display_compass = true;
+        state.cfg.display_speedo = true;
+        state.cfg.crosshair_style = 2;
+        state.push_toast(
+            "Tide's Trainer",
+            "HiDPI Test",
+            "Native resolution active.",
+            std::time::Duration::from_secs(5),
+            false,
+        );
+
+        for (w, h) in [(2560u32, 1440u32), (3840, 2160), (3440, 1440)] {
+            assert!(renderer.set_output_size(w, h));
+            assert!(!renderer.set_output_size(w, h));
+            assert_eq!(renderer.canvas.width, w as usize);
+            assert_eq!(renderer.canvas.height, h as usize);
+            assert_eq!(renderer.canvas.pixels.len(), (w as usize) * (h as usize));
+
+            // Modern UI + cached redraw consistency check (verifies card cache + shadow cache + text cache).
+            state.cfg.modern_ui = true;
+            state.cfg.display_compass = false;
+            state.cfg.display_speedo = false;
+            state.cfg.display_fps = false;
+            state.cfg.crosshair_style = 0;
+            state.text_prompt = None;
+            state.toasts.clear();
+            renderer.render(&state);
+            let frame1 = renderer.canvas.pixels.clone();
+            let non_zero = frame1.iter().filter(|&&p| p != 0).count();
+            assert!(
+                non_zero > 90_000,
+                "modern menu rendered too sparse at {w}x{h} ({non_zero} px)"
+            );
+            let rect = renderer.last_upload_rect().expect("upload rect");
+            assert!(rect[2] <= w as usize && rect[3] <= h as usize);
+
+            renderer.render(&state);
+            assert_eq!(
+                renderer.canvas.pixels, frame1,
+                "cached modern card/shadow/text redraw drifted at {w}x{h}"
+            );
+
+            // Classic UI + search modal (scaled SDF search icon) + HUD overlays.
+            state.cfg.modern_ui = false;
+            state.cfg.display_fps = true;
+            state.cfg.display_compass = true;
+            state.cfg.display_speedo = true;
+            state.cfg.crosshair_style = 2;
+            state.text_prompt = Some(crate::menu::TextPrompt {
+                kind: crate::menu::TextPromptKind::VehicleSearch,
+                title: "Search Vehicles".to_owned(),
+                hint: "Type model name".to_owned(),
+                buffer: "adder".to_owned(),
+            });
+            renderer.render(&state);
+            assert!(renderer.canvas.pixels.iter().any(|&p| p != 0));
+
+            // Close everything and verify selective dirty-rect clear leaves zero ghost pixels.
+            state.is_open = false;
+            state.cfg.display_fps = false;
+            state.cfg.display_compass = false;
+            state.cfg.display_speedo = false;
+            state.cfg.crosshair_style = 0;
+            state.text_prompt = None;
+            renderer.render(&state);
+            assert!(
+                renderer.canvas.pixels.iter().all(|&p| p == 0),
+                "selective clear left ghost pixels at {w}x{h}"
+            );
+            state.is_open = true;
         }
     }
 }
