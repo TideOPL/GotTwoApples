@@ -4584,6 +4584,7 @@ pub struct WorldTelemetry {
     pub objs_active: u32,
     pub objs_max: u32,
     pub waypoint_xyz: Option<[f32; 3]>,
+    pub waypoint_source: Option<&'static str>,
     pub weather_prev: Option<i32>,
     pub weather_next: Option<i32>,
     pub weather_locked: bool,
@@ -4672,8 +4673,9 @@ pub fn poll_world_telemetry(base: u64, rvas: &RvaTable) -> WorldTelemetry {
         out.objs_max = reader.read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
         out.objs_active = reader.read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
     }
-    if let Some((wp, _)) = read_active_waypoint(base, rvas) {
-        out.waypoint_xyz = Some(wp);
+    if let Some(sel) = read_active_waypoint_detailed(base, rvas) {
+        out.waypoint_xyz = Some(sel.pos);
+        out.waypoint_source = Some(sel.source.label());
     }
     if rvas.weather_struct != 0 {
         let wb = base + rvas.weather_struct;
@@ -5751,13 +5753,12 @@ pub fn read_cblip_pos_and_flags(blip_addr: usize) -> Option<([f32; 3], u16, bool
     Some(([v[0], v[1], v[2]], bflags, attached))
 }
 
-/// Safely reads the player's active Pause Map Waypoint, Map Pin, GPS route slot,
-/// scripted GPS objective, or live `g_BlipPool` route-tagged blip using the verified 7-priority chain.
-/// Returns `(world_xyz, is_player_map_waypoint)`.
-/// Reads the newest Pause-Map Point-of-Interest marker (`ADD MARKER`) from the read-only
+/// Reads all valid Pause-Map Point-of-Interest markers (`ADD MARKER`) from the read-only
 /// `g_map_marker_mgr` Swiss-table using `FastSafeReader` (works identically paused or unpaused!).
-/// Returns `Some((blip_id, [x, y, z]))` for telemetry & live verification.
-pub fn read_pausemap_poi_marker_diag(base: u64, rvas: &RvaTable) -> Option<(u32, [f32; 3])> {
+/// Scans every `0..count` entry in every occupied bucket so newly added markers with recycled
+/// lower `blip_id`s are never shadowed by older markers.
+pub fn read_pausemap_poi_markers_all(base: u64, rvas: &RvaTable) -> Vec<(u32, [f32; 3])> {
+    let mut out = Vec::new();
     if !rvas.loaded
         || rvas.g_map_marker_mgr == 0
         || rvas.map_marker_groups_count_off == 0
@@ -5768,18 +5769,30 @@ pub fn read_pausemap_poi_marker_diag(base: u64, rvas: &RvaTable) -> Option<(u32,
         || rvas.map_marker_count_off == 0
         || rvas.map_marker_max_entries == 0
     {
-        return None;
+        return out;
     }
     let mut reader = FastSafeReader::new();
-    let mgr_addr = base.checked_add(rvas.g_map_marker_mgr)?;
-    let mgr = reader.read::<u64>(mgr_addr as usize)?;
+    let Some(mgr_addr) = base.checked_add(rvas.g_map_marker_mgr) else {
+        return out;
+    };
+    let Some(mgr) = reader.read::<u64>(mgr_addr as usize) else {
+        return out;
+    };
     if mgr <= 0x10000 {
-        return None;
+        return out;
     }
-    let group_count = reader.read::<u32>((mgr.checked_add(rvas.map_marker_groups_count_off)?) as usize)?;
-    let groups_ptr = reader.read::<u64>((mgr.checked_add(rvas.map_marker_groups_ptr_off)?) as usize)?;
+    let Some(group_count) =
+        reader.read::<u32>((mgr.wrapping_add(rvas.map_marker_groups_count_off)) as usize)
+    else {
+        return out;
+    };
+    let Some(groups_ptr) =
+        reader.read::<u64>((mgr.wrapping_add(rvas.map_marker_groups_ptr_off)) as usize)
+    else {
+        return out;
+    };
     if group_count == 0 || group_count > 256 || groups_ptr <= 0x10000 {
-        return None;
+        return out;
     }
     let g_stride = rvas.map_marker_group_stride;
     let b_stride = rvas.map_marker_bucket_stride;
@@ -5788,9 +5801,8 @@ pub fn read_pausemap_poi_marker_diag(base: u64, rvas: &RvaTable) -> Option<(u32,
     let cnt_off = rvas.map_marker_count_off;
     let max_cnt = rvas.map_marker_max_entries.min(256) as i32;
 
-    let mut best: Option<(u32, [f32; 3])> = None;
     for g in 0..u64::from(group_count) {
-        let Some(group) = groups_ptr.checked_add(g.checked_mul(g_stride)?) else {
+        let Some(group) = groups_ptr.checked_add(g.checked_mul(g_stride).unwrap_or(u64::MAX)) else {
             break;
         };
         let Some(ctrl) = reader.read::<[u8; 16]>(group as usize) else {
@@ -5812,29 +5824,41 @@ pub fn read_pausemap_poi_marker_diag(base: u64, rvas: &RvaTable) -> Option<(u32,
             if count <= 0 || count > max_cnt {
                 continue;
             }
-            let idx = (count - 1) as u64;
-            let Some(entry) = bucket
-                .checked_add(e_off)
-                .and_then(|p| p.checked_add(idx.checked_mul(e_stride)?))
-            else {
-                continue;
-            };
-            let Some(v) = reader.read::<[f32; 4]>(entry as usize) else {
-                continue;
-            };
-            let Some(blip_id) = reader.read::<u32>((entry.wrapping_add(16)) as usize) else {
-                continue;
-            };
-            if v[0].is_finite()
-                && v[1].is_finite()
-                && v[2].is_finite()
-                && (v[0].abs() > 1.0 || v[1].abs() > 1.0)
-                && v[0].abs() < 20_000.0
-                && v[1].abs() < 20_000.0
-                && best.is_none_or(|(prev_id, _)| blip_id >= prev_id)
-            {
-                best = Some((blip_id, [v[0], v[1], v[2]]));
+            for idx in 0..(count as u64) {
+                let Some(entry) = bucket
+                    .checked_add(e_off)
+                    .and_then(|p| p.checked_add(idx.checked_mul(e_stride)?))
+                else {
+                    continue;
+                };
+                let Some(v) = reader.read::<[f32; 4]>(entry as usize) else {
+                    continue;
+                };
+                let Some(blip_id) = reader.read::<u32>((entry.wrapping_add(16)) as usize) else {
+                    continue;
+                };
+                if v[0].is_finite()
+                    && v[1].is_finite()
+                    && v[2].is_finite()
+                    && (v[0].abs() > 1.0 || v[1].abs() > 1.0)
+                    && v[0].abs() < 20_000.0
+                    && v[1].abs() < 20_000.0
+                {
+                    out.push((blip_id, [v[0], v[1], v[2]]));
+                }
             }
+        }
+    }
+    out
+}
+
+/// Reads the highest-ID Pause-Map Point-of-Interest marker (`ADD MARKER`) from `g_map_marker_mgr`.
+/// Returns `Some((blip_id, [x, y, z]))` for telemetry & live verification.
+pub fn read_pausemap_poi_marker_diag(base: u64, rvas: &RvaTable) -> Option<(u32, [f32; 3])> {
+    let mut best: Option<(u32, [f32; 3])> = None;
+    for (blip_id, pos) in read_pausemap_poi_markers_all(base, rvas) {
+        if best.is_none_or(|(prev_id, _)| blip_id >= prev_id) {
+            best = Some((blip_id, pos));
         }
     }
     best
@@ -5845,10 +5869,257 @@ pub fn read_pausemap_poi_marker(base: u64, rvas: &RvaTable) -> Option<[f32; 3]> 
     read_pausemap_poi_marker_diag(base, rvas).map(|(_, pos)| pos)
 }
 
-pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
-    if base == 0 || !rvas.loaded {
-        return None;
+/// Accepts non-zero active flag bytes (`1..=0xFE`), tolerating multi-state engine routing flags
+/// (e.g., `2` = route calculated) while rejecting `0` (inactive) and `0xFF` sentinel bytes.
+#[inline]
+pub fn is_active_flag_byte(v: u8) -> bool {
+    v != 0 && v != 0xFF
+}
+
+/// Distinct memory source contributing a live waypoint/pin candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WaypointSource {
+    PrimaryWaypoint,
+    WaypointBlipPtr,
+    MapMarker,
+    PoiMarker(u32),
+    WaypointPin,
+    GpsRouteSlot(u8),
+    MapPinAlt,
+    GpsWaypoint,
+    BlipPoolUnattached(u32),
+    PrimaryMapBlip,
+    BlipPoolAttached(u32),
+    MapFocus,
+    MapTarget,
+}
+
+impl WaypointSource {
+    /// Human-readable source label shown in Teleport Options / Waypoint Manager.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PrimaryWaypoint => "Map Waypoint",
+            Self::WaypointBlipPtr => "Waypoint Blip",
+            Self::MapMarker => "Map Marker",
+            Self::PoiMarker(_) => "POI Marker",
+            Self::WaypointPin | Self::MapPinAlt => "Map Pin",
+            Self::GpsRouteSlot(_) => "GPS Route",
+            Self::GpsWaypoint => "GPS Objective",
+            Self::BlipPoolUnattached(_) => "Map Blip",
+            Self::PrimaryMapBlip => "Primary Blip",
+            Self::BlipPoolAttached(_) => "GPS Target",
+            Self::MapFocus => "Map Focus",
+            Self::MapTarget => "Map Cursor",
+        }
     }
+
+    /// True for explicit player/GPS waypoints & markers (false for cursor/focus hover fallbacks).
+    pub const fn is_explicit(self) -> bool {
+        !matches!(self, Self::MapFocus | Self::MapTarget)
+    }
+
+    /// True when this source represents a player-placed map waypoint/pin rather than a scripted objective.
+    pub const fn is_player_map(self) -> bool {
+        !matches!(self, Self::GpsWaypoint | Self::BlipPoolAttached(_))
+    }
+
+    /// Canonical tie-breaking priority (lower = higher priority when multiple slots change together).
+    const fn priority(self) -> u8 {
+        match self {
+            Self::PrimaryWaypoint => 0,
+            Self::WaypointBlipPtr => 1,
+            Self::MapMarker => 2,
+            Self::PoiMarker(_) => 3,
+            Self::WaypointPin => 4,
+            Self::GpsRouteSlot(_) => 5,
+            Self::MapPinAlt => 6,
+            Self::GpsWaypoint => 7,
+            Self::BlipPoolUnattached(_) => 8,
+            Self::PrimaryMapBlip => 9,
+            Self::BlipPoolAttached(_) => 10,
+            Self::MapFocus => 11,
+            Self::MapTarget => 12,
+        }
+    }
+
+    /// Secondary deterministic tie-breaker for initial uninitialized reads (higher wins for POI IDs).
+    const fn tie_id(self) -> u32 {
+        match self {
+            Self::PoiMarker(id) => id,
+            _ => 0,
+        }
+    }
+}
+
+/// One live waypoint candidate read from game memory.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaypointCandidate {
+    pub source: WaypointSource,
+    pub pos: [f32; 3],
+}
+
+/// Selected active waypoint with its originating source metadata.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaypointSelection {
+    pub pos: [f32; 3],
+    pub is_player_map: bool,
+    pub source: WaypointSource,
+}
+
+/// Pure, recency-aware multi-source waypoint resolver.
+///
+/// Tracks `(pos, changed_seq)` for every active memory source across polls so a newly placed or
+/// moved waypoint in ANY source immediately wins over stale coordinates left behind in a
+/// higher-priority slot (or left sitting at a previously teleported coordinate).
+#[derive(Default)]
+pub struct WaypointTracker {
+    base: u64,
+    seq: u64,
+    initialized: bool,
+    seen: std::collections::HashMap<WaypointSource, ([f32; 3], u64)>,
+    last_teleported_xy: Option<[f32; 2]>,
+}
+
+impl WaypointTracker {
+    pub fn reset(&mut self) {
+        self.base = 0;
+        self.seq = 0;
+        self.initialized = false;
+        self.seen.clear();
+        self.last_teleported_xy = None;
+    }
+
+    pub fn mark_teleported(&mut self, xy: [f32; 2]) {
+        if xy[0].is_finite() && xy[1].is_finite() {
+            self.last_teleported_xy = Some(xy);
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        base: u64,
+        candidates: &[WaypointCandidate],
+        _player_xy: Option<[f32; 2]>,
+    ) -> Option<WaypointSelection> {
+        if self.base != base {
+            self.reset();
+            self.base = base;
+        }
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let cur_seq = self.seq;
+
+        let mut next_seen = std::collections::HashMap::with_capacity(candidates.len());
+        let mut any_explicit_changed = false;
+        for c in candidates {
+            let changed_seq = if !self.initialized {
+                cur_seq
+            } else if let Some(&(prev_pos, prev_seq)) = self.seen.get(&c.source) {
+                let moved = (c.pos[0] - prev_pos[0]).hypot(c.pos[1] - prev_pos[1]) > 2.0;
+                if moved {
+                    if c.source.is_explicit() {
+                        any_explicit_changed = true;
+                    }
+                    cur_seq
+                } else {
+                    prev_seq
+                }
+            } else {
+                if c.source.is_explicit() {
+                    any_explicit_changed = true;
+                }
+                cur_seq
+            };
+            next_seen.insert(c.source, (c.pos, changed_seq));
+        }
+
+        // If the user placed/moved an explicit waypoint far from the last teleported spot,
+        // keep `last_teleported_xy` strictly to deprioritize any stale slot still stuck there;
+        // if no slot remains near `last_teleported_xy`, clear the latch cleanly.
+        if let Some([tx, ty]) = self.last_teleported_xy {
+            let any_near_tp = candidates
+                .iter()
+                .filter(|c| c.source.is_explicit())
+                .any(|c| (c.pos[0] - tx).hypot(c.pos[1] - ty) < 15.0);
+            if !any_near_tp {
+                self.last_teleported_xy = None;
+            }
+        }
+        let _ = any_explicit_changed;
+
+        self.seen = next_seen;
+        self.initialized = true;
+
+        let is_stale_tp = |pos: [f32; 3]| -> bool {
+            self.last_teleported_xy
+                .is_some_and(|[tx, ty]| (pos[0] - tx).hypot(pos[1] - ty) < 15.0)
+        };
+
+        let pick_best = |want_explicit: bool| -> Option<WaypointSelection> {
+            let mut best: Option<(WaypointCandidate, bool, u64)> = None;
+            for &c in candidates {
+                if c.source.is_explicit() != want_explicit {
+                    continue;
+                }
+                let stale = is_stale_tp(c.pos);
+                let c_seq = self.seen.get(&c.source).map_or(0, |&(_, s)| s);
+                let better = match best {
+                    None => true,
+                    Some((b, b_stale, b_seq)) => {
+                        // 1. Fresh (not stuck at last-teleported spot) beats stale.
+                        if stale != b_stale {
+                            !stale
+                        // 2. Most recently placed or moved source beats older static sources.
+                        } else if c_seq != b_seq {
+                            c_seq > b_seq
+                        // 3. Same-tick tie-breaker: canonical source priority (PrimaryWaypoint first).
+                        } else if c.source.priority() != b.source.priority() {
+                            c.source.priority() < b.source.priority()
+                        // 4. Initial-read tie-breaker for POI markers: higher blip_id first.
+                        } else {
+                            c.source.tie_id() > b.source.tie_id()
+                        }
+                    }
+                };
+                if better {
+                    best = Some((c, stale, c_seq));
+                }
+            }
+            best.map(|(c, _, _)| WaypointSelection {
+                pos: c.pos,
+                is_player_map: c.source.is_player_map(),
+                source: c.source,
+            })
+        };
+
+        pick_best(true).or_else(|| pick_best(false))
+    }
+}
+
+static WAYPOINT_TRACKER: std::sync::Mutex<Option<WaypointTracker>> = std::sync::Mutex::new(None);
+
+/// Records that the player just teleported to `xy` so any stale memory slot stuck at that
+/// coordinate automatically yields to newly placed waypoints in other slots.
+pub fn mark_waypoint_teleported(xy: [f32; 2]) {
+    if let Ok(mut g) = WAYPOINT_TRACKER.lock() {
+        g.get_or_insert_with(WaypointTracker::default).mark_teleported(xy);
+    }
+}
+
+/// Resets the global waypoint recency tracker (called on Clear Waypoint or in tests).
+pub fn reset_waypoint_tracker() {
+    if let Ok(mut g) = WAYPOINT_TRACKER.lock()
+        && let Some(t) = g.as_mut()
+    {
+        t.reset();
+    }
+}
+
+/// Collects all currently active waypoint/pin/POI/GPS/blip candidates from game memory.
+fn collect_waypoint_candidates(
+    base: u64,
+    rvas: &RvaTable,
+) -> (Vec<WaypointCandidate>, Option<[f32; 2]>) {
+    let mut out = Vec::with_capacity(12);
     let valid_xy = |v: [f32; 4]| -> bool {
         v[0].is_finite()
             && v[1].is_finite()
@@ -5866,86 +6137,122 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
         None
     };
 
-    // Priority 1: Primary Pause Map Waypoint (`waypoint_active == 1` -> `waypoint_pos`)
+    // 1. Primary Pause Map Waypoint (`waypoint_active` != 0/0xFF -> `waypoint_pos`)
     if rvas.waypoint_active != 0
         && rvas.waypoint_pos != 0
-        && safe_read::<u8>((base + rvas.waypoint_active) as usize) == Some(1)
+        && safe_read::<u8>((base + rvas.waypoint_active) as usize).is_some_and(is_active_flag_byte)
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.waypoint_pos) as usize)
         && valid_xy(v)
     {
-        return Some(([v[0], v[1], v[2]], true));
+        out.push(WaypointCandidate {
+            source: WaypointSource::PrimaryWaypoint,
+            pos: [v[0], v[1], v[2]],
+        });
     }
-    // Priority 2: Active Waypoint Blip Pointer (`eBlipState[+0xc1] > 3` -> coords at `+0x20`!)
+    // 2. Active Waypoint Blip Pointer (`eBlipState[+0xc1] > 3` -> coords at `+0x20`)
     if rvas.waypoint_blip_ptr != 0
         && let Some(blip) = safe_read::<u64>((base + rvas.waypoint_blip_ptr) as usize)
         && let Some((pos, _, _)) = read_cblip_pos_and_flags(blip as usize)
     {
-        return Some((pos, true));
+        out.push(WaypointCandidate {
+            source: WaypointSource::WaypointBlipPtr,
+            pos,
+        });
     }
-    // Priority 3: Pause Menu Map Marker / PlayerMarker Pin (`map_marker_active_id != 0` -> `map_marker_pos`)
+    // 3. Pause Menu Map Marker / PlayerMarker Pin (`map_marker_active_id != 0` -> `map_marker_pos`)
     if rvas.map_marker_active_id != 0
         && rvas.map_marker_pos != 0
         && safe_read::<u32>((base + rvas.map_marker_active_id) as usize).unwrap_or(0) != 0
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.map_marker_pos) as usize)
         && valid_xy(v)
     {
-        return Some(([v[0], v[1], v[2]], true));
+        out.push(WaypointCandidate {
+            source: WaypointSource::MapMarker,
+            pos: [v[0], v[1], v[2]],
+        });
     }
-    // Priority 4: Pause-Map `ADD MARKER (X)` Point-of-Interest Swiss-Table (`g_map_marker_mgr`)
-    if let Some(pos) = read_pausemap_poi_marker(base, rvas) {
-        return Some((pos, true));
+    // 4. All Pause-Map `ADD MARKER (X)` POI entries from `g_map_marker_mgr` Swiss-table
+    for (blip_id, pos) in read_pausemap_poi_markers_all(base, rvas) {
+        out.push(WaypointCandidate {
+            source: WaypointSource::PoiMarker(blip_id),
+            pos,
+        });
     }
-    // Priority 5: Portal / Secondary User-Placed Map Pin (`waypoint_pin_active == 1` -> `waypoint_pin_pos`)
+    // 5. Portal / Secondary User-Placed Map Pin (`waypoint_pin_active` -> `waypoint_pin_pos`)
     if rvas.waypoint_pin_active != 0
         && rvas.waypoint_pin_pos != 0
-        && safe_read::<u8>((base + rvas.waypoint_pin_active) as usize) == Some(1)
+        && safe_read::<u8>((base + rvas.waypoint_pin_active) as usize)
+            .is_some_and(is_active_flag_byte)
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.waypoint_pin_pos) as usize)
         && valid_xy(v)
     {
-        return Some(([v[0], v[1], v[2]], true));
+        out.push(WaypointCandidate {
+            source: WaypointSource::WaypointPin,
+            pos: [v[0], v[1], v[2]],
+        });
     }
-    // Priority 5: GPS Route Slot 0 & Slot 1 (`gps_route_slots_base`, `+0x1d0`, `gps_route_slot0/1`:
-    // `*(u8*)slot == 1` -> `Vec4` at `+0x10`, fallback `+0x20`)
+    // 6. GPS Route Slots 0 & 1 (`gps_route_slots_base`, `+0x1d0`, `gps_route_slot0/1`)
     let slot1_derived = if rvas.gps_route_slots_base != 0 {
         rvas.gps_route_slots_base.saturating_add(0x1d0)
     } else {
         0
     };
-    for slot_rva in [
+    let mut seen_slot_rvas = [0u64; 4];
+    let mut seen_slot_n = 0usize;
+    for (slot_idx, slot_rva) in [
         rvas.gps_route_slots_base,
         slot1_derived,
         rvas.gps_route_slot0,
         rvas.gps_route_slot1,
-    ] {
-        if slot_rva != 0 && safe_read::<u8>((base + slot_rva) as usize) == Some(1) {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if slot_rva == 0 || seen_slot_rvas[..seen_slot_n].contains(&slot_rva) {
+            continue;
+        }
+        seen_slot_rvas[seen_slot_n] = slot_rva;
+        seen_slot_n += 1;
+        if safe_read::<u8>((base + slot_rva) as usize).is_some_and(is_active_flag_byte) {
             for off in [0x10u64, 0x20] {
                 if let Some(v) = safe_read::<[f32; 4]>((base + slot_rva + off) as usize)
                     && valid_xy(v)
                 {
-                    return Some(([v[0], v[1], v[2]], true));
+                    out.push(WaypointCandidate {
+                        source: WaypointSource::GpsRouteSlot(slot_idx as u8),
+                        pos: [v[0], v[1], v[2]],
+                    });
+                    break;
                 }
             }
         }
     }
-    // Priority 6: Alternate Map Menu Pin (`map_pin_alt_active == 1`) & Legacy / Scripted GPS Waypoint
+    // 7. Alternate Map Menu Pin (`map_pin_alt_active`) & Legacy / Scripted GPS Waypoint
     if rvas.map_pin_alt_active != 0
         && rvas.map_pin_alt_pos != 0
-        && safe_read::<u8>((base + rvas.map_pin_alt_active) as usize) == Some(1)
+        && safe_read::<u8>((base + rvas.map_pin_alt_active) as usize)
+            .is_some_and(is_active_flag_byte)
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.map_pin_alt_pos) as usize)
         && valid_xy(v)
     {
-        return Some(([v[0], v[1], v[2]], true));
+        out.push(WaypointCandidate {
+            source: WaypointSource::MapPinAlt,
+            pos: [v[0], v[1], v[2]],
+        });
     }
     if rvas.gps_waypoint_active != 0
         && rvas.gps_waypoint_pos != 0
-        && safe_read::<u8>((base + rvas.gps_waypoint_active) as usize).unwrap_or(0) != 0
+        && safe_read::<u8>((base + rvas.gps_waypoint_active) as usize)
+            .is_some_and(is_active_flag_byte)
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.gps_waypoint_pos) as usize)
         && valid_xy(v)
     {
-        return Some(([v[0], v[1], v[2]], false));
+        out.push(WaypointCandidate {
+            source: WaypointSource::GpsWaypoint,
+            pos: [v[0], v[1], v[2]],
+        });
     }
-    // Priority 6: Live `g_BlipPool` route-tagged scan (`(flags[i] & mask) == mask`, `eBlipState > 3`,
-    // `(*(u16*)(blip + 0xb0) & 0x0400) != 0`, coords at `+0x20`, preferring unattached `[+0x110] == 0`)
+    // 8. Live `g_BlipPool` route-tagged scan: collect ALL valid unattached & attached routed blips
     if rvas.blip_pool != 0
         && let Some(pool) = safe_read::<u64>((base + rvas.blip_pool) as usize)
         && pool > 0x10000
@@ -5962,7 +6269,6 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
             && (1..=16_384).contains(&max_count)
         {
             let valid_mask = reader.read::<u32>((pool + 0x30) as usize).unwrap_or(0);
-            let mut attached_routed: Option<[f32; 3]> = None;
             for i in 0..u64::from(max_count) {
                 let Some(fl) = reader.read::<u32>((flags_ptr + i * 4) as usize) else {
                     break;
@@ -5986,27 +6292,31 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
                 if let Some(v) = reader.read::<[f32; 4]>((blip + 0x20) as usize)
                     && valid_xy(v)
                 {
-                    let attached = reader.read::<u64>((blip + 0x110) as usize).unwrap_or(0) > 0x10000;
-                    if !attached {
-                        return Some(([v[0], v[1], v[2]], true));
-                    }
-                    if attached_routed.is_none() {
-                        attached_routed = Some([v[0], v[1], v[2]]);
-                    }
+                    let attached =
+                        reader.read::<u64>((blip + 0x110) as usize).unwrap_or(0) > 0x10000;
+                    out.push(WaypointCandidate {
+                        source: if attached {
+                            WaypointSource::BlipPoolAttached(i as u32)
+                        } else {
+                            WaypointSource::BlipPoolUnattached(i as u32)
+                        },
+                        pos: [v[0], v[1], v[2]],
+                    });
                 }
-            }
-            if let Some(p) = attached_routed {
-                return Some((p, false));
             }
         }
     }
-    // Priority 7: Primary Map Blip Pointer (`+0x20`) -> Pause Map Focus Pin -> Pause Map Target Cursor (> 5m from player!)
+    // 9. Primary Map Blip Pointer (`+0x20`)
     if rvas.primary_map_blip_ptr != 0
         && let Some(blip) = safe_read::<u64>((base + rvas.primary_map_blip_ptr) as usize)
         && let Some((pos, _, _)) = read_cblip_pos_and_flags(blip as usize)
     {
-        return Some((pos, true));
+        out.push(WaypointCandidate {
+            source: WaypointSource::PrimaryMapBlip,
+            pos,
+        });
     }
+    // 10. Pause Map Focus / Target Cursor (fallback only when no explicit waypoint/pin exists!)
     let far_from_player = |v: [f32; 4]| -> bool {
         if let Some([px, py]) = player_xy {
             (v[0] - px).hypot(v[1] - py) > 5.0
@@ -6021,7 +6331,10 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
         && valid_xy(v)
         && far_from_player(v)
     {
-        return Some(([v[0], v[1], v[2]], true));
+        out.push(WaypointCandidate {
+            source: WaypointSource::MapFocus,
+            pos: [v[0], v[1], v[2]],
+        });
     }
     if rvas.map_target_mode != 0
         && rvas.map_target_pos != 0
@@ -6030,9 +6343,31 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
         && valid_xy(v)
         && far_from_player(v)
     {
-        return Some(([v[0], v[1], v[2]], true));
+        out.push(WaypointCandidate {
+            source: WaypointSource::MapTarget,
+            pos: [v[0], v[1], v[2]],
+        });
     }
-    None
+    (out, player_xy)
+}
+
+/// Safely reads the player's most recently placed/moved active waypoint across all 11 engine
+/// memory sources, returning both coordinates and source metadata.
+pub fn read_active_waypoint_detailed(base: u64, rvas: &RvaTable) -> Option<WaypointSelection> {
+    if base == 0 || !rvas.loaded {
+        return None;
+    }
+    let (candidates, player_xy) = collect_waypoint_candidates(base, rvas);
+    let mut g = WAYPOINT_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(WaypointTracker::default)
+        .update(base, &candidates, player_xy)
+}
+
+/// Safely reads the player's active Pause Map Waypoint, Map Pin, GPS route slot,
+/// scripted GPS objective, or live `g_BlipPool` route-tagged blip using the recency-aware tracker.
+/// Returns `(world_xyz, is_player_map_waypoint)`.
+pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
+    read_active_waypoint_detailed(base, rvas).map(|sel| (sel.pos, sel.is_player_map))
 }
 
 /// Scans `g_BlipPool` for the nearest active world Map Blip / Venue POI (skipping blips right on
@@ -10804,5 +11139,334 @@ mod tests {
         assert_eq!(rvas.fn_ped_is_sprinting, 0x020F_4420);
         assert_eq!(rvas.fn_get_entity_speed_vector, 0x0208_4AF0);
         assert_eq!(rvas.fn_set_entity_velocity_h, 0x05DA_A7E0);
+    }
+
+    #[test]
+    fn waypoint_active_flag_byte_accepts_multistate_and_rejects_sentinels() {
+        assert!(!is_active_flag_byte(0));
+        assert!(!is_active_flag_byte(0xFF));
+        assert!(is_active_flag_byte(1));
+        assert!(is_active_flag_byte(2));
+        assert!(is_active_flag_byte(3));
+    }
+
+    #[test]
+    fn waypoint_tracker_recency_beats_stale_higher_priority_source() {
+        let mut tracker = WaypointTracker::default();
+        let base = 0x7FF6_0000_0000;
+
+        // Poll 1: PrimaryWaypoint placed at (100, 200).
+        let sel1 = tracker
+            .update(
+                base,
+                &[WaypointCandidate {
+                    source: WaypointSource::PrimaryWaypoint,
+                    pos: [100.0, 200.0, 10.0],
+                }],
+                None,
+            )
+            .expect("initial primary waypoint");
+        assert_eq!(sel1.source, WaypointSource::PrimaryWaypoint);
+        assert_eq!(sel1.pos, [100.0, 200.0, 10.0]);
+
+        // Poll 2: PrimaryWaypoint stays stale at (100, 200), new GPS route appears at (900, -400).
+        let sel2 = tracker
+            .update(
+                base,
+                &[
+                    WaypointCandidate {
+                        source: WaypointSource::PrimaryWaypoint,
+                        pos: [100.0, 200.0, 10.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::GpsRouteSlot(0),
+                        pos: [900.0, -400.0, 15.0],
+                    },
+                ],
+                None,
+            )
+            .expect("newer gps route should win");
+        assert_eq!(sel2.source, WaypointSource::GpsRouteSlot(0));
+        assert_eq!(sel2.pos, [900.0, -400.0, 15.0]);
+
+        // Poll 3: Unchanged -> GpsRouteSlot(0) stays selected.
+        let sel3 = tracker
+            .update(
+                base,
+                &[
+                    WaypointCandidate {
+                        source: WaypointSource::PrimaryWaypoint,
+                        pos: [100.0, 200.0, 10.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::GpsRouteSlot(0),
+                        pos: [900.0, -400.0, 15.0],
+                    },
+                ],
+                None,
+            )
+            .expect("sticky selection");
+        assert_eq!(sel3.source, WaypointSource::GpsRouteSlot(0));
+
+        // Poll 4: PrimaryWaypoint moves to (2500, 1200) -> it becomes freshest again.
+        let sel4 = tracker
+            .update(
+                base,
+                &[
+                    WaypointCandidate {
+                        source: WaypointSource::PrimaryWaypoint,
+                        pos: [2500.0, 1200.0, 20.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::GpsRouteSlot(0),
+                        pos: [900.0, -400.0, 15.0],
+                    },
+                ],
+                None,
+            )
+            .expect("moved primary waypoint wins");
+        assert_eq!(sel4.source, WaypointSource::PrimaryWaypoint);
+        assert_eq!(sel4.pos, [2500.0, 1200.0, 20.0]);
+
+        // Poll 5: BlipPoolUnattached(7) appears -> wins over untouched PrimaryWaypoint.
+        let sel5 = tracker
+            .update(
+                base,
+                &[
+                    WaypointCandidate {
+                        source: WaypointSource::PrimaryWaypoint,
+                        pos: [2500.0, 1200.0, 20.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::BlipPoolUnattached(7),
+                        pos: [-1400.0, 800.0, 5.0],
+                    },
+                ],
+                None,
+            )
+            .expect("new blip pool slot wins");
+        assert_eq!(sel5.source, WaypointSource::BlipPoolUnattached(7));
+
+        // Poll 6: Recycled lower pool index BlipPoolUnattached(3) appears -> wins over slot 7.
+        let sel6 = tracker
+            .update(
+                base,
+                &[
+                    WaypointCandidate {
+                        source: WaypointSource::PrimaryWaypoint,
+                        pos: [2500.0, 1200.0, 20.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::BlipPoolUnattached(3),
+                        pos: [-2000.0, -1500.0, 8.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::BlipPoolUnattached(7),
+                        pos: [-1400.0, 800.0, 5.0],
+                    },
+                ],
+                None,
+            )
+            .expect("newer lower-index pool blip wins");
+        assert_eq!(sel6.source, WaypointSource::BlipPoolUnattached(3));
+        assert_eq!(sel6.pos, [-2000.0, -1500.0, 8.0]);
+    }
+
+    #[test]
+    fn waypoint_tracker_recycled_lower_blip_id_and_full_poi_bucket_scan() {
+        let mut tracker = WaypointTracker::default();
+        let base = 0x7FF6_1000_0000;
+
+        // First poll sees existing PoiMarker(250).
+        let sel1 = tracker
+            .update(
+                base,
+                &[WaypointCandidate {
+                    source: WaypointSource::PoiMarker(250),
+                    pos: [-777.5, 1234.25, 0.0],
+                }],
+                None,
+            )
+            .expect("initial poi 250");
+        assert_eq!(sel1.source, WaypointSource::PoiMarker(250));
+
+        // Second poll adds a newly placed POI with a recycled lower blip_id (40).
+        let sel2 = tracker
+            .update(
+                base,
+                &[
+                    WaypointCandidate {
+                        source: WaypointSource::PoiMarker(40),
+                        pos: [410.0, -920.0, 0.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::PoiMarker(250),
+                        pos: [-777.5, 1234.25, 0.0],
+                    },
+                ],
+                None,
+            )
+            .expect("recycled lower blip_id poi should win");
+        assert_eq!(sel2.source, WaypointSource::PoiMarker(40));
+        assert_eq!(sel2.pos, [410.0, -920.0, 0.0]);
+
+        // Also verify full bucket scan returns all entries (both index 0 and index 1) from synthetic Swiss-table.
+        let mut rvas = RvaTable::default();
+        rvas.loaded = true;
+        rvas.map_marker_groups_count_off = 0x10;
+        rvas.map_marker_groups_ptr_off = 0x18;
+        rvas.map_marker_group_stride = 0x510;
+        rvas.map_marker_bucket_stride = 0x50;
+        rvas.map_marker_entries_off = 0x08;
+        rvas.map_marker_entry_stride = 0x20;
+        rvas.map_marker_count_off = 0x48;
+        rvas.map_marker_max_entries = 2;
+
+        let mut group_buf = vec![0u8; 0x510];
+        group_buf[0..16].fill(0x80);
+        group_buf[4] = 0x09;
+        let b4 = 16 + 4 * 0x50;
+        group_buf[b4 + 0x48..b4 + 0x4c].copy_from_slice(&2i32.to_le_bytes());
+        // Entry 0: blip_id 40
+        for (i, f) in [410.0f32, -920.0, 0.0, 0.0].iter().enumerate() {
+            group_buf[b4 + 0x08 + i * 4..b4 + 0x0c + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        group_buf[b4 + 0x08 + 16..b4 + 0x08 + 20].copy_from_slice(&40u32.to_le_bytes());
+        // Entry 1: blip_id 250
+        for (i, f) in [-777.5f32, 1234.25, 0.0, 0.0].iter().enumerate() {
+            group_buf[b4 + 0x28 + i * 4..b4 + 0x2c + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        group_buf[b4 + 0x28 + 16..b4 + 0x28 + 20].copy_from_slice(&250u32.to_le_bytes());
+
+        let mut mgr_buf = [0u8; 0x30];
+        mgr_buf[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        mgr_buf[0x18..0x20].copy_from_slice(&(group_buf.as_ptr() as u64).to_le_bytes());
+        let mgr_ptr: u64 = mgr_buf.as_ptr() as u64;
+        let fake_base: u64 = 0x2000;
+        rvas.g_map_marker_mgr = ((&mgr_ptr as *const u64) as u64) - fake_base;
+
+        let all = read_pausemap_poi_markers_all(fake_base, &rvas);
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&(40, [410.0, -920.0, 0.0])));
+        assert!(all.contains(&(250, [-777.5, 1234.25, 0.0])));
+    }
+
+    #[test]
+    fn waypoint_tracker_post_teleport_deprioritization_and_clean_clear() {
+        let mut tracker = WaypointTracker::default();
+        let base = 0x7FF6_2000_0000;
+
+        // Poll 1: Two simultaneous waypoints exist; PrimaryWaypoint wins initial static tie-break.
+        let both = [
+            WaypointCandidate {
+                source: WaypointSource::PrimaryWaypoint,
+                pos: [500.0, 500.0, 20.0],
+            },
+            WaypointCandidate {
+                source: WaypointSource::WaypointPin,
+                pos: [1200.0, -900.0, 25.0],
+            },
+        ];
+        let sel1 = tracker.update(base, &both, Some([0.0, 0.0])).expect("first");
+        assert_eq!(sel1.source, WaypointSource::PrimaryWaypoint);
+
+        // User teleports to PrimaryWaypoint (500, 500). PrimaryWaypoint stays stale in memory.
+        tracker.mark_teleported([500.0, 500.0]);
+
+        // Poll 2: PrimaryWaypoint is now deprioritized as already teleported; WaypointPin wins!
+        let sel2 = tracker
+            .update(base, &both, Some([500.0, 500.0]))
+            .expect("fresh pin should win over teleported slot");
+        assert_eq!(sel2.source, WaypointSource::WaypointPin);
+        assert_eq!(sel2.pos, [1200.0, -900.0, 25.0]);
+
+        // Poll 3: All waypoints cleared -> returns None with zero stale ghosts.
+        assert!(tracker.update(base, &[], Some([1200.0, -900.0])).is_none());
+
+        // Poll 4: Placing a brand-new waypoint back at (500, 500) works again cleanly.
+        let sel4 = tracker
+            .update(
+                base,
+                &[WaypointCandidate {
+                    source: WaypointSource::PrimaryWaypoint,
+                    pos: [500.0, 500.0, 20.0],
+                }],
+                Some([1200.0, -900.0]),
+            )
+            .expect("re-placed waypoint should work");
+        assert_eq!(sel4.source, WaypointSource::PrimaryWaypoint);
+        assert_eq!(sel4.pos, [500.0, 500.0, 20.0]);
+    }
+
+    #[test]
+    fn waypoint_tracker_cursor_fallback_never_overrides_explicit_waypoint() {
+        let mut tracker = WaypointTracker::default();
+        let base = 0x7FF6_3000_0000;
+
+        // Poll 1: Explicit waypoint placed at (300, 400).
+        let sel1 = tracker
+            .update(
+                base,
+                &[WaypointCandidate {
+                    source: WaypointSource::PrimaryWaypoint,
+                    pos: [300.0, 400.0, 12.0],
+                }],
+                Some([0.0, 0.0]),
+            )
+            .expect("explicit waypoint");
+        assert_eq!(sel1.source, WaypointSource::PrimaryWaypoint);
+
+        // Poll 2: MapFocus cursor moves around -> must NOT override explicit PrimaryWaypoint.
+        let sel2 = tracker
+            .update(
+                base,
+                &[
+                    WaypointCandidate {
+                        source: WaypointSource::PrimaryWaypoint,
+                        pos: [300.0, 400.0, 12.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::MapFocus,
+                        pos: [1000.0, 1000.0, 0.0],
+                    },
+                ],
+                Some([0.0, 0.0]),
+            )
+            .expect("explicit must beat cursor fallback");
+        assert_eq!(sel2.source, WaypointSource::PrimaryWaypoint);
+        assert_eq!(sel2.pos, [300.0, 400.0, 12.0]);
+
+        // Poll 3: Explicit waypoint cleared -> MapFocus fallback activates.
+        let sel3 = tracker
+            .update(
+                base,
+                &[WaypointCandidate {
+                    source: WaypointSource::MapFocus,
+                    pos: [1000.0, 1000.0, 0.0],
+                }],
+                Some([0.0, 0.0]),
+            )
+            .expect("cursor fallback when no explicit waypoint exists");
+        assert_eq!(sel3.source, WaypointSource::MapFocus);
+
+        // Poll 4: MapTarget moves more recently than MapFocus -> MapTarget wins among fallbacks.
+        let sel4 = tracker
+            .update(
+                base,
+                &[
+                    WaypointCandidate {
+                        source: WaypointSource::MapFocus,
+                        pos: [1000.0, 1000.0, 0.0],
+                    },
+                    WaypointCandidate {
+                        source: WaypointSource::MapTarget,
+                        pos: [1500.0, -500.0, 0.0],
+                    },
+                ],
+                Some([0.0, 0.0]),
+            )
+            .expect("newer cursor fallback");
+        assert_eq!(sel4.source, WaypointSource::MapTarget);
+        assert_eq!(sel4.pos, [1500.0, -500.0, 0.0]);
     }
 }

@@ -6052,6 +6052,20 @@ pub fn is_installed() -> bool {
     HOOK_INSTALLED.load(Ordering::Acquire)
 }
 
+/// Non-blocking snapshot of the hooked module base and RVA table for lightweight read-only
+/// background observers (such as 2 Hz waypoint recency tracking while paused in the Pause Map).
+pub fn active_base_and_rvas() -> Option<(u64, Arc<RvaTable>)> {
+    if !HOOK_INSTALLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = HOOK_STATE.try_lock().ok()?;
+    let active = guard.as_ref()?;
+    if active.base == 0 || !active.rvas.loaded {
+        return None;
+    }
+    Some((active.base, Arc::clone(&active.rvas)))
+}
+
 pub fn tick_count() -> u64 {
     MAIN_TICKS.load(Ordering::Relaxed)
 }
@@ -21701,6 +21715,7 @@ fn apply_clear_waypoint(base: u64, rvas: &RvaTable) {
     let clear_wp: extern "system" fn(u32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_waypoint_off) as usize) };
     clear_wp(2);
+    trainer::reset_waypoint_tracker();
 }
 
 /// Safe cross-map teleport: resolves exact World HeightMap ground Z and arms a short (~0.55s)
@@ -21720,6 +21735,7 @@ fn apply_teleport_safe(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
         dx * dx + dy * dy > 80.0 * 80.0
     });
     write_entity_pos(base, rvas, target, true);
+    trainer::mark_waypoint_teleported([target[0], target[1]]);
     if far_warp {
         if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
             *g = Some((target, 18));

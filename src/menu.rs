@@ -5185,6 +5185,21 @@ impl MenyooState {
         }
     }
 
+    /// Immediately polls the recency-aware waypoint tracker and syncs cached HUD/submenu fields.
+    fn refresh_active_waypoint_now(&mut self) {
+        let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+        if base == 0 || !self.rvas.loaded {
+            return;
+        }
+        if let Some(sel) = trainer::read_active_waypoint_detailed(base, &self.rvas) {
+            self.world.waypoint_xyz = Some(sel.pos);
+            self.world.waypoint_source = Some(sel.source.label());
+        } else {
+            self.world.waypoint_xyz = None;
+            self.world.waypoint_source = None;
+        }
+    }
+
     pub fn open_menu(&mut self) {
         self.is_open = true;
         self.current_sub = self.looc_sub;
@@ -5192,6 +5207,7 @@ impl MenyooState {
             self.current_op = 0;
         }
         self.clamp_selection(true);
+        self.refresh_active_waypoint_now();
         self.first_open_done = true;
         self.sync_bridge();
         self.dirty = true;
@@ -6092,6 +6108,9 @@ impl MenyooState {
         }
         self.current_sub = next;
         self.current_op = 0;
+        if matches!(next, SubmenuId::TeleportOptions | SubmenuId::WaypointManager) {
+            self.refresh_active_waypoint_now();
+        }
         if next == SubmenuId::Wardrobe {
             let mp = self.effective_active_metaped_type();
             self.wardrobe_cat_counts = WARDROBE_CATEGORIES
@@ -6446,7 +6465,7 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Main-Thread Cheats---"));
                 items.push(MenuItem::option("Replenish Player", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
                 items.push(MenuItem::option("Max All Player Stats", Action::MaxAllPlayerStats, "Maxes Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags", true));
-                items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
+                items.push(MenuItem::toggle("Player Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
                 items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes player stamina & health silently", true));
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)", true));
@@ -8487,7 +8506,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Explode Looked-At Car", Action::ExplodeLookedAtVehicle, "Raycasts your crosshair and detonates the vehicle you're looking at", true));
                 items.push(MenuItem::option("Toggle Vehicle Engine", Action::ToggleVehicleEngine, "Toggles vehicle engine state flag & callback on main thread", true));
                 items.push(MenuItem::option("Delete Current Vehicle", Action::DeleteCurrentVehicle, "Safely exits & removes current/last spawned vehicle via DestroyEntity", true));
-                items.push(MenuItem::toggle("Invincibility (God Mode)", self.veh_invincible, Action::ToggleVehInvincible, "True native DPF_NotDamagedByAnything + auto-repair on vehicle", true));
+                items.push(MenuItem::toggle("Vehicle Invincibility (God Mode)", self.veh_invincible, Action::ToggleVehInvincible, "True native DPF_NotDamagedByAnything + auto-repair on vehicle", true));
                 items.push(MenuItem::toggle("Invisible Vehicle", self.veh_invisible, Action::ToggleVehInvisible, "SetEntityAlpha(0) / ResetEntityAlpha on your current vehicle", true));
                 items.push(MenuItem::toggle("Freeze Vehicle Position", self.veh_frozen, Action::ToggleVehFrozen, "Freezes or unfreezes vehicle physics immediately", true));
                 items.push(MenuItem::toggle("Auto-Flip Upright Loop", self.veh_auto_flip, Action::ToggleVehAutoFlip, "Automatically flips your car upright if it rolls upside-down", true));
@@ -9039,13 +9058,14 @@ impl MenyooState {
             }
 
             SubmenuId::TeleportOptions => {
+                let wp_src = self.world.waypoint_source.unwrap_or("Waypoint");
                 let wp_dist_str = match (self.world.waypoint_xyz, self.world.player_xyz) {
                     (Some([wx, wy, _]), Some([px, py, _])) => {
                         let d = (wx - px).hypot(wy - py);
-                        format!("ACTIVE ({wx:.0}, {wy:.0}) [{d:.0}m] — Safe HeightMap Ground-Z. Press Enter or F6 anytime")
+                        format!("ACTIVE ({wx:.0}, {wy:.0}) [{d:.0}m] via {wp_src} — Safe HeightMap Ground-Z. Press Enter or F6 anytime")
                     }
                     (Some([wx, wy, _]), None) => {
-                        format!("ACTIVE ({wx:.0}, {wy:.0}) — Safe HeightMap Ground-Z. Press Enter or F6 anytime")
+                        format!("ACTIVE ({wx:.0}, {wy:.0}) via {wp_src} — Safe HeightMap Ground-Z. Press Enter or F6 anytime")
                     }
                     (None, _) => {
                         "No pin active — Open Pause Map (Esc/Start) -> Place Pin, OR open Waypoint Manager below (Shift+F6)".into()
@@ -9080,9 +9100,20 @@ impl MenyooState {
             SubmenuId::WaypointManager => {
                 let status_val = match (self.world.waypoint_xyz, self.world.player_xyz) {
                     (Some([wx, wy, _]), Some([px, py, _])) => {
-                        format!("{wx:.0}, {wy:.0} ({:.0}m)", (wx - px).hypot(wy - py))
+                        let d = (wx - px).hypot(wy - py);
+                        if let Some(src) = self.world.waypoint_source {
+                            format!("{wx:.0}, {wy:.0} ({d:.0}m · {src})")
+                        } else {
+                            format!("{wx:.0}, {wy:.0} ({d:.0}m)")
+                        }
                     }
-                    (Some([wx, wy, _]), None) => format!("{wx:.0}, {wy:.0}"),
+                    (Some([wx, wy, _]), None) => {
+                        if let Some(src) = self.world.waypoint_source {
+                            format!("{wx:.0}, {wy:.0} ({src})")
+                        } else {
+                            format!("{wx:.0}, {wy:.0}")
+                        }
+                    }
                     (None, _) => "None".into(),
                 };
                 items.push(MenuItem::tag(
@@ -11209,6 +11240,7 @@ impl MenyooState {
             self.current_sub = SubmenuId::WaypointManager;
             self.current_op = 1;
             self.is_open = true;
+            self.refresh_active_waypoint_now();
             BRIDGE.overlay_active.store(true, Ordering::Release);
         } else {
             self.execute(Action::TeleportWaypoint, 0);
@@ -12117,7 +12149,11 @@ impl MenyooState {
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if base == 0 {
                     self.push_toast("Teleport", "Preview Mode", "Launch game & drop a map waypoint to warp live.", Duration::from_secs(3), false);
-                } else if let Some((wp, is_map)) = trainer::read_active_waypoint(base, &self.rvas) {
+                } else if let Some(sel) = trainer::read_active_waypoint_detailed(base, &self.rvas) {
+                    let wp = sel.pos;
+                    let src_label = sel.source.label();
+                    self.world.waypoint_xyz = Some(wp);
+                    self.world.waypoint_source = Some(src_label);
                     let fallback_z = self
                         .world
                         .player_xyz
@@ -12132,10 +12168,10 @@ impl MenyooState {
                     };
                     match res {
                         Ok(()) => {
-                            let src = if is_map { "Map Waypoint" } else { "GPS Objective" };
+                            trainer::mark_waypoint_teleported([wp[0], wp[1]]);
                             self.push_toast(
                                 "Teleport",
-                                src,
+                                src_label,
                                 &format!("Warped safely to {:.0}, {:.0}, {:.0}", target[0], target[1], target[2]),
                                 Duration::from_secs(4),
                                 true,
@@ -12144,6 +12180,8 @@ impl MenyooState {
                         Err(e) => self.push_toast("Teleport", "Waypoint", e, Duration::from_secs(3), false),
                     }
                 } else {
+                    self.world.waypoint_xyz = None;
+                    self.world.waypoint_source = None;
                     self.push_toast(
                         "Waypoints",
                         "No Active Waypoint / Pin",
@@ -16112,6 +16150,8 @@ impl MenyooState {
             }
             Action::ClearWaypoint => {
                 if hook::enqueue(MainThreadCmd::ClearWaypoint) {
+                    self.world.waypoint_xyz = None;
+                    self.world.waypoint_source = None;
                     self.push_toast("Waypoint Manager", "Waypoint Cleared", "Cleared active map/GPS waypoint.", Duration::from_secs(3), false);
                 }
             }
@@ -19038,8 +19078,17 @@ mod tests {
         s.enter_sub(SubmenuId::Favorites);
         let fav_items = s.build_items();
         assert_eq!(fav_items.len(), 2);
-        assert!(fav_items[0].label.contains("Invincibility"));
+        assert_eq!(fav_items[0].label, "Player Invincibility (God Mode)");
         assert_eq!(fav_items[1].label, "Fly Speed");
+
+        // Player & Vehicle God Mode remain clearly distinguishable when both are favorited.
+        let vo = s.build_items_for(SubmenuId::VehicleOptions);
+        let vgod = vo
+            .iter()
+            .find(|it| matches!(it.action, Action::ToggleVehInvincible))
+            .unwrap();
+        assert_eq!(vgod.label, "Vehicle Invincibility (God Mode)");
+        assert_ne!(fav_items[0].label, vgod.label);
 
         // Toggle God Mode ON from inside Favorites -> marked modified -> Square/R resets back to OFF!
         s.current_op = 0;
