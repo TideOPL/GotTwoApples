@@ -466,3 +466,23 @@ functions holding all four car-input names. It needs `pefile` from `re-tools/pyl
 ## Files
 
 - `NOTES.md` (this file), `tools/*.py` (helpers above, no third-party code).
+
+---
+
+## 9. Addendum: exact native names (PS5 handler table)
+
+`leonida-natives.tsv` names 440 of the 461 game functions the payload calls (name, call count, our Xbox
+handler, hash). It joins each PS5 handler address with the `ps5_handler` column of
+github `NotHGM/gta6-hash-database` `data/natives/natives.tsv` (hash → PS5 handler), then the hash with
+VISE `profiles/natives.1.0.2.1.json` (hash → our handler). Native hashes are the same on every platform.
+
+Corrections and confirmations to section 6:
+- `game+0x6b69ae0` is **SET_ENTITY_COORDS_NO_OFFSET**, not SET_ENTITY_VELOCITY (that one is `0x6b61490`,
+  21 calls). With `0x6b5fa60` = SET_ENTITY_HEADING, the pair at `0x8ec6e` is a **position snap**.
+- Confirmed: TASK_GO_STRAIGHT_TO_COORD (`0x6d308a0`, ours `0x044C5BE0`), TASK_ACHIEVE_HEADING
+  (`0x6d29cd0`, ours `0x044C42E0`), TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD, GET_ENTITY_COORDS.
+- `0x6b64340` is GET_ENTITY_SPEED_VECTOR; `0x6aeeb50` is GET_VEHICLE_PED_IS_USING.
+- Also called and worth a look: SET_VEHICLE_STEER_BIAS (5), SET_VEHICLE_HANDBRAKE (3),
+  SET_VEHICLE_FORWARD_SPEED (2), SET_ENTITY_ANGULAR_VELOCITY (7), _UPDATE_PED_TASK_TRAVEL_SPEED (2),
+  FORCE_PED_MOTION_STATE (2), SET_ENTITY_ALPHA / RESET_ENTITY_ALPHA, the *_DENSITY_MULTIPLIER_THIS_FRAME set,
+  and the wanted set (SET_PLAYER_WANTED_LEVEL, _SET_WANTED_SUPPRESSED, REPORT_POLICE_SPOTTED_PLAYER…).
