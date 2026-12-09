@@ -1857,6 +1857,12 @@ pub struct RvaTable {
     pub fn_task_go_straight_to_coord_h: u64,
     /// `(CPed*, f32 0..=3)`: how fast the ped wants to move (1 walk, 2 run, 3 sprint).
     pub fn_set_ped_desired_move_blend_ratio: u64,
+    /// `(&ScriptHandle ped, f32 heading in radians, i32 timeout ms)`: TASK_ACHIEVE_HEADING's
+    /// implementation (handler 0x044C42E0 passes cells 0-1, 2 and 3; it wraps the heading with ±π).
+    pub fn_task_achieve_heading_h: u64,
+    /// `(CPed*, f32 speed m/s) -> f32`: _PED_GET_MOVE_BLEND_RATIO_FOR_SPEED's implementation
+    /// (handler 0x04BD3050; the ped's own walk style; 0.0 for a null ped).
+    pub fn_ped_get_move_blend_ratio_for_speed: u64,
     /// `(CPed*, bool)`: the ped keeps its task.
     pub fn_set_ped_keep_task: u64,
     /// `(&ScriptHandle ped, bool)`: the ped ignores what happens around it.
@@ -2999,6 +3005,8 @@ impl RvaTable {
         t.fn_is_ped_a_player_by_id = parse_json_hex(&text, "is_ped_a_player_by_id").unwrap_or(0);
         t.fn_task_go_straight_to_coord_h = parse_json_hex(&text, "task_go_straight_to_coord_h").unwrap_or(0);
         t.fn_set_ped_desired_move_blend_ratio = parse_json_hex(&text, "set_ped_desired_move_blend_ratio").unwrap_or(0);
+        t.fn_task_achieve_heading_h = parse_json_hex(&text, "task_achieve_heading_h").unwrap_or(0);
+        t.fn_ped_get_move_blend_ratio_for_speed = parse_json_hex(&text, "ped_get_move_blend_ratio_for_speed").unwrap_or(0);
         t.fn_set_ped_keep_task = parse_json_hex(&text, "set_ped_keep_task").unwrap_or(0);
         t.fn_set_blocking_of_non_temporary_events_h =
             parse_json_hex(&text, "set_blocking_of_non_temporary_events_h").unwrap_or(0);
@@ -3915,6 +3923,8 @@ impl RvaTable {
             self.fn_is_ped_a_player_by_id,
             self.fn_task_go_straight_to_coord_h,
             self.fn_set_ped_desired_move_blend_ratio,
+            self.fn_task_achieve_heading_h,
+            self.fn_ped_get_move_blend_ratio_for_speed,
             self.fn_set_ped_keep_task,
             self.fn_set_blocking_of_non_temporary_events_h,
             self.fn_task_wander_standard_h,
@@ -10148,6 +10158,26 @@ mod tests {
         let label = b"~y~Sports Coupe~s~\0";
         let cleaned = read_clean_cstr_name_fast(&mut reader, label.as_ptr() as u64);
         assert_eq!(cleaned.as_deref(), Some("Sports Coupe"));
+    }
+
+    #[test]
+    fn walk_keys_load_from_the_shipped_files() {
+        // Co-op copies' walking (coop::loco): the turn order and the game's speed-to-blend map.
+        let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config/rvas.json")).expect("config/rvas.json");
+        assert_eq!(parse_json_hex(&shipped, "task_achieve_heading_h"), Some(0x5e5_3090));
+        assert_eq!(parse_json_hex(&shipped, "ped_get_move_blend_ratio_for_speed"), Some(0x4be_6210));
+        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config/rvas.example.json")).expect("config/rvas.example.json");
+        for key in ["task_achieve_heading_h", "ped_get_move_blend_ratio_for_speed"] {
+            assert_eq!(parse_json_hex(&example, key), Some(0), "{key} in rvas.example.json");
+        }
+        let dir = std::env::temp_dir().join(format!("menyoo_rva_walk_keys_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("rvas.json"), &shipped).expect("write rvas");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((t.fn_task_achieve_heading_h, t.fn_ped_get_move_blend_ratio_for_speed), (0x5e5_3090, 0x4be_6210));
+        assert_eq!((t.fn_task_go_straight_to_coord_h, t.fn_set_ped_desired_move_blend_ratio), (0x44e_7260, 0x44e_db50));
     }
 
     #[test]

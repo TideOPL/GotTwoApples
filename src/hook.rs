@@ -2422,9 +2422,13 @@ struct CoopPeerSide {
     leader_try: Option<Instant>,
     /// Last time a standing person was turned to face the way the player faces.
     face_at: Option<Instant>,
-    /// Pace of the last walk order (0 none, 1 walk, 2 run, 3 sprint) and when it was given.
+    /// Pace of the last walk order (0 none, 1 walk, 2 run, 3 sprint) and when it was given. With
+    /// go-straight walking (`coop::loco`): non-zero while an order of ours is in place; the
+    /// action code sets 0 when it replaces the copy's task.
     pace: u8,
     pace_at: Option<Instant>,
+    /// Go-straight walking (`coop::loco`, no hidden leader).
+    loco: crate::coop::loco::Walker,
     /// Since when the person has been well behind; if the walk orders never work, they are moved
     /// directly instead (the old way).
     far_since: Option<Instant>,
@@ -2528,6 +2532,7 @@ impl CoopPeerSide {
             face_at: None,
             pace: 0,
             pace_at: None,
+            loco: crate::coop::loco::Walker::default(),
             far_since: None,
             follow_broken: false,
             acts_seen: None,
@@ -30965,10 +30970,13 @@ fn traffic_missing_once(bit: u8, what: &str) {
 #[derive(Clone, Copy, Debug)]
 struct TrafficPedSide {
     entity: u64,
+    /// The older walk orders (`[coop] loco = false`, or go-straight missing from rvas.json): the
+    /// point, when, and the pace (0 standing, 1 walk, 2 run, 3 sprint).
     target: [f32; 3],
     at: Option<Instant>,
-    /// 0 standing, 1 walk, 2 run, 3 sprint.
     pace: u8,
+    /// Go-straight orders with a continuous pace (`coop::loco`).
+    walker: crate::coop::loco::Walker,
 }
 
 /// `task_go_straight_to_coord_h`'s second argument, as its native handler (0x044C5BE0) copies it
@@ -32162,10 +32170,354 @@ fn apply_traffic_hit(base: u64, rvas: &RvaTable, o: &crate::coop::traffic::HitOr
     }
 }
 
-/// Walks a pedestrian copy to where the owner's person is: a go-straight order towards a little
-/// ahead of them at their pace (renewed every second, or when they turn or change pace), small
-/// drifts eased back without stopping the walk, a jump or more than 3 m put right.
-fn walk_traffic_ped(base: u64, rvas: &RvaTable, side: &mut TrafficPedSide, d: &crate::coop::traffic::PedDraw, now: Instant) {
+/// Walks a pedestrian copy to where the owner's person is (`coop::loco`, as friends' copies):
+/// a go-straight order towards a point a quarter second (plus a speed term) ahead of them,
+/// renewed only when that point moves or turns and never within 8 frames of the last; a
+/// continuous move blend every frame; a turn when standing; no position writes; put right only
+/// past `loco_snap_m`, after a jump or without progress. With `[coop] loco = false` or without
+/// the go-straight key: the older walk orders ([`walk_traffic_ped_old`]).
+fn walk_traffic_ped(base: u64, rvas: &RvaTable, side: &mut TrafficPedSide, d: &crate::coop::traffic::PedDraw, frame: u64, now: Instant) {
+    use crate::coop::loco;
+    let s = loco::settings();
+    if !walk_mode(rvas, &s) {
+        walk_traffic_ped_old(base, rvas, side, d, now);
+        return;
+    }
+    let st = &d.sampled.state;
+    let Some((_, f, _, here)) = trainer::read_entity_basis_and_pos(d.entity, rvas) else {
+        return;
+    };
+    let input = loco::Input {
+        frame,
+        pos: st.pos,
+        vel: st.vel,
+        heading_deg: st.heading_deg,
+        here,
+        here_heading_deg: (-f[0]).atan2(f[1]).to_degrees(),
+        snapped: d.sampled.snapped,
+    };
+    let plan = {
+        let mut budget = LOCO_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        side.walker.plan(&s, &input, &mut budget, false)
+    };
+    if plan.snap.is_some() {
+        let (sn, cs) = st.heading_deg.to_radians().sin_cos();
+        let _ = teleport_entity_native(base, rvas, d.entity, st.pos, Some(([cs, sn, 0.0], [-sn, cs, 0.0])), false);
+        set_entity_velocity_native(base, rvas, d.entity, [0.0, 0.0, 0.0]);
+        walk_note(false, &plan, None, true);
+        return;
+    }
+    let (blend, given) = carry_out_walk_plan(base, rvas, d.entity, &s, &plan);
+    if !given {
+        // The order could not be given (no script handle): asked again past the floor.
+        side.walker.forget();
+    }
+    walk_note(false, &plan, blend, given);
+}
+
+/// Task orders given to co-op copies this frame, all copies together (`coop::loco::Budget`).
+static LOCO_BUDGET: Mutex<crate::coop::loco::Budget> = Mutex::new(crate::coop::loco::Budget::new());
+
+/// The "Co-op: walk:" lines: counts since the last line, and what was said once.
+#[derive(Default)]
+struct WalkLog {
+    since: Option<Instant>,
+    friends: crate::coop::loco::Stats,
+    traffic: crate::coop::loco::Stats,
+    /// How copies are walked as last said (true: go-straight orders), with the tuning then.
+    mode_said: Option<(bool, crate::coop::loco::Settings, bool, bool)>,
+    turn_missing_said: bool,
+    game_blend_odd_said: bool,
+    snap_said_at: Option<Instant>,
+}
+
+static WALK_LOG: Mutex<Option<WalkLog>> = Mutex::new(None);
+
+fn with_walk_log<R>(f: impl FnOnce(&mut WalkLog) -> R) -> R {
+    let mut g = WALK_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(WalkLog::default))
+}
+
+/// Whether copies are walked with go-straight orders (`coop::loco`): `[coop] loco` on and the
+/// go-straight and move-blend keys in rvas.json. Says so (and the tuning) when it changes.
+fn walk_mode(rvas: &RvaTable, s: &crate::coop::loco::Settings) -> bool {
+    let keys = rvas.fn_task_go_straight_to_coord_h != 0 && rvas.fn_set_ped_desired_move_blend_ratio != 0;
+    let on = s.enabled && keys;
+    let now = (on, *s, rvas.fn_task_achieve_heading_h != 0, rvas.fn_ped_get_move_blend_ratio_for_speed != 0);
+    with_walk_log(|log| {
+        if log.mode_said != Some(now) {
+            log.mode_said = Some(now);
+            crate::coop::coop_log(&if on {
+                format!(
+                    "walk: copies of players and traffic people walk with go-straight orders: lead {} ms + {} ms per m/s ahead, new order when that point moves {} m or turns {} deg (at least {} frames apart, at most {} orders a frame), pace from {} (walk/run/sprint {}/{}/{} m/s, catch-up {} m/s per m), standing turns past {} deg ({}), put right past {} m or after {} frames without progress",
+                    s.lead_ms,
+                    s.lead_speed_ms,
+                    s.renew_m,
+                    s.renew_deg,
+                    s.min_frames,
+                    s.orders_per_frame,
+                    if s.game_blend && now.3 { "the game's speed-to-blend map" } else { "our walk/run/sprint map" },
+                    s.walk_mps,
+                    s.run_mps,
+                    s.sprint_mps,
+                    s.catchup,
+                    s.turn_deg,
+                    if now.2 { "achieve-heading orders" } else { "task_achieve_heading_h missing from rvas.json: not turned" },
+                    s.snap_m,
+                    s.stuck_frames,
+                )
+            } else if !s.enabled {
+                "walk: [coop] loco = false: players' copies follow a hidden leader and traffic people get the older walk orders".to_owned()
+            } else {
+                "walk: task_go_straight_to_coord_h or set_ped_desired_move_blend_ratio is missing from rvas.json: players' copies follow a hidden leader and traffic people get the older walk orders".to_owned()
+            });
+        }
+    });
+    on
+}
+
+/// Counts a copy's plan (orders only when they were given) and the blend set on it.
+fn walk_note(friend: bool, plan: &crate::coop::loco::Plan, blend: Option<(f32, bool)>, given: bool) {
+    with_walk_log(|log| {
+        let st = if friend { &mut log.friends } else { &mut log.traffic };
+        if given {
+            st.note(plan);
+        } else {
+            st.note(&crate::coop::loco::Plan { go: None, turn: None, ..*plan });
+        }
+        if let Some((b, game)) = blend {
+            st.blend(b, game);
+        }
+    });
+}
+
+/// How many copies were walked this frame (the line says the most).
+fn walk_log_copies(friend: bool, n: usize) {
+    with_walk_log(|log| {
+        let st = if friend { &mut log.friends } else { &mut log.traffic };
+        st.copies = st.copies.max(u32::try_from(n).unwrap_or(u32::MAX));
+    });
+}
+
+/// Every 5 s: one "Co-op: walk:" line for players' copies and one for traffic people, when
+/// anything was walked.
+fn walk_log_tick(now: Instant) {
+    let lines = with_walk_log(|log| {
+        let since = *log.since.get_or_insert(now);
+        let secs = now.saturating_duration_since(since).as_secs_f32();
+        if secs < 5.0 {
+            return Vec::new();
+        }
+        let lines: Vec<String> = [log.friends.line("players' copies", secs), log.traffic.line("traffic people", secs)].into_iter().flatten().collect();
+        log.friends = crate::coop::loco::Stats::default();
+        log.traffic = crate::coop::loco::Stats::default();
+        log.since = Some(now);
+        lines
+    });
+    for l in lines {
+        crate::coop::coop_log(&l);
+    }
+}
+
+/// Gives a walk plan's pace and orders to a copy: the move blend for its speed (the game's map
+/// when it answers sanely, else ours), the go-straight order (blend at least 1, as ViceOnline),
+/// the turn order. Returns the blend set (and whether it was the game's) and false when an order
+/// could not be given (no script handle).
+fn carry_out_walk_plan(
+    base: u64,
+    rvas: &RvaTable,
+    ent: u64,
+    s: &crate::coop::loco::Settings,
+    plan: &crate::coop::loco::Plan,
+) -> (Option<(f32, bool)>, bool) {
+    use crate::coop::loco;
+    let blend = plan.speed.map(|v| {
+        let game = (s.game_blend && rvas.fn_ped_get_move_blend_ratio_for_speed != 0).then(|| {
+            // SAFETY: `_PED_GET_MOVE_BLEND_RATIO_FOR_SPEED`'s implementation `(CPed*, f32 m/s) -> f32`
+            // (its handler 0x04BD3050 resolves the ped with 0x0526E340 and passes the speed in
+            // xmm1; the result comes back in xmm0; a null ped gives 0.0). `ent` is live this frame.
+            let f: extern "system" fn(u64, f32) -> f32 =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_get_move_blend_ratio_for_speed) as usize) };
+            f(ent, v)
+        });
+        let (b, from_game) = loco::pick_blend(s, v, game);
+        if let Some(g) = game
+            && !from_game
+        {
+            with_walk_log(|log| {
+                if !log.game_blend_odd_said {
+                    log.game_blend_odd_said = true;
+                    crate::coop::coop_log(&format!(
+                        "walk: the game's speed-to-blend answer looked wrong ({g} for {v:.2} m/s): our walk/run/sprint map is used whenever that happens (set loco_game_blend = false to always use ours)"
+                    ));
+                }
+            });
+        }
+        (b, from_game)
+    });
+    let mut given = true;
+    if let Some(go) = plan.go {
+        let b = blend.map_or(1.0, |(b, _)| b).max(1.0);
+        given &= walk_go_straight(base, rvas, ent, go.target, go.heading_deg, b);
+    }
+    if let Some(h) = plan.turn {
+        given &= walk_turn(base, rvas, ent, h);
+    }
+    if let Some((b, _)) = blend {
+        // After the order: the pace of this frame is the continuous one.
+        // SAFETY: verified `set_ped_desired_move_blend_ratio(CPed*, f32 0..=3)` (NOTES 3.2).
+        let set_blend: extern "system" fn(u64, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_desired_move_blend_ratio) as usize) };
+        set_blend(ent, b.clamp(0.0, 3.0));
+    }
+    (blend, given)
+}
+
+/// A go-straight order: to `target` at `blend`, no timeout, turning to `heading_deg` on arrival.
+fn walk_go_straight(base: u64, rvas: &RvaTable, ent: u64, target: [f32; 3], heading_deg: f32, blend: f32) -> bool {
+    if rvas.fn_task_go_straight_to_coord_h == 0 || !target.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, ent) else {
+        return false;
+    };
+    let params = GoStraightParams {
+        target: [target[0], target[1], target[2], 0.0],
+        move_blend: blend.clamp(0.0, 3.0),
+        timeout_ms: -1,
+        flag: 0,
+        _pad18: [0; 3],
+        unknown_1c: crate::coop::loco::SLIDE_M,
+        // The implementation wraps it with ±π (0x011F2B40): radians. 40000 is its "no final
+        // heading" value (constant 0x0615B728).
+        final_heading: if heading_deg.is_finite() { heading_deg.to_radians() } else { 40000.0 },
+        face_entity: [0; 4],
+        _pad34: [0; 3],
+        face_pos: [0.0; 4],
+    };
+    // SAFETY: `task_go_straight_to_coord_h(&ScriptHandle, &GoStraightParams)`, layout at its struct.
+    let go: extern "system" fn(*const trainer::ScriptHandle, *const GoStraightParams) =
+        unsafe { std::mem::transmute((base + rvas.fn_task_go_straight_to_coord_h) as usize) };
+    go(&h, &params);
+    true
+}
+
+/// A turn-to-heading order (TASK_ACHIEVE_HEADING, 1.5 s timeout). Without its key: not turned
+/// (said once), and not counted as a failure.
+fn walk_turn(base: u64, rvas: &RvaTable, ent: u64, heading_deg: f32) -> bool {
+    if rvas.fn_task_achieve_heading_h == 0 {
+        with_walk_log(|log| {
+            if !log.turn_missing_said {
+                log.turn_missing_said = true;
+                crate::coop::coop_log("walk: task_achieve_heading_h is missing from rvas.json: standing copies are not turned to face the way they face");
+            }
+        });
+        return true;
+    }
+    if !heading_deg.is_finite() {
+        return false;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, ent) else {
+        return false;
+    };
+    // SAFETY: TASK_ACHIEVE_HEADING's implementation `(&ScriptHandle, f32 heading, i32 timeout ms)`:
+    // its handler 0x044C42E0 copies arg cells 0-1 (the handle) and passes cell 2 in xmm1 and cell 3
+    // in r8d; the implementation wraps the heading with ±π, so radians.
+    let turn: extern "system" fn(*const trainer::ScriptHandle, f32, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_task_achieve_heading_h) as usize) };
+    turn(&h, heading_deg.to_radians(), crate::coop::loco::TURN_TIMEOUT_MS);
+    true
+}
+
+/// Walks the copy of another player on foot (`coop::loco`): go-straight orders towards a point a
+/// little ahead of them, renewed only on change and never within `loco_min_frames` of the last;
+/// a continuous pace every frame; a turn when standing; no position writes. Put where they are
+/// only past `loco_snap_m`, after a jump, or without progress. Emotes and gunfire keep the small
+/// nudges they had (a walk order would stop them); jumps, falls and punches play out.
+#[allow(clippy::too_many_arguments)]
+fn walk_coop_peer(
+    base: u64,
+    rvas: &RvaTable,
+    st: &mut CoopPeerSide,
+    p_ptr: u64,
+    peer: &crate::coop::RemotePeerRenderState,
+    hold: u8,
+    s: &crate::coop::loco::Settings,
+    frame: u64,
+    now: Instant,
+) {
+    use crate::coop::loco;
+    let Some((_, f, _, here)) = trainer::read_entity_basis_and_pos(p_ptr, rvas) else {
+        return;
+    };
+    let target_pos = peer.interp_pos;
+    let err = [target_pos[0] - here[0], target_pos[1] - here[1], target_pos[2] - here[2]];
+    let dist = (err[0].powi(2) + err[1].powi(2) + err[2].powi(2)).sqrt();
+    if st.pace == 0 {
+        // A shot, an emote, a punch or a fall took over the copy's task: ordered afresh.
+        st.loco.forget();
+    }
+    if hold == 2 && dist <= 10.0 {
+        // Mid-jump, falling over or punching: let it play out.
+        st.loco.forget();
+        st.pace = 0;
+        return;
+    }
+    if hold == 1 && dist <= s.snap_m && !peer.snapped {
+        // An emote or gunfire is playing: a walk order would stop it, so only nudge them.
+        if dist > 0.5 {
+            let _ = set_entity_position_light(p_ptr, [here[0] + err[0] * 0.2, here[1] + err[1] * 0.2, here[2] + err[2] * 0.2]);
+        }
+        st.loco.forget();
+        st.pace = 0;
+        return;
+    }
+    let input = loco::Input {
+        frame,
+        pos: target_pos,
+        vel: peer.vel,
+        heading_deg: peer.interp_heading_deg,
+        here,
+        here_heading_deg: (-f[0]).atan2(f[1]).to_degrees(),
+        snapped: peer.snapped,
+    };
+    let plan = {
+        let mut budget = LOCO_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        st.loco.plan(s, &input, &mut budget, true)
+    };
+    if let Some(why) = plan.snap {
+        let (sn, cs) = peer.interp_heading_deg.to_radians().sin_cos();
+        let _ = teleport_entity_native(base, rvas, p_ptr, target_pos, Some(([cs, sn, 0.0], [-sn, cs, 0.0])), false);
+        set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+        st.pace = 0;
+        walk_note(true, &plan, None, true);
+        let say = with_walk_log(|log| {
+            let due = log.snap_said_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
+            if due {
+                log.snap_said_at = Some(now);
+            }
+            due
+        });
+        if say {
+            crate::coop::coop_log(&format!("walk: {}'s copy put where they are: {} ({:.1} m off)", peer.name, why.word(), plan.err_m));
+        }
+        return;
+    }
+    let (blend, given) = carry_out_walk_plan(base, rvas, p_ptr, s, &plan);
+    if given && (plan.go.is_some() || plan.turn.is_some()) {
+        // An order of ours is in place (the action code sets 0 when it replaces it).
+        st.pace = 1;
+    }
+    if !given {
+        st.loco.forget();
+    }
+    walk_note(true, &plan, blend, given);
+}
+
+/// The older walk orders for a pedestrian copy: a go-straight order towards a little ahead of them
+/// at their pace (renewed every second, or when they turn or change pace), small drifts eased
+/// back without stopping the walk, a jump or more than 3 m put right.
+fn walk_traffic_ped_old(base: u64, rvas: &RvaTable, side: &mut TrafficPedSide, d: &crate::coop::traffic::PedDraw, now: Instant) {
     let st = &d.sampled.state;
     let Some((_, _, _, here)) = trainer::read_entity_basis_and_pos(d.entity, rvas) else {
         return;
@@ -32207,7 +32559,8 @@ fn walk_traffic_ped(base: u64, rvas: &RvaTable, side: &mut TrafficPedSide, d: &c
             flag: 0,
             _pad18: [0; 3],
             unknown_1c: 0.0,
-            final_heading: st.heading_deg,
+            // Radians: the implementation wraps it with ±π (0x011F2B40).
+            final_heading: st.heading_deg.to_radians(),
             face_entity: [0; 4],
             _pad34: [0; 3],
             face_pos: [0.0; 4],
@@ -32651,19 +33004,28 @@ fn step_coop_traffic(
                 // Lying there: walked again from scratch when back on their feet.
                 if let Some(s) = sides.iter_mut().find(|s| s.entity == p.entity) {
                     (s.at, s.pace) = (None, 0);
+                    s.walker.forget();
                 }
                 continue;
             }
             let i = match sides.iter().position(|s| s.entity == p.entity) {
                 Some(i) => i,
                 None => {
-                    sides.push(TrafficPedSide { entity: p.entity, target: p.sampled.state.pos, at: None, pace: 0 });
+                    sides.push(TrafficPedSide {
+                        entity: p.entity,
+                        target: p.sampled.state.pos,
+                        at: None,
+                        pace: 0,
+                        walker: crate::coop::loco::Walker::default(),
+                    });
                     sides.len() - 1
                 }
             };
-            walk_traffic_ped(base, rvas, &mut sides[i], p, now);
+            walk_traffic_ped(base, rvas, &mut sides[i], p, tick, now);
         }
+        walk_log_copies(false, sides.len());
     }
+    walk_log_tick(now);
     // Followers with hits on (and anyone showing another player's police units): the copies near
     // the player, read for what was done to them here.
     if t.damageable {
@@ -33127,6 +33489,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Your own seat, which nobody else is put in.
     let my_seat = cur_veh.map(|v| (v, game_seat.or(local_seat).unwrap_or(0)));
     let due = |t: Option<Instant>, secs: f32| t.is_none_or(|t| now.duration_since(t).as_secs_f32() >= secs);
+    let loco_s = crate::coop::loco::settings();
+    let mut walked = 0usize;
     for peer in actions.peers {
         let target_pos = peer.interp_pos;
         let target_heading = peer.interp_heading_deg;
@@ -33226,7 +33590,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         } else if !seated && peer.in_vehicle {
             // In a car not shown here (yet): kept with it, lightly (no task reset, no velocity).
             let _ = set_entity_position_light(p_ptr, target_pos);
+        } else if !seated && !swimming && walk_mode(rvas, &loco_s) {
+            // On foot: walked with go-straight orders and a continuous pace (`coop::loco`); the
+            // hidden leader is not needed.
+            if st.leader != 0 {
+                destroy_coop_leaders(base, rvas, [st.leader]);
+                st.leader = 0;
+            }
+            walked += 1;
+            walk_coop_peer(base, rvas, st, p_ptr, &peer, hold, &loco_s, tick, now);
         } else if !seated {
+            // Swimming, `[coop] loco = false` or the go-straight keys missing: the copy follows a
+            // hidden leader, as before.
             let (sn, cs) = target_heading.to_radians().sin_cos();
             let basis = ([cs, sn, 0.0], [-sn, cs, 0.0]);
             // The hidden copy stands exactly where they are.
@@ -33346,6 +33721,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         // How they look.
         apply_coop_peer_looks(base, rvas, st, p_ptr, &peer, now);
     }
+    walk_log_copies(true, walked);
     drop(side);
     if !crate::coop::is_active() {
         // The session ended this tick (kicked, server gone, another version).

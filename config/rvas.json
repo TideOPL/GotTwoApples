@@ -989,6 +989,8 @@
     "is_ped_a_player_by_id": "0x04E52860",
     "task_go_straight_to_coord_h": "0x044E7260",
     "set_ped_desired_move_blend_ratio": "0x044EDB50",
+    "task_achieve_heading_h": "0x05E53090",
+    "ped_get_move_blend_ratio_for_speed": "0x04BE6210",
     "set_ped_keep_task": "0x02144690",
     "set_blocking_of_non_temporary_events_h": "0x013CE0A0",
     "task_wander_standard_h": "0x05E52770",

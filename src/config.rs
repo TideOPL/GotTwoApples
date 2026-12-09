@@ -578,6 +578,9 @@ pub struct MenyooConfig {
     pub coop_traffic_update_hz: u8,
     pub coop_traffic_grace_ms: u16,
     pub coop_traffic_hits: bool,
+    /// How copies of other players and traffic people are walked (`[coop] loco*`: go-straight
+    /// orders a little ahead of them, a continuous pace, turns when standing; `coop::loco`).
+    pub coop_loco: crate::coop::loco::Settings,
     /// Discord Rich Presence settings (`[discord]` section in `TidesTrainer.ini`).
     pub discord_rpc_enabled: bool,
     pub discord_app_title: String,
@@ -863,6 +866,7 @@ impl Default for MenyooConfig {
             coop_traffic_update_hz: 20,
             coop_traffic_grace_ms: 1500,
             coop_traffic_hits: true,
+            coop_loco: crate::coop::loco::Settings::DEFAULT,
             discord_rpc_enabled: true,
             discord_app_title: "Claude Theft Auto".to_owned(),
             discord_large_image: "cta_cover".to_owned(),
@@ -999,13 +1003,14 @@ impl MenyooConfig {
         }
     }
 
+    /// Reads the ini (defaults without one). Also hands the `[coop] loco*` tuning to `coop::loco`,
+    /// so the trainer's start and Ctrl+F7 both put it in use.
     pub fn load(dir: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(dir.join(CONFIG_FILE_NAME))
+        let cfg = std::fs::read_to_string(dir.join(CONFIG_FILE_NAME))
             .or_else(|_| std::fs::read_to_string(dir.join(LEGACY_CONFIG_FILE_NAME)))
-        else {
-            return Self::default();
-        };
-        Self::parse_ini(&text)
+            .map_or_else(|_| Self::default(), |text| Self::parse_ini(&text));
+        crate::coop::loco::set_settings(cfg.coop_loco);
+        cfg
     }
 
     pub fn parse_ini(text: &str) -> Self {
@@ -1366,6 +1371,38 @@ impl MenyooConfig {
                     }
                 }
                 ("coop", "traffic_hits") => cfg.coop_traffic_hits = b(),
+                ("coop", "loco") => cfg.coop_loco.enabled = b(),
+                ("coop", "loco_game_blend") => cfg.coop_loco.game_blend = b(),
+                ("coop", key @ ("loco_lead_ms" | "loco_lead_speed_ms" | "loco_min_frames" | "loco_stuck_frames" | "loco_orders_per_frame")) => {
+                    // Not a number: the default stays; out of range: the nearest end (clamped below).
+                    if let Ok(n) = v.trim().parse::<u32>() {
+                        let l = &mut cfg.coop_loco;
+                        match key {
+                            "loco_lead_ms" => l.lead_ms = n,
+                            "loco_lead_speed_ms" => l.lead_speed_ms = n,
+                            "loco_min_frames" => l.min_frames = n,
+                            "loco_stuck_frames" => l.stuck_frames = n,
+                            _ => l.orders_per_frame = n,
+                        }
+                    }
+                }
+                ("coop", key @ ("loco_renew_m" | "loco_renew_deg" | "loco_turn_deg" | "loco_snap_m" | "loco_walk_mps" | "loco_run_mps" | "loco_sprint_mps" | "loco_catchup")) => {
+                    if let Ok(x) = v.trim().parse::<f32>()
+                        && x.is_finite()
+                    {
+                        let l = &mut cfg.coop_loco;
+                        match key {
+                            "loco_renew_m" => l.renew_m = x,
+                            "loco_renew_deg" => l.renew_deg = x,
+                            "loco_turn_deg" => l.turn_deg = x,
+                            "loco_snap_m" => l.snap_m = x,
+                            "loco_walk_mps" => l.walk_mps = x,
+                            "loco_run_mps" => l.run_mps = x,
+                            "loco_sprint_mps" => l.sprint_mps = x,
+                            _ => l.catchup = x,
+                        }
+                    }
+                }
                 ("discord", "enabled") | ("settings", "discord_rpc_enabled") => {
                     cfg.discord_rpc_enabled = b();
                 }
@@ -1400,7 +1437,46 @@ impl MenyooConfig {
             cfg.freecam_up_vk = 0x45;
             cfg.freecam_down_vk = 0x51;
         }
+        cfg.coop_loco = cfg.coop_loco.clamped();
         cfg
+    }
+
+    /// The `[coop] loco*` lines of the ini.
+    fn format_loco_ini(&self) -> String {
+        let l = self.coop_loco.clamped();
+        let b = |v: bool| if v { "true" } else { "false" };
+        format!(
+            "loco = {}\n\
+             loco_lead_ms = {}\n\
+             loco_lead_speed_ms = {}\n\
+             loco_renew_m = {}\n\
+             loco_renew_deg = {}\n\
+             loco_min_frames = {}\n\
+             loco_turn_deg = {}\n\
+             loco_snap_m = {}\n\
+             loco_stuck_frames = {}\n\
+             loco_orders_per_frame = {}\n\
+             loco_walk_mps = {}\n\
+             loco_run_mps = {}\n\
+             loco_sprint_mps = {}\n\
+             loco_catchup = {}\n\
+             loco_game_blend = {}\n",
+            b(l.enabled),
+            l.lead_ms,
+            l.lead_speed_ms,
+            l.renew_m,
+            l.renew_deg,
+            l.min_frames,
+            l.turn_deg,
+            l.snap_m,
+            l.stuck_frames,
+            l.orders_per_frame,
+            l.walk_mps,
+            l.run_mps,
+            l.sprint_mps,
+            l.catchup,
+            b(l.game_blend),
+        )
     }
 
     pub fn format_ini(&self) -> String {
@@ -1545,7 +1621,8 @@ impl MenyooConfig {
              traffic_hz = {}\n\
              traffic_update_hz = {}\n\
              traffic_grace_ms = {}\n\
-             traffic_hits = {}\n\n\
+             traffic_hits = {}\n\
+             {}\n\
              [discord]\n\
              enabled = {}\n\
              app_title = {}\n\
@@ -1674,6 +1751,7 @@ impl MenyooConfig {
             self.coop_traffic_update_hz,
             self.coop_traffic_grace_ms,
             b(self.coop_traffic_hits),
+            self.format_loco_ini(),
             b(self.discord_rpc_enabled),
             if self.discord_app_title.trim().is_empty() {
                 "Claude Theft Auto"
@@ -2180,6 +2258,42 @@ mod tests {
         assert_eq!((t.cars, t.peds, t.set_hz, t.update_hz, t.grace_ms, t.hits), (48, 12, 5, 15, 0, false));
         let bad = MenyooConfig::parse_ini("[coop]\ntraffic_radius = 5000\ntraffic_cars = 65\ntraffic_hz = 0\ntraffic_peds = x\n");
         assert_eq!(bad.traffic_tuning(), crate::coop::traffic::Settings::default());
+    }
+
+    #[test]
+    fn loco_settings_round_trip_and_bad_values_are_kept_sane() {
+        use crate::coop::loco::Settings;
+        let cfg = MenyooConfig::default();
+        assert_eq!(cfg.coop_loco, Settings::DEFAULT);
+        let ini = cfg.format_ini();
+        for key in [
+            "loco = true",
+            "loco_lead_ms = 250",
+            "loco_lead_speed_ms = 50",
+            "loco_renew_m = 1.5",
+            "loco_renew_deg = 20",
+            "loco_min_frames = 8",
+            "loco_turn_deg = 25",
+            "loco_snap_m = 6",
+            "loco_stuck_frames = 16",
+            "loco_orders_per_frame = 6",
+            "loco_walk_mps = 1.5",
+            "loco_run_mps = 4",
+            "loco_sprint_mps = 7",
+            "loco_catchup = 0.5",
+            "loco_game_blend = true",
+        ] {
+            assert!(ini.contains(key), "{key} missing from:\n{ini}");
+        }
+        assert!(ini.contains("loco_game_blend = true\n\n[discord]"), "{ini}");
+        assert_eq!(MenyooConfig::parse_ini(&ini).coop_loco, Settings::DEFAULT);
+        let mut c = cfg.clone();
+        c.coop_loco = Settings { enabled: false, lead_ms: 300, snap_m: 8.5, min_frames: 10, walk_mps: 1.25, game_blend: false, ..Settings::DEFAULT };
+        assert_eq!(MenyooConfig::parse_ini(&c.format_ini()).coop_loco, c.coop_loco);
+        let bad = MenyooConfig::parse_ini("[coop]\nloco_lead_ms = x\nloco_snap_m = 900\nloco_renew_m = nan\nloco_orders_per_frame = 0\nloco_run_mps = 1\n");
+        let l = bad.coop_loco;
+        assert_eq!((l.lead_ms, l.snap_m, l.renew_m, l.orders_per_frame), (250, 50.0, 1.5, 1));
+        assert!(l.walk_mps < l.run_mps && l.run_mps < l.sprint_mps, "{l:?}");
     }
 
     #[test]
