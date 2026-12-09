@@ -1,0 +1,1192 @@
+==== ci_resolve_driver(comp) @ 0x51d7140
+0x051d7140: push     r15
+0x051d7142: push     r14
+0x051d7144: push     r13
+0x051d7146: push     r12
+0x051d7148: push     rsi
+0x051d7149: push     rdi
+0x051d714a: push     rbp
+0x051d714b: push     rbx
+0x051d714c: sub      rsp, 0x88
+0x051d7153: vmovaps  xmmword ptr [rsp + 0x70], xmm8
+0x051d7159: vmovaps  xmmword ptr [rsp + 0x60], xmm7
+0x051d715f: vmovaps  xmmword ptr [rsp + 0x50], xmm6
+0x051d7165: mov      rsi, rcx
+0x051d7168: movzx    ecx, byte ptr [rcx + 0xf8]
+0x051d716f: call     0x4da4370
+0x051d7174: mov      ebx, eax
+0x051d7176: test     al, al
+0x051d7178: je       0x51d72a9
+0x051d717e: vmovss   xmm0, dword ptr [rsi + 0xf4]
+0x051d7186: vaddss   xmm0, xmm0, dword ptr [rip + 0x59e7dbe]   ; -> rva 0xabbef4c
+0x051d718e: vmovss   dword ptr [rsi + 0xf4], xmm0
+0x051d7196: mov      rcx, qword ptr [rsi + 8]
+0x051d719a: movzx    edx, byte ptr [rsi + 0xf9]
+0x051d71a1: call     0x51d74f0
+0x051d71a6: test     al, al
+0x051d71a8: jne      0x51d71d2
+0x051d71aa: vmovaps  xmm6, xmmword ptr [rsp + 0x50]
+0x051d71b0: vmovaps  xmm7, xmmword ptr [rsp + 0x60]
+0x051d71b6: vmovaps  xmm8, xmmword ptr [rsp + 0x70]
+0x051d71bc: mov      eax, ebx
+0x051d71be: add      rsp, 0x88
+0x051d71c5: pop      rbx
+0x051d71c6: pop      rbp
+0x051d71c7: pop      rdi
+0x051d71c8: pop      rsi
+0x051d71c9: pop      r12
+0x051d71cb: pop      r13
+0x051d71cd: pop      r14
+0x051d71cf: pop      r15
+0x051d71d1: ret
+0x051d71d2: mov      rcx, rsi
+0x051d71d5: mov      byte ptr [rsi + 0xf8], 0
+0x051d71dc: mov      word ptr [rsi + 0xfa], 0
+0x051d71e5: call     0x4fe3410
+0x051d71ea: vmovss   dword ptr [rsi + 0x148], xmm0
+0x051d71f2: xor      r12d, r12d
+0x051d71f5: cmp      dword ptr [rsi + 0x6c], 0
+0x051d71f9: jne      0x51d72b8
+0x051d71ff: xor      edi, edi
+0x051d7201: xor      r14d, r14d
+0x051d7204: mov      rcx, rsi
+0x051d7207: call     0x51d7610
+0x051d720c: mov      dword ptr [rsi + 0x6c], r12d
+0x051d7210: mov      dword ptr [rsi + 0x5c], r12d
+0x051d7214: test     r14d, r14d
+0x051d7217: jne      0x51d737e
+0x051d721d: mov      dword ptr [rsi + 0xf4], 0
+0x051d7227: test     al, al
+0x051d7229: je       0x51d7232
+0x051d722b: mov      byte ptr [rsi + 0xf8], 1
+0x051d7232: mov      rax, qword ptr [rsi + 8]
+0x051d7236: and      rax, 0xfffffffffffffff0
+0x051d723a: mov      ecx, dword ptr [rax + 0x9c]
+0x051d7240: call     0x4e9dbe0
+0x051d7245: test     rax, rax
+0x051d7248: je       0x51d728c
+0x051d724a: mov      ebp, dword ptr [rax + 0x6c]
+0x051d724d: mov      r14, qword ptr [rax + 0x70]
+0x051d7251: mov      ecx, ebp
+0x051d7253: mov      rdx, r14
+0x051d7256: call     0x6c4d0
+0x051d725b: mov      ecx, ebp
+0x051d725d: mov      rdx, r14
+0x051d7260: mov      r8d, 0xe3a0bac9
+0x051d7266: mov      r15d, eax
+0x051d7269: call     0x31bef0
+0x051d726e: and      r15b, al
+0x051d7271: movabs   rdx, 0xd590d03300000000
+0x051d727b: mov      rcx, rsi
+0x051d727e: mov      r8d, 0x16
+0x051d7284: mov      r9d, r15d
+0x051d7287: call     0x51d7530
+0x051d728c: mov      byte ptr [rsi + 0xf9], 0
+0x051d7293: test     rdi, rdi
+0x051d7296: je       0x51d71aa
+0x051d729c: mov      rcx, rdi
+0x051d729f: call     0x4d9c130
+0x051d72a4: jmp      0x51d71aa
+0x051d72a9: mov      dword ptr [rsi + 0xf4], 0
+0x051d72b3: jmp      0x51d71aa
+0x051d72b8: vmovss   xmm6, dword ptr [rip + 0xf82968]   ; -> rva 0x6159c28
+0x051d72c0: mov      r13, qword ptr [rsi + 0x70]
+0x051d72c4: xor      edx, edx
+0x051d72c6: mov      r8d, 1
+0x051d72cc: xor      ebp, ebp
+0x051d72ce: xor      r15d, r15d
+0x051d72d1: xor      ecx, ecx
+0x051d72d3: mov      edi, dword ptr [r13 + 0x14]
+0x051d72d7: test     edi, edi
+0x051d72d9: je       0x51d7474
+0x051d72df: vmulss   xmm0, xmm6, dword ptr [rsi + 0xf4]
+0x051d72e7: test     byte ptr [r13 + 0x12], 1
+0x051d72ec: vcvttss2si r14, xmm0
+0x051d72f1: jne      0x51d7482
+0x051d72f7: sub      edi, r14d
+0x051d72fa: cmovb    edi, edx
+0x051d72fd: mov      dword ptr [r13 + 0x14], edi
+0x051d7301: cmp      r15d, ebp
+0x051d7304: je       0x51d73cb
+0x051d730a: mov      rdi, rcx
+0x051d730d: mov      r9d, ebp
+0x051d7310: lea      r14d, [r15 + 1]
+0x051d7314: test     rdi, rdi
+0x051d7317: je       0x51d746d
+0x051d731d: mov      rcx, qword ptr [r13]
+0x051d7321: mov      eax, r15d
+0x051d7324: lea      rax, [rax + rax*2]
+0x051d7328: mov      qword ptr [rdi + rax*8], rcx
+0x051d732c: mov      dword ptr [rdi + rax*8 + 8], 0
+0x051d7334: mov      ecx, dword ptr [r13 + 8]
+0x051d7338: mov      dword ptr [rdi + rax*8 + 8], ecx
+0x051d733c: mov      ecx, dword ptr [r13 + 0xc]
+0x051d7340: mov      dword ptr [rdi + rax*8 + 0xc], ecx
+0x051d7344: mov      ecx, dword ptr [r13 + 0x10]
+0x051d7348: mov      dword ptr [rdi + rax*8 + 0x10], ecx
+0x051d734c: mov      ecx, dword ptr [r13 + 0x14]
+0x051d7350: mov      dword ptr [rdi + rax*8 + 0x14], ecx
+0x051d7354: mov      eax, dword ptr [rsi + 0x6c]
+0x051d7357: add      r13, 0x18
+0x051d735b: mov      ebp, r9d
+0x051d735e: mov      r15d, r14d
+0x051d7361: mov      rcx, rdi
+0x051d7364: lea      rax, [rax + rax*2]
+0x051d7368: shl      rax, 3
+0x051d736c: add      rax, qword ptr [rsi + 0x70]
+0x051d7370: cmp      r13, rax
+0x051d7373: je       0x51d7204
+0x051d7379: jmp      0x51d72d3
+0x051d737e: mov      ecx, r14d
+0x051d7381: xor      r12d, r12d
+0x051d7384: lea      r14, [rsp + 0x48]
+0x051d7389: shl      rcx, 3
+0x051d738d: lea      r15, [rcx + rcx*2]
+0x051d7391: mov      rdx, qword ptr [rdi + r12 + 8]
+0x051d7396: mov      ecx, dword ptr [rdi + r12 + 0x10]
+0x051d739b: mov      r9d, dword ptr [rdi + r12 + 0x14]
+0x051d73a0: mov      r8, r14
+0x051d73a3: mov      ebp, eax
+0x051d73a5: mov      qword ptr [rsp + 0x48], rdx
+0x051d73aa: mov      rdx, qword ptr [rdi + r12]
+0x051d73ae: mov      dword ptr [rsp + 0x20], ecx
+0x051d73b2: mov      rcx, rsi
+0x051d73b5: call     0x5299ca0
+0x051d73ba: mov      eax, ebp
+0x051d73bc: add      r12, 0x18
+0x051d73c0: cmp      r15, r12
+0x051d73c3: je       0x51d721d
+0x051d73c9: jmp      0x51d7391
+0x051d73cb: mov      eax, ebp
+0x051d73cd: mov      r14, rcx
+0x051d73d0: mov      ecx, 4
+0x051d73d5: shr      eax, 1
+0x051d73d7: cmp      ebp, 2
+0x051d73da: cmovb    eax, r8d
+0x051d73de: add      eax, ebp
+0x051d73e0: mov      qword ptr [rsp + 0x30], rax
+0x051d73e5: lea      rax, [rax*8]
+0x051d73ed: lea      rdx, [rax + rax*2]
+0x051d73f1: call     0x4d9c140
+0x051d73f6: mov      rdi, rax
+0x051d73f9: test     ebp, ebp
+0x051d73fb: je       0x51d744e
+0x051d73fd: mov      eax, ebp
+0x051d73ff: xor      ecx, ecx
+0x051d7401: shl      rax, 3
+0x051d7405: lea      rax, [rax + rax*2]
+0x051d7409: mov      rdx, rdi
+0x051d740c: add      rdx, rcx
+0x051d740f: je       0x51d7445
+0x051d7411: mov      rdx, qword ptr [r14 + rcx]
+0x051d7415: mov      qword ptr [rdi + rcx], rdx
+0x051d7419: mov      dword ptr [rdi + rcx + 8], 0
+0x051d7421: mov      edx, dword ptr [r14 + rcx + 8]
+0x051d7426: mov      dword ptr [rdi + rcx + 8], edx
+0x051d742a: mov      edx, dword ptr [r14 + rcx + 0xc]
+0x051d742f: mov      dword ptr [rdi + rcx + 0xc], edx
+0x051d7433: mov      edx, dword ptr [r14 + rcx + 0x10]
+0x051d7438: mov      dword ptr [rdi + rcx + 0x10], edx
+0x051d743c: mov      edx, dword ptr [r14 + rcx + 0x14]
+0x051d7441: mov      dword ptr [rdi + rcx + 0x14], edx
+0x051d7445: add      rcx, 0x18
+0x051d7449: cmp      rax, rcx
+0x051d744c: jne      0x51d7409
+0x051d744e: test     r14, r14
+0x051d7451: je       0x51d745b
+0x051d7453: mov      rcx, r14
+0x051d7456: call     0x4d9c130
+0x051d745b: mov      r9, qword ptr [rsp + 0x30]
+0x051d7460: xor      edx, edx
+0x051d7462: mov      r8d, 1
+0x051d7468: jmp      0x51d7310
+0x051d746d: xor      edi, edi
+0x051d746f: jmp      0x51d7354
+0x051d7474: mov      rdi, rcx
+0x051d7477: mov      r14d, r15d
+0x051d747a: mov      r9d, ebp
+0x051d747d: jmp      0x51d7354
+0x051d7482: mov      qword ptr [rsp + 0x30], rcx
+0x051d7487: mov      ecx, dword ptr [r13 + 0xc]
+0x051d748b: mov      dword ptr [rsp + 0x3c], ecx
+0x051d748f: call     0x4df8950
+0x051d7494: mov      ecx, edi
+0x051d7496: sub      ecx, r14d
+0x051d7499: seta     dl
+0x051d749c: and      dl, al
+0x051d749e: cmp      dl, 1
+0x051d74a1: jne      0x51d74de
+0x051d74a3: lea      rax, [r13 + 8]
+0x051d74a7: vcvtsi2ss xmm7, xmm2, rcx
+0x051d74ac: mov      edx, dword ptr [rsp + 0x3c]
+0x051d74b0: mov      qword ptr [rsp + 0x40], rax
+0x051d74b5: mov      eax, edi
+0x051d74b7: vcvtsi2ss xmm8, xmm2, rax
+0x051d74bc: vmovss   xmm0, dword ptr [r13 + 8]
+0x051d74c2: call     0x4ec2d90
+0x051d74c7: vmulss   xmm0, xmm0, xmm7
+0x051d74cb: mov      rcx, qword ptr [rsp + 0x40]
+0x051d74d0: vdivss   xmm1, xmm0, xmm8
+0x051d74d5: call     0x4ec2e30
+0x051d74da: mov      edi, dword ptr [r13 + 0x14]
+0x051d74de: mov      rcx, qword ptr [rsp + 0x30]
+0x051d74e3: xor      edx, edx
+0x051d74e5: mov      r8d, 1
+0x051d74eb: jmp      0x51d72f7
+
+==== ci_resolve(comp) @ 0x51d7610
+0x051d7610: push     rbp
+0x051d7611: push     r15
+0x051d7613: push     r14
+0x051d7615: push     r13
+0x051d7617: push     r12
+0x051d7619: push     rsi
+0x051d761a: push     rdi
+0x051d761b: push     rbx
+0x051d761c: sub      rsp, 0x78
+0x051d7620: lea      rbp, [rsp + 0x70]
+0x051d7625: vmovaps  xmmword ptr [rbp - 0x10], xmm7
+0x051d762a: vmovaps  xmmword ptr [rbp - 0x20], xmm6
+0x051d762f: mov      rsi, rcx
+0x051d7632: mov      ecx, dword ptr [rcx + 0x1c]
+0x051d7635: mov      edx, dword ptr [rsi + 0x5c]
+0x051d7638: lea      eax, [rdx + rcx]
+0x051d763b: lea      rax, [rax*8 + 0xf]
+0x051d7643: and      rax, 0xfffffffffffffff0
+0x051d7647: call     0x5647140
+0x051d764c: sub      rsp, rax
+0x051d764f: mov      rbx, rsp
+0x051d7652: test     rcx, rcx
+0x051d7655: je       0x51d7ba6
+0x051d765b: mov      r8, qword ptr [rsi + 0x20]
+0x051d765f: shl      rcx, 4
+0x051d7663: xor      r9d, r9d
+0x051d7666: xor      eax, eax
+0x051d7668: nop      dword ptr [rax + rax]
+0x051d7670: mov      r10, qword ptr [r8 + r9]
+0x051d7674: add      r9, 0x10
+0x051d7678: mov      qword ptr [rbx + rax*8], r10
+0x051d767c: inc      rax
+0x051d767f: cmp      rcx, r9
+0x051d7682: jne      0x51d7670
+0x051d7684: test     rdx, rdx
+0x051d7687: je       0x51d76df
+0x051d7689: mov      rcx, qword ptr [rsi + 0x60]
+0x051d768d: lea      rdx, [rdx + rdx*2]
+0x051d7691: lea      rdx, [rcx + rdx*8]
+0x051d7695: mov      r8d, eax
+0x051d7698: lea      r8, [rbx + r8*8]
+0x051d769c: test     eax, eax
+0x051d769e: je       0x51d7b1e
+0x051d76a4: mov      r10d, dword ptr [rcx]
+0x051d76a7: mov      r9d, dword ptr [rcx + 4]
+0x051d76ab: shl      r10, 0x20
+0x051d76af: or       r9, r10
+0x051d76b2: mov      r10, rbx
+0x051d76b5: mov      r11d, dword ptr [r10]
+0x051d76b8: mov      edi, dword ptr [r10 + 4]
+0x051d76bc: shl      r11, 0x20
+0x051d76c0: or       rdi, r11
+0x051d76c3: cmp      rdi, r9
+0x051d76c6: je       0x51d76d6
+0x051d76c8: add      r10, 8
+0x051d76cc: cmp      r10, r8
+0x051d76cf: jne      0x51d76b5
+0x051d76d1: jmp      0x51d7b1e
+0x051d76d6: add      rcx, 0x18
+0x051d76da: cmp      rcx, rdx
+0x051d76dd: jne      0x51d7695
+0x051d76df: xor      edi, edi
+0x051d76e1: test     eax, eax
+0x051d76e3: je       0x51d7ab9
+0x051d76e9: mov      eax, eax
+0x051d76eb: mov      qword ptr [rbp - 0x28], rsi
+0x051d76ef: lea      rax, [rbx + rax*8]
+0x051d76f3: mov      qword ptr [rbp - 0x68], rax
+0x051d76f7: nop      word ptr [rax + rax]
+0x051d7700: mov      r13, qword ptr [rbx]
+0x051d7703: sub      rsp, 0x20
+0x051d7707: mov      rcx, rsi
+0x051d770a: mov      rdx, r13
+0x051d770d: call     0x4ec2f60
+0x051d7712: add      rsp, 0x20
+0x051d7716: mov      ecx, dword ptr [rsi + 0x1c]
+0x051d7719: mov      rdx, qword ptr [rsi + 0x20]
+0x051d771d: mov      r12, rax
+0x051d7720: sub      rsp, 0x20
+0x051d7724: mov      r8, r13
+0x051d7727: call     0x4ec2e20
+0x051d772c: add      rsp, 0x20
+0x051d7730: mov      ecx, dword ptr [rsi + 0x5c]
+0x051d7733: mov      rdx, qword ptr [rsi + 0x60]
+0x051d7737: mov      r15, rax
+0x051d773a: sub      rsp, 0x20
+0x051d773e: mov      r8, r13
+0x051d7741: call     0x51d7f60
+0x051d7746: add      rsp, 0x20
+0x051d774a: mov      r14, rax
+0x051d774d: lea      rax, [r12 + 4]
+0x051d7752: test     r15, r15
+0x051d7755: cmovne   rax, r15
+0x051d7759: test     r14, r14
+0x051d775c: je       0x51d7825
+0x051d7762: vmovss   xmm6, dword ptr [r14 + 8]
+0x051d7768: mov      ecx, dword ptr [r14 + 0x10]
+0x051d776c: test     cl, 0x20
+0x051d776f: jne      0x51d7bad
+0x051d7775: test     cl, 0x40
+0x051d7778: jne      0x51d7b71
+0x051d777e: mov      ecx, dword ptr [rsi + 0x38]
+0x051d7781: test     ecx, ecx
+0x051d7783: jne      0x51d7894
+0x051d7789: test     r15, r15
+0x051d778c: je       0x51d7ae8
+0x051d7792: vmovss   dword ptr [r15], xmm6
+0x051d7797: mov      cl, byte ptr [r15 + 6]
+0x051d779b: mov      eax, dword ptr [r14 + 0x10]
+0x051d779f: test     cl, 2
+0x051d77a2: je       0x51d7ada
+0x051d77a8: test     eax, 0x6000
+0x051d77ad: jne      0x51d7bc5
+0x051d77b3: mov      al, byte ptr [r15 + 6]
+0x051d77b7: or       al, 2
+0x051d77b9: mov      byte ptr [r15 + 6], al
+0x051d77bd: and      al, 0xfb
+0x051d77bf: mov      cl, byte ptr [r14 + 0x11]
+0x051d77c3: and      cl, 4
+0x051d77c6: or       al, cl
+0x051d77c8: mov      byte ptr [r15 + 6], al
+0x051d77cc: test     byte ptr [r14 + 0x10], 0x1e
+0x051d77d1: sete     cl
+0x051d77d4: and      al, 0xf7
+0x051d77d6: shl      cl, 3
+0x051d77d9: or       al, cl
+0x051d77db: mov      byte ptr [r15 + 6], al
+0x051d77df: mov      edx, dword ptr [rsi + 0x48]
+0x051d77e2: mov      r15, qword ptr [rbx]
+0x051d77e5: test     edx, edx
+0x051d77e7: jne      0x51d7be9
+0x051d77ed: sub      rsp, 0x20
+0x051d77f1: mov      rcx, rsi
+0x051d77f4: mov      rdx, r15
+0x051d77f7: call     0x51d7fa0
+0x051d77fc: add      rsp, 0x20
+0x051d7800: test     rax, rax
+0x051d7803: jne      0x51d7b58
+0x051d7809: test     r14, r14
+0x051d780c: setne    al
+0x051d780f: add      rbx, 8
+0x051d7813: or       dil, al
+0x051d7816: cmp      rbx, qword ptr [rbp - 0x68]
+0x051d781a: jne      0x51d7700
+0x051d7820: jmp      0x51d7ab9
+0x051d7825: test     r15, r15
+0x051d7828: je       0x51d7809
+0x051d782a: mov      r12b, byte ptr [r15 + 6]
+0x051d782e: mov      eax, r12d
+0x051d7831: test     r12b, 1
+0x051d7835: jne      0x51d787f
+0x051d7837: mov      dword ptr [rbp - 0x58], 0
+0x051d783e: sub      rsp, 0x20
+0x051d7842: mov      rsi, rdi
+0x051d7845: mov      rdi, r14
+0x051d7848: lea      r14, [rbp - 0x58]
+0x051d784c: vpxor    xmm1, xmm1, xmm1
+0x051d7850: mov      rcx, r14
+0x051d7853: call     0x4ec2e30
+0x051d7858: mov      rcx, qword ptr [rbp - 0x28]
+0x051d785c: mov      r8, r14
+0x051d785f: mov      r14, rdi
+0x051d7862: mov      rdi, rsi
+0x051d7865: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7869: mov      rdx, r13
+0x051d786c: call     0x4ec2e80
+0x051d7871: add      rsp, 0x20
+0x051d7875: mov      eax, dword ptr [rbp - 0x58]
+0x051d7878: mov      dword ptr [r15], eax
+0x051d787b: mov      al, byte ptr [r15 + 6]
+0x051d787f: and      al, 0xf1
+0x051d7881: mov      byte ptr [r15 + 6], al
+0x051d7885: test     r12b, 2
+0x051d7889: je       0x51d7809
+0x051d788f: jmp      0x51d7b2b
+0x051d7894: mov      r8, r13
+0x051d7897: mov      rdx, qword ptr [rsi + 0x40]
+0x051d789b: rorx     rax, r13, 0x20
+0x051d78a1: shr      r13, 0x27
+0x051d78a5: lea      r11d, [rcx - 1]
+0x051d78a9: shr      r8, 0x20
+0x051d78ad: mov      r10d, r13d
+0x051d78b0: mov      qword ptr [rbp - 0x48], rax
+0x051d78b4: and      r8b, 0x7f
+0x051d78b8: vmovd    xmm0, r8d
+0x051d78bd: vpbroadcastb xmm0, xmm0
+0x051d78c2: and      r10d, r11d
+0x051d78c5: imul     r9, r10, 0x1d0
+0x051d78cc: vmovdqa  xmm1, xmmword ptr [rdx + r9]
+0x051d78d2: vpcmpeqb xmm2, xmm1, xmm0
+0x051d78d6: vpmovmskb r8d, xmm2
+0x051d78da: test     r8d, r8d
+0x051d78dd: jne      0x51d78f5
+0x051d78df: vpsignb  xmm1, xmm1, xmm1
+0x051d78e4: vpmovmskb eax, xmm1
+0x051d78e8: test     eax, eax
+0x051d78ea: jne      0x51d7789
+0x051d78f0: jmp      0x51d7ce0
+0x051d78f5: add      r9, rdx
+0x051d78f8: movzx    r8d, r8w
+0x051d78fc: mov      dword ptr [rbp - 0x38], r11d
+0x051d7900: tzcnt    r11d, r8d
+0x051d7905: mov      qword ptr [rbp - 0x30], rdx
+0x051d7909: lea      rax, [r11 + r11*8]
+0x051d790d: lea      rax, [rax + rax*2]
+0x051d7911: add      rax, r11
+0x051d7914: mov      edx, dword ptr [r9 + rax + 0x10]
+0x051d7919: mov      eax, dword ptr [r9 + rax + 0x14]
+0x051d791e: shl      rdx, 0x20
+0x051d7922: or       rax, rdx
+0x051d7925: cmp      rax, qword ptr [rbp - 0x48]
+0x051d7929: jne      0x51d7ce8
+0x051d792f: shl      r10d, 4
+0x051d7933: mov      r9d, 0
+0x051d7939: or       r10d, r11d
+0x051d793c: and      r11d, 0xf
+0x051d7940: mov      eax, r10d
+0x051d7943: lea      rdx, [r11 + r11*8]
+0x051d7947: shr      eax, 4
+0x051d794a: lea      rdx, [rdx + rdx*2]
+0x051d794e: imul     rax, rax, 0x1d0
+0x051d7955: add      rax, qword ptr [rbp - 0x30]
+0x051d7959: add      rdx, r11
+0x051d795c: lea      r11, [rax + rdx + 0x10]
+0x051d7961: cmp      r10d, -1
+0x051d7965: cmovne   r9, r11
+0x051d7969: je       0x51d7789
+0x051d796f: mov      r8d, dword ptr [r12]
+0x051d7973: test     r8d, r8d
+0x051d7976: jne      0x51d7b93
+0x051d797c: mov      r10b, byte ptr [r11 + 0x18]
+0x051d7980: mov      eax, r10d
+0x051d7983: and      al, 0xe
+0x051d7985: cmp      al, 4
+0x051d7987: jne      0x51d7d00
+0x051d798d: test     r10b, 1
+0x051d7991: jne      0x51d7d00
+0x051d7997: vaddss   xmm6, xmm6, dword ptr [r11 + 0x10]
+0x051d799d: vmovss   xmm2, dword ptr [r12 + 0xc]
+0x051d79a4: vmovss   xmm1, dword ptr [r12 + 8]
+0x051d79ab: vminss   xmm2, xmm2, xmm6
+0x051d79af: vcmpltss xmm3, xmm6, xmm1
+0x051d79b4: vblendvps xmm6, xmm2, xmm1, xmm3
+0x051d79ba: mov      r11, qword ptr [rbp - 0x30]
+0x051d79be: and      r13d, dword ptr [rbp - 0x38]
+0x051d79c2: imul     r10, r13, 0x1d0
+0x051d79c9: vmovdqa  xmm1, xmmword ptr [r11 + r10]
+0x051d79cf: vpcmpeqb xmm2, xmm1, xmm0
+0x051d79d3: vpmovmskb r8d, xmm2
+0x051d79d7: test     r8d, r8d
+0x051d79da: jne      0x51d79f2
+0x051d79dc: vpsignb  xmm1, xmm1, xmm1
+0x051d79e1: vpmovmskb eax, xmm1
+0x051d79e5: test     eax, eax
+0x051d79e7: jne      0x51d7789
+0x051d79ed: jmp      0x51d7d33
+0x051d79f2: add      r10, r11
+0x051d79f5: movzx    r8d, r8w
+0x051d79f9: tzcnt    r9d, r8d
+0x051d79fe: lea      rax, [r9 + r9*8]
+0x051d7a02: lea      rax, [rax + rax*2]
+0x051d7a06: add      rax, r9
+0x051d7a09: mov      edx, dword ptr [r10 + rax + 0x10]
+0x051d7a0e: mov      eax, dword ptr [r10 + rax + 0x14]
+0x051d7a13: shl      rdx, 0x20
+0x051d7a17: or       rax, rdx
+0x051d7a1a: cmp      rax, qword ptr [rbp - 0x48]
+0x051d7a1e: jne      0x51d7d3b
+0x051d7a24: shl      r13d, 4
+0x051d7a28: or       r13d, r9d
+0x051d7a2b: cmp      r13d, -1
+0x051d7a2f: je       0x51d7789
+0x051d7a35: shr      r13d, 4
+0x051d7a39: and      r9d, 0xf
+0x051d7a3d: mov      r8d, r13d
+0x051d7a40: mov      eax, r13d
+0x051d7a43: mov      qword ptr [rbp - 0x30], r11
+0x051d7a47: imul     r10, rax, 0x1d0
+0x051d7a4e: vmovdqa  xmm0, xmmword ptr [r11 + r10]
+0x051d7a54: lea      rax, [r11 + r10]
+0x051d7a58: mov      qword ptr [rbp - 0x48], rax
+0x051d7a5c: vpsignb  xmm0, xmm0, xmm0
+0x051d7a61: vpmovmskb eax, xmm0
+0x051d7a65: tzcnt    edx, eax
+0x051d7a69: mov      eax, 0x10
+0x051d7a6e: cmovb    edx, eax
+0x051d7a71: cmp      r13d, r8d
+0x051d7a74: jne      0x51d7d4b
+0x051d7a7a: mov      r11d, r9d
+0x051d7a7d: lea      r9d, [rdx - 1]
+0x051d7a81: cmp      r9d, r11d
+0x051d7a84: jne      0x51d7dca
+0x051d7a8a: mov      r8d, r13d
+0x051d7a8d: mov      r9d, r11d
+0x051d7a90: mov      r11, qword ptr [rbp - 0x30]
+0x051d7a94: cmp      edx, 0x10
+0x051d7a97: je       0x51d7e2a
+0x051d7a9d: mov      eax, r8d
+0x051d7aa0: mov      ecx, r9d
+0x051d7aa3: imul     rax, rax, 0x1d0
+0x051d7aaa: add      rax, r11
+0x051d7aad: mov      byte ptr [rcx + rax], 0x80
+0x051d7ab1: dec      dword ptr [rsi + 0x3c]
+0x051d7ab4: jmp      0x51d7789
+0x051d7ab9: vmovaps  xmm6, xmmword ptr [rbp - 0x20]
+0x051d7abe: vmovaps  xmm7, xmmword ptr [rbp - 0x10]
+0x051d7ac3: and      dil, 1
+0x051d7ac7: mov      eax, edi
+0x051d7ac9: lea      rsp, [rbp + 8]
+0x051d7acd: pop      rbx
+0x051d7ace: pop      rdi
+0x051d7acf: pop      rsi
+0x051d7ad0: pop      r12
+0x051d7ad2: pop      r13
+0x051d7ad4: pop      r14
+0x051d7ad6: pop      r15
+0x051d7ad8: pop      rbp
+0x051d7ad9: ret
+0x051d7ada: or       eax, 0x200
+0x051d7adf: mov      dword ptr [r14 + 0x10], eax
+0x051d7ae3: jmp      0x51d77a8
+0x051d7ae8: mov      rdx, qword ptr [rbx]
+0x051d7aeb: vmovd    r8d, xmm6
+0x051d7af0: sub      rsp, 0x20
+0x051d7af4: mov      rcx, rsi
+0x051d7af7: call     0x31bf30
+0x051d7afc: add      rsp, 0x20
+0x051d7b00: mov      r15, rax
+0x051d7b03: cmp      dword ptr [r12 + 0x10], 2
+0x051d7b09: mov      cl, byte ptr [r15 + 6]
+0x051d7b0d: sete     al
+0x051d7b10: and      cl, 0xfe
+0x051d7b13: or       cl, al
+0x051d7b15: mov      byte ptr [r15 + 6], cl
+0x051d7b19: jmp      0x51d779b
+0x051d7b1e: mov      r9, qword ptr [rcx]
+0x051d7b21: inc      eax
+0x051d7b23: mov      qword ptr [r8], r9
+0x051d7b26: jmp      0x51d76d6
+0x051d7b2b: mov      r15, qword ptr [rbx]
+0x051d7b2e: sub      rsp, 0x20
+0x051d7b32: mov      rcx, rsi
+0x051d7b35: mov      rdx, r15
+0x051d7b38: call     0x31bf10
+0x051d7b3d: add      rsp, 0x20
+0x051d7b41: test     rax, rax
+0x051d7b44: je       0x51d7809
+0x051d7b4a: sub      rsp, 0x20
+0x051d7b4e: mov      rcx, rsi
+0x051d7b51: mov      rdx, r15
+0x051d7b54: call     rax
+0x051d7b56: jmp      0x51d7b68
+0x051d7b58: lea      r8, [r14 + 8]
+0x051d7b5c: sub      rsp, 0x20
+0x051d7b60: mov      rcx, rsi
+0x051d7b63: mov      rdx, r15
+0x051d7b66: call     rax
+0x051d7b68: add      rsp, 0x20
+0x051d7b6c: jmp      0x51d7809
+0x051d7b71: vmovss   xmm7, dword ptr [rax]
+0x051d7b75: mov      edx, dword ptr [r14 + 0xc]
+0x051d7b79: sub      rsp, 0x20
+0x051d7b7d: vmovaps  xmm0, xmm6
+0x051d7b81: call     0x4ec2d90
+0x051d7b86: add      rsp, 0x20
+0x051d7b8a: vaddss   xmm6, xmm0, xmm7
+0x051d7b8e: jmp      0x51d777e
+0x051d7b93: cmp      r8d, 1
+0x051d7b97: je       0x51d7e57
+0x051d7b9d: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7ba1: jmp      0x51d79ba
+0x051d7ba6: xor      eax, eax
+0x051d7ba8: jmp      0x51d7684
+0x051d7bad: sub      rsp, 0x20
+0x051d7bb1: mov      rcx, rsi
+0x051d7bb4: mov      rdx, r13
+0x051d7bb7: call     0x3d1dde0
+0x051d7bbc: add      rsp, 0x20
+0x051d7bc0: jmp      0x51d7789
+0x051d7bc5: bt       eax, 0xd
+0x051d7bc9: jb       0x51d7e92
+0x051d7bcf: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7bd3: bt       eax, 0xe
+0x051d7bd7: jae      0x51d77b3
+0x051d7bdd: mov      byte ptr [rsi + 0xfb], 1
+0x051d7be4: jmp      0x51d77b3
+0x051d7be9: mov      r8, r15
+0x051d7bec: mov      rax, qword ptr [rsi + 0x50]
+0x051d7bf0: mov      rcx, r15
+0x051d7bf3: dec      edx
+0x051d7bf5: mov      qword ptr [rbp - 0x40], rdi
+0x051d7bf9: mov      qword ptr [rbp - 0x38], r14
+0x051d7bfd: shr      r8, 0x20
+0x051d7c01: shr      rcx, 0x27
+0x051d7c05: and      r8b, 0x7f
+0x051d7c09: vmovd    xmm0, r8d
+0x051d7c0e: vpbroadcastb xmm0, xmm0
+0x051d7c13: and      ecx, edx
+0x051d7c15: imul     r8, rcx, 0x110
+0x051d7c1c: vmovdqa  xmm1, xmmword ptr [rax + r8]
+0x051d7c22: vpcmpeqb xmm2, xmm1, xmm0
+0x051d7c26: vpmovmskb r9d, xmm2
+0x051d7c2a: test     r9d, r9d
+0x051d7c2d: je       0x51d7c68
+0x051d7c2f: add      r8, rax
+0x051d7c32: rorx     r10, r15, 0x20
+0x051d7c38: movzx    r11d, r9w
+0x051d7c3c: add      r8, 0x10
+0x051d7c40: tzcnt    r9d, r11d
+0x051d7c45: mov      r12d, r9d
+0x051d7c48: shl      r12d, 4
+0x051d7c4c: mov      r13d, dword ptr [r8 + r12]
+0x051d7c50: mov      r12d, dword ptr [r8 + r12 + 4]
+0x051d7c55: shl      r13, 0x20
+0x051d7c59: or       r12, r13
+0x051d7c5c: cmp      r12, r10
+0x051d7c5f: je       0x51d7c8b
+0x051d7c61: blsr     r11d, r11d
+0x051d7c66: jne      0x51d7c40
+0x051d7c68: vpsignb  xmm1, xmm1, xmm1
+0x051d7c6d: vpmovmskb r8d, xmm1
+0x051d7c71: test     r8d, r8d
+0x051d7c74: je       0x51d7e50
+0x051d7c7a: mov      r14, qword ptr [rbp - 0x38]
+0x051d7c7e: mov      rdi, qword ptr [rbp - 0x40]
+0x051d7c82: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7c86: jmp      0x51d77ed
+0x051d7c8b: shl      ecx, 4
+0x051d7c8e: mov      r14, qword ptr [rbp - 0x38]
+0x051d7c92: mov      rdi, qword ptr [rbp - 0x40]
+0x051d7c96: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7c9a: or       ecx, r9d
+0x051d7c9d: and      r9d, 0xf
+0x051d7ca1: mov      edx, ecx
+0x051d7ca3: shl      r9d, 4
+0x051d7ca7: shr      edx, 4
+0x051d7caa: imul     rdx, rdx, 0x110
+0x051d7cb1: add      rax, rdx
+0x051d7cb4: xor      edx, edx
+0x051d7cb6: lea      rax, [r9 + rax + 0x10]
+0x051d7cbb: cmp      ecx, -1
+0x051d7cbe: cmovne   rdx, rax
+0x051d7cc2: je       0x51d77ed
+0x051d7cc8: test     byte ptr [r14 + 0x11], 2
+0x051d7ccd: mov      ecx, dword ptr [rip + 0x59e726d]   ; -> rva 0xabbef40
+0x051d7cd3: je       0x51d7cd8
+0x051d7cd5: mov      dword ptr [rdx + 8], ecx
+0x051d7cd8: mov      dword ptr [rax + 0xc], ecx
+0x051d7cdb: mov      r15, qword ptr [rbx]
+0x051d7cde: jmp      0x51d7c7a
+0x051d7ce0: inc      r10d
+0x051d7ce3: jmp      0x51d78c2
+0x051d7ce8: mov      rdx, qword ptr [rbp - 0x30]
+0x051d7cec: mov      r11d, dword ptr [rbp - 0x38]
+0x051d7cf0: blsr     r8d, r8d
+0x051d7cf5: je       0x51d78df
+0x051d7cfb: jmp      0x51d78fc
+0x051d7d00: test     r10b, 4
+0x051d7d04: je       0x51d7d0c
+0x051d7d06: vaddss   xmm6, xmm6, dword ptr [r11 + 0x10]
+0x051d7d0c: test     r10b, 8
+0x051d7d10: jne      0x51d7ea2
+0x051d7d16: test     r10b, 2
+0x051d7d1a: jne      0x51d7ead
+0x051d7d20: test     r10b, 1
+0x051d7d24: jne      0x51d7ebc
+0x051d7d2a: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7d2e: jmp      0x51d799d
+0x051d7d33: inc      r13d
+0x051d7d36: jmp      0x51d79be
+0x051d7d3b: blsr     r8d, r8d
+0x051d7d40: je       0x51d79dc
+0x051d7d46: jmp      0x51d79f9
+0x051d7d4b: mov      qword ptr [rbp - 0x40], rdi
+0x051d7d4f: mov      qword ptr [rbp - 0x38], r14
+0x051d7d53: test     edx, edx
+0x051d7d55: je       0x51d7e3b
+0x051d7d5b: mov      rax, qword ptr [rbp - 0x48]
+0x051d7d5f: lea      edi, [rcx + 0x1ffffff]
+0x051d7d65: xor      r11d, r11d
+0x051d7d68: mov      dword ptr [rbp - 0x4c], edi
+0x051d7d6b: lea      rsi, [rax + 0x10]
+0x051d7d6f: mov      eax, edx
+0x051d7d71: mov      qword ptr [rbp - 0x60], rax
+0x051d7d75: mov      r14, qword ptr [rsi]
+0x051d7d78: mov      edi, r8d
+0x051d7d7b: mov      eax, 0
+0x051d7d80: shr      r14, 0x27
+0x051d7d84: and      r14d, dword ptr [rbp - 0x4c]
+0x051d7d88: sub      edi, r14d
+0x051d7d8b: cmovb    eax, ecx
+0x051d7d8e: add      eax, edi
+0x051d7d90: mov      edi, r13d
+0x051d7d93: mov      dword ptr [rbp - 0x50], eax
+0x051d7d96: sub      edi, r14d
+0x051d7d99: mov      eax, 0
+0x051d7d9e: cmovb    eax, ecx
+0x051d7da1: add      eax, edi
+0x051d7da3: cmp      dword ptr [rbp - 0x50], eax
+0x051d7da6: jbe      0x51d7ecb
+0x051d7dac: inc      r11
+0x051d7daf: add      rsi, 0x1c
+0x051d7db3: cmp      qword ptr [rbp - 0x60], r11
+0x051d7db7: jne      0x51d7d75
+0x051d7db9: mov      r14, qword ptr [rbp - 0x38]
+0x051d7dbd: mov      rdi, qword ptr [rbp - 0x40]
+0x051d7dc1: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7dc5: jmp      0x51d7a90
+0x051d7dca: mov      r10, qword ptr [rbp - 0x48]
+0x051d7dce: mov      eax, r9d
+0x051d7dd1: mov      r8d, r11d
+0x051d7dd4: mov      cl, byte ptr [r10 + rax]
+0x051d7dd8: mov      byte ptr [r10 + r8], cl
+0x051d7ddc: lea      rcx, [rax + rax*8]
+0x051d7de0: lea      rcx, [rcx + rcx*2]
+0x051d7de4: add      rcx, rax
+0x051d7de7: lea      rax, [r8 + r8*8]
+0x051d7deb: mov      r11, qword ptr [r10 + rcx + 0x10]
+0x051d7df0: lea      rax, [rax + rax*2]
+0x051d7df4: add      rax, r8
+0x051d7df7: mov      qword ptr [r10 + rax + 0x10], r11
+0x051d7dfc: mov      r8, qword ptr [r10 + rcx + 0x18]
+0x051d7e01: mov      qword ptr [r10 + rax + 0x18], r8
+0x051d7e06: mov      r8b, byte ptr [r10 + rcx + 0x28]
+0x051d7e0b: mov      byte ptr [r10 + rax + 0x28], r8b
+0x051d7e10: mov      r8d, r13d
+0x051d7e13: mov      rcx, qword ptr [r10 + rcx + 0x20]
+0x051d7e18: mov      qword ptr [r10 + rax + 0x20], rcx
+0x051d7e1d: mov      rax, qword ptr [rsi + 0x40]
+0x051d7e21: mov      qword ptr [rbp - 0x30], rax
+0x051d7e25: jmp      0x51d7a90
+0x051d7e2a: mov      ecx, dword ptr [rsi + 0x38]
+0x051d7e2d: inc      r13d
+0x051d7e30: lea      eax, [rcx - 1]
+0x051d7e33: and      r13d, eax
+0x051d7e36: jmp      0x51d7a40
+0x051d7e3b: mov      r14, qword ptr [rbp - 0x38]
+0x051d7e3f: mov      rdi, qword ptr [rbp - 0x40]
+0x051d7e43: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7e47: mov      r11, qword ptr [rbp - 0x30]
+0x051d7e4b: jmp      0x51d7a9d
+0x051d7e50: inc      ecx
+0x051d7e52: jmp      0x51d7c13
+0x051d7e57: mov      r8b, byte ptr [r11 + 0x18]
+0x051d7e5b: test     r8b, 2
+0x051d7e5f: je       0x51d7e72
+0x051d7e61: mov      eax, dword ptr [r11 + 0xc]
+0x051d7e65: vmovd    edx, xmm6
+0x051d7e69: cmp      eax, edx
+0x051d7e6b: cmovg    edx, eax
+0x051d7e6e: vmovd    xmm6, edx
+0x051d7e72: test     r8b, 1
+0x051d7e76: je       0x51d7b9d
+0x051d7e7c: mov      eax, dword ptr [r9 + 8]
+0x051d7e80: vmovd    edx, xmm6
+0x051d7e84: cmp      eax, edx
+0x051d7e86: cmovl    edx, eax
+0x051d7e89: vmovd    xmm6, edx
+0x051d7e8d: jmp      0x51d7b9d
+0x051d7e92: mov      rcx, qword ptr [rbp - 0x28]
+0x051d7e96: mov      byte ptr [rcx + 0xfa], 1
+0x051d7e9d: jmp      0x51d7bcf
+0x051d7ea2: vmulss   xmm6, xmm6, dword ptr [r11 + 0x14]
+0x051d7ea8: jmp      0x51d7d16
+0x051d7ead: vmovss   xmm1, dword ptr [r11 + 0xc]
+0x051d7eb3: vmaxss   xmm6, xmm1, xmm6
+0x051d7eb7: jmp      0x51d7d20
+0x051d7ebc: vmovss   xmm1, dword ptr [r9 + 8]
+0x051d7ec2: vminss   xmm6, xmm1, xmm6
+0x051d7ec6: jmp      0x51d7d2a
+0x051d7ecb: mov      eax, r8d
+0x051d7ece: mov      rdx, qword ptr [rbp - 0x30]
+0x051d7ed2: mov      ecx, r9d
+0x051d7ed5: mov      r14, qword ptr [rbp - 0x38]
+0x051d7ed9: mov      rdi, qword ptr [rbp - 0x40]
+0x051d7edd: imul     rax, rax, 0x1d0
+0x051d7ee4: add      rdx, rax
+0x051d7ee7: mov      rax, qword ptr [rbp - 0x48]
+0x051d7eeb: mov      al, byte ptr [rax + r11]
+0x051d7eef: mov      byte ptr [rcx + rdx], al
+0x051d7ef2: lea      rax, [rcx + rcx*8]
+0x051d7ef6: lea      rax, [rax + rax*2]
+0x051d7efa: add      rax, rcx
+0x051d7efd: mov      rcx, qword ptr [rsi]
+0x051d7f00: mov      qword ptr [rdx + rax + 0x10], rcx
+0x051d7f05: mov      ecx, dword ptr [rsi + 8]
+0x051d7f08: mov      dword ptr [rdx + rax + 0x18], ecx
+0x051d7f0c: mov      ecx, dword ptr [rsi + 0xc]
+0x051d7f0f: mov      dword ptr [rdx + rax + 0x1c], ecx
+0x051d7f13: mov      cl, byte ptr [rsi + 0x18]
+0x051d7f16: mov      byte ptr [rdx + rax + 0x28], cl
+0x051d7f1a: mov      rcx, qword ptr [rsi + 0x10]
+0x051d7f1e: mov      rsi, qword ptr [rbp - 0x28]
+0x051d7f22: mov      qword ptr [rdx + rax + 0x20], rcx
+0x051d7f27: mov      edx, 0x10
+0x051d7f2c: mov      rax, qword ptr [rsi + 0x40]
+0x051d7f30: vmovdqa  xmm0, xmmword ptr [rax + r10]
+0x051d7f36: lea      rcx, [rax + r10]
+0x051d7f3a: mov      qword ptr [rbp - 0x30], rax
+0x051d7f3e: mov      qword ptr [rbp - 0x48], rcx
+0x051d7f42: vpsignb  xmm0, xmm0, xmm0
+0x051d7f47: vpmovmskb eax, xmm0
+0x051d7f4b: tzcnt    eax, eax
+0x051d7f4f: cmovae   edx, eax
+0x051d7f52: jmp      0x51d7a7d
+
+==== ci_resolve_gate(owner,rate) @ 0x51d74f0
+0x051d74f0: push     rbx
+0x051d74f1: sub      rsp, 0x20
+0x051d74f5: mov      bl, 1
+0x051d74f7: test     dl, 1
+0x051d74fa: jne      0x51d7520
+0x051d74fc: and      rcx, 0xfffffffffffffff0
+0x051d7500: mov      ecx, dword ptr [rcx + 0x9c]
+0x051d7506: call     0x4da0df0
+0x051d750b: test     rax, rax
+0x051d750e: je       0x51d7520
+0x051d7510: cmp      byte ptr [rax + 0x60], 0
+0x051d7514: jne      0x51d7520
+0x051d7516: movzx    ebx, byte ptr [rax + 0x14]
+0x051d751a: and      bl, 0x20
+0x051d751d: shr      bl, 5
+0x051d7520: mov      eax, ebx
+0x051d7522: add      rsp, 0x20
+0x051d7526: pop      rbx
+0x051d7527: ret
+
+==== ci_system_update_a @ 0x3d1db80
+0x03d1db80: push     r15
+0x03d1db82: push     r14
+0x03d1db84: push     r13
+0x03d1db86: push     r12
+0x03d1db88: push     rsi
+0x03d1db89: push     rdi
+0x03d1db8a: push     rbp
+0x03d1db8b: push     rbx
+0x03d1db8c: sub      rsp, 0x28
+0x03d1db90: movzx    ebp, word ptr [rcx + 0x20]
+0x03d1db94: mov      eax, edx
+0x03d1db96: mov      esi, edx
+0x03d1db98: mov      rdi, rcx
+0x03d1db9b: sub      eax, ebp
+0x03d1db9d: jge      0x3d1dc7e
+0x03d1dba3: mov      r12, qword ptr [rdi + 0x18]
+0x03d1dba7: mov      eax, esi
+0x03d1dba9: shl      rax, 5
+0x03d1dbad: cmp      dword ptr [rdi + 0x110], 5
+0x03d1dbb4: movzx    ebx, word ptr [r12 + rax + 8]
+0x03d1dbba: setl     r13b
+0x03d1dbbe: test     ebx, ebx
+0x03d1dbc0: je       0x3d1dda6
+0x03d1dbc6: mov      dword ptr [rsp + 0x24], ebp
+0x03d1dbca: add      r12, rax
+0x03d1dbcd: xor      ebp, ebp
+0x03d1dbcf: lea      r14, [rsp + 0x22]
+0x03d1dbd4: mov      rax, qword ptr [r12]
+0x03d1dbd8: mov      ecx, ebp
+0x03d1dbda: movzx    r15d, word ptr [rax + rcx*2]
+0x03d1dbdf: mov      rax, qword ptr [rip + 0x5c8d6c2]   ; -> rva 0x99ab2a8
+0x03d1dbe6: mov      word ptr [rsp + 0x22], r15w
+0x03d1dbec: mov      rcx, qword ptr [rax + 0x28]
+0x03d1dbf0: mov      ecx, dword ptr [rcx + r15*4]
+0x03d1dbf4: andn     ecx, ecx, dword ptr [rax + 0x30]
+0x03d1dbfa: jne      0x3d1dc17
+0x03d1dbfc: mov      rcx, qword ptr [rax]
+0x03d1dbff: test     rcx, rcx
+0x03d1dc02: je       0x3d1dc17
+0x03d1dc04: mov      eax, dword ptr [rax + 8]
+0x03d1dc07: imul     eax, r15d
+0x03d1dc0b: add      rcx, rax
+0x03d1dc0e: call     0x51d7140
+0x03d1dc13: test     al, al
+0x03d1dc15: je       0x3d1dc1c
+0x03d1dc17: mov      eax, r13d
+0x03d1dc1a: jmp      0x3d1dc48
+0x03d1dc1c: mov      r8, qword ptr [rdi + 0xa0]
+0x03d1dc23: mov      edx, r15d
+0x03d1dc26: mov      eax, 0xfffffffe
+0x03d1dc2b: mov      ecx, r15d
+0x03d1dc2e: rol      eax, cl
+0x03d1dc30: shr      edx, 5
+0x03d1dc33: mov      rcx, rdi
+0x03d1dc36: and      dword ptr [r8 + rdx*4], eax
+0x03d1dc3a: mov      edx, r15d
+0x03d1dc3d: call     0x50036f0
+0x03d1dc42: dec      ebx
+0x03d1dc44: dec      ebp
+0x03d1dc46: xor      eax, eax
+0x03d1dc48: mov      rcx, qword ptr [rdi + 0x150]
+0x03d1dc4f: test     rcx, rcx
+0x03d1dc52: sete     dl
+0x03d1dc55: or       dl, al
+0x03d1dc57: jne      0x3d1dc6e
+0x03d1dc59: movsx    edx, word ptr [rdi + 0x192]
+0x03d1dc60: mov      r8, r14
+0x03d1dc63: mov      r9d, 1
+0x03d1dc69: call     0x4e7eea0
+0x03d1dc6e: inc      ebp
+0x03d1dc70: cmp      ebp, ebx
+0x03d1dc72: jl       0x3d1dbd4
+0x03d1dc78: mov      ebp, dword ptr [rsp + 0x24]
+0x03d1dc7c: jmp      0x3d1dcee
+0x03d1dc7e: mov      r12, qword ptr [rdi + 0x30]
+0x03d1dc82: mov      rcx, rax
+0x03d1dc85: shl      rcx, 5
+0x03d1dc89: movzx    ebx, word ptr [r12 + rcx + 8]
+0x03d1dc8f: test     ebx, ebx
+0x03d1dc91: je       0x3d1dd9a
+0x03d1dc97: add      r12, rcx
+0x03d1dc9a: cmp      dword ptr [rdi + 0x110], 5
+0x03d1dca1: mov      r14d, ebx
+0x03d1dca4: jge      0x3d1dd20
+0x03d1dca6: mov      rax, qword ptr [rip + 0x5c8d5fb]   ; -> rva 0x99ab2a8
+0x03d1dcad: xor      r15d, r15d
+0x03d1dcb0: mov      rcx, qword ptr [r12]
+0x03d1dcb4: movzx    edx, word ptr [rcx + r15*2]
+0x03d1dcb9: mov      rcx, qword ptr [rax + 0x28]
+0x03d1dcbd: mov      ecx, dword ptr [rcx + rdx*4]
+0x03d1dcc0: andn     ecx, ecx, dword ptr [rax + 0x30]
+0x03d1dcc6: jne      0x3d1dce3
+0x03d1dcc8: mov      rcx, qword ptr [rax]
+0x03d1dccb: test     rcx, rcx
+0x03d1dcce: je       0x3d1dce3
+0x03d1dcd0: imul     edx, dword ptr [rax + 8]
+0x03d1dcd4: add      rcx, rdx
+0x03d1dcd7: call     0x51d7140
+0x03d1dcdc: mov      rax, qword ptr [rip + 0x5c8d5c5]   ; -> rva 0x99ab2a8
+0x03d1dce3: inc      r15
+0x03d1dce6: cmp      r14, r15
+0x03d1dce9: jne      0x3d1dcb0
+0x03d1dceb: mov      r13b, 1
+0x03d1dcee: mov      rcx, qword ptr [rdi + 0x150]
+0x03d1dcf5: test     rcx, rcx
+0x03d1dcf8: je       0x3d1dd89
+0x03d1dcfe: test     r13b, r13b
+0x03d1dd01: je       0x3d1dd89
+0x03d1dd07: test     ebx, ebx
+0x03d1dd09: je       0x3d1dd89
+0x03d1dd0b: mov      r8, qword ptr [r12]
+0x03d1dd0f: movsx    edx, word ptr [rdi + 0x192]
+0x03d1dd16: mov      r9d, ebx
+0x03d1dd19: call     0x4e7eea0
+0x03d1dd1e: jmp      0x3d1dd89
+0x03d1dd20: xor      r15d, r15d
+0x03d1dd23: lea      rbx, [rsp + 0x22]
+0x03d1dd28: mov      rax, qword ptr [r12]
+0x03d1dd2c: mov      rdx, qword ptr [rip + 0x5c8d575]   ; -> rva 0x99ab2a8
+0x03d1dd33: movzx    eax, word ptr [rax + r15*2]
+0x03d1dd38: mov      word ptr [rsp + 0x22], ax
+0x03d1dd3d: mov      rcx, qword ptr [rdx + 0x28]
+0x03d1dd41: mov      ecx, dword ptr [rcx + rax*4]
+0x03d1dd44: andn     ecx, ecx, dword ptr [rdx + 0x30]
+0x03d1dd4a: jne      0x3d1dd60
+0x03d1dd4c: mov      rcx, qword ptr [rdx]
+0x03d1dd4f: test     rcx, rcx
+0x03d1dd52: je       0x3d1dd60
+0x03d1dd54: imul     eax, dword ptr [rdx + 8]
+0x03d1dd58: add      rcx, rax
+0x03d1dd5b: call     0x51d7140
+0x03d1dd60: mov      rcx, qword ptr [rdi + 0x150]
+0x03d1dd67: test     rcx, rcx
+0x03d1dd6a: je       0x3d1dd81
+0x03d1dd6c: movsx    edx, word ptr [rdi + 0x192]
+0x03d1dd73: mov      r8, rbx
+0x03d1dd76: mov      r9d, 1
+0x03d1dd7c: call     0x4e7eea0
+0x03d1dd81: inc      r15
+0x03d1dd84: cmp      r14, r15
+0x03d1dd87: jne      0x3d1dd28
+0x03d1dd89: cmp      esi, ebp
+0x03d1dd8b: jl       0x3d1dda6
+0x03d1dd8d: movzx    eax, word ptr [rdi + 0x20]
+0x03d1dd91: mov      r12, qword ptr [rdi + 0x30]
+0x03d1dd95: sub      esi, eax
+0x03d1dd97: mov      rax, rsi
+0x03d1dd9a: shl      rax, 5
+0x03d1dd9e: mov      word ptr [r12 + rax + 8], 0
+0x03d1dda6: add      rsp, 0x28
+0x03d1ddaa: pop      rbx
+0x03d1ddab: pop      rbp
+0x03d1ddac: pop      rdi
+0x03d1ddad: pop      rsi
+0x03d1ddae: pop      r12
+0x03d1ddb0: pop      r13
+0x03d1ddb2: pop      r14
+0x03d1ddb4: pop      r15
+0x03d1ddb6: ret
+
+==== ci_system_update_b @ 0x3d1de20
+0x03d1de20: push     r15
+0x03d1de22: push     r14
+0x03d1de24: push     r13
+0x03d1de26: push     r12
+0x03d1de28: push     rsi
+0x03d1de29: push     rdi
+0x03d1de2a: push     rbp
+0x03d1de2b: push     rbx
+0x03d1de2c: sub      rsp, 0x38
+0x03d1de30: movzx    ebp, word ptr [rcx + 0x20]
+0x03d1de34: mov      rdi, rcx
+0x03d1de37: mov      esi, edx
+0x03d1de39: xor      edx, edx
+0x03d1de3b: add      rcx, 0x30
+0x03d1de3f: lea      rax, [rdi + 0x18]
+0x03d1de43: cmp      ebp, esi
+0x03d1de45: cmovg    rcx, rax
+0x03d1de49: cmovle   edx, ebp
+0x03d1de4c: mov      eax, esi
+0x03d1de4e: mov      r12, qword ptr [rcx]
+0x03d1de51: sub      eax, edx
+0x03d1de53: shl      rax, 5
+0x03d1de57: movzx    ecx, word ptr [r12 + rax + 8]
+0x03d1de5d: test     ecx, ecx
+0x03d1de5f: je       0x3d1e039
+0x03d1de65: mov      edx, dword ptr [rdi + 0x110]
+0x03d1de6b: add      r12, rax
+0x03d1de6e: mov      r13d, ecx
+0x03d1de71: mov      dword ptr [rsp + 0x34], ecx
+0x03d1de75: mov      dword ptr [rsp + 0x30], edx
+0x03d1de79: cmp      edx, 4
+0x03d1de7c: jg       0x3d1dede
+0x03d1de7e: cmp      ebp, esi
+0x03d1de80: jle      0x3d1dfc8
+0x03d1de86: xor      ebx, ebx
+0x03d1de88: mov      rax, qword ptr [r12]
+0x03d1de8c: movzx    r14d, word ptr [rax + rbx*2]
+0x03d1de91: mov      rax, qword ptr [rip + 0x5c8d410]   ; -> rva 0x99ab2a8
+0x03d1de98: mov      rcx, qword ptr [rax + 0x28]
+0x03d1de9c: mov      ecx, dword ptr [rcx + r14*4]
+0x03d1dea0: andn     ecx, ecx, dword ptr [rax + 0x30]
+0x03d1dea6: jne      0x3d1ded1
+0x03d1dea8: mov      rcx, qword ptr [rax]
+0x03d1deab: test     rcx, rcx
+0x03d1deae: je       0x3d1ded1
+0x03d1deb0: mov      eax, dword ptr [rax + 8]
+0x03d1deb3: imul     eax, r14d
+0x03d1deb7: add      rcx, rax
+0x03d1deba: call     0x51d7140
+0x03d1debf: test     al, al
+0x03d1dec1: jne      0x3d1ded1
+0x03d1dec3: mov      rcx, rdi
+0x03d1dec6: mov      edx, r14d
+0x03d1dec9: mov      r8b, 4
+0x03d1decc: call     0x54d50
+0x03d1ded1: inc      rbx
+0x03d1ded4: cmp      r13, rbx
+0x03d1ded7: jne      0x3d1de88
+0x03d1ded9: jmp      0x3d1e00b
+0x03d1dede: xor      ebx, ebx
+0x03d1dee0: lea      r14, [rsp + 0x2e]
+0x03d1dee5: cmp      ebp, esi
+0x03d1dee7: jle      0x3d1df66
+0x03d1dee9: mov      rax, qword ptr [r12]
+0x03d1deed: movzx    r15d, word ptr [rax + rbx*2]
+0x03d1def2: mov      rax, qword ptr [rip + 0x5c8d3af]   ; -> rva 0x99ab2a8
+0x03d1def9: mov      word ptr [rsp + 0x2e], r15w
+0x03d1deff: mov      rcx, qword ptr [rax + 0x28]
+0x03d1df03: mov      ecx, dword ptr [rcx + r15*4]
+0x03d1df07: andn     ecx, ecx, dword ptr [rax + 0x30]
+0x03d1df0d: jne      0x3d1df38
+0x03d1df0f: mov      rcx, qword ptr [rax]
+0x03d1df12: test     rcx, rcx
+0x03d1df15: je       0x3d1df38
+0x03d1df17: mov      eax, dword ptr [rax + 8]
+0x03d1df1a: imul     eax, r15d
+0x03d1df1e: add      rcx, rax
+0x03d1df21: call     0x51d7140
+0x03d1df26: test     al, al
+0x03d1df28: jne      0x3d1df38
+0x03d1df2a: mov      rcx, rdi
+0x03d1df2d: mov      edx, r15d
+0x03d1df30: mov      r8b, 4
+0x03d1df33: call     0x54d50
+0x03d1df38: mov      rcx, qword ptr [rdi + 0x150]
+0x03d1df3f: test     rcx, rcx
+0x03d1df42: je       0x3d1df59
+0x03d1df44: movsx    edx, word ptr [rdi + 0x192]
+0x03d1df4b: mov      r8, r14
+0x03d1df4e: mov      r9d, 1
+0x03d1df54: call     0x4e7eea0
+0x03d1df59: inc      rbx
+0x03d1df5c: cmp      r13, rbx
+0x03d1df5f: jne      0x3d1dee9
+0x03d1df61: jmp      0x3d1e00b
+0x03d1df66: mov      rax, qword ptr [r12]
+0x03d1df6a: mov      rdx, qword ptr [rip + 0x5c8d337]   ; -> rva 0x99ab2a8
+0x03d1df71: movzx    eax, word ptr [rax + rbx*2]
+0x03d1df75: mov      word ptr [rsp + 0x2e], ax
+0x03d1df7a: mov      rcx, qword ptr [rdx + 0x28]
+0x03d1df7e: mov      ecx, dword ptr [rcx + rax*4]
+0x03d1df81: andn     ecx, ecx, dword ptr [rdx + 0x30]
+0x03d1df87: jne      0x3d1df9d
+0x03d1df89: mov      rcx, qword ptr [rdx]
+0x03d1df8c: test     rcx, rcx
+0x03d1df8f: je       0x3d1df9d
+0x03d1df91: imul     eax, dword ptr [rdx + 8]
+0x03d1df95: add      rcx, rax
+0x03d1df98: call     0x51d7140
+0x03d1df9d: mov      rcx, qword ptr [rdi + 0x150]
+0x03d1dfa4: test     rcx, rcx
+0x03d1dfa7: je       0x3d1dfbe
+0x03d1dfa9: movsx    edx, word ptr [rdi + 0x192]
+0x03d1dfb0: mov      r8, r14
+0x03d1dfb3: mov      r9d, 1
+0x03d1dfb9: call     0x4e7eea0
+0x03d1dfbe: inc      rbx
+0x03d1dfc1: cmp      r13, rbx
+0x03d1dfc4: jne      0x3d1df66
+0x03d1dfc6: jmp      0x3d1e00b
+0x03d1dfc8: mov      rax, qword ptr [rip + 0x5c8d2d9]   ; -> rva 0x99ab2a8
+0x03d1dfcf: xor      ebx, ebx
+0x03d1dfd1: mov      rcx, qword ptr [r12]
+0x03d1dfd5: movzx    edx, word ptr [rcx + rbx*2]
+0x03d1dfd9: mov      rcx, qword ptr [rax + 0x28]
+0x03d1dfdd: mov      ecx, dword ptr [rcx + rdx*4]
+0x03d1dfe0: andn     ecx, ecx, dword ptr [rax + 0x30]
+0x03d1dfe6: jne      0x3d1e003
+0x03d1dfe8: mov      rcx, qword ptr [rax]
+0x03d1dfeb: test     rcx, rcx
+0x03d1dfee: je       0x3d1e003
+0x03d1dff0: imul     edx, dword ptr [rax + 8]
+0x03d1dff4: add      rcx, rdx
+0x03d1dff7: call     0x51d7140
+0x03d1dffc: mov      rax, qword ptr [rip + 0x5c8d2a5]   ; -> rva 0x99ab2a8
+0x03d1e003: inc      rbx
+0x03d1e006: cmp      r13, rbx
+0x03d1e009: jne      0x3d1dfd1
+0x03d1e00b: cmp      dword ptr [rsp + 0x30], 5
+0x03d1e010: mov      rcx, qword ptr [rdi + 0x150]
+0x03d1e017: mov      r9d, dword ptr [rsp + 0x34]
+0x03d1e01c: setl     al
+0x03d1e01f: test     rcx, rcx
+0x03d1e022: setne    dl
+0x03d1e025: test     dl, al
+0x03d1e027: je       0x3d1e039
+0x03d1e029: mov      r8, qword ptr [r12]
+0x03d1e02d: movsx    edx, word ptr [rdi + 0x192]
+0x03d1e034: call     0x4e7eea0
+0x03d1e039: cmp      ebp, esi
+0x03d1e03b: jg       0x3d1e052
+0x03d1e03d: movzx    eax, word ptr [rdi + 0x20]
+0x03d1e041: mov      rcx, qword ptr [rdi + 0x30]
+0x03d1e045: sub      esi, eax
+0x03d1e047: shl      rsi, 5
+0x03d1e04b: mov      word ptr [rcx + rsi + 8], 0
+0x03d1e052: add      rsp, 0x38
+0x03d1e056: pop      rbx
+0x03d1e057: pop      rbp
+0x03d1e058: pop      rdi
+0x03d1e059: pop      rsi
+0x03d1e05a: pop      r12
+0x03d1e05c: pop      r13
+0x03d1e05e: pop      r14
+0x03d1e060: pop      r15
+0x03d1e062: ret
