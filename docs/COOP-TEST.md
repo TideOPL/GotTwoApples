@@ -68,6 +68,18 @@ Tick each line, or note what you saw instead.
 - [ ] Send the `Co-op: police:` lines (T2, T3, T4, T6) from both logs.
 - Tuning (settings file, `[coop]`): `traffic_radius` (320), `traffic_show_cars` (260), `traffic_show_peds` (150), `traffic_cars` (32), `traffic_peds` (24), `traffic_hz` (10), `traffic_update_hz` (20), `traffic_grace_ms` (1500), `traffic_hits` (1).
 
+## 6b. Smoothness round (ideas from LeonidaMenu's ViceOnline)
+Both players need this build, and the host needs this server. Every new feature can be switched off under `[coop]` in the trainer's settings file; press Ctrl + menu key to apply the change without restarting.
+- [ ] Solo first: get in a car, then turn on **Testing > Online (P2P Co-Op) > Loopback Test Peer**. Its car drives circles under its own engine. The log shows `Co-op: carinput: copy #N driven by its driver's controls` and `want/got ... thr 35/35 ... won` near every frame.
+- [ ] Walking: walk, run, sprint, stop, and turn on the spot near each other. The other player's copy keeps up with no sliding feet and no sudden gait changes, and turns in place. Log every 5 s: `Co-op: walk: players' copies: ... orders/s ... snaps`. Off switch: `loco = false`.
+- [ ] Traffic people walk and cross roads without sliding (`Co-op: walk: traffic people` line).
+- [ ] Your friend is shown where they are now: little lag behind their real position, and no jumps when updates stutter. If they seem to run ahead of themselves, set `player_ping_lead = 0` or lower `loco_lead_ms`. Off switch: `player_dead_reckoning = false`.
+- [ ] Your friend's car: drive straight, corner, brake hard, handbrake turn, reverse, crash. The copy's wheels steer and it moves with its own physics. Log: `want/got` and `won n/m frames` close to all. Off switch: `car_inputs = false`.
+- [ ] Ride as a passenger in your friend's car: still driven by their controls, and you never take the wheel. When they get out: `inputs released ... nobody at its wheel any more`.
+- [ ] Wanted stars: A gets 3 stars and B stays within 200 m. B gets 3 stars too (`Co-op: police: copied player #A's 3 stars`). Not with Never Wanted on. Setting: `wanted_share_m` (0 = off).
+- [ ] As the follower, your own leftover cars and people fade out over about 1 s instead of popping (`started fading out`). Cops and other players never fade. Setting: `traffic_fade_ms`.
+- [ ] Traffic sharing off: A kills a pedestrian or wrecks a car; B's nearest matching one dies or wrecks too (`Co-op: life:` lines on both). Setting: `life_events`.
+
 ## 7. Trainer
 - [ ] FreeCam: hold G or LB+RB to fly. With FreeCam on and not flying, the D-pad, A and B still work in the game.
 - [ ] Favorites: press Triangle/Y/F on a row to star it. It appears under Favorites.
