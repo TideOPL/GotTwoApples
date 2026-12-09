@@ -142,6 +142,8 @@ pub const LOOP_EX_LOCK_TEMPERAMENT: u64 = 1 << 44;
 pub const LOOP_EX_DISABLE_TRACKER: u64 = 1 << 45;
 pub const LOOP_EX_PLAYER_NOCLIP: u64 = 1 << 46;
 pub const LOOP_EX_PHOTO_MODE_UNRESTRICTED: u64 = 1 << 47;
+pub const LOOP_EX_RED_HULK: u64 = 1 << 48;
+pub const LOOP_EX_SUPER_PUNCH: u64 = 1 << 49;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -404,6 +406,7 @@ pub enum MainThreadCmd {
     SetLodScale(f32),
     SetPlayerSkinHash64(u64),
     RestoreOriginalPlayerSkin,
+    SetRedHulkMode(bool),
     ApplyBodyFatMuscle {
         fat: f32,
         muscle: f32,
@@ -5033,6 +5036,35 @@ pub const SUPER_JUMP_MULT_MIN: f32 = 1.0;
 pub const SUPER_JUMP_MULT_MAX: f32 = 5.0;
 pub const SUPER_JUMP_MULT_DEFAULT: f32 = 2.0;
 
+// Red Hulk & Punch (Fun & Chaos) constants & runtime state.
+/// Verified 64-bit model hash for `Story Character (M) #4C60` (from `names.json`).
+pub const RED_HULK_MODEL_HASH64: u64 = 0x4C60_2B0F_D4B9_212B;
+pub const RED_HULK_RUN_MULT: f32 = 1.5;
+pub const RED_HULK_JUMP_MULT: f32 = 1.75;
+const RED_HULK_EXPLOSION_TAG: i32 = 0; // EXP_TAG_GRENADE (scaled down to weaker punch blast)
+const RED_HULK_EXPLOSION_DAMAGE_SCALE: f32 = 0.25;
+const RED_HULK_EXPLOSION_CAM_SHAKE: f32 = 0.25;
+const PUNCH_VEH_FWD_SPEED: f32 = 34.0;
+const PUNCH_VEH_UP_SPEED: f32 = 14.0;
+const PUNCH_PED_FWD_SPEED: f32 = 28.0;
+const PUNCH_PED_UP_SPEED: f32 = 13.0;
+const PUNCH_KNOCKBACK_FOLLOW_TICKS: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct PendingPunchKnockback {
+    ent: u64,
+    is_vehicle: bool,
+    vel: [f32; 3],
+    ticks_left: u8,
+}
+
+static RED_HULK_PREV_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
+static RED_HULK_PAUSED_PERM_SKIN: AtomicBool = AtomicBool::new(false);
+static RED_HULK_MELEE_RAGDOLL_SHIELD: AtomicBool = AtomicBool::new(false);
+static RED_HULK_CROUCH_BLOCKED: AtomicBool = AtomicBool::new(false);
+static PENDING_PUNCH_KNOCKBACKS: Mutex<Vec<PendingPunchKnockback>> = Mutex::new(Vec::new());
+static HAS_PENDING_PUNCH_KNOCKBACK: AtomicBool = AtomicBool::new(false);
+
 static SUPER_RUN_MULT_BITS: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0f32
 static SUPER_JUMP_MULT_BITS: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0f32
 
@@ -5387,6 +5419,48 @@ pub fn set_super_jump_mult(mult: f32) {
 
 pub fn super_jump_mult() -> f32 {
     f32::from_bits(SUPER_JUMP_MULT_BITS.load(Ordering::Relaxed))
+}
+
+pub(crate) fn effective_super_run_mult(loops_ex: u64, user_mult: f32) -> f32 {
+    if (loops_ex & LOOP_EX_RED_HULK) != 0 {
+        RED_HULK_RUN_MULT
+    } else {
+        user_mult
+    }
+}
+
+pub(crate) fn effective_super_jump_mult(loops_ex: u64, user_mult: f32) -> f32 {
+    if (loops_ex & LOOP_EX_RED_HULK) != 0 {
+        RED_HULK_JUMP_MULT
+    } else {
+        user_mult
+    }
+}
+
+/// Returns `true` while Red Hulk is actively on foot & unpaused so crouch inputs (`Circle`/`B`,
+/// `Ctrl`/`C`) are suppressed before the non-protagonist skin can enter a broken crouch stance.
+pub fn red_hulk_blocks_crouch() -> bool {
+    RED_HULK_CROUCH_BLOCKED.load(Ordering::Relaxed)
+        && (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_RED_HULK) != 0
+}
+
+pub(crate) fn is_red_hulk_blocked_stance(current: u32, target: u32) -> bool {
+    matches!(current, 1 | 2 | 4) || matches!(target, 1 | 2 | 4)
+}
+
+pub(crate) fn compute_punch_knockback_vel(dir_xy: [f32; 2], is_vehicle: bool) -> [f32; 3] {
+    let len = dir_xy[0].hypot(dir_xy[1]);
+    let (nx, ny) = if len.is_finite() && len > 1e-3 {
+        (dir_xy[0] / len, dir_xy[1] / len)
+    } else {
+        (1.0, 0.0)
+    };
+    let (fwd, up) = if is_vehicle {
+        (PUNCH_VEH_FWD_SPEED, PUNCH_VEH_UP_SPEED)
+    } else {
+        (PUNCH_PED_FWD_SPEED, PUNCH_PED_UP_SPEED)
+    };
+    [nx * fwd, ny * fwd, up]
 }
 
 /// Maps `super_run_mult` (`1.00x`..=`5.00x`) to extra horizontal speed added on top of native
@@ -6956,7 +7030,14 @@ extern "system" fn menyoo_pause_safe_tick_trampoline() {
     let photo_currently_on =
         PHOTO_CAM_ACTIVE.load(Ordering::Relaxed) || PHOTO_CAM_IN_MODE.load(Ordering::Relaxed);
     let need_photo_step = photo_currently_on || (want_photo_unlock && (ptick % 15 == 0));
-    if !has_mission_ui && !has_cmds && !need_fow_watchdog && !need_photo_step {
+    let need_red_hulk_pause_check =
+        RED_HULK_CROUCH_BLOCKED.load(Ordering::Relaxed) && (ptick % 10 == 0);
+    if !has_mission_ui
+        && !has_cmds
+        && !need_fow_watchdog
+        && !need_photo_step
+        && !need_red_hulk_pause_check
+    {
         return;
     }
 
@@ -6977,7 +7058,12 @@ extern "system" fn menyoo_pause_safe_tick_trampoline() {
         HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
     }
 
-    if !has_mission_ui && pause_batch.is_empty() && !need_fow_watchdog && !need_photo_step {
+    if !has_mission_ui
+        && pause_batch.is_empty()
+        && !need_fow_watchdog
+        && !need_photo_step
+        && !need_red_hulk_pause_check
+    {
         return;
     }
 
@@ -7011,6 +7097,12 @@ extern "system" fn menyoo_pause_safe_tick_trampoline() {
     }
     if need_photo_step {
         step_photo_mode_unrestricted(base, &rvas, ptick, want_photo_unlock);
+    }
+    if need_red_hulk_pause_check
+        && (is_game_paused_live(base, &rvas)
+            || (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_RED_HULK) == 0)
+    {
+        RED_HULK_CROUCH_BLOCKED.store(false, Ordering::Relaxed);
     }
 }
 
@@ -8220,6 +8312,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
         || EXPLOSIVE_MELEE_PROOF_TICKS.load(Ordering::Relaxed) > 0
+        || HAS_PENDING_PUNCH_KNOCKBACK.load(Ordering::Relaxed)
         || SUPER_RUN_WAS_ACTIVE.load(Ordering::Relaxed)
         || SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0
         || SUPER_JUMP_LAND_SHIELD_ACTIVE.load(Ordering::Relaxed)
@@ -8411,10 +8504,19 @@ extern "system" fn menyoo_main_tick_trampoline() {
     if (loops & LOOP_NO_RAGDOLL) != 0 {
         step_no_ragdoll_guard(base, &rvas);
     }
+    if (loops_ex & LOOP_EX_RED_HULK) != 0 {
+        step_red_hulk_no_crouch(base, &rvas, menu_open);
+    } else if RED_HULK_CROUCH_BLOCKED.load(Ordering::Relaxed) {
+        RED_HULK_CROUCH_BLOCKED.store(false, Ordering::Relaxed);
+    }
+    if HAS_PENDING_PUNCH_KNOCKBACK.load(Ordering::Relaxed) {
+        step_pending_punch_knockbacks(base, &rvas);
+    }
     if (loops & (LOOP_EXPLOSIVE_AMMO | LOOP_FIRE_AMMO | LOOP_EXPLOSIVE_MELEE)) != 0
+        || (loops_ex & (LOOP_EX_RED_HULK | LOOP_EX_SUPER_PUNCH)) != 0
         || EXPLOSIVE_MELEE_PROOF_TICKS.load(Ordering::Relaxed) > 0
     {
-        step_explosive_and_fire_combat(base, &rvas, loops, menu_open);
+        step_explosive_and_fire_combat(base, &rvas, loops, loops_ex, menu_open);
     } else {
         reset_ammo_melee_fx_detectors();
     }
@@ -8424,10 +8526,11 @@ extern "system" fn menyoo_main_tick_trampoline() {
         step_freecam_mouse_look(base, &rvas, freecam_active, menu_open);
     }
     if (loops & LOOP_SUPER_JUMP) != 0
+        || (loops_ex & LOOP_EX_RED_HULK) != 0
         || SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0
         || SUPER_JUMP_LAND_SHIELD_ACTIVE.load(Ordering::Relaxed)
     {
-        step_super_jump(base, &rvas, loops, menu_open);
+        step_super_jump(base, &rvas, loops, loops_ex, menu_open);
     } else if SUPER_JUMP_PREV_TRIGGER.load(Ordering::Relaxed) {
         SUPER_JUMP_PREV_TRIGGER.store(false, Ordering::Relaxed);
     }
@@ -8437,8 +8540,11 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         step_noclip_flight(base, &rvas, menu_open);
     } else {
-        if (loops & LOOP_SUPER_RUN) != 0 || SUPER_RUN_WAS_ACTIVE.load(Ordering::Relaxed) {
-            step_super_run(base, &rvas, loops, menu_open);
+        if (loops & LOOP_SUPER_RUN) != 0
+            || (loops_ex & LOOP_EX_RED_HULK) != 0
+            || SUPER_RUN_WAS_ACTIVE.load(Ordering::Relaxed)
+        {
+            step_super_run(base, &rvas, loops, loops_ex, menu_open);
         }
         if !menu_open {
             if (loops & LOOP_VEH_HORN_BOOST) != 0 {
@@ -9024,15 +9130,23 @@ fn resolve_bullet_impact(
     )
 }
 
-/// Returns a blast point ONLY when a live Ped or Vehicle is within melee fist-contact range.
-/// Never detonates on empty air, walls, or props.
+#[derive(Clone, Copy)]
+struct MeleeHit {
+    ent: u64,
+    is_vehicle: bool,
+    blast_pt: [f32; 3],
+    dir_xy: [f32; 2],
+}
+
+/// Returns a contacted Ped or Vehicle ONLY when a live target is within melee fist-contact range.
+/// Never triggers on empty air, walls, or props.
 fn resolve_melee_ped_or_vehicle_hit(
     base: u64,
     rvas: &RvaTable,
     ped: u64,
     ppos: [f32; 3],
     pfwd: [f32; 3],
-) -> Option<[f32; 3]> {
+) -> Option<MeleeHit> {
     let aim_dir = trainer::read_camera_mat34(base, rvas)
         .map(|(_cr, cf, _cu, _cp)| cf)
         .unwrap_or(pfwd);
@@ -9045,7 +9159,7 @@ fn resolve_melee_ped_or_vehicle_hit(
     };
     let fwd_xy = [fx, fy];
 
-    let mut best_target: Option<(f32, [f32; 3])> = None;
+    let mut best_target: Option<(f32, u64, bool, [f32; 3])> = None;
     for (pool_rva, is_vehicle, radius) in [
         (rvas.ped_pool, false, 2.8f32),
         (rvas.vehicle_pool, true, 4.4f32),
@@ -9060,34 +9174,211 @@ fn resolve_melee_ped_or_vehicle_hit(
                 let dy = epos[1] - ppos[1];
                 let dot = (dx * fx + dy * fy) / dx.hypot(dy).max(0.001);
                 let score = dist - dot * 1.2;
-                if best_target.is_none_or(|(best, _)| score < best) {
-                    best_target = Some((score, epos));
+                if best_target.is_none_or(|(best, _, _, _)| score < best) {
+                    best_target = Some((score, ent, is_vehicle, epos));
                 }
             }
         }
     }
-    best_target.map(|(_, tpos)| compute_melee_blast_point(ppos, [fx, fy, 0.0], tpos))
+    best_target.map(|(_, ent, is_vehicle, tpos)| MeleeHit {
+        ent,
+        is_vehicle,
+        blast_pt: compute_melee_blast_point(ppos, [fx, fy, 0.0], tpos),
+        dir_xy: fwd_xy,
+    })
 }
 
-/// Live Explosive Ammo, Fire Ammo, and Explosive Melee runtime handler.
+/// Applies Punch heavy knockback to a contacted Vehicle or Ped, launching it forward & skyward
+/// with a brief multi-tick velocity follow-through so initial ragdoll/friction damping doesn't swallow it.
+fn apply_punch_heavy_knockback(base: u64, rvas: &RvaTable, hit: MeleeHit) {
+    let vel = compute_punch_knockback_vel(hit.dir_xy, hit.is_vehicle);
+    if !hit.is_vehicle {
+        trigger_ped_nm_ragdoll(base, rvas, hit.ent, 2500, 4000);
+    }
+    set_entity_velocity_native(base, rvas, hit.ent, vel);
+    if let Ok(mut q) = PENDING_PUNCH_KNOCKBACKS.try_lock() {
+        if q.len() >= 12 {
+            q.remove(0);
+        }
+        q.push(PendingPunchKnockback {
+            ent: hit.ent,
+            is_vehicle: hit.is_vehicle,
+            vel,
+            ticks_left: PUNCH_KNOCKBACK_FOLLOW_TICKS,
+        });
+        HAS_PENDING_PUNCH_KNOCKBACK.store(true, Ordering::Relaxed);
+    }
+}
+
+fn step_pending_punch_knockbacks(base: u64, rvas: &RvaTable) {
+    let Ok(mut q) = PENDING_PUNCH_KNOCKBACKS.try_lock() else {
+        return;
+    };
+    if q.is_empty() {
+        HAS_PENDING_PUNCH_KNOCKBACK.store(false, Ordering::Relaxed);
+        return;
+    }
+    q.retain_mut(|item| {
+        if item.ticks_left == 0 {
+            return false;
+        }
+        let pool = if item.is_vehicle {
+            rvas.vehicle_pool
+        } else {
+            rvas.ped_pool
+        };
+        if !trainer::is_entity_live_in_pool(base, rvas, pool, item.ent) {
+            return false;
+        }
+        set_entity_velocity_native(base, rvas, item.ent, item.vel);
+        item.ticks_left -= 1;
+        item.ticks_left > 0
+    });
+    HAS_PENDING_PUNCH_KNOCKBACK.store(!q.is_empty(), Ordering::Relaxed);
+}
+
+fn apply_set_red_hulk_mode(base: u64, rvas: &RvaTable, enabled: bool) {
+    if enabled {
+        capture_original_player_skin_once(base, rvas);
+        if let Some(cur_ped) = read_local_ped(base, rvas)
+            && let Some(cur_h) = read_ped_model_hash64(cur_ped)
+            && cur_h != RED_HULK_MODEL_HASH64
+        {
+            RED_HULK_PREV_SKIN_HASH64.store(cur_h, Ordering::Relaxed);
+        }
+        if PERM_SKIN_ACTIVE.swap(false, Ordering::AcqRel) {
+            RED_HULK_PAUSED_PERM_SKIN.store(true, Ordering::Release);
+        }
+        let already_hulk = read_local_ped(base, rvas)
+            .and_then(read_ped_model_hash64)
+            == Some(RED_HULK_MODEL_HASH64);
+        if !already_hulk {
+            start_ped_spawn_full(
+                base,
+                rvas,
+                RED_HULK_MODEL_HASH64,
+                5,
+                0,
+                false,
+                false,
+                None,
+                None,
+            );
+        }
+        return;
+    }
+
+    // Disabling Red Hulk: clear knockbacks, reset Super Run move-rate if standalone Super Run is off,
+    // clear temporary Red Hulk blast/ragdoll shields, and restore the original player model.
+    RED_HULK_CROUCH_BLOCKED.store(false, Ordering::Relaxed);
+    if let Ok(mut q) = PENDING_PUNCH_KNOCKBACKS.try_lock() {
+        q.clear();
+    }
+    HAS_PENDING_PUNCH_KNOCKBACK.store(false, Ordering::Relaxed);
+
+    let loops = LOOP_MASK.load(Ordering::Relaxed);
+    if (loops & LOOP_SUPER_RUN) == 0 && SUPER_RUN_WAS_ACTIVE.load(Ordering::Relaxed) {
+        reset_super_run_state(base, rvas);
+    }
+    if RED_HULK_MELEE_RAGDOLL_SHIELD.swap(false, Ordering::Relaxed)
+        && (loops & LOOP_NO_RAGDOLL) == 0
+        && !SUPER_JUMP_LAND_SHIELD_ACTIVE.load(Ordering::Relaxed)
+    {
+        let seatbelt_in_veh =
+            (loops & LOOP_SEATBELT) != 0 && read_current_vehicle(base, rvas).is_some();
+        if !seatbelt_in_veh {
+            apply_ped_no_ragdoll(base, rvas, false);
+        }
+    }
+
+    let restore_h = {
+        let prev = RED_HULK_PREV_SKIN_HASH64.swap(0, Ordering::Relaxed);
+        if prev != 0 {
+            prev
+        } else {
+            ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed)
+        }
+    };
+    if RED_HULK_PAUSED_PERM_SKIN.swap(false, Ordering::AcqRel) {
+        PERM_SKIN_ACTIVE.store(true, Ordering::Release);
+    }
+    if restore_h != 0 && restore_h != RED_HULK_MODEL_HASH64 {
+        let cur_h = read_local_ped(base, rvas).and_then(read_ped_model_hash64);
+        if cur_h != Some(restore_h) {
+            start_ped_spawn_full(base, rvas, restore_h, 5, 0, false, false, None, None);
+        }
+    }
+}
+
+/// Prevents crouching/stealth/prone in Red Hulk Mode (non-protagonist models lack the full
+/// protagonist crouch clipset and can lock movement when crouched). Blocks on-foot crouch inputs
+/// while unpaused AND immediately snaps any crouch/stealth/prone locomotion stance back to Standing.
+fn step_red_hulk_no_crouch(base: u64, rvas: &RvaTable, menu_open: bool) {
+    let in_veh = read_current_vehicle(base, rvas).is_some();
+    let paused = is_game_paused_live(base, rvas);
+    let block_now = !in_veh && !paused && !menu_open;
+    RED_HULK_CROUCH_BLOCKED.store(block_now, Ordering::Relaxed);
+    if in_veh || paused {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if let Some((cur, tgt)) = read_ped_loco_stance(base, rvas, ped)
+        && is_red_hulk_blocked_stance(cur, tgt)
+    {
+        let _ = apply_ped_stance_native(base, rvas, ped, 0, true);
+        if let Some(comp) = coop_comp(base, rvas, rvas.fn_get_ped_loco_comp, ped) {
+            if matches!(cur, 1 | 2 | 4) {
+                let _ = trainer::safe_write::<u32>((comp + LOCO_STANCE_CURRENT_OFF) as usize, 0);
+            }
+            if matches!(tgt, 1 | 2 | 4) {
+                let _ = trainer::safe_write::<u32>((comp + LOCO_STANCE_TARGET_OFF) as usize, 0);
+            }
+        }
+    }
+}
+
+/// Live Explosive Ammo, Fire Ammo, Explosive Melee, Red Hulk Melee, and Punch runtime handler.
 ///
 /// `CPlayerInfo + 0x14` frame flags are not consumed for ammo/melee explosions in this title,
 /// so we pair live engine shot detection (`detect_weapon_shot_rising_edge` + clip fallback),
 /// 3D `WorldProbe` raycasts, `ADD_EXPLOSION` (`add_explosion_native`), and `start_script_fire_timed`.
-fn step_explosive_and_fire_combat(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
+fn step_explosive_and_fire_combat(
+    base: u64,
+    rvas: &RvaTable,
+    loops: u64,
+    loops_ex: u64,
+    menu_open: bool,
+) {
     let shield_rem = EXPLOSIVE_MELEE_PROOF_TICKS.load(Ordering::Relaxed);
     if shield_rem > 0 {
         let next = shield_rem - 1;
         EXPLOSIVE_MELEE_PROOF_TICKS.store(next, Ordering::Relaxed);
-        if next == 0 && (loops & LOOP_PLAYER_GOD) == 0 {
-            restore_melee_self_blast_shield(base, rvas);
+        if next == 0 {
+            if (loops & LOOP_PLAYER_GOD) == 0 {
+                restore_melee_self_blast_shield(base, rvas);
+            }
+            if RED_HULK_MELEE_RAGDOLL_SHIELD.swap(false, Ordering::Relaxed)
+                && (loops & LOOP_NO_RAGDOLL) == 0
+                && !SUPER_JUMP_LAND_SHIELD_ACTIVE.load(Ordering::Relaxed)
+            {
+                let seatbelt_in_veh =
+                    (loops & LOOP_SEATBELT) != 0 && read_current_vehicle(base, rvas).is_some();
+                if !seatbelt_in_veh {
+                    apply_ped_no_ragdoll(base, rvas, false);
+                }
+            }
         }
     }
 
     let explosive_ammo = (loops & LOOP_EXPLOSIVE_AMMO) != 0;
     let fire_ammo = (loops & LOOP_FIRE_AMMO) != 0;
     let explosive_melee = (loops & LOOP_EXPLOSIVE_MELEE) != 0;
-    if !explosive_ammo && !fire_ammo && !explosive_melee {
+    let red_hulk = (loops_ex & LOOP_EX_RED_HULK) != 0;
+    let punch_knockback = (loops_ex & (LOOP_EX_RED_HULK | LOOP_EX_SUPER_PUNCH)) != 0;
+    let any_melee_fx = explosive_melee || red_hulk || punch_knockback;
+    if !explosive_ammo && !fire_ammo && !any_melee_fx {
         reset_ammo_melee_fx_detectors();
         return;
     }
@@ -9147,13 +9438,14 @@ fn step_explosive_and_fire_combat(base: u64, rvas: &RvaTable, loops: u64, menu_o
         }
     }
 
-    // Explosive Melee: on-foot melee strike (`Square`/`X`, `R`, or unarmed `LMB`/`RT`) detonates
-    // ONLY when the punch contacts a live Ped or Vehicle during the swing window.
+    // Melee FX (Explosive Melee, Red Hulk lighter blast, and Punch heavy knockback):
+    // on-foot melee strike (`Square`/`X`, `R`, or unarmed `LMB`/`RT`) triggers ONLY when the
+    // punch contacts a live Ped or Vehicle during the swing window.
     let cd = EXPLOSIVE_MELEE_COOLDOWN.load(Ordering::Relaxed);
     if cd > 0 {
         EXPLOSIVE_MELEE_COOLDOWN.store(cd - 1, Ordering::Relaxed);
     }
-    if explosive_melee && cur_veh.is_none() && !hotkeys_held_by_menu(menu_open) {
+    if any_melee_fx && cur_veh.is_none() && !hotkeys_held_by_menu(menu_open) {
         let melee_btn = key_down(0x52) // R (KB melee)
             || pad_btn(PAD_X) // Square (PS) / X (Xbox) — NOT Circle/B (Crouch)
             || (!holding_firearm && (key_down(0x01) || pad_rt()));
@@ -9170,21 +9462,42 @@ fn step_explosive_and_fire_combat(base: u64, rvas: &RvaTable, loops: u64, menu_o
         let swing_rem = EXPLOSIVE_MELEE_SWING_TICKS.load(Ordering::Relaxed);
         if swing_rem > 0 {
             EXPLOSIVE_MELEE_SWING_TICKS.store(swing_rem - 1, Ordering::Relaxed);
-            // Wait brief wind-up so detonation fires as the fist connects with the Ped or Vehicle.
+            // Wait brief wind-up so detonation/knockback fires as the fist connects with the Ped or Vehicle.
             let elapsed = EXPLOSIVE_MELEE_SWING_WINDOW_TICKS.saturating_sub(swing_rem);
             if elapsed >= EXPLOSIVE_MELEE_WINDUP_TICKS
-                && let Some(blast_pt) =
+                && let Some(hit) =
                     resolve_melee_ped_or_vehicle_hit(base, rvas, ped, ppos, pfwd)
             {
                 EXPLOSIVE_MELEE_SWING_TICKS.store(0, Ordering::Relaxed);
-                if (loops & LOOP_PLAYER_GOD) == 0 {
-                    apply_player_single_proof(base, rvas, DPF_EXPLOSIONS_IDX, true);
-                    apply_player_single_proof(base, rvas, DPF_FLAMES_IDX, true);
+                let want_blast = explosive_melee || red_hulk;
+                if want_blast {
+                    if (loops & LOOP_PLAYER_GOD) == 0 {
+                        apply_player_single_proof(base, rvas, DPF_EXPLOSIONS_IDX, true);
+                        apply_player_single_proof(base, rvas, DPF_FLAMES_IDX, true);
+                    }
+                    if red_hulk && (loops & LOOP_NO_RAGDOLL) == 0 {
+                        apply_ped_no_ragdoll(base, rvas, true);
+                        RED_HULK_MELEE_RAGDOLL_SHIELD.store(true, Ordering::Relaxed);
+                    }
                     EXPLOSIVE_MELEE_PROOF_TICKS
                         .store(EXPLOSIVE_MELEE_SHIELD_TICKS, Ordering::Relaxed);
+                    if explosive_melee {
+                        let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
+                        spawn_explosion_at(base, rvas, tag, hit.blast_pt);
+                    } else {
+                        spawn_explosion_at_scaled(
+                            base,
+                            rvas,
+                            RED_HULK_EXPLOSION_TAG,
+                            hit.blast_pt,
+                            RED_HULK_EXPLOSION_DAMAGE_SCALE,
+                            RED_HULK_EXPLOSION_CAM_SHAKE,
+                        );
+                    }
                 }
-                let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
-                spawn_explosion_at(base, rvas, tag, blast_pt);
+                if punch_knockback {
+                    apply_punch_heavy_knockback(base, rvas, hit);
+                }
             }
         }
     } else {
@@ -9331,7 +9644,7 @@ fn restore_super_jump_landing_shield(base: u64, rvas: &RvaTable, loops: u64) {
 /// Keyboard, Xbox, PlayStation, and custom bindings without misfiring on melee), applies a
 /// customizable gravity-driven velocity launch + brief rising-phase assist, and temporarily
 /// protects the player from fall damage / splat ragdoll on touchdown.
-fn step_super_jump(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
+fn step_super_jump(base: u64, rvas: &RvaTable, loops: u64, loops_ex: u64, menu_open: bool) {
     let now_ms = animal_jump_now_ms();
     let in_vehicle = read_current_vehicle(base, rvas).is_some();
     let ped = read_local_ped(base, rvas);
@@ -9415,8 +9728,8 @@ fn step_super_jump(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
         }
     }
 
-    // 3. Detect new jump trigger while Super Jump is enabled.
-    if (loops & LOOP_SUPER_JUMP) == 0
+    // 3. Detect new jump trigger while Super Jump (or Red Hulk) is enabled.
+    if ((loops & LOOP_SUPER_JUMP) == 0 && (loops_ex & LOOP_EX_RED_HULK) == 0)
         || menu_open
         || (loops & LOOP_FREECAM_NOCLIP) != 0
         || in_vehicle
@@ -9466,7 +9779,7 @@ fn step_super_jump(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
         return;
     };
 
-    let mult = super_jump_mult();
+    let mult = effective_super_jump_mult(loops_ex, super_jump_mult());
     let launch_vz = super_jump_launch_vz(mult);
     let cur_vel = read_entity_velocity_native(base, rvas, p).unwrap_or([0.0, 0.0, 0.0]);
     let mut h_vx = cur_vel[0];
@@ -9907,8 +10220,8 @@ fn probe_super_run_obstacle(
 /// Instead, we use `set_entity_position_light` (`CEntity::SetPosition(..., bWarp=0)` — zero
 /// animation or portal reset!) guarded by 3D `WorldProbe` obstacle/wall-slide raycasts and
 /// downward terrain/stair slope-following probes.
-fn step_super_run(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
-    if (loops & LOOP_SUPER_RUN) == 0
+fn step_super_run(base: u64, rvas: &RvaTable, loops: u64, loops_ex: u64, menu_open: bool) {
+    if ((loops & LOOP_SUPER_RUN) == 0 && (loops_ex & LOOP_EX_RED_HULK) == 0)
         || menu_open
         || read_current_vehicle(base, rvas).is_some()
     {
@@ -9944,7 +10257,7 @@ fn step_super_run(base: u64, rvas: &RvaTable, loops: u64, menu_open: bool) {
     // Keep stamina topped off while Super Running so sprint never drops out mid-stride.
     apply_ped_replenish_stamina_only(base, rvas);
 
-    let mult = super_run_mult();
+    let mult = effective_super_run_mult(loops_ex, super_run_mult());
     SUPER_RUN_WAS_ACTIVE.store(true, Ordering::Relaxed);
     set_ped_loco_move_rate(base, rvas, ped, Some(super_run_anim_rate(mult)));
 
@@ -11656,6 +11969,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::RestoreOriginalPlayerSkin => {
             apply_clear_permanent_skin_and_restore(base, rvas);
+        }
+        MainThreadCmd::SetRedHulkMode(enabled) => {
+            apply_set_red_hulk_mode(base, rvas, enabled);
         }
         MainThreadCmd::ApplyBodyFatMuscle { fat, muscle } => {
             apply_body_fat_muscle(base, rvas, fat, muscle);
@@ -13887,6 +14203,19 @@ fn apply_weapon_damage_mult(base: u64, rvas: &RvaTable, mult: f32) {
 }
 
 fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
+    spawn_explosion_at_scaled(base, rvas, tag, pos, 1.0, 0.5);
+}
+
+fn spawn_explosion_at_scaled(
+    base: u64,
+    rvas: &RvaTable,
+    tag: i32,
+    pos: [f32; 3],
+    damage_scale: f32,
+    cam_shake: f32,
+) {
+    let ds = if damage_scale.is_finite() { damage_scale.clamp(0.0, 10.0) } else { 1.0 };
+    let cs = if cam_shake.is_finite() { cam_shake.clamp(0.0, 5.0) } else { 0.5 };
     if rvas.fn_add_explosion_native != 0 {
         #[repr(C, align(16))]
         struct AlignedVec4([f32; 4]);
@@ -13894,14 +14223,14 @@ fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
         // SAFETY: verified 7-arg `ADD_EXPLOSION` script native wrapper (main-thread safe).
         let f: extern "system" fn(*const [f32; 4], i32, u32, f32, u8, u8, f32) =
             unsafe { std::mem::transmute((base + rvas.fn_add_explosion_native) as usize) };
-        f(&p.0, tag, 0, 1.0, 1, 0, 0.5);
+        f(&p.0, tag, 0, ds, 1, 0, cs);
         METEORS_DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     if rvas.fn_add_explosion == 0 {
         return;
     }
-    let mut args = trainer::build_explosion_args(tag, pos, base, rvas);
+    let mut args = trainer::build_explosion_args_scaled(tag, pos, ds, cs, base, rvas);
     // SAFETY: verified 3-arg `AddExplosion(CExplosionArgs* aligned16, CEntity* opt, u8 force)`.
     let add_expl: extern "system" fn(*mut trainer::ExplosionArgs, u64, u8) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_add_explosion) as usize) };
@@ -35911,7 +36240,9 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
         return;
     }
     let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
-    if !is_animal && !is_player_custom_skin_active() {
+    if (!is_animal && !is_player_custom_skin_active())
+        || (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_RED_HULK) != 0
+    {
         PREV_MELEE_KEY_DOWN.store(false, Ordering::Relaxed);
         return;
     }
@@ -39065,6 +39396,59 @@ mod tests {
         assert!(super_jump_assist_kinematics(-0.01, vz2).is_none());
         assert!(super_jump_shield_max_ms(vz5) > super_jump_shield_max_ms(vz1));
         assert!(super_jump_shield_max_ms(vz5) <= 12_000);
+    }
+
+    #[test]
+    fn red_hulk_multipliers_flags_and_punch_knockback_vectors() {
+        assert_eq!(RED_HULK_MODEL_HASH64, 0x4C60_2B0F_D4B9_212B);
+        assert_ne!(LOOP_EX_RED_HULK, 0);
+        assert_ne!(LOOP_EX_SUPER_PUNCH, 0);
+        assert_eq!(LOOP_EX_RED_HULK & LOOP_EX_SUPER_PUNCH, 0);
+        assert_eq!(LOOP_EX_RED_HULK & LOOP_EX_PHOTO_MODE_UNRESTRICTED, 0);
+        assert_eq!(LOOP_EX_SUPER_PUNCH & LOOP_EX_PHOTO_MODE_UNRESTRICTED, 0);
+
+        // Red Hulk forces 1.5x Super Run & 1.75x Super Jump without mutating user multipliers.
+        assert!((effective_super_run_mult(LOOP_EX_RED_HULK, 3.5) - 1.5).abs() < 1e-6);
+        assert!((effective_super_jump_mult(LOOP_EX_RED_HULK, 4.0) - 1.75).abs() < 1e-6);
+        assert!((effective_super_run_mult(0, 3.5) - 3.5).abs() < 1e-6);
+        assert!((effective_super_jump_mult(0, 4.0) - 4.0).abs() < 1e-6);
+
+        // Red Hulk crouch-stance guard blocks Crouch (1), Low Stealth (2), Prone (4) but allows Standing (0) & Combat (3).
+        assert!(!is_red_hulk_blocked_stance(0, 0));
+        assert!(!is_red_hulk_blocked_stance(3, 0));
+        assert!(!is_red_hulk_blocked_stance(0, 3));
+        assert!(is_red_hulk_blocked_stance(1, 0));
+        assert!(is_red_hulk_blocked_stance(0, 1));
+        assert!(is_red_hulk_blocked_stance(2, 0));
+        assert!(is_red_hulk_blocked_stance(0, 4));
+
+        // Punch heavy knockback sends vehicles and peds strongly forward & skyward.
+        let v_veh = compute_punch_knockback_vel([3.0, 4.0], true);
+        assert!((v_veh[0].hypot(v_veh[1]) - PUNCH_VEH_FWD_SPEED).abs() < 1e-4);
+        assert!((v_veh[2] - PUNCH_VEH_UP_SPEED).abs() < 1e-4);
+        let v_ped = compute_punch_knockback_vel([0.0, -2.0], false);
+        assert!(v_ped[0].abs() < 1e-5);
+        assert!((v_ped[1] + PUNCH_PED_FWD_SPEED).abs() < 1e-4);
+        assert!((v_ped[2] - PUNCH_PED_UP_SPEED).abs() < 1e-4);
+        // Degenerate zero direction falls back cleanly without NaN.
+        let v_deg = compute_punch_knockback_vel([0.0, 0.0], true);
+        assert!(v_deg.iter().all(|c| c.is_finite()));
+        assert!((v_deg[0] - PUNCH_VEH_FWD_SPEED).abs() < 1e-4);
+
+        // Scaled explosion args respect weaker Red Hulk damage scale & shake.
+        let empty = RvaTable::default();
+        let args = trainer::build_explosion_args_scaled(
+            RED_HULK_EXPLOSION_TAG,
+            [1.0, 2.0, 3.0],
+            RED_HULK_EXPLOSION_DAMAGE_SCALE,
+            RED_HULK_EXPLOSION_CAM_SHAKE,
+            0,
+            &empty,
+        );
+        let ds = f32::from_le_bytes(args.raw[0x3c..0x40].try_into().unwrap());
+        let cs = f32::from_le_bytes(args.raw[0x40..0x44].try_into().unwrap());
+        assert!((ds - 0.25).abs() < 1e-6);
+        assert!((cs - 0.25).abs() < 1e-6);
     }
 
     #[test]
