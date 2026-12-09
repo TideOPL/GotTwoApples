@@ -141,6 +141,7 @@ pub const LOOP_EX_LOCK_RELATIONSHIP: u64 = 1 << 43;
 pub const LOOP_EX_LOCK_TEMPERAMENT: u64 = 1 << 44;
 pub const LOOP_EX_DISABLE_TRACKER: u64 = 1 << 45;
 pub const LOOP_EX_PLAYER_NOCLIP: u64 = 1 << 46;
+pub const LOOP_EX_PHOTO_MODE_UNRESTRICTED: u64 = 1 << 47;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -1121,6 +1122,14 @@ static DETACHED_CAM_SEEDED: AtomicBool = AtomicBool::new(false);
 static DETACHED_CAM_X_BITS: AtomicU32 = AtomicU32::new(0);
 static DETACHED_CAM_Y_BITS: AtomicU32 = AtomicU32::new(0);
 static DETACHED_CAM_Z_BITS: AtomicU32 = AtomicU32::new(0);
+// Unrestricted Photo Mode FreeCam state (pause-safe; zero cost when disabled or outside Photo Mode).
+static PHOTO_CAM_IN_MODE: AtomicBool = AtomicBool::new(false);
+static PHOTO_CAM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PHOTO_CAM_X_BITS: AtomicU32 = AtomicU32::new(0);
+static PHOTO_CAM_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static PHOTO_CAM_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static PHOTO_CAM_FLIGHT: Mutex<(freecam::FlightState, Option<Instant>)> =
+    Mutex::new((freecam::FlightState { vel: [0.0; 3] }, None));
 static FP_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
 // v3.1.0 FreeCam Mouse-Look state (zero cost when both Detached Cam & No-Clip FreeCam are OFF).
 static FREECAM_MOUSE_LOOK_ON: AtomicBool = AtomicBool::new(true);
@@ -1134,6 +1143,144 @@ static FREECAM_LAST_CUR_Y: AtomicI32 = AtomicI32::new(0);
 const FREECAM_RAD_PER_PX: f32 = 0.0028;
 const FREECAM_PITCH_LIMIT: f32 = 1.45;
 const FREECAM_MAX_DELTA_PX: f32 = 250.0;
+
+/// Returns whether the unrestricted Photo Mode camera override is currently engaged.
+pub fn photo_mode_cam_active() -> bool {
+    PHOTO_CAM_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Resets unrestricted Photo Mode camera state cleanly (e.g., on toggle OFF, Photo Mode exit, or uninstall).
+pub fn reset_photo_mode_cam() {
+    PHOTO_CAM_ACTIVE.store(false, Ordering::Release);
+    PHOTO_CAM_IN_MODE.store(false, Ordering::Release);
+    if let Ok(mut g) = PHOTO_CAM_FLIGHT.try_lock() {
+        g.0.stop();
+        g.1 = None;
+    }
+}
+
+/// Detects whether native GTA VI Photo Mode (`photomode` / `photo_mode`) is currently open via
+/// a fast read-only scan of `g_scr_threads` with UIApp fallback.
+pub(crate) fn is_photo_mode_active(base: u64, rvas: &RvaTable) -> bool {
+    if base == 0 || !rvas.loaded {
+        return false;
+    }
+    const PHOTO_MODE_ALT_HASH: u32 = 0x4400_59d3; // joaat("photo_mode")
+    let photo_hash = if rvas.script_hash_photomode != 0 {
+        rvas.script_hash_photomode
+    } else {
+        0xe1b6_886f // joaat("photomode")
+    };
+    if rvas.g_scr_threads != 0
+        && rvas.scr_thread_id != 0
+        && rvas.scr_thread_state != 0
+        && rvas.scr_thread_script_hash != 0
+    {
+        let mut reader = trainer::FastSafeReader::new();
+        let arr_ptr = reader
+            .read::<u64>((base + rvas.g_scr_threads) as usize)
+            .unwrap_or(0);
+        let arr_cnt = reader
+            .read::<u16>((base + rvas.g_scr_threads + 8) as usize)
+            .unwrap_or(0) as usize;
+        if arr_ptr > 0x10000 {
+            for i in 0..arr_cnt.min(512) {
+                let Some(tptr) = reader.read::<u64>((arr_ptr + (i as u64) * 8) as usize) else {
+                    continue;
+                };
+                if tptr <= 0x10000 {
+                    continue;
+                }
+                let tid = reader
+                    .read::<u32>((tptr + rvas.scr_thread_id) as usize)
+                    .unwrap_or(0);
+                if tid == 0 {
+                    continue;
+                }
+                let state = reader
+                    .read::<u8>((tptr + rvas.scr_thread_state) as usize)
+                    .unwrap_or(0xFF);
+                if state >= 2 {
+                    continue;
+                }
+                let shash = reader
+                    .read::<u32>((tptr + rvas.scr_thread_script_hash) as usize)
+                    .unwrap_or(0);
+                if shash == photo_hash || shash == PHOTO_MODE_ALT_HASH {
+                    return true;
+                }
+            }
+        }
+    }
+    uiapp_is_running(base, rvas, photo_hash) || uiapp_is_running(base, rvas, PHOTO_MODE_ALT_HASH)
+}
+
+/// Pause-safe per-frame driver for Unrestricted Photo Mode FreeCam.
+/// Runs inside `menyoo_pause_safe_tick_trampoline` so flight continues smoothly while `g_is_game_paused == 1`.
+fn step_photo_mode_unrestricted(base: u64, rvas: &RvaTable, ptick: u64, enabled: bool) {
+    if !enabled {
+        if PHOTO_CAM_ACTIVE.load(Ordering::Relaxed) || PHOTO_CAM_IN_MODE.load(Ordering::Relaxed) {
+            reset_photo_mode_cam();
+        }
+        return;
+    }
+    let was_in_mode = PHOTO_CAM_IN_MODE.load(Ordering::Relaxed);
+    let in_mode = if !was_in_mode || ptick % 10 == 0 {
+        let live = is_photo_mode_active(base, rvas);
+        PHOTO_CAM_IN_MODE.store(live, Ordering::Release);
+        live
+    } else {
+        true
+    };
+    if !in_mode {
+        if PHOTO_CAM_ACTIVE.load(Ordering::Relaxed) {
+            reset_photo_mode_cam();
+        }
+        return;
+    }
+    // Seed position from the live Photo Mode camera on first frame of entry (zero snap).
+    if !PHOTO_CAM_ACTIVE.load(Ordering::Acquire) {
+        if let Some((_r, _f, _u, pos)) = trainer::read_camera_mat34(base, rvas)
+            && pos.iter().all(|v| v.is_finite() && v.abs() < 75_000.0)
+        {
+            PHOTO_CAM_X_BITS.store(pos[0].to_bits(), Ordering::Relaxed);
+            PHOTO_CAM_Y_BITS.store(pos[1].to_bits(), Ordering::Relaxed);
+            PHOTO_CAM_Z_BITS.store(pos[2].to_bits(), Ordering::Relaxed);
+            if let Ok(mut g) = PHOTO_CAM_FLIGHT.try_lock() {
+                g.0.stop();
+                g.1 = Some(Instant::now());
+            }
+            PHOTO_CAM_ACTIVE.store(true, Ordering::Release);
+        }
+        return;
+    }
+    let menu_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    let Ok(mut g) = PHOTO_CAM_FLIGHT.try_lock() else {
+        return;
+    };
+    let now = Instant::now();
+    let raw_dt = g.1.map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32());
+    g.1 = Some(now);
+    let dt = if raw_dt > 0.25 { 1.0 / 60.0 } else { raw_dt };
+    if menu_open {
+        g.0.stop();
+        return;
+    }
+    let Some((right, fwd, _up, _live_pos)) = trainer::read_camera_mat34(base, rvas) else {
+        return;
+    };
+    let input = gather_flight_input();
+    let speed = f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
+    let cur = [
+        f32::from_bits(PHOTO_CAM_X_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(PHOTO_CAM_Y_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(PHOTO_CAM_Z_BITS.load(Ordering::Relaxed)),
+    ];
+    let next = freecam::step_unrestricted_photo_cam(cur, &input, right, fwd, speed, dt, &mut g.0);
+    PHOTO_CAM_X_BITS.store(next[0].to_bits(), Ordering::Relaxed);
+    PHOTO_CAM_Y_BITS.store(next[1].to_bits(), Ordering::Relaxed);
+    PHOTO_CAM_Z_BITS.store(next[2].to_bits(), Ordering::Relaxed);
+}
 
 /// Number of frames where First-Person Mode actively injected the eye position into `cam_mat_base`.
 pub fn first_person_write_count() -> u64 {
@@ -6524,12 +6671,21 @@ extern "system" fn menyoo_cam_fov_post_update() {
     let want_fov = (mask & LOOP_EX_CAM_FOV_LOCK) != 0;
     let want_fp = (mask & LOOP_EX_FIRST_PERSON) != 0;
     let want_detached = (mask & LOOP_EX_DETACHED_CAM) != 0;
+    let want_photo = (mask & LOOP_EX_PHOTO_MODE_UNRESTRICTED) != 0
+        && PHOTO_CAM_ACTIVE.load(Ordering::Acquire);
     let want_noclip = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) != 0;
     let want_fc_look = (want_detached || want_noclip) && FREECAM_LOOK_SEEDED.load(Ordering::Acquire);
     let want_dolly = DOLLY_OUT_ACTIVE.load(Ordering::Acquire);
     let roll_deg = f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed));
     let want_roll = roll_deg.is_finite() && roll_deg.abs() >= 0.05;
-    if !want_fov && !want_fp && !want_detached && !want_dolly && !want_roll && !want_fc_look {
+    if !want_fov
+        && !want_fp
+        && !want_detached
+        && !want_photo
+        && !want_dolly
+        && !want_roll
+        && !want_fc_look
+    {
         return;
     }
 
@@ -6596,6 +6752,20 @@ extern "system" fn menyoo_cam_fov_post_update() {
                 std::ptr::write_volatile(cam_mat as *mut [f32; 4], [r[0], r[1], r[2], 0.0]);
                 std::ptr::write_volatile((cam_mat + 0x10) as *mut [f32; 4], [f[0], f[1], f[2], 0.0]);
                 std::ptr::write_volatile((cam_mat + 0x20) as *mut [f32; 4], [u[0], u[1], u[2], 0.0]);
+            }
+        } else if want_photo {
+            // Unrestricted Photo Mode FreeCam: override ONLY world position (`+0x30`) so native
+            // Photo Mode orientation (look), roll slider, lens/FOV, DoF, filters & shutter stay 100% native!
+            let pos = [
+                f32::from_bits(PHOTO_CAM_X_BITS.load(Ordering::Relaxed)),
+                f32::from_bits(PHOTO_CAM_Y_BITS.load(Ordering::Relaxed)),
+                f32::from_bits(PHOTO_CAM_Z_BITS.load(Ordering::Relaxed)),
+            ];
+            if pos.iter().all(|v| v.is_finite() && v.abs() < 80_000.0) {
+                let packed = trainer::pack_sector_pos(pos);
+                unsafe {
+                    std::ptr::write_volatile((cam_mat + 0x30) as *mut [u32; 4], packed);
+                }
             }
         } else if want_fp {
             // Read native camera forward vector & position (preserving 100% native mouse/stick look!).
@@ -6737,7 +6907,7 @@ extern "system" fn menyoo_cam_fov_post_update() {
         f32::from_bits(DOLLY_OUT_FOV.load(Ordering::Relaxed))
     } else if want_fov {
         f32::from_bits(CAM_FOV_OVERRIDE_BITS.load(Ordering::Relaxed))
-    } else if want_fp {
+    } else if want_fp && !want_photo {
         f32::from_bits(FP_FOV_BITS.load(Ordering::Relaxed))
     } else {
         return;
@@ -6781,7 +6951,12 @@ extern "system" fn menyoo_pause_safe_tick_trampoline() {
     let has_mission_ui = HAS_PENDING_MISSION_UI.load(Ordering::Acquire);
     let has_cmds = HAS_QUEUED_CMDS.load(Ordering::Acquire);
     let need_fow_watchdog = REVEAL_FULL_MAP_ON.load(Ordering::Relaxed) && (ptick % 60 == 0);
-    if !has_mission_ui && !has_cmds && !need_fow_watchdog {
+    let want_photo_unlock =
+        (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_PHOTO_MODE_UNRESTRICTED) != 0;
+    let photo_currently_on =
+        PHOTO_CAM_ACTIVE.load(Ordering::Relaxed) || PHOTO_CAM_IN_MODE.load(Ordering::Relaxed);
+    let need_photo_step = photo_currently_on || (want_photo_unlock && (ptick % 15 == 0));
+    if !has_mission_ui && !has_cmds && !need_fow_watchdog && !need_photo_step {
         return;
     }
 
@@ -6802,7 +6977,7 @@ extern "system" fn menyoo_pause_safe_tick_trampoline() {
         HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
     }
 
-    if !has_mission_ui && pause_batch.is_empty() && !need_fow_watchdog {
+    if !has_mission_ui && pause_batch.is_empty() && !need_fow_watchdog && !need_photo_step {
         return;
     }
 
@@ -6833,6 +7008,9 @@ extern "system" fn menyoo_pause_safe_tick_trampoline() {
     }
     if need_fow_watchdog && REVEAL_FULL_MAP_ON.load(Ordering::Relaxed) {
         step_reveal_full_map_watchdog(base, &rvas);
+    }
+    if need_photo_step {
+        step_photo_mode_unrestricted(base, &rvas, ptick, want_photo_unlock);
     }
 }
 
@@ -7718,6 +7896,7 @@ pub fn uninstall() -> Result<(), &'static str> {
         }
     }
     // Restore optional camera-FOV callsite hook cleanly before restoring the main tick hook.
+    reset_photo_mode_cam();
     if let Ok(mut cam_guard) = CAM_HOOK_STATE.lock()
         && let Some(ch) = cam_guard.take()
     {
@@ -38684,6 +38863,10 @@ mod tests {
 
         // Safe zero-RVA defaults for pause-safe & vocal diagnostics
         assert!(!is_game_paused_live(0, &empty));
+        assert!(!is_photo_mode_active(0, &empty));
+        assert!(!photo_mode_cam_active());
+        assert_ne!(LOOP_EX_PHOTO_MODE_UNRESTRICTED, 0);
+        assert_eq!(LOOP_EX_PHOTO_MODE_UNRESTRICTED & LOOP_EX_PLAYER_NOCLIP, 0);
         assert_eq!(read_ped_health(0, &empty, 0), None);
         let _ = (
             pause_safe_ticks(),

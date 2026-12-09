@@ -162,6 +162,41 @@ pub fn stick_look(look_x: f32, look_y: f32, sens: f32, dt: f32) -> (f32, f32) {
     (-curve(look_x) * rate, curve(look_y) * rate)
 }
 
+/// Advances an unrestricted Photo Mode camera position by one tick using [`FlightState::step`].
+///
+/// Enforces no distance tether around the player, no height cap, and no collision clamp — only
+/// finite sanity checks and a world-coordinate safety envelope (`±75,000 m`).
+pub fn step_unrestricted_photo_cam(
+    pos: [f32; 3],
+    input: &FlightInput,
+    right: [f32; 3],
+    fwd: [f32; 3],
+    speed_setting: f32,
+    dt: f32,
+    flight: &mut FlightState,
+) -> [f32; 3] {
+    if !pos.iter().all(|v| v.is_finite())
+        || !right.iter().all(|v| v.is_finite())
+        || !fwd.iter().all(|v| v.is_finite())
+        || !dt.is_finite()
+    {
+        flight.stop();
+        return pos;
+    }
+    let speed = if speed_setting.is_finite() {
+        speed_setting
+    } else {
+        1.0
+    };
+    let d = flight.step(input, right, fwd, speed, dt);
+    const MAX_WORLD_COORD: f32 = 75_000.0;
+    [
+        (pos[0] + d[0]).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD),
+        (pos[1] + d[1]).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD),
+        (pos[2] + d[2]).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD),
+    ]
+}
+
 /// Adds a look change to `(yaw, pitch)`, wrapping yaw and stopping pitch short of straight up/down.
 pub fn apply_look(yaw: f32, pitch: f32, d_yaw: f32, d_pitch: f32) -> (f32, f32) {
     use std::f32::consts::{PI, TAU};
@@ -250,5 +285,35 @@ mod tests {
         let (d_up, v_up) = compute_grapple_step([0.0, 0.0, 1.0], 4.0, false, false, false, false);
         assert!(d_up[2] > 3.0, "high-speed vertical grapple should not cap at 1.2: {d_up:?}");
         assert!(v_up[2] > 40.0, "{v_up:?}");
+    }
+
+    #[test]
+    fn unrestricted_photo_cam_flies_past_tether_and_guards_non_finite() {
+        let mut st = FlightState::default();
+        let mut pos = [0.0f32, 0.0, 20.0];
+        let fast_fwd = FlightInput {
+            forward: 1.0,
+            up: 0.5,
+            fast: true,
+            ..Default::default()
+        };
+        // Fly for 4 seconds at 1.0x fast (50 m/s): must travel well past the native ~15m sphere tether.
+        for _ in 0..240 {
+            pos = step_unrestricted_photo_cam(pos, &fast_fwd, R, F, 1.0, 1.0 / 60.0, &mut st);
+        }
+        assert!(pos[1] > 120.0, "expected unrestricted flight > 120m, got {pos:?}");
+        assert!(pos[2] > 70.0, "expected unrestricted elevation > 70m, got {pos:?}");
+
+        // Release controls -> eases smoothly to rest with zero velocity.
+        let idle = FlightInput::default();
+        for _ in 0..120 {
+            pos = step_unrestricted_photo_cam(pos, &idle, R, F, 1.0, 1.0 / 60.0, &mut st);
+        }
+        assert_eq!(st.vel, [0.0; 3]);
+
+        // Non-finite inputs return original position cleanly and stop velocity.
+        let bad = step_unrestricted_photo_cam(pos, &fast_fwd, [f32::NAN, 0.0, 0.0], F, 1.0, 1.0 / 60.0, &mut st);
+        assert_eq!(bad, pos);
+        assert_eq!(st.vel, [0.0; 3]);
     }
 }
