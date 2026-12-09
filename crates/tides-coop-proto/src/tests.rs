@@ -515,6 +515,7 @@ fn veh_status() -> VehStatus {
         petrol: 255,
         light_state: 5,
         siren_state: 3,
+        ..VehStatus::default()
     }
 }
 
@@ -596,6 +597,81 @@ fn status_records_are_skipped_by_older_builds_and_may_grow() {
     ext::push(&mut newer, ext::TAG_PED_STATUS, &PedStatus { health: 0.0, max_health: 150.0 }.to_bytes());
     ext::merge(&mut acc, &newer);
     assert_eq!(PedStatus::from_bytes(ext::find(&acc, ext::TAG_PED_STATUS).unwrap()).unwrap().health, 0.0);
+}
+
+#[test]
+fn driver_controls_ride_at_the_end_of_the_car_status() {
+    let mut st = veh_status();
+    let i = VehInputs { steer: -0.42, throttle: 0.8, brake: 0.25, handbrake: true };
+    st.set_inputs(i);
+    assert!(st.has(vstat::INPUTS) && st.has(vstat::STEER));
+    let b = st.to_bytes();
+    assert_eq!(b.len(), VehStatus::SIZE);
+    // Throttle 0.8 × 127 = 102, brake 0.25 × 255 = 64, handbrake bit 0, after the 10 older bytes.
+    assert_eq!(&b[10..], &[102, 64, 1]);
+    assert_eq!(&b[1..5], &(-0.42f32).to_le_bytes());
+    let back = VehStatus::from_bytes(&b).unwrap();
+    assert_eq!(back, st);
+    assert_eq!(back.inputs(), Some(i.quantised()));
+    let got = back.inputs().unwrap();
+    assert!((got.throttle - 0.8).abs() < 0.5 / 127.0 + 1e-6 && (got.brake - 0.25).abs() < 0.5 / 255.0 + 1e-6);
+    assert_eq!((got.steer, got.handbrake), (-0.42, true));
+    // Reverse throttle and the other way round.
+    st.set_inputs(VehInputs { steer: 0.1, throttle: -1.0, brake: 1.0, handbrake: false });
+    let r = VehStatus::from_bytes(&st.to_bytes()).unwrap().inputs().unwrap();
+    assert_eq!(r, VehInputs { steer: 0.1, throttle: -1.0, brake: 1.0, handbrake: false });
+    // Out of range or not a number: clamped, or 0.
+    let q = VehInputs { steer: 3.0, throttle: -2.0, brake: f32::NAN, handbrake: false }.quantised();
+    assert_eq!(q, VehInputs { steer: 1.0, throttle: -1.0, brake: 0.0, handbrake: false });
+    assert_eq!(VehInputs { steer: f32::INFINITY, ..VehInputs::NEUTRAL }.quantised().steer, 0.0);
+    assert_eq!((unit_from_i8(127), unit_from_i8(-127), unit_from_i8(-128), unit_from_i8(0)), (1.0, -1.0, -1.0, 0.0));
+}
+
+#[test]
+fn a_car_status_without_the_controls_has_none() {
+    let mut st = veh_status();
+    st.set_inputs(VehInputs { steer: 0.5, throttle: 0.5, brake: 0.0, handbrake: true });
+    let b = st.to_bytes();
+    // An older build's record (10 bytes): no controls, the rest as before.
+    let old = VehStatus::from_bytes(&b[..10]).unwrap();
+    assert!(!old.has(vstat::INPUTS) && old.inputs().is_none());
+    assert_eq!((old.steer, old.siren_state, old.light_state, old.throttle, old.handbrake), (0.5, 3, 5, 0, false));
+    // Cut inside the controls: none either.
+    for n in [11, 12] {
+        let cut = VehStatus::from_bytes(&b[..n]).unwrap();
+        assert!(cut.inputs().is_none() && !cut.has(vstat::INPUTS), "{n} bytes");
+    }
+    // Bytes there without the bit are not controls.
+    let mut no_bit = b.clone();
+    no_bit[0] &= !vstat::INPUTS;
+    let nb = VehStatus::from_bytes(&no_bit).unwrap();
+    assert_eq!((nb.inputs(), nb.throttle, nb.brake, nb.handbrake), (None, 0, 0, false));
+    assert_eq!(nb, veh_status_with_steer(0.5));
+    // The bit without the steering: no controls (a copy is never steered straight by mistake).
+    let mut no_steer = b.clone();
+    no_steer[0] &= !vstat::STEER;
+    assert!(VehStatus::from_bytes(&no_steer).unwrap().inputs().is_none());
+    // An older build reading a new record finds what it knows (it stops after the siren state).
+    let mut acc = Vec::new();
+    ext::push(&mut acc, ext::TAG_VEH_STATUS, &b);
+    let rec = ext::find(&acc, ext::TAG_VEH_STATUS).unwrap();
+    assert_eq!(rec.len(), VehStatus::SIZE);
+    assert_eq!(VehStatus::from_bytes(rec).map(|s| (s.steer, s.light_state, s.siren_state)), Some((0.5, 5, 3)));
+    // Through a VEHICLE_STATE and a snapshot, unchanged.
+    let mut ve = Vec::new();
+    ext::push(&mut ve, ext::TAG_VEH_STATUS, &b);
+    let snap = roundtrip(Packet::Snapshot(Snapshot {
+        tick: 1,
+        parts: 1,
+        vehicles: vec![VehicleEntry { id: 4, controller: 2, seq: 1, state: car(4), ext: ve }],
+        ..Snapshot::default()
+    }));
+    let Packet::Snapshot(s) = snap else { panic!() };
+    assert_eq!(VehStatus::from_bytes(ext::find(&s.vehicles[0].ext, ext::TAG_VEH_STATUS).unwrap()).and_then(|v| v.inputs()), st.inputs());
+}
+
+fn veh_status_with_steer(steer: f32) -> VehStatus {
+    VehStatus { steer, ..veh_status() }
 }
 
 #[test]

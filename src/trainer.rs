@@ -1816,6 +1816,42 @@ pub struct RvaTable {
     pub fn_veh_set_body_health_h: u64,
     /// Co-op state sync (docs/research/sync-state/NOTES.md): (&ScriptHandle, f32 0..1).
     pub fn_veh_set_petrol_tank_health_h: u64,
+    /// Car copies driven by their driver's controls (docs/research/carinput/NOTES.md §11.1):
+    /// `(u32 vehicle id at CVehicle+0x9C, u64 joaat(key) << 32, const CiValue* /*16-aligned*/,
+    /// u32 flags)`; finds the control-input component itself and does nothing without one.
+    pub fn_veh_ci_store: u64,
+    /// carinput: `(Comp*, u64 key64, const CiValue*, u32 flags, u32 hold_ms)`: the component-level
+    /// store `veh_ci_store` calls (not used: kept for plugins and tests).
+    pub fn_veh_ci_store_comp: u64,
+    /// carinput: `(Comp*, CiValue* out8, u64 key64) -> CiValue*`: the value if latched or written
+    /// in the last resolve, else the key's default (the read-back check).
+    pub fn_veh_ci_fetch: u64,
+    /// carinput: `(Comp*, u64 key64) -> KeyDef*` or null: +0 type, +4 default, +8 min, +0xC max,
+    /// +0x10 mode, +0x14 flags (the definitions log, and the ranges of the read-back check).
+    pub fn_veh_ci_def_of: u64,
+    /// carinput: `(Comp*) -> f32`: the throttle (sender).
+    pub fn_veh_get_throttle_from_comp: u64,
+    /// carinput: `(Comp*) -> f32`: the brake (sender).
+    pub fn_veh_get_brake_from_comp: u64,
+    /// carinput: `(Comp*) -> bool`: the handbrake, value > 0 (sender).
+    pub fn_veh_get_handbrake_from_comp: u64,
+    /// carinput: `(&ScriptHandle, u64 hash /*joaat in the low 32 bits*/, f32, u32 flags)`: the
+    /// `_SET_VEHICLE_CONTROL_INPUT_FLOAT` implementation (ORs 0x1000 in, then `veh_ci_store`);
+    /// fallback 2 (`[coop] car_inputs_native`, or `veh_ci_store` missing).
+    pub fn_veh_set_ci_float_h: u64,
+    /// carinput: `(&ScriptHandle, u64 hash, bool)`: a disabled key refuses every write (fallback 1).
+    pub fn_veh_set_ci_enabled_h: u64,
+    /// carinput: `(&ScriptHandle, u64 hash, f32* out) -> bool` (not used: kept for plugins).
+    pub fn_veh_tryget_ci_value_h: u64,
+    /// carinput: `(&ScriptHandle, f32)` `SET_VEHICLE_BRAKE` (write flags 0; not used).
+    pub fn_veh_set_brake_h: u64,
+    /// carinput: `(&ScriptHandle, bool)` `SET_VEHICLE_HANDBRAKE` (write flags 0; not used).
+    pub fn_veh_set_handbrake_h: u64,
+    /// carinput: `(&ScriptHandle, bool)` `SET_VEHICLE_KEEP_ENGINE_ON_WHEN_ABANDONED`.
+    pub fn_veh_keep_engine_on_abandoned_h: u64,
+    /// carinput: `(Comp*, const DrivingInputs*, u32 flags)`: the composite writer AI tasks use
+    /// (flags | 1; not used).
+    pub fn_veh_set_driving_inputs: u64,
     /// Police in co-op (docs/research/police/NOTES.md, rvas-proposed.json): `(CPed*, bool)` inners of
     /// `PLAYER::SET_POLICE_IGNORE_PLAYER` and `PLAYER::SET_EVERYONE_IGNORE_PLAYER`.
     pub fn_set_police_ignore_player_h: u64,
@@ -2983,6 +3019,22 @@ impl RvaTable {
         t.fn_veh_set_engine_health_h = parse_json_hex(&text, "veh_set_engine_health_h").unwrap_or(0);
         t.fn_veh_set_body_health_h = parse_json_hex(&text, "veh_set_body_health_h").unwrap_or(0);
         t.fn_veh_set_petrol_tank_health_h = parse_json_hex(&text, "veh_set_petrol_tank_health_h").unwrap_or(0);
+        // Car copies driven by their driver's controls (docs/research/carinput): each missing key
+        // turns off only its own part; without a writer copies are moved by velocity as before.
+        t.fn_veh_ci_store = parse_json_hex(&text, "veh_ci_store").unwrap_or(0);
+        t.fn_veh_ci_store_comp = parse_json_hex(&text, "veh_ci_store_comp").unwrap_or(0);
+        t.fn_veh_ci_fetch = parse_json_hex(&text, "veh_ci_fetch").unwrap_or(0);
+        t.fn_veh_ci_def_of = parse_json_hex(&text, "veh_ci_def_of").unwrap_or(0);
+        t.fn_veh_get_throttle_from_comp = parse_json_hex(&text, "veh_get_throttle_from_comp").unwrap_or(0);
+        t.fn_veh_get_brake_from_comp = parse_json_hex(&text, "veh_get_brake_from_comp").unwrap_or(0);
+        t.fn_veh_get_handbrake_from_comp = parse_json_hex(&text, "veh_get_handbrake_from_comp").unwrap_or(0);
+        t.fn_veh_set_ci_float_h = parse_json_hex(&text, "veh_set_ci_float_h").unwrap_or(0);
+        t.fn_veh_set_ci_enabled_h = parse_json_hex(&text, "veh_set_ci_enabled_h").unwrap_or(0);
+        t.fn_veh_tryget_ci_value_h = parse_json_hex(&text, "veh_tryget_ci_value_h").unwrap_or(0);
+        t.fn_veh_set_brake_h = parse_json_hex(&text, "veh_set_brake_h").unwrap_or(0);
+        t.fn_veh_set_handbrake_h = parse_json_hex(&text, "veh_set_handbrake_h").unwrap_or(0);
+        t.fn_veh_keep_engine_on_abandoned_h = parse_json_hex(&text, "veh_keep_engine_on_abandoned_h").unwrap_or(0);
+        t.fn_veh_set_driving_inputs = parse_json_hex(&text, "veh_set_driving_inputs").unwrap_or(0);
         // Police in co-op (docs/research/police): each missing key turns off only its own part.
         t.fn_set_police_ignore_player_h = parse_json_hex(&text, "set_police_ignore_player_h").unwrap_or(0);
         t.fn_set_everyone_ignore_player_h = parse_json_hex(&text, "set_everyone_ignore_player_h").unwrap_or(0);
@@ -3903,6 +3955,20 @@ impl RvaTable {
             self.fn_veh_set_engine_health_h,
             self.fn_veh_set_body_health_h,
             self.fn_veh_set_petrol_tank_health_h,
+            self.fn_veh_ci_store,
+            self.fn_veh_ci_store_comp,
+            self.fn_veh_ci_fetch,
+            self.fn_veh_ci_def_of,
+            self.fn_veh_get_throttle_from_comp,
+            self.fn_veh_get_brake_from_comp,
+            self.fn_veh_get_handbrake_from_comp,
+            self.fn_veh_set_ci_float_h,
+            self.fn_veh_set_ci_enabled_h,
+            self.fn_veh_tryget_ci_value_h,
+            self.fn_veh_set_brake_h,
+            self.fn_veh_set_handbrake_h,
+            self.fn_veh_keep_engine_on_abandoned_h,
+            self.fn_veh_set_driving_inputs,
             self.fn_set_police_ignore_player_h,
             self.fn_set_everyone_ignore_player_h,
             self.fn_veh_set_emergency_siren_state_h,
@@ -10178,6 +10244,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((t.fn_task_achieve_heading_h, t.fn_ped_get_move_blend_ratio_for_speed), (0x5e5_3090, 0x4be_6210));
         assert_eq!((t.fn_task_go_straight_to_coord_h, t.fn_set_ped_desired_move_blend_ratio), (0x44e_7260, 0x44e_db50));
+    }
+
+    #[test]
+    fn car_input_keys_load_from_the_shipped_files() {
+        // Car copies driven by their driver's controls (docs/research/carinput/rvas-proposed.json).
+        let keys: [(&str, u64); 14] = [
+            ("veh_ci_store", 0x163_1990),
+            ("veh_ci_store_comp", 0x529_9a50),
+            ("veh_ci_fetch", 0x4ec_2da0),
+            ("veh_ci_def_of", 0x4ec_2f60),
+            ("veh_get_throttle_from_comp", 0x4ec_2d60),
+            ("veh_get_brake_from_comp", 0x4ec_2f00),
+            ("veh_get_handbrake_from_comp", 0x4fc_f9d0),
+            ("veh_set_ci_float_h", 0x5d9_6b10),
+            ("veh_set_ci_enabled_h", 0x382_6c90),
+            ("veh_tryget_ci_value_h", 0x382_6d90),
+            ("veh_set_brake_h", 0x4a9_edb0),
+            ("veh_set_handbrake_h", 0x5e8_b6b0),
+            ("veh_keep_engine_on_abandoned_h", 0x4a9_cf60),
+            ("veh_set_driving_inputs", 0x185_dac0),
+        ];
+        let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config/rvas.json")).expect("config/rvas.json");
+        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config/rvas.example.json")).expect("config/rvas.example.json");
+        for (key, rva) in keys {
+            assert_eq!(parse_json_hex(&shipped, key), Some(rva), "{key} in rvas.json");
+            assert_eq!(parse_json_hex(&example, key), Some(0), "{key} in rvas.example.json");
+        }
+        let dir = std::env::temp_dir().join(format!("menyoo_rva_carinput_keys_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("rvas.json"), &shipped).expect("write rvas");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((t.fn_veh_ci_store, t.fn_veh_ci_fetch, t.fn_veh_ci_def_of), (0x163_1990, 0x4ec_2da0, 0x4ec_2f60));
+        assert_eq!(
+            (t.fn_veh_get_throttle_from_comp, t.fn_veh_get_brake_from_comp, t.fn_veh_get_handbrake_from_comp),
+            (0x4ec_2d60, 0x4ec_2f00, 0x4fc_f9d0)
+        );
+        assert_eq!((t.fn_veh_set_ci_float_h, t.fn_veh_set_ci_enabled_h, t.fn_veh_keep_engine_on_abandoned_h), (0x5d9_6b10, 0x382_6c90, 0x4a9_cf60));
+        assert_eq!((t.fn_veh_ci_store_comp, t.fn_veh_tryget_ci_value_h, t.fn_veh_set_driving_inputs), (0x529_9a50, 0x382_6d90, 0x185_dac0));
+        assert_eq!((t.fn_veh_set_brake_h, t.fn_veh_set_handbrake_h), (0x4a9_edb0, 0x5e8_b6b0));
+        // Already there and used with them.
+        assert_eq!((t.fn_veh_steer_comp, t.fn_veh_get_steering_from_comp), (0x4ec_2d10, 0x549_43e0));
     }
 
     #[test]

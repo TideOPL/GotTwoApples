@@ -2,7 +2,7 @@
 //! Headings are degrees, 0 = north (+y), turning counter-clockwise, as the game has them.
 
 use tides_coop_proto::client::{heading_from_quat, quat_from_heading};
-use tides_coop_proto::{PedLooks, PedStatus, VehKit, VehLooks, VehStatus, VehicleState, health_to_u8, looks_version, vflag, vstat};
+use tides_coop_proto::{PedLooks, PedStatus, VehInputs, VehKit, VehLooks, VehStatus, VehicleState, health_to_u8, looks_version, vflag, vstat};
 
 use super::net::Rng;
 
@@ -165,17 +165,25 @@ pub fn ped_status_at(elapsed: f32) -> PedStatus {
 }
 
 /// The status record sent with a bot car's state, worked out from that state (so whoever gets
-/// both can check they belong together).
+/// both can check they belong together). The driver's controls at its end (throttle from the
+/// steering, brake from the health, handbrake from the headlights) must come through too.
 pub fn veh_status_for(car: &VehicleState) -> VehStatus {
-    VehStatus {
+    let mut st = VehStatus {
         have: vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::STEER | vstat::DAMAGE,
         steer: f32::from(car.steering) / 127.0,
         engine: health_to_u8(f32::from(car.health) / 1000.0),
         body: 255,
         petrol: 255,
         light_state: car.flags & 7,
-        siren_state: 0,
-    }
+        ..VehStatus::default()
+    };
+    st.set_inputs(VehInputs {
+        steer: st.steer,
+        throttle: f32::from(car.steering / 2) / 127.0,
+        brake: f32::from(car.health.rem_euclid(256)) / 255.0,
+        handbrake: car.flags & vflag::LIGHTS != 0,
+    });
+    st
 }
 
 /// The look of a bot car, from its model (so it is the same whoever drives it).
@@ -232,6 +240,8 @@ mod tests {
         let st = veh_status_for(&car);
         assert_eq!(VehStatus::from_bytes(&st.to_bytes()), Some(st));
         assert_eq!((st.light_state, st.engine), (3, health_to_u8(0.64)));
+        let i = st.inputs().expect("bot cars send their controls");
+        assert_eq!((i.throttle, i.handbrake), (-20.0 / 127.0, true));
         assert_eq!(PedStatus::from_bytes(&ped_status_at(3.0).to_bytes()), Some(ped_status_at(3.0)));
     }
 }

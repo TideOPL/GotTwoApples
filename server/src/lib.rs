@@ -2318,7 +2318,9 @@ mod tests {
         ext::push(&mut e, ext::TAG_PED_LOOKS, &PedLooks { version: 2, outfit: 0x55, items: vec![1, 2] }.to_bytes());
         ann.send(&mut s, on_foot(1.0), NOON, &e, t);
         let id = ann.register(&mut s, 1, car(1.0, 0xAA), t);
-        let st = VehStatus { have: vstat::LIGHTS | vstat::STEER | vstat::DAMAGE, steer: -0.42, engine: 100, body: 200, petrol: 255, light_state: 3, siren_state: 0 };
+        let mut st = VehStatus { have: vstat::LIGHTS | vstat::STEER | vstat::DAMAGE, steer: -0.42, engine: 100, body: 200, petrol: 255, light_state: 3, ..VehStatus::default() };
+        // The driver's controls ride at the end of the record: passed on byte for byte.
+        st.set_inputs(tides_coop_proto::VehInputs { steer: -0.42, throttle: 0.75, brake: 0.1, handbrake: true });
         let mut ce = Vec::new();
         ext::push(&mut ce, ext::TAG_VEH_STATUS, &st.to_bytes());
         ext::push(&mut ce, ext::TAG_VEH_LOOKS, &VehLooks { version: 4, livery: 2, mods: vec![(1, 2)], kit: None }.to_bytes());

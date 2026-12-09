@@ -19,7 +19,8 @@
 //! their newest state carried along its velocity by its age, at most [`MAX_PREDICT_MS`], then
 //! held. When a newer state shows the prediction was off, the difference is blended out over
 //! about [`BLEND_MS`] instead of jumping (a difference over [`SNAP_ERROR_M`] is snapped). Cars
-//! and traffic keep the interpolation above.
+//! and traffic keep the interpolation above; a car copy driven by its driver's controls is pulled
+//! towards [`Track::now_target`] instead (the newest state carried to the copy's own timeline).
 //!
 //! Nothing here touches the game, so it is all unit-tested (jitter, loss, reordering).
 
@@ -282,6 +283,21 @@ impl<T: Motion> Track<T> {
 
     pub fn is_empty(&self) -> bool {
         self.hist.is_empty()
+    }
+
+    /// Where a copy driven by the controls that came with the newest state should be when the
+    /// estimated server clock reads `clock_now` (coop::cars: car copies driven by their driver's
+    /// controls). Those controls are about one trip old, not the ~100 ms in the past
+    /// [`Track::sample`] draws, so the target is the newest state carried along its velocity by
+    /// the time since it arrived here: `clock_now` less its server time less the usual lateness of
+    /// states (how long after their server time they reach here, by the estimated clock), at most
+    /// `max_ms`, then held (velocity zero). Rotation and the rest as the newest state has them.
+    /// Does not move the track on.
+    pub fn now_target(&self, clock_now: f64, max_ms: f64) -> Option<T> {
+        let (t, s) = self.hist.back()?;
+        let since = (clock_now - t - self.late_ms).max(0.0);
+        let (pos, vel, _) = carry(*t, s, t + since, max_ms);
+        Some(s.moved(pos, vel))
     }
 
     /// Where it would be drawn when the estimated server clock reads `clock_now`, without moving
@@ -614,6 +630,34 @@ mod tests {
             assert!(r.mean_err < 0.08, "seed {seed}: mean error {} m", r.mean_err);
             assert!(r.max_err < 0.6, "seed {seed}: max error {} m", r.max_err);
         }
+    }
+
+    #[test]
+    fn now_target_carries_the_newest_car_state_by_the_time_since_it_arrived() {
+        let mut t: Track<VehicleState> = Track::default();
+        assert!(t.now_target(0.0, 500.0).is_none());
+        // A car at 20 m/s, a state every 50 ms, each arriving 30 ms after its server time.
+        for i in 0..20 {
+            let ms = f64::from(i) * 50.0;
+            t.push(ms, car_at([(ms / 50.0) as f32, 0.0, 0.0], [20.0, 0.0, 0.0], 270.0), Some(ms + 30.0));
+        }
+        let late = t.late_ms;
+        assert!((late - 30.0).abs() < 1.0, "{late}");
+        // 50 ms after the newest state's server time, it has been here 50 - 30 = 20 ms: 0.4 m on.
+        let n = t.now_target(1000.0, 500.0).unwrap();
+        let want = 19.0 + 20.0 * ((50.0 - late) / 1000.0) as f32;
+        assert!((n.pos[0] - want).abs() < 1e-3, "{} vs {want}", n.pos[0]);
+        assert_eq!((n.vel, n.rot), ([20.0, 0.0, 0.0], quat_from_heading(270.0)));
+        // Well ahead of what interpolation draws (about 110 ms in the past here) ...
+        let drawn = t.clone().sample(1000.0).unwrap().state;
+        assert!(n.pos[0] > drawn.pos[0] + 1.5, "{} vs {}", n.pos[0], drawn.pos[0]);
+        // ... and the track is not moved on by it.
+        assert_eq!(t.now_target(1000.0, 500.0).unwrap().pos, n.pos);
+        // Carried at most max_ms, then held standing.
+        let h = t.now_target(950.0 + late + 2000.0, 500.0).unwrap();
+        assert!((h.pos[0] - 29.0).abs() < 1e-3 && h.vel == [0.0; 3], "{h:?}");
+        // A clock that has not caught up with the newest state: never carried backwards.
+        assert_eq!(t.now_target(900.0, 500.0).unwrap().pos, [19.0, 0.0, 0.0]);
     }
 
     #[test]

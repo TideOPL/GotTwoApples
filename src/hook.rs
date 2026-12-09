@@ -2484,7 +2484,7 @@ struct CoopPeerSide {
 }
 
 /// What has been done to a car shown for co-op (its look), per car.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CoopCarSide {
     entity: u64,
     looks_ver: u32,
@@ -2499,6 +2499,12 @@ struct CoopCarSide {
     damage_logged: Option<[f32; 3]>,
     /// Police: the siren state set on it (after its look).
     siren_state: crate::coop::sync::SirenApply,
+    /// Its co-op id (for the logs once it is no longer drawn).
+    vehicle_id: u16,
+    /// Driven by its driver's controls (docs/research/carinput).
+    inputs: CarInputSide,
+    /// Its entity id when that started: the release write goes to this car only.
+    inputs_id: Option<u32>,
 }
 
 impl CoopCarSide {
@@ -2514,6 +2520,9 @@ impl CoopCarSide {
             horn_logged: false,
             damage_logged: None,
             siren_state: crate::coop::sync::SirenApply::default(),
+            vehicle_id: 0,
+            inputs: CarInputSide::default(),
+            inputs_id: None,
         }
     }
 }
@@ -2893,9 +2902,436 @@ fn read_coop_car_reading(base: u64, rvas: &RvaTable, veh: u64, horn_ped: Option<
         let f: extern "system" fn(u64) -> f32 =
             unsafe { std::mem::transmute((base + rvas.fn_veh_get_steering_from_comp) as usize) };
         r.steer = Some(f(c)).filter(|a| a.is_finite());
+        // At its wheel: your throttle, brake and handbrake too, so copies of it are driven by them
+        // (docs/research/carinput/NOTES.md §11.2).
+        if horn_ped.is_some() {
+            r.controls = read_car_controls(base, rvas, c);
+            log_our_car_inputs(c, r.steer, r.controls);
+        }
     }
     r.damage = read_car_parts(base, rvas, veh);
     r
+}
+
+// ---- Co-op: car copies driven by their driver's own controls -------------------------------
+//
+// docs/research/carinput/NOTES.md §11: every car's control-input component (steering, throttle,
+// brake, handbrake keyed by `joaat(name) << 32`) is written each frame for a copy whose driver
+// sends their controls, with the forced flag, so the game's own physics drives it; a light
+// velocity correction keeps it on their track (`coop::cars::correct`). What to write and when is
+// `coop::cars` (tested there); this is the game side.
+
+/// The control-input component's cached steering wheel angle (radians, NOTES §2).
+const CI_WHEEL_ANGLE_OFF: u64 = 0x148;
+/// Its current values: count (u32) and pointer to 16-byte entries `{u32 0, u32 hash, value(8)}`.
+const CI_VALUES_COUNT_OFF: u64 = 0x1C;
+const CI_VALUES_PTR_OFF: u64 = 0x20;
+
+/// Your car's throttle, brake and handbrake from its control-input component `comp` (None when
+/// a getter key is missing: then no controls are sent and copies are moved by velocity).
+fn read_car_controls(base: u64, rvas: &RvaTable, comp: u64) -> Option<(f32, f32, bool)> {
+    if rvas.fn_veh_get_throttle_from_comp == 0 || rvas.fn_veh_get_brake_from_comp == 0 || rvas.fn_veh_get_handbrake_from_comp == 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            crate::coop::coop_log(
+                "carinput: veh_get_throttle_from_comp / veh_get_brake_from_comp / veh_get_handbrake_from_comp not in rvas.json: your controls are not sent, copies of your car are moved by velocity",
+            );
+        }
+        return None;
+    }
+    // SAFETY: verified `(Comp*) -> f32` / `(Comp*) -> bool` getters (NOTES §7); `comp` is the
+    // component `veh_steer_comp` returned this frame (non-null).
+    let get_f = |rva: u64| {
+        let f: extern "system" fn(u64) -> f32 = unsafe { std::mem::transmute((base + rva) as usize) };
+        f(comp)
+    };
+    let throttle = get_f(rvas.fn_veh_get_throttle_from_comp);
+    let brake = get_f(rvas.fn_veh_get_brake_from_comp);
+    let hb: extern "system" fn(u64) -> u8 = unsafe { std::mem::transmute((base + rvas.fn_veh_get_handbrake_from_comp) as usize) };
+    let handbrake = hb(comp) & 1 != 0;
+    (throttle.is_finite() && brake.is_finite()).then_some((throttle, brake, handbrake))
+}
+
+static CARINPUT_SENDER_LOG: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `carinput: our car inputs ...`, once a second while you drive (NOTES §12.2).
+fn log_our_car_inputs(comp: u64, steer: Option<f32>, controls: Option<(f32, f32, bool)>) {
+    let now = Instant::now();
+    let mut at = CARINPUT_SENDER_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+        return;
+    }
+    *at = Some(now);
+    let wheel = trainer::safe_read::<f32>((comp + CI_WHEEL_ANGLE_OFF) as usize).filter(|a| a.is_finite());
+    let (t, b, h) = controls.map_or(("?".to_owned(), "?".to_owned(), "?".to_owned()), |(t, b, h)| (format!("{t:.2}"), format!("{b:.2}"), u8::from(h).to_string()));
+    crate::coop::coop_log(&format!(
+        "carinput: our car inputs steer {} thr {t} brk {b} hb {h} wheel {} mrad (comp {comp:#x})",
+        steer.map_or_else(|| "?".to_owned(), |s| format!("{s:.2}")),
+        wheel.map_or_else(|| "?".to_owned(), |w| format!("{:.0}", w * 1000.0)),
+    ));
+}
+
+/// How a copy's controls are written (NOTES §11.5): straight into its component, or through the
+/// script native's implementation (fallback 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CiWriter {
+    Store,
+    Native,
+}
+
+impl CiWriter {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Store => "veh_ci_store, forced",
+            Self::Native => "veh_set_ci_float_h, forced (fallback 2)",
+        }
+    }
+}
+
+/// The way to write controls with these keys and this tuning (None: neither key, so copies are
+/// moved by velocity as before).
+fn car_input_writer(rvas: &RvaTable, t: &crate::coop::cars::InputTuning) -> Option<CiWriter> {
+    let store = rvas.fn_veh_ci_store != 0 && rvas.ped_entity_id != 0;
+    let native = rvas.fn_veh_set_ci_float_h != 0;
+    match (t.native, store, native) {
+        (true, _, true) | (_, false, true) => Some(CiWriter::Native),
+        (_, true, _) => Some(CiWriter::Store),
+        _ => None,
+    }
+}
+
+/// A control-input value as the component stores it: `{f32, u32 type}` (type 0 = float), read
+/// with an aligned 16-byte load, so it is 16-aligned (NOTES §11.1).
+#[repr(C, align(16))]
+struct CiValue {
+    v: f32,
+    ty: u32,
+    _pad: [u32; 2],
+}
+
+/// Writes the four controls into copy `veh` for this frame (forced: wins against every other
+/// writer). False when the copy has no id or script handle (nothing written).
+fn write_car_inputs(base: u64, rvas: &RvaTable, writer: CiWriter, veh: u64, i: &crate::coop::cars::VehInputs) -> bool {
+    use crate::coop::cars::{CI_FORCED, CI_KEYS, ci_key64, input_values};
+    let vals = input_values(i);
+    match writer {
+        CiWriter::Store => {
+            let Some(id) = coop_entity_id(rvas, veh) else {
+                return false;
+            };
+            // SAFETY: verified `veh_ci_store(u32 id, u64 key64, const CiValue* /*16-aligned*/, u32
+            // flags)` (NOTES §3, §11.1); it finds the component from the id, null-checks it and
+            // refuses unknown or disabled keys itself.
+            let f: extern "system" fn(u32, u64, *const CiValue, u32) = unsafe { std::mem::transmute((base + rvas.fn_veh_ci_store) as usize) };
+            for ((_, hash), v) in CI_KEYS.iter().zip(vals) {
+                let val = CiValue { v, ty: 0, _pad: [0; 2] };
+                f(id, ci_key64(*hash), &val, CI_FORCED);
+            }
+        }
+        CiWriter::Native => {
+            let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+                return false;
+            };
+            // SAFETY: verified `veh_set_ci_float_h(&ScriptHandle, u64 hash /*joaat, low 32 bits*/,
+            // f32, u32 flags)` (NOTES §9): resolves the handle and the component and null-checks both.
+            let f: extern "system" fn(*const trainer::ScriptHandle, u64, f32, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_ci_float_h) as usize) };
+            for ((_, hash), v) in CI_KEYS.iter().zip(vals) {
+                f(&h, u64::from(*hash), v, CI_FORCED);
+            }
+        }
+    }
+    true
+}
+
+/// What the copy's component holds for the four keys (the value if written in the last resolve
+/// or latched, else the key's default): the read-back check. None without `veh_ci_fetch` or a
+/// component.
+fn read_car_inputs_back(base: u64, rvas: &RvaTable, comp: Option<u64>) -> Option<[f32; 4]> {
+    use crate::coop::cars::{CI_KEYS, ci_key64};
+    let comp = comp?;
+    if rvas.fn_veh_ci_fetch == 0 {
+        return None;
+    }
+    // SAFETY: verified `veh_ci_fetch(Comp*, CiValue* out8, u64 key64) -> CiValue*` (NOTES §7):
+    // returns the stored value or `out` filled with the default; `comp` is non-null.
+    let f: extern "system" fn(u64, *mut CiValue, u64) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_veh_ci_fetch) as usize) };
+    let mut got = [0.0f32; 4];
+    for (g, (_, hash)) in got.iter_mut().zip(CI_KEYS) {
+        let mut out = CiValue { v: 0.0, ty: 0, _pad: [0; 2] };
+        let p = f(comp, &mut out, ci_key64(hash));
+        let (v, ty) = if p == (&raw const out) as u64 {
+            (out.v, out.ty & 0xFF)
+        } else {
+            (trainer::safe_read::<f32>(p as usize)?, trainer::safe_read::<u8>((p + 4) as usize)?.into())
+        };
+        // An int value reads as 0.0, as the game's own float getter does (NOTES §7).
+        *g = if ty == 0 && v.is_finite() { v } else { 0.0 };
+    }
+    Some(got)
+}
+
+/// One key's definition (`veh_ci_def_of`) and its current value's enabled and flags bytes.
+struct CiKeyInfo {
+    ty: u32,
+    default: f32,
+    min: f32,
+    max: f32,
+    mode: u32,
+    flags: u32,
+    enabled: Option<u8>,
+    value_flags: Option<u8>,
+}
+
+/// What copy `veh`'s component says about one key (None: no definition, so the car does not
+/// have it). Read once per copy, not per frame.
+fn read_ci_key(base: u64, rvas: &RvaTable, comp: u64, hash: u32) -> Option<CiKeyInfo> {
+    if rvas.fn_veh_ci_def_of == 0 {
+        return None;
+    }
+    // SAFETY: verified `veh_ci_def_of(Comp*, u64 key64) -> KeyDef*` or null (NOTES §2).
+    let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_veh_ci_def_of) as usize) };
+    let d = f(comp, crate::coop::cars::ci_key64(hash));
+    if d < 0x10000 {
+        return None;
+    }
+    let rd_u = |o: u64| trainer::safe_read::<u32>((d + o) as usize);
+    let rd_f = |o: u64| trainer::safe_read::<f32>((d + o) as usize);
+    let mut info = CiKeyInfo { ty: rd_u(0)?, default: rd_f(4)?, min: rd_f(8)?, max: rd_f(0xC)?, mode: rd_u(0x10)?, flags: rd_u(0x14)?, enabled: None, value_flags: None };
+    // The current value's entry: `{u32 0, u32 hash, value(8)}`, enabled at value+5, flags at +6.
+    let n = trainer::safe_read::<u32>((comp + CI_VALUES_COUNT_OFF) as usize).unwrap_or(0).min(64);
+    let entries = trainer::safe_read::<u64>((comp + CI_VALUES_PTR_OFF) as usize).unwrap_or(0);
+    if entries > 0x10000 {
+        for k in 0..u64::from(n) {
+            let e = entries + 16 * k;
+            if trainer::safe_read::<u32>((e + 4) as usize) == Some(hash) {
+                info.enabled = trainer::safe_read::<u8>((e + 8 + 5) as usize);
+                info.value_flags = trainer::safe_read::<u8>((e + 8 + 6) as usize);
+                break;
+            }
+        }
+    }
+    Some(info)
+}
+
+/// What a copy's side knows about driving it by its driver's controls.
+#[derive(Clone, Default)]
+struct CarInputSide {
+    drive: crate::coop::cars::InputDrive,
+    /// The four keys' ranges, from their definitions (the read-back clamps to them).
+    ranges: crate::coop::cars::KeyRanges,
+    /// The definitions were logged (once per copy).
+    defs_logged: bool,
+    /// `veh_set_ci_enabled_h` was tried (once per copy, NOTES §11.5 fallback 1).
+    enable_tried: bool,
+    /// The copy has no control component (logged once).
+    no_comp_logged: bool,
+}
+
+/// Logs the four keys' definitions of a copy once (NOTES §12.1), keeps their ranges, and turns
+/// on any key found off (fallback 1).
+fn log_copy_ci_defs(base: u64, rvas: &RvaTable, ci: &mut CarInputSide, id: u16, veh: u64, comp: u64) {
+    use crate::coop::cars::CI_KEYS;
+    ci.defs_logged = true;
+    let mut off = Vec::new();
+    for (k, (name, hash)) in CI_KEYS.iter().enumerate() {
+        match read_ci_key(base, rvas, comp, *hash) {
+            Some(d) => {
+                ci.ranges[k] = (d.min.is_finite() && d.max.is_finite() && d.min <= d.max).then_some((d.min, d.max));
+                crate::coop::coop_log(&format!(
+                    "carinput: copy #{id} comp {comp:#x} def {name} type {} default {:.2} min {:.2} max {:.2} mode {} flags {:#x} enabled {} (value flags {})",
+                    d.ty,
+                    d.default,
+                    d.min,
+                    d.max,
+                    d.mode,
+                    d.flags,
+                    d.enabled.map_or_else(|| "?".to_owned(), |e| e.to_string()),
+                    d.value_flags.map_or_else(|| "?".to_owned(), |f| format!("{f:#x}")),
+                ));
+                if d.enabled == Some(0) {
+                    off.push((*name, *hash));
+                }
+            }
+            None if rvas.fn_veh_ci_def_of == 0 => {}
+            None => crate::coop::coop_log(&format!("carinput: copy #{id} comp {comp:#x}: no definition for {name} (writes to it are refused)")),
+        }
+    }
+    if !off.is_empty() {
+        ci.enable_tried = true;
+        enable_copy_ci_keys(base, rvas, id, veh, &off, "found off");
+    }
+}
+
+/// `veh_set_ci_enabled_h(&h, hash, true)` for these keys (NOTES §11.5 fallback 1).
+fn enable_copy_ci_keys(base: u64, rvas: &RvaTable, id: u16, veh: u64, keys: &[(&str, u32)], why: &str) {
+    if rvas.fn_veh_set_ci_enabled_h == 0 {
+        crate::coop::coop_log(&format!("carinput: copy #{id}: keys {why} and veh_set_ci_enabled_h not in rvas.json: left as they are"));
+        return;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return;
+    };
+    // SAFETY: verified `veh_set_ci_enabled_h(&ScriptHandle, u64 hash, bool)` (NOTES §9); resolves
+    // and null-checks the handle and the component.
+    let f: extern "system" fn(*const trainer::ScriptHandle, u64, u8) = unsafe { std::mem::transmute((base + rvas.fn_veh_set_ci_enabled_h) as usize) };
+    for (name, hash) in keys {
+        f(&h, u64::from(*hash), 1);
+        crate::coop::coop_log(&format!("carinput: copy #{id}: key {name} {why}, enabling"));
+    }
+}
+
+/// Engine on and kept on with nobody in it (the copy's wheels need it to drive), once when a
+/// copy starts being driven by its driver's controls. Not when its driver's engine is off.
+fn start_copy_engine(base: u64, rvas: &RvaTable, car: &crate::coop::CoopCarRender) {
+    use crate::coop::vstat;
+    let Some(h) = get_entity_script_handle(base, rvas, car.entity) else {
+        return;
+    };
+    let off = car.status.is_some_and(|s| s.has(vstat::ENGINE)) && car.flags & crate::coop::vflag::ENGINE_ON == 0;
+    if !off && rvas.fn_veh_set_engine_on_h != 0 {
+        // SAFETY: verified `veh_set_engine_on_h(&h, on, instantly, disable_autostart)` (as
+        // `apply_coop_car_status`); the copy is live (checked by the caller).
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8, u8, u8) = unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_on_h) as usize) };
+        f(&h, 1, 1, 1);
+    }
+    if rvas.fn_veh_keep_engine_on_abandoned_h != 0 {
+        // SAFETY: verified `veh_keep_engine_on_abandoned_h(&ScriptHandle, bool)` (NOTES §11.1).
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe { std::mem::transmute((base + rvas.fn_veh_keep_engine_on_abandoned_h) as usize) };
+        f(&h, 1);
+    }
+}
+
+/// Drives a copy whose driver sends their controls (`coop::cars::inputs_wanted` said yes):
+/// writes them for this frame and pulls the copy towards its track by velocity
+/// (`coop::cars::correct`), putting it there past the snap distance, after a jump in the track
+/// or when it lay upside down for a second. Logs want/got once a second.
+#[allow(clippy::too_many_arguments)]
+fn drive_coop_car_by_inputs(
+    base: u64,
+    rvas: &RvaTable,
+    ci: &mut CarInputSide,
+    car: &crate::coop::CoopCarRender,
+    writer: CiWriter,
+    inputs: &crate::coop::cars::VehInputs,
+    tuning: &crate::coop::cars::InputTuning,
+    now_ms: f64,
+) {
+    use crate::coop::cars::{Correction, YAW_FIX_DEG, YAW_FIX_SHARE, correct};
+    use crate::coop::interp;
+    let comp = coop_comp(base, rvas, rvas.fn_veh_steer_comp, car.entity);
+    if comp.is_none() && !ci.no_comp_logged && rvas.fn_veh_steer_comp != 0 {
+        ci.no_comp_logged = true;
+        crate::coop::coop_log(&format!(
+            "carinput: copy #{}: no control component (id {:#x}): its controls cannot be read back",
+            car.vehicle_id,
+            coop_entity_id(rvas, car.entity).unwrap_or(0)
+        ));
+    }
+    if let Some(c) = comp
+        && !ci.defs_logged
+    {
+        log_copy_ci_defs(base, rvas, ci, car.vehicle_id, car.entity, c);
+    }
+    // Read back what last frame's write left, then write this frame's.
+    let got = read_car_inputs_back(base, rvas, comp);
+    ci.drive.check_readback(got, &ci.ranges);
+    // Fallback 1: a second written and never once read back as written: turn the keys on.
+    let s = ci.drive.stats;
+    if !ci.enable_tried && s.checked >= 60 && s.won == 0 {
+        ci.enable_tried = true;
+        enable_copy_ci_keys(base, rvas, car.vehicle_id, car.entity, &crate::coop::cars::CI_KEYS, "never read back as written");
+    }
+    if write_car_inputs(base, rvas, writer, car.entity, inputs) {
+        ci.drive.wrote(inputs);
+    }
+    // The correction, towards where a copy driven by these controls should be now.
+    let target = car.now.map_or((car.pos, car.vel, car.rot), |n| (n.pos, n.vel, n.rot));
+    let Some((r, f, u, cur)) = trainer::read_entity_basis_and_pos(car.entity, rvas) else {
+        return;
+    };
+    let measured = ci.drive.measure(cur, now_ms);
+    let copy_vel = measured.unwrap_or(target.1);
+    let (tr, tf, tu) = interp::basis_from_quat(target.2);
+    let flipped = ci.drive.flipped_too_long(u[2], tu[2], now_ms);
+    let c = correct(tuning, target.0, target.1, cur, copy_vel, car.snapped || flipped);
+    let speed = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    ci.drive.stats.note(&c, speed(copy_vel), speed(target.1));
+    match c.action {
+        Correction::Snap => {
+            let _ = teleport_entity_native(base, rvas, car.entity, target.0, Some((tr, tf)), false);
+            set_entity_velocity_native(base, rvas, car.entity, target.1);
+            ci.drive.moved_to(target.0, target.1, now_ms);
+        }
+        action => {
+            // Heading: left to the steering, unless well off.
+            let have = interp::quat_from_basis(r, f, u);
+            let yaw_off = {
+                let (h, t) = (f[1].atan2(f[0]).to_degrees(), tf[1].atan2(tf[0]).to_degrees());
+                (t - h + 540.0).rem_euclid(360.0) - 180.0
+            };
+            let fixed = yaw_off.abs() > YAW_FIX_DEG && {
+                let (nr, nf, _) = interp::basis_from_quat(interp::slerp(have, target.2, YAW_FIX_SHARE));
+                teleport_entity_native(base, rvas, car.entity, cur, Some((nr, nf)), false)
+            };
+            match action {
+                Correction::Velocity(v) => set_entity_velocity_native(base, rvas, car.entity, v),
+                // Put back the velocity it had, in case turning it took it away.
+                _ if fixed => set_entity_velocity_native(base, rvas, car.entity, copy_vel),
+                _ => {}
+            }
+        }
+    }
+    if let Some(line) = ci.drive.stats.line_due(car.vehicle_id, now_ms) {
+        crate::coop::coop_log(&line);
+    }
+}
+
+/// Once when a copy starts being driven by its driver's controls: engine on, and what is used.
+fn start_coop_car_inputs(base: u64, rvas: &RvaTable, car: &crate::coop::CoopCarRender, writer: CiWriter) {
+    start_copy_engine(base, rvas, car);
+    let (driver, _) = read_vehicle_seats(base, rvas, car.entity);
+    crate::coop::coop_log(&format!(
+        "carinput: copy #{} driven by its driver's controls ({}; read-back {}; driver seat {}; engine kept on {})",
+        car.vehicle_id,
+        writer.describe(),
+        if rvas.fn_veh_ci_fetch != 0 && rvas.fn_veh_steer_comp != 0 { "on" } else { "off: veh_ci_fetch or veh_steer_comp not in rvas.json" },
+        match driver {
+            Some(_) => "taken (their copy, fallback 3 ready)",
+            None => "empty (their copy not seated yet)",
+        },
+        if rvas.fn_veh_keep_engine_on_abandoned_h != 0 { "yes" } else { "no: veh_keep_engine_on_abandoned_h not in rvas.json" },
+    ));
+}
+
+/// The once-only note of why copies are moved by velocity as before (a missing key, or turned off).
+fn log_car_inputs_unavailable(why: crate::coop::cars::InputsOff) {
+    use crate::coop::cars::InputsOff;
+    static SAID: Mutex<Option<InputsOff>> = Mutex::new(None);
+    if !matches!(why, InputsOff::TurnedOff | InputsOff::NoWriter) {
+        return;
+    }
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said == Some(why) {
+        return;
+    }
+    *said = Some(why);
+    crate::coop::coop_log(match why {
+        InputsOff::NoWriter => "carinput: veh_ci_store (and veh_set_ci_float_h) not in rvas.json: car copies are moved by velocity (fallback 4)",
+        _ => "carinput: [coop] car_inputs = false: car copies are moved by velocity (fallback 4)",
+    });
+}
+
+/// Ends driving a copy by its driver's controls: what `InputsOff::release_write` says is
+/// written once (the copy would otherwise keep the last controls), and the release line.
+fn release_coop_car_inputs(base: u64, rvas: &RvaTable, ci: &mut CarInputSide, id: u16, veh: u64, write: Option<crate::coop::cars::VehInputs>, why: crate::coop::cars::InputsOff) {
+    let tuning = crate::coop::cars::input_tuning();
+    if let Some(w) = write
+        && let Some(writer) = car_input_writer(rvas, &tuning)
+    {
+        let _ = write_car_inputs(base, rvas, writer, veh, &w);
+    }
+    crate::coop::coop_log(&ci.drive.stats.release_line(id, why));
 }
 
 /// A car's engine, body and petrol tank health (0..=1: one minus the part's damage, NOTES §11 of
@@ -2988,9 +3424,13 @@ fn log_coop_car_reading(veh: u64, model: u64, flags: u8, status: &crate::coop::V
 /// steering), as `coop::sync::plan_car` says: switches when they change, the horn while held.
 fn apply_coop_car_status(base: u64, rvas: &RvaTable, side: &mut CoopCarSide, car: &crate::coop::CoopCarRender, now: Instant) {
     use crate::coop::sync::{CarPlan, HornAction, plan_car};
-    let Some(status) = car.status else {
+    let Some(mut status) = car.status else {
         return;
     };
+    if side.inputs.drive.is_on() {
+        // Steered by its driver's own steering (docs/research/carinput): no steer bias on top.
+        status.have &= !crate::coop::vstat::STEER;
+    }
     let wheeled = *side.wheeled.get_or_insert_with(|| {
         let w = vehicle_is_road_class_safe(car.entity, rvas);
         crate::coop::coop_log(&format!(
@@ -32970,6 +33410,8 @@ fn step_coop_traffic(
             health: 1000,
             steering: s.steering,
             status: None,
+            inputs: None,
+            now: None,
         };
         drive_coop_car(base, rvas, &render);
     }
@@ -33438,24 +33880,65 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
 
     let _prof_players = crate::profiler::scope(crate::profiler::Sect::CoopPlayers);
-    // ---- Cars others simulate: one copy each, moved to where the car is this frame.
+    // ---- Cars others simulate: one copy each, driven by its driver's controls when they send
+    // them (docs/research/carinput), else moved to where the car is this frame.
     {
+        use crate::coop::cars::{InputStep, InputsOff, inputs_wanted};
+        let tuning = crate::coop::cars::input_tuning();
+        let writer = car_input_writer(rvas, &tuning);
+        let now_ms = coop_ms(now);
         let mut car_side = COOP_CAR_SIDE.lock().unwrap_or_else(|e| e.into_inner());
+        // Copies no longer drawn (yours now, or out of range) let go of the controls once, if
+        // they are still the same car.
+        for c in car_side.iter_mut().filter(|c| c.inputs.drive.is_on() && !actions.cars.iter().any(|r| r.entity == c.entity)) {
+            let same = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, c.entity)
+                && c.inputs_id.is_some()
+                && coop_entity_id(rvas, c.entity) == c.inputs_id;
+            let why = if same { InputsOff::NotDrawn } else { InputsOff::Removed };
+            if let InputStep::Release(w, why) = c.inputs.drive.step(Err(why)) {
+                release_coop_car_inputs(base, rvas, &mut c.inputs, c.vehicle_id, c.entity, w, why);
+            }
+        }
         car_side.retain(|c| actions.cars.iter().any(|r| r.entity == c.entity));
         for car in &actions.cars {
+            let i = car_side.iter().position(|c| c.entity == car.entity);
             if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, car.entity) {
                 // The car you sit in is never taken for gone (co-op logs the failed check).
                 crate::coop::car_entity_gone(car.entity, Some(car.entity) == cur_veh);
+                if let Some(c) = i.map(|i| &mut car_side[i])
+                    && let InputStep::Release(w, why) = c.inputs.drive.step(Err(InputsOff::Removed))
+                {
+                    release_coop_car_inputs(base, rvas, &mut c.inputs, car.vehicle_id, car.entity, w, why);
+                }
                 continue;
             }
-            drive_coop_car(base, rvas, car);
-            let i = match car_side.iter().position(|c| c.entity == car.entity) {
+            let i = match i {
                 Some(i) => i,
                 None => {
                     car_side.push(CoopCarSide::new(car.entity));
                     car_side.len() - 1
                 }
             };
+            car_side[i].vehicle_id = car.vehicle_id;
+            let you_drive = at_wheel && Some(car.entity) == cur_veh;
+            let want = inputs_wanted(&tuning, writer.is_some(), car.inputs, you_drive);
+            if let Err(why) = want {
+                log_car_inputs_unavailable(why);
+            }
+            let side = &mut car_side[i];
+            match (side.inputs.drive.step(want), writer) {
+                (InputStep::Start(inp), Some(w)) => {
+                    side.inputs_id = coop_entity_id(rvas, car.entity);
+                    start_coop_car_inputs(base, rvas, car, w);
+                    drive_coop_car_by_inputs(base, rvas, &mut side.inputs, car, w, &inp, &tuning, now_ms);
+                }
+                (InputStep::Drive(inp), Some(w)) => drive_coop_car_by_inputs(base, rvas, &mut side.inputs, car, w, &inp, &tuning, now_ms),
+                (InputStep::Release(w, why), _) => {
+                    release_coop_car_inputs(base, rvas, &mut side.inputs, car.vehicle_id, car.entity, w, why);
+                    drive_coop_car(base, rvas, car);
+                }
+                _ => drive_coop_car(base, rvas, car),
+            }
             if let Some(l) = &car.looks {
                 apply_coop_car_looks(base, rvas, &mut car_side[i], l, now);
             }

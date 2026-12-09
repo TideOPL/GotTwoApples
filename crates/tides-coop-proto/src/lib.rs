@@ -43,10 +43,11 @@
 //!   id 0 (others draw the player where they are).
 //! - [`VehicleState`] (52 bytes): model u64 (the hash the game uses), position 3×f32, rotation
 //!   quaternion 4×f32 (x, y, z, w), velocity 3×f32, health i16 (engine health × 1000: 1000 new, 0
-//!   broken), steering i8 (the game's steering angle clamped to ±1, × 127), flags u8 ([`vflag`]:
-//!   engine, headlights, siren, horn, destroyed, high beams). Which of these were read from the
-//!   game (and not left at their defaults) is in the car's [`VehStatus`] record: without one,
-//!   receivers apply none of them.
+//!   broken), steering i8 (the steering as a fraction of the car's full lock, −1..=1, × 127), flags
+//!   u8 ([`vflag`]: engine, headlights, siren, horn, destroyed, high beams). Which of these were
+//!   read from the game (and not left at their defaults) is in the car's [`VehStatus`] record:
+//!   without one, receivers apply none of them. The driver's throttle, brake and handbrake ride in
+//!   that record too ([`vstat::INPUTS`], [`VehInputs`]), so copies can be driven by them.
 //! - Snapshot player entry: player id u16, seq u16 (their last accepted `STATE`), name (u8 length +
 //!   UTF-8), [`PlayerState`], extension records (u16 length + bytes).
 //! - Snapshot vehicle entry: vehicle id u16, controller u16 (the player who simulates it, 0 =
@@ -465,8 +466,9 @@ pub struct VehicleState {
     pub vel: [f32; 3],
     /// Engine health × 1000 (1000 new, 0 broken): [`engine_health_to_i16`].
     pub health: i16,
-    /// The game's steering angle clamped to ±1, × 127 ([`steering_to_i8`]); the exact angle is
-    /// in [`VehStatus::steer`].
+    /// The steering, a fraction of the car's full lock (−1..=1), × 127 ([`steering_to_i8`]); the
+    /// exact value is in [`VehStatus::steer`], the driver's other controls in [`VehStatus`] too
+    /// ([`vstat::INPUTS`]).
     pub steering: i8,
     /// [`vflag`] bits.
     pub flags: u8,
@@ -1356,16 +1358,51 @@ pub mod vstat {
     pub const DAMAGE: u8 = 1 << 5;
     /// [`crate::VehStatus::siren_state`] was read (police: the emergency light and siren state).
     pub const SIREN_STATE: u8 = 1 << 6;
+    /// The driver's controls were read: [`crate::VehStatus::throttle`], `brake` and `handbrake`,
+    /// with the steering in `steer` ([`STEER`] is always set with it). Only for a car with the
+    /// sender at the wheel; builds before it never set it, and a record too short to hold the
+    /// controls reads without it ([`crate::VehStatus::inputs`]).
+    pub const INPUTS: u8 = 1 << 7;
+}
+
+/// A driver's controls, as the car's control-input component holds them
+/// (docs/research/carinput/NOTES.md §2): steering as a fraction of full lock (−1 left .. 1),
+/// throttle (−1..=1; cars that reverse on the brake keep it 0..=1), brake (0..=1) and handbrake.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehInputs {
+    pub steer: f32,
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: bool,
+}
+
+impl VehInputs {
+    /// Nothing pressed, wheel straight.
+    pub const NEUTRAL: Self = Self { steer: 0.0, throttle: 0.0, brake: 0.0, handbrake: false };
+
+    /// The same as it goes on the wire and comes back ([`VehStatus::set_inputs`]): steering
+    /// exact (an f32) but within ±1, throttle in 1/127 steps (±1), brake in 1/255 steps (0..=1);
+    /// not a number reads as 0.
+    pub fn quantised(self) -> Self {
+        Self {
+            steer: if self.steer.is_finite() { self.steer.clamp(-1.0, 1.0) } else { 0.0 },
+            throttle: unit_from_i8(steering_to_i8(self.throttle)),
+            brake: health_from_u8(health_to_u8(self.brake)),
+            handbrake: self.handbrake,
+        }
+    }
 }
 
 /// What a car's sender read from the game (sent with every `VEHICLE_STATE`): which parts of the
 /// [`VehicleState`] are real, and what does not fit in it.
 ///
-/// Layout: have u8 ([`vstat`] bits), steering angle f32 (as the game gives it, not clamped),
-/// engine, body and petrol tank health u8 each (0..=255 for 0..=1), raw headlight state u8 (the
-/// game's 3-bit value), then the siren state u8 (0-5; police builds, [`vstat::SIREN_STATE`]; a
-/// 9-byte record from an older build reads as 0). Bytes after them are ignored, so fields can be
-/// added at the end.
+/// Layout: have u8 ([`vstat`] bits), steering f32 (a fraction of the car's full lock, as the game
+/// gives it, not clamped), engine, body and petrol tank health u8 each (0..=255 for 0..=1), raw
+/// headlight state u8 (the game's 3-bit value), then the siren state u8 (0-5; police builds,
+/// [`vstat::SIREN_STATE`]; a 9-byte record from an older build reads as 0), then the driver's
+/// controls ([`vstat::INPUTS`]): throttle i8 (−1..=1 × 127), brake u8 (0..=1 × 255), handbrake u8
+/// (bit 0; the other bits are 0); a 10-byte record from an older build reads without them. Bytes
+/// after them are ignored, so fields can be added at the end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VehStatus {
     pub have: u8,
@@ -1376,16 +1413,33 @@ pub struct VehStatus {
     pub light_state: u8,
     /// The emergency light and siren state (0 = off, up to 5), as the game has it.
     pub siren_state: u8,
+    /// The driver's throttle × 127 ([`vstat::INPUTS`]; 0 without it).
+    pub throttle: i8,
+    /// The driver's brake × 255 ([`vstat::INPUTS`]; 0 without it).
+    pub brake: u8,
+    /// The driver's handbrake is on ([`vstat::INPUTS`]; off without it).
+    pub handbrake: bool,
 }
 
 impl Default for VehStatus {
     fn default() -> Self {
-        Self { have: 0, steer: 0.0, engine: 255, body: 255, petrol: 255, light_state: 0, siren_state: 0 }
+        Self {
+            have: 0,
+            steer: 0.0,
+            engine: 255,
+            body: 255,
+            petrol: 255,
+            light_state: 0,
+            siren_state: 0,
+            throttle: 0,
+            brake: 0,
+            handbrake: false,
+        }
     }
 }
 
 impl VehStatus {
-    pub const SIZE: usize = 10;
+    pub const SIZE: usize = 13;
 
     pub fn has(&self, bit: u8) -> bool {
         self.have & bit != 0
@@ -1394,14 +1448,51 @@ impl VehStatus {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = W(Vec::with_capacity(Self::SIZE));
         w.u8(self.have).f32(self.steer).u8(self.engine).u8(self.body).u8(self.petrol).u8(self.light_state).u8(self.siren_state);
+        w.u8(self.throttle as u8).u8(self.brake).u8(u8::from(self.handbrake));
         w.0
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = R(b, 0);
-        let mut st = Self { have: r.u8()?, steer: r.f32()?, engine: r.u8()?, body: r.u8()?, petrol: r.u8()?, light_state: r.u8()?, siren_state: 0 };
+        let mut st = Self {
+            have: r.u8()?,
+            steer: r.f32()?,
+            engine: r.u8()?,
+            body: r.u8()?,
+            petrol: r.u8()?,
+            light_state: r.u8()?,
+            ..Self::default()
+        };
         st.siren_state = r.u8().unwrap_or(0);
+        // The controls only count with their bit, and only whole: a record cut before them (an
+        // older build) has none.
+        match (r.u8(), r.u8(), r.u8()) {
+            (Some(t), Some(b), Some(h)) if st.has(vstat::INPUTS) => (st.throttle, st.brake, st.handbrake) = (t as i8, b, h & 1 != 0),
+            _ => st.have &= !vstat::INPUTS,
+        }
         Some(st)
+    }
+
+    /// Sets the driver's controls: the steering in `steer` (with [`vstat::STEER`]) and the rest
+    /// quantised, with [`vstat::INPUTS`].
+    pub fn set_inputs(&mut self, i: VehInputs) {
+        let q = i.quantised();
+        self.have |= vstat::STEER | vstat::INPUTS;
+        self.steer = q.steer;
+        self.throttle = steering_to_i8(q.throttle);
+        self.brake = health_to_u8(q.brake);
+        self.handbrake = q.handbrake;
+    }
+
+    /// The driver's controls, when the sender read them ([`vstat::INPUTS`] and [`vstat::STEER`]):
+    /// steering within ±1, throttle −1..=1, brake 0..=1.
+    pub fn inputs(&self) -> Option<VehInputs> {
+        (self.has(vstat::INPUTS) && self.has(vstat::STEER)).then(|| VehInputs {
+            steer: if self.steer.is_finite() { self.steer.clamp(-1.0, 1.0) } else { 0.0 },
+            throttle: unit_from_i8(self.throttle),
+            brake: health_from_u8(self.brake),
+            handbrake: self.handbrake,
+        })
     }
 
     /// Engine, body and petrol tank health (0..=1).
@@ -1420,9 +1511,15 @@ pub fn health_from_u8(b: u8) -> f32 {
     f32::from(b) / 255.0
 }
 
-/// The game's steering angle as [`VehicleState::steering`]: clamped to ±1, × 127.
+/// The steering (a fraction of full lock), or any −1..=1 control such as the throttle, as one
+/// byte ([`VehicleState::steering`], [`VehStatus::throttle`]): clamped to ±1, × 127.
 pub fn steering_to_i8(angle: f32) -> i8 {
     if angle.is_finite() { (angle.clamp(-1.0, 1.0) * 127.0).round() as i8 } else { 0 }
+}
+
+/// One byte of [`steering_to_i8`] back to −1..=1 (−128, never sent, reads as −1).
+pub fn unit_from_i8(v: i8) -> f32 {
+    (f32::from(v) / 127.0).clamp(-1.0, 1.0)
 }
 
 /// An engine health share (0..=1) as [`VehicleState::health`] (0..=1000).

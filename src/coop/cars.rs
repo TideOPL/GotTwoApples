@@ -22,6 +22,9 @@
 //! vanishes anyway is spawned again only after a growing wait, with its distance in the log; and
 //! the car the player sits in is never taken for gone.
 
+use std::sync::Mutex;
+
+pub use tides_coop_proto::VehInputs;
 use tides_coop_proto::{VehKit, VehLooks, VehStatus, VehicleEntry, VehicleState, ext, seq_newer};
 
 use super::interp::{Sampled, Track};
@@ -168,6 +171,11 @@ pub struct CarDraw {
     pub sampled: Sampled<VehicleState>,
     pub looks: Option<VehLooks>,
     pub status: Option<VehStatus>,
+    /// Its driver's controls, sent with its newest state, and that state's age (ms of server
+    /// time): None when its controller sent none (nobody at its wheel, or an older build).
+    pub inputs: Option<(VehInputs, f64)>,
+    /// With `inputs`: where a copy driven by them should be now ([`Track::now_target`]).
+    pub now: Option<VehicleState>,
 }
 
 /// Every car of the session.
@@ -672,14 +680,18 @@ impl CarBook {
         out
     }
 
-    /// What to draw now (estimated server time `clock_now`): every drawn car with a state.
+    /// What to draw now (estimated server time `clock_now`): every drawn car with a state. Only
+    /// cars someone else simulates are drawn (never one you simulate, or whose wheel you took and
+    /// asked the server for), so only those can be driven by their driver's controls.
     pub fn draws(&mut self, clock_now: f64) -> Vec<CarDraw> {
         self.cars
             .iter_mut()
             .filter(|c| c.role == Role::Draw)
             .filter_map(|c| {
                 let sampled = c.track.sample(clock_now)?;
-                Some(CarDraw { id: c.id, model: c.model, entity: c.entity, sampled, looks: c.looks.clone(), status: c.status })
+                let inputs = c.status.and_then(|s| s.inputs()).zip(c.track.newest_ms()).map(|(i, t)| (i, (clock_now - t).max(0.0)));
+                let now = inputs.and_then(|_| c.track.now_target(clock_now, INPUTS_STALE_MS));
+                Some(CarDraw { id: c.id, model: c.model, entity: c.entity, sampled, looks: c.looks.clone(), status: c.status, inputs, now })
             })
             .collect()
     }
@@ -818,6 +830,462 @@ pub fn plan_fit(want: &VehLooks, have_preset: u32, have: &[(u32, u32)]) -> FitPl
         _ => None,
     };
     FitPlan { preset, add, remove }
+}
+
+// ---- Driving copies with their driver's own controls ------------------------------------------
+//
+// docs/research/carinput/NOTES.md: every car has a control-input component (steering, throttle,
+// brake, handbrake, ... keyed by `joaat(name) << 32`) that whatever drives it writes and its
+// physics reads. A copy of a car someone else drives gets their controls written into it every
+// frame with the "forced" write flag (0x20000, which beats every other writer), so the game's own
+// physics moves it like theirs; a light velocity correction keeps it on their track, and it is put
+// there only past a few metres or after a jump. Writes last one frame, so they are made every
+// frame, and once more with neutral values when the copy stops being driven (a component nobody
+// writes to keeps its last values). Any key missing from rvas.json, or `[coop] car_inputs =
+// false`, leaves a copy moved by velocity as before. hook.rs calls the game; what to write and when
+// is worked out here.
+
+/// The "forced" write flag: wins against every other writer of the key that frame (NOTES §4).
+pub const CI_FORCED: u32 = 0x20000;
+/// The keys written, by name and joaat hash, in [`input_values`] order.
+pub const CI_KEYS: [(&str, u32); 4] = [("steering", 0x74D5_E091), ("throttle", 0xEA01_51DC), ("brake", 0x0E83_633C), ("handbrake", 0x281E_61A5)];
+
+/// A key as the component takes it: the joaat hash in the high 32 bits.
+pub fn ci_key64(hash: u32) -> u64 {
+    u64::from(hash) << 32
+}
+
+/// Controls that came with a state older than this (ms of server time) are not used: the copy is
+/// released and moved by velocity again, so a stalled connection never leaves it flooring it.
+pub const INPUTS_STALE_MS: f64 = 500.0;
+/// The correction leaves a copy to its wheels within this distance of its track (m) ...
+pub const CORR_DEADBAND_M: f32 = 0.25;
+/// ... when its velocity is also within this of the one wanted (m/s).
+pub const CORR_DEADBAND_MPS: f32 = 0.75;
+/// Share of the vertical error pulled at (the suspension does the rest).
+pub const CORR_Z_SCALE: f32 = 0.5;
+/// The copy's heading is set right only when further off than this (degrees): smaller errors are
+/// the steering's to take out.
+pub const YAW_FIX_DEG: f32 = 10.0;
+/// Share of the way the heading is turned when it is set right.
+pub const YAW_FIX_SHARE: f32 = 0.3;
+/// Upside down (while the car is not) this long (ms): put where the car is.
+pub const FLIPPED_SNAP_MS: f64 = 1000.0;
+/// A value read back within this of what was written counts as written.
+pub const READBACK_TOLERANCE: f32 = 0.01;
+/// The want/got line is logged this often per copy (ms).
+pub const INPUT_LOG_MS: f64 = 1000.0;
+
+/// `[coop] car_inputs*`: whether copies are driven by their driver's controls, and how the
+/// velocity correction pulls them onto their track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputTuning {
+    /// `car_inputs`: drive copies with their driver's controls (off: moved by velocity as before).
+    pub enabled: bool,
+    /// `car_inputs_k`: m/s of correction per metre off the track.
+    pub k: f32,
+    /// `car_inputs_cap`: the most correction (m/s).
+    pub cap_mps: f32,
+    /// `car_inputs_blend`: share of the way from the copy's velocity to the wanted one set each
+    /// frame (the wheels and engine do the rest).
+    pub blend: f32,
+    /// `car_inputs_snap`: put the copy on its track past this error (m).
+    pub snap_m: f32,
+    /// `car_inputs_native`: write through the script native's implementation
+    /// (`veh_set_ci_float_h`, flags 0x20000 | 0x1000) instead of `veh_ci_store` (fallback 2).
+    pub native: bool,
+}
+
+impl InputTuning {
+    pub const DEFAULT: Self = Self { enabled: true, k: 1.5, cap_mps: 4.0, blend: 0.3, snap_m: 6.0, native: false };
+
+    /// Every value in its range (out of range: the nearest end; not a number: the default).
+    pub fn clamped(self) -> Self {
+        let d = Self::DEFAULT;
+        let f = |v: f32, lo: f32, hi: f32, def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        Self {
+            k: f(self.k, 0.0, 10.0, d.k),
+            cap_mps: f(self.cap_mps, 0.0, 30.0, d.cap_mps),
+            blend: f(self.blend, 0.0, 1.0, d.blend),
+            snap_m: f(self.snap_m, 1.0, 50.0, d.snap_m),
+            ..self
+        }
+    }
+}
+
+impl Default for InputTuning {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+static INPUT_TUNING: Mutex<InputTuning> = Mutex::new(InputTuning::DEFAULT);
+
+/// Sets the tuning (config load and Ctrl+F7 reload: takes effect on the next frame).
+pub fn set_input_tuning(t: InputTuning) {
+    *INPUT_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = t.clamped();
+}
+
+/// The tuning in use.
+pub fn input_tuning() -> InputTuning {
+    *INPUT_TUNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Why a copy is not (or no longer) driven by its driver's controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputsOff {
+    /// `[coop] car_inputs = false`.
+    TurnedOff,
+    /// No way to write them: `veh_ci_store` (and `veh_set_ci_float_h`) missing from rvas.json.
+    NoWriter,
+    /// Its controller sends none: nobody at its wheel (they got out), or an older build.
+    NoDriver,
+    /// The newest controls are older than [`INPUTS_STALE_MS`] (the connection stalled).
+    Stale,
+    /// You sit at its wheel.
+    YouDrive,
+    /// Not drawn any more: you simulate it now (or asked for it), or it went out of range.
+    NotDrawn,
+    /// The copy is gone from the game.
+    Removed,
+}
+
+impl InputsOff {
+    /// What is written once when a copy stops being driven, so it does not keep the last
+    /// controls (None: nothing, the copy is gone). A copy whose driver got out is parked as their
+    /// game parks it, handbrake on; otherwise everything is let go.
+    pub fn release_write(self) -> Option<VehInputs> {
+        match self {
+            Self::Removed => None,
+            Self::NoDriver => Some(VehInputs { handbrake: true, ..VehInputs::NEUTRAL }),
+            _ => Some(VehInputs::NEUTRAL),
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::TurnedOff => "car_inputs turned off",
+            Self::NoWriter => "no way to write them",
+            Self::NoDriver => "nobody at its wheel any more",
+            Self::Stale => "their controls stopped coming",
+            Self::YouDrive => "you are at its wheel",
+            Self::NotDrawn => "not drawn any more (yours now, or out of range)",
+            Self::Removed => "the copy is gone",
+        }
+    }
+}
+
+/// The controls to drive a drawn copy with this frame, or why not. `writer`: a way to write them
+/// is in rvas.json; `inputs`: what came with its newest state and that state's age
+/// ([`CarDraw::inputs`]); `you_drive`: the local player sits at its wheel. Cars you simulate are
+/// never drawn ([`CarBook::draws`]), so never driven this way.
+pub fn inputs_wanted(t: &InputTuning, writer: bool, inputs: Option<(VehInputs, f64)>, you_drive: bool) -> Result<VehInputs, InputsOff> {
+    if !t.enabled {
+        return Err(InputsOff::TurnedOff);
+    }
+    if !writer {
+        return Err(InputsOff::NoWriter);
+    }
+    if you_drive {
+        return Err(InputsOff::YouDrive);
+    }
+    let (i, age_ms) = inputs.ok_or(InputsOff::NoDriver)?;
+    if !age_ms.is_finite() || age_ms > INPUTS_STALE_MS {
+        return Err(InputsOff::Stale);
+    }
+    Ok(i.quantised())
+}
+
+/// The four values written, in [`CI_KEYS`] order (handbrake 1.0 on, 0.0 off).
+pub fn input_values(i: &VehInputs) -> [f32; 4] {
+    [i.steer, i.throttle, i.brake, if i.handbrake { 1.0 } else { 0.0 }]
+}
+
+/// What a copy does this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InputStep {
+    /// It starts being driven by its driver's controls: engine on, log, write these.
+    Start(VehInputs),
+    /// Write these, and correct its velocity.
+    Drive(VehInputs),
+    /// It stops: write this once (None: nothing, it is gone), log, then move it by velocity as
+    /// before.
+    Release(Option<VehInputs>, InputsOff),
+    /// Moved by velocity as before.
+    Off,
+}
+
+/// The ranges of the four keys on a copy ([`CI_KEYS`] order), as its key definitions say (the
+/// store clamps every write to them): None until read.
+pub type KeyRanges = [Option<(f32, f32)>; 4];
+
+/// One copy's drive by its driver's controls, frame to frame.
+#[derive(Clone, Debug, Default)]
+pub struct InputDrive {
+    on: bool,
+    /// What was written last frame, compared with what the game reads back this frame.
+    written: Option<[f32; 4]>,
+    pub stats: InputStats,
+    flipped_since: Option<f64>,
+    /// The copy's position and time last frame, and its velocity measured from how it moves.
+    motion: Option<([f32; 3], f64)>,
+    vel: [f32; 3],
+}
+
+impl InputDrive {
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Steps on with this frame's wish ([`inputs_wanted`]).
+    pub fn step(&mut self, want: Result<VehInputs, InputsOff>) -> InputStep {
+        match (want, self.on) {
+            (Ok(i), false) => {
+                *self = Self { on: true, ..Self::default() };
+                InputStep::Start(i)
+            }
+            (Ok(i), true) => InputStep::Drive(i),
+            (Err(why), true) => {
+                self.on = false;
+                self.written = None;
+                self.flipped_since = None;
+                self.motion = None;
+                InputStep::Release(why.release_write(), why)
+            }
+            (Err(_), false) => InputStep::Off,
+        }
+    }
+
+    /// The values written this frame (checked against the read-back next frame).
+    pub fn wrote(&mut self, i: &VehInputs) {
+        self.written = Some(input_values(i));
+        self.stats.frames += 1;
+        self.stats.w_frames += 1;
+        self.stats.want = Some(input_values(i));
+    }
+
+    /// What the game reads back before this frame's write (None: could not read): the frame
+    /// counts as won when every key holds what was written last frame, clamped to its range.
+    pub fn check_readback(&mut self, got: Option<[f32; 4]>, ranges: &KeyRanges) {
+        self.stats.got = got;
+        let (Some(got), Some(want)) = (got, self.written) else { return };
+        self.stats.checked += 1;
+        self.stats.w_checked += 1;
+        if readback_matches(&want, &got, ranges) {
+            self.stats.won += 1;
+            self.stats.w_won += 1;
+        }
+    }
+
+    /// The copy's velocity from how it moved since last frame (smoothed over about 50 ms); None
+    /// the first frame, or right after it was put somewhere.
+    pub fn measure(&mut self, pos: [f32; 3], now_ms: f64) -> Option<[f32; 3]> {
+        let out = match self.motion {
+            Some((p, t)) if now_ms - t > 1.0 => {
+                let dt = ((now_ms - t) / 1000.0) as f32;
+                let k = (dt / 0.05).clamp(0.25, 1.0);
+                for (i, v) in self.vel.iter_mut().enumerate() {
+                    let m = ((pos[i] - p[i]) / dt).clamp(-150.0, 150.0);
+                    *v += (m - *v) * k;
+                }
+                Some(self.vel)
+            }
+            Some(_) => return Some(self.vel),
+            None => None,
+        };
+        self.motion = Some((pos, now_ms));
+        out
+    }
+
+    /// It was put at `pos` moving at `vel`: measured from there on.
+    pub fn moved_to(&mut self, pos: [f32; 3], vel: [f32; 3], now_ms: f64) {
+        self.motion = Some((pos, now_ms));
+        self.vel = vel;
+    }
+
+    /// Whether the copy has lain upside down (its up axis pointing down) while the car does not
+    /// for [`FLIPPED_SNAP_MS`]: then it is put where the car is.
+    pub fn flipped_too_long(&mut self, copy_up_z: f32, their_up_z: f32, now_ms: f64) -> bool {
+        if copy_up_z < 0.0 && their_up_z > 0.3 {
+            let since = *self.flipped_since.get_or_insert(now_ms);
+            if now_ms - since >= FLIPPED_SNAP_MS {
+                self.flipped_since = None;
+                return true;
+            }
+        } else {
+            self.flipped_since = None;
+        }
+        false
+    }
+}
+
+/// Whether what was read back is what was written, each key clamped to its range first.
+pub fn readback_matches(want: &[f32; 4], got: &[f32; 4], ranges: &KeyRanges) -> bool {
+    want.iter().zip(got).zip(ranges).all(|((&w, &g), r)| {
+        let w = r.map_or(w, |(lo, hi)| if lo <= hi { w.clamp(lo, hi) } else { w });
+        (w - g).abs() <= READBACK_TOLERANCE
+    })
+}
+
+/// What the velocity correction does to a copy this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Correction {
+    /// Close enough and moving right: left to its wheels.
+    Hold,
+    /// Set this velocity.
+    Velocity([f32; 3]),
+    /// Put it on its track, moving at its velocity.
+    Snap,
+}
+
+/// A [`Correction`] with how far off the copy was (m) and how much its velocity changes (m/s).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corrected {
+    pub action: Correction,
+    pub err_m: f32,
+    pub change_mps: f32,
+}
+
+fn len3(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// The correction for a copy driven by its driver's controls (NOTES §11.3): with `e` the error
+/// from the copy to its track, the wanted velocity is theirs plus `k·e` (at most `cap_mps`, the
+/// vertical part halved); it is set only when the copy is more than [`CORR_DEADBAND_M`] off or
+/// moving more than [`CORR_DEADBAND_MPS`] wrong, and then only `blend` of the way from the copy's
+/// own velocity, so the wheels and engine do most of the work. Past `snap_m`, after a jump in the
+/// track (`jumped`), or with numbers that are not, it is put there.
+pub fn correct(t: &InputTuning, target: [f32; 3], target_vel: [f32; 3], copy: [f32; 3], copy_vel: [f32; 3], jumped: bool) -> Corrected {
+    let finite = target.iter().chain(&target_vel).chain(&copy).chain(&copy_vel).all(|v| v.is_finite());
+    let e = [target[0] - copy[0], target[1] - copy[1], target[2] - copy[2]];
+    let err_m = if finite { len3(e) } else { f32::INFINITY };
+    if jumped || !finite || err_m > t.snap_m {
+        return Corrected { action: Correction::Snap, err_m, change_mps: 0.0 };
+    }
+    let mut pull = [e[0] * t.k, e[1] * t.k, e[2] * t.k * CORR_Z_SCALE];
+    let n = len3(pull);
+    if n > t.cap_mps && n > 0.0 {
+        pull = pull.map(|v| v * t.cap_mps / n);
+    }
+    let want = [target_vel[0] + pull[0], target_vel[1] + pull[1], target_vel[2] + pull[2]];
+    let off = [want[0] - copy_vel[0], want[1] - copy_vel[1], want[2] - copy_vel[2]];
+    if err_m <= CORR_DEADBAND_M && len3(off) <= CORR_DEADBAND_MPS {
+        return Corrected { action: Correction::Hold, err_m, change_mps: 0.0 };
+    }
+    let step = off.map(|v| v * t.blend);
+    let vel = [copy_vel[0] + step[0], copy_vel[1] + step[1], copy_vel[2] + step[2]];
+    Corrected { action: Correction::Velocity(vel), err_m, change_mps: len3(step) }
+}
+
+/// What happened to a copy driven by its driver's controls: in all (for the release line) and
+/// since the last want/got line (`w_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InputStats {
+    /// Frames written, frames whose read-back could be checked, and those that read back as
+    /// written.
+    pub frames: u32,
+    pub checked: u32,
+    pub won: u32,
+    pub w_frames: u32,
+    pub w_checked: u32,
+    pub w_won: u32,
+    /// Errors from the track (m): sum and largest, over `w_n` frames.
+    pub w_err_sum: f32,
+    pub w_err_max: f32,
+    pub w_n: u32,
+    /// Velocity changes made by the correction (m/s), over `w_corrected` frames.
+    pub w_change_sum: f32,
+    pub w_corrected: u32,
+    /// Speeds of the copy and of the car (m/s), summed over `w_n` frames.
+    pub w_speed_copy: f32,
+    pub w_speed_theirs: f32,
+    pub snaps: u32,
+    pub w_snaps: u32,
+    /// The last values written and read back ([`CI_KEYS`] order).
+    pub want: Option<[f32; 4]>,
+    pub got: Option<[f32; 4]>,
+    /// When the last want/got line was logged (ms).
+    pub logged_ms: Option<f64>,
+}
+
+impl InputStats {
+    /// Adds a frame's correction.
+    pub fn note(&mut self, c: &Corrected, speed_copy: f32, speed_theirs: f32) {
+        if c.err_m.is_finite() {
+            self.w_err_sum += c.err_m;
+            self.w_err_max = self.w_err_max.max(c.err_m);
+        }
+        self.w_n += 1;
+        self.w_speed_copy += speed_copy;
+        self.w_speed_theirs += speed_theirs;
+        match c.action {
+            Correction::Velocity(_) => {
+                self.w_change_sum += c.change_mps;
+                self.w_corrected += 1;
+            }
+            Correction::Snap => {
+                self.snaps += 1;
+                self.w_snaps += 1;
+            }
+            Correction::Hold => {}
+        }
+    }
+
+    /// The want/got line when one is due (every [`INPUT_LOG_MS`]), starting a new window.
+    pub fn line_due(&mut self, id: u16, now_ms: f64) -> Option<String> {
+        if self.logged_ms.is_some_and(|t| now_ms - t < INPUT_LOG_MS) {
+            return None;
+        }
+        if self.logged_ms.is_none() {
+            // The first second starts now.
+            self.logged_ms = Some(now_ms);
+            return None;
+        }
+        self.logged_ms = Some(now_ms);
+        let line = self.line(id);
+        *self = Self { frames: self.frames, checked: self.checked, won: self.won, snaps: self.snaps, logged_ms: self.logged_ms, ..Self::default() };
+        Some(line)
+    }
+
+    /// `carinput: copy #{id} want/got steer {w}/{g} thr {w}/{g} brk {w}/{g} hb {w}/{g} (x100) won
+    /// {n}/{m} frames, err {cm} cm (max {cm}), corr {cm/s} cm/s on {k} frames, speed
+    /// {copy}/{theirs} cm/s, snaps {k}` (NOTES §12): the values ×100, the rest over the window.
+    pub fn line(&self, id: u16) -> String {
+        let x100 = |v: Option<f32>| v.map_or_else(|| "?".to_owned(), |v| format!("{:.0}", v * 100.0));
+        let pair = |k: usize| format!("{}/{}", x100(self.want.map(|w| w[k])), x100(self.got.map(|g| g[k])));
+        let n = self.w_n.max(1) as f32;
+        let avg_change = if self.w_corrected > 0 { self.w_change_sum / self.w_corrected as f32 } else { 0.0 };
+        format!(
+            "carinput: copy #{id} want/got steer {} thr {} brk {} hb {} (x100) won {}/{} frames ({} written), err {:.0} cm (max {:.0}), corr {:.0} cm/s on {} frames, speed {:.0}/{:.0} cm/s, snaps {}",
+            pair(0),
+            pair(1),
+            pair(2),
+            pair(3),
+            self.w_won,
+            self.w_checked,
+            self.w_frames,
+            self.w_err_sum / n * 100.0,
+            self.w_err_max * 100.0,
+            avg_change * 100.0,
+            self.w_corrected,
+            self.w_speed_copy / n * 100.0,
+            self.w_speed_theirs / n * 100.0,
+            self.w_snaps
+        )
+    }
+
+    /// `carinput: copy #{id} inputs released ({n} of {m} frames read back as written)` (NOTES §12).
+    pub fn release_line(&self, id: u16, why: InputsOff) -> String {
+        format!(
+            "carinput: copy #{id} inputs released ({} of {} frames read back as written; {} written, {} snaps): {}",
+            self.won,
+            self.checked,
+            self.frames,
+            self.snaps,
+            why.describe()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1223,5 +1691,232 @@ mod tests {
         // No preset on the car: none applied, parts still fitted and taken off.
         let plain = car_looks(Some(VehKit { kit: KIT, preset: 0 }), [(SLOT_PAINT_PRIMARY, RED)]);
         assert_eq!(plan_fit(&plain, PRESET_RED, &have), FitPlan { preset: None, add: vec![RED], remove: vec![EXHAUST] });
+    }
+
+    // ---- Driving copies with their driver's controls ----------------------------------------
+
+    const DRIVING: VehInputs = VehInputs { steer: -0.42, throttle: 0.8, brake: 0.0, handbrake: false };
+
+    /// A car state with its driver's controls in its status record (None: a status without them).
+    fn entry_driven(id: u16, controller: u16, seq: u16, x: f32, inputs: Option<VehInputs>) -> VehicleEntry {
+        let mut e = entry(id, controller, seq, x);
+        e.state.vel = [20.0, 0.0, 0.0];
+        let mut st = VehStatus { have: tides_coop_proto::vstat::ENGINE | tides_coop_proto::vstat::STEER, ..VehStatus::default() };
+        if let Some(i) = inputs {
+            st.set_inputs(i);
+        }
+        ext::push(&mut e.ext, ext::TAG_VEH_STATUS, &st.to_bytes());
+        e
+    }
+
+    #[test]
+    fn the_keys_are_the_joaat_of_their_names() {
+        for (name, hash) in CI_KEYS {
+            assert_eq!(crate::trainer::joaat32_lower(name), hash, "{name}");
+        }
+        assert_eq!(ci_key64(CI_KEYS[0].1), 0x74D5_E091_0000_0000);
+        assert_eq!(ci_key64(CI_KEYS[2].1), 0x0E83_633C_0000_0000);
+        assert_eq!(CI_FORCED, 0x20000);
+        assert_eq!(input_values(&VehInputs { handbrake: true, ..DRIVING }), [-0.42, 0.8, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn only_a_car_someone_else_drives_is_driven_by_their_controls() {
+        let t = InputTuning::DEFAULT;
+        let mut book = CarBook::new(ME);
+        let mut ent = 0x5_0000u64;
+        book.on_snapshot(0.0, None, &[entry_driven(5, ANN, 1, 0.0, Some(DRIVING))]);
+        spawn_wanted(&mut book, &mut ent);
+        let copy = book.car(5).unwrap().entity;
+        book.on_snapshot(50.0, None, &[entry_driven(5, ANN, 2, 1.0, Some(DRIVING))]);
+        let d = &book.draws(80.0)[0];
+        let (i, age) = d.inputs.unwrap();
+        assert_eq!((i, age), (DRIVING.quantised(), 30.0));
+        assert!(d.now.is_some(), "and where a copy driven by them should be");
+        assert_eq!(inputs_wanted(&t, true, d.inputs, false), Ok(DRIVING.quantised()));
+        // Off, or no way to write them, or you at its wheel this very frame: not driven.
+        assert_eq!(inputs_wanted(&InputTuning { enabled: false, ..t }, true, d.inputs, false), Err(InputsOff::TurnedOff));
+        assert_eq!(inputs_wanted(&t, false, d.inputs, false), Err(InputsOff::NoWriter));
+        assert_eq!(inputs_wanted(&t, true, d.inputs, true), Err(InputsOff::YouDrive));
+        // Old controls (a stalled connection): not used.
+        let d = &book.draws(50.0 + INPUTS_STALE_MS + 1.0)[0];
+        assert_eq!(inputs_wanted(&t, true, d.inputs, false), Err(InputsOff::Stale));
+        // You ride along as a passenger: still theirs, still driven by their controls.
+        book.local_tick(100.0, Some(LocalSeat { entity: copy, model: MODEL, driver: false }));
+        book.on_snapshot(100.0, None, &[entry_driven(5, ANN, 3, 2.0, Some(DRIVING))]);
+        assert_eq!(book.car(5).unwrap().role, Role::Draw);
+        assert!(book.draws(110.0)[0].inputs.is_some());
+        // They get out: the status comes without controls.
+        book.on_snapshot(150.0, None, &[entry_driven(5, ANN, 4, 2.0, None)]);
+        let d = &book.draws(160.0)[0];
+        assert_eq!((d.inputs, d.now), (None, None));
+        assert_eq!(inputs_wanted(&t, true, d.inputs, false), Err(InputsOff::NoDriver));
+        // A build before the controls (no status record at all): the same.
+        let mut old = entry(5, ANN, 5, 2.0);
+        old.ext.clear();
+        book.on_snapshot(200.0, None, &[old]);
+        assert!(book.draws(210.0)[0].inputs.is_none());
+        // You take the wheel: claiming, not drawn, never driven by someone else's controls; and
+        // once the server hands it over it is yours.
+        book.on_snapshot(250.0, None, &[entry_driven(5, ANN, 6, 2.0, Some(DRIVING))]);
+        book.local_tick(260.0, Some(LocalSeat { entity: copy, model: MODEL, driver: true }));
+        assert!(book.draws(270.0).is_empty());
+        book.on_snapshot(300.0, None, &[entry_driven(5, ME, 1, 2.0, Some(DRIVING))]);
+        assert_eq!(book.car(5).unwrap().role, Role::Control);
+        assert!(book.draws(310.0).is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_released_once_with_neutral_controls() {
+        let mut d = InputDrive::default();
+        assert_eq!(d.step(Err(InputsOff::NoDriver)), InputStep::Off, "never driven: nothing to release");
+        assert_eq!(d.step(Ok(DRIVING)), InputStep::Start(DRIVING));
+        assert!(d.is_on());
+        assert_eq!(d.step(Ok(DRIVING)), InputStep::Drive(DRIVING));
+        // The driver gets out: parked like their game parks it, once.
+        let parked = VehInputs { handbrake: true, ..VehInputs::NEUTRAL };
+        assert_eq!(d.step(Err(InputsOff::NoDriver)), InputStep::Release(Some(parked), InputsOff::NoDriver));
+        assert_eq!(d.step(Err(InputsOff::NoDriver)), InputStep::Off);
+        assert!(!d.is_on());
+        // Back at the wheel, then the copy goes from the game: nothing to write to.
+        assert_eq!(d.step(Ok(DRIVING)), InputStep::Start(DRIVING));
+        assert_eq!(d.step(Err(InputsOff::Removed)), InputStep::Release(None, InputsOff::Removed));
+        // Every other end lets go of everything.
+        for why in [InputsOff::TurnedOff, InputsOff::NoWriter, InputsOff::Stale, InputsOff::YouDrive, InputsOff::NotDrawn] {
+            assert_eq!(d.step(Ok(DRIVING)), InputStep::Start(DRIVING));
+            assert_eq!(d.step(Err(why)), InputStep::Release(Some(VehInputs::NEUTRAL), why), "{why:?}");
+            assert!(!why.describe().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_correction_pulls_by_velocity_caps_blends_and_snaps() {
+        let t = InputTuning::DEFAULT;
+        let v = [10.0, 0.0, 0.0];
+        // On its track, moving right: left to its wheels.
+        let c = correct(&t, [5.0, 0.0, 0.0], v, [5.1, 0.0, 0.0], [10.3, 0.0, 0.0], false);
+        assert_eq!(c.action, Correction::Hold);
+        assert!((c.err_m - 0.1).abs() < 1e-5);
+        // 1 m behind: wanted 10 + 1.5 m/s, 30 % of the way from its own 10 m/s.
+        let c = correct(&t, [5.0, 0.0, 0.0], v, [4.0, 0.0, 0.0], v, false);
+        let Correction::Velocity(nv) = c.action else { panic!("{c:?}") };
+        assert!((nv[0] - 10.45).abs() < 1e-4 && nv[1] == 0.0, "{nv:?}");
+        assert!((c.change_mps - 0.45).abs() < 1e-4);
+        // 3 m behind: the pull is capped at 4 m/s.
+        let Correction::Velocity(nv) = correct(&t, [5.0, 0.0, 0.0], v, [2.0, 0.0, 0.0], v, false).action else { panic!() };
+        assert!((nv[0] - (10.0 + 0.3 * 4.0)).abs() < 1e-4, "{nv:?}");
+        // Vertical errors pull half as hard.
+        let Correction::Velocity(nv) = correct(&t, [0.0, 0.0, 2.0], [0.0; 3], [0.0; 3], [0.0; 3], false).action else { panic!() };
+        assert!((nv[2] - 0.3 * 1.5).abs() < 1e-4, "{nv:?}");
+        // In place but moving wrong (it drives slower than they do): its velocity is set.
+        assert!(matches!(correct(&t, [0.0; 3], v, [0.1, 0.0, 0.0], [8.0, 0.0, 0.0], false).action, Correction::Velocity(_)));
+        // Past 6 m, after a jump, or nonsense: put there.
+        assert_eq!(correct(&t, [6.5, 0.0, 0.0], v, [0.0; 3], v, false).action, Correction::Snap);
+        assert_eq!(correct(&t, [0.0; 3], v, [0.0; 3], v, true).action, Correction::Snap);
+        assert_eq!(correct(&t, [f32::NAN, 0.0, 0.0], v, [0.0; 3], v, false).action, Correction::Snap);
+        // Tuned: a wider snap keeps it driving.
+        assert!(matches!(correct(&InputTuning { snap_m: 8.0, ..t }, [6.5, 0.0, 0.0], v, [0.0; 3], v, false).action, Correction::Velocity(_)));
+    }
+
+    #[test]
+    fn a_copy_left_behind_catches_up_smoothly() {
+        // A copy whose wheels hold whatever velocity it is given, starting 3 m behind and 2 m/s
+        // slow, frames of 16 ms: it closes on the car without overshooting or jumping.
+        let t = InputTuning::DEFAULT;
+        let (vel, dt) = ([15.0f32, 0.0, 0.0], 0.016f32);
+        let (mut target, mut copy, mut cv) = ([0.0f32, 0.0, 0.0], [-3.0f32, 0.0, 0.0], [13.0f32, 0.0, 0.0]);
+        let mut errs = Vec::new();
+        for _ in 0..400 {
+            let c = correct(&t, target, vel, copy, cv, false);
+            assert_ne!(c.action, Correction::Snap);
+            if let Correction::Velocity(v) = c.action {
+                assert!((v[0] - cv[0]).abs() <= 0.3 * (4.0 + 2.0) + 1e-3, "a gentle change: {} -> {}", cv[0], v[0]);
+                cv = v;
+            }
+            copy = std::array::from_fn(|i| copy[i] + cv[i] * dt);
+            target = std::array::from_fn(|i| target[i] + vel[i] * dt);
+            errs.push(target[0] - copy[0]);
+        }
+        assert!(errs[300..].iter().all(|e| e.abs() < CORR_DEADBAND_M + 0.05), "{:?}", &errs[300..]);
+        assert!(errs.iter().all(|&e| e > -0.5), "no big overshoot: {:?}", errs.iter().copied().fold(f32::MAX, f32::min));
+    }
+
+    #[test]
+    fn readback_counts_the_frames_that_held_what_was_written() {
+        let mut d = InputDrive::default();
+        d.step(Ok(DRIVING));
+        let none: KeyRanges = [None; 4];
+        // Nothing written yet: nothing to check.
+        d.check_readback(Some(input_values(&DRIVING)), &none);
+        assert_eq!((d.stats.checked, d.stats.won), (0, 0));
+        d.wrote(&DRIVING);
+        d.check_readback(Some(input_values(&DRIVING)), &none);
+        d.wrote(&DRIVING);
+        // Another writer won (or the key is off): read back as its default.
+        d.check_readback(Some([0.0, 0.0, 0.0, 0.0]), &none);
+        d.wrote(&DRIVING);
+        // Could not read: not counted.
+        d.check_readback(None, &none);
+        assert_eq!((d.stats.frames, d.stats.checked, d.stats.won), (3, 2, 1));
+        // A throttle beyond the car's range is clamped by the game: still written as asked.
+        let reverse = VehInputs { throttle: -0.5, ..DRIVING };
+        let ranges: KeyRanges = [Some((-1.0, 1.0)), Some((0.0, 1.0)), Some((0.0, 1.0)), Some((0.0, 1.0))];
+        assert!(readback_matches(&input_values(&reverse), &[-0.42, 0.0, 0.0, 0.0], &ranges));
+        assert!(!readback_matches(&input_values(&reverse), &[-0.42, 0.0, 0.0, 0.0], &none));
+        assert!(readback_matches(&[0.5; 4], &[0.505, 0.495, 0.5, 0.5], &none), "within 0.01");
+    }
+
+    #[test]
+    fn the_carinput_lines_read_as_the_notes_say() {
+        let mut d = InputDrive::default();
+        d.step(Ok(DRIVING));
+        assert_eq!(d.stats.line_due(5, 0.0), None, "the first second starts");
+        d.wrote(&DRIVING);
+        d.check_readback(Some(input_values(&DRIVING)), &[None; 4]);
+        let c = correct(&InputTuning::DEFAULT, [1.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.6, 0.0, 0.0], [10.0, 0.0, 0.0], false);
+        d.stats.note(&c, 10.0, 10.2);
+        assert_eq!(d.stats.line_due(5, 500.0), None, "once a second");
+        let line = d.stats.line_due(5, 1000.0).unwrap();
+        assert!(line.starts_with("carinput: copy #5 want/got steer -42/-42 thr 80/80 brk 0/0 hb 0/0 (x100) won 1/1 frames (1 written), err 40 cm (max 40), corr 18 cm/s on 1 frames, speed 1000/1020 cm/s, snaps 0"), "{line}");
+        // A new window, the totals kept for the release line.
+        assert_eq!((d.stats.w_frames, d.stats.w_n, d.stats.frames, d.stats.won), (0, 0, 1, 1));
+        let r = d.stats.release_line(5, InputsOff::NoDriver);
+        assert!(r.starts_with("carinput: copy #5 inputs released (1 of 1 frames read back as written"), "{r}");
+        assert!(r.ends_with("nobody at its wheel any more"), "{r}");
+        // A read-back not available: shown as '?'.
+        let s = InputStats { want: Some([0.0; 4]), ..InputStats::default() };
+        assert!(s.line(2).contains("steer 0/? thr 0/?"), "{}", s.line(2));
+    }
+
+    #[test]
+    fn a_copy_upside_down_for_a_second_is_put_right_and_its_speed_is_measured() {
+        let mut d = InputDrive::default();
+        assert!(!d.flipped_too_long(-0.9, 0.95, 0.0));
+        assert!(!d.flipped_too_long(-0.9, 0.95, 900.0));
+        assert!(d.flipped_too_long(-0.9, 0.95, 1000.0));
+        assert!(!d.flipped_too_long(-0.9, 0.95, 1100.0), "the clock starts again");
+        // The car is upside down too (it rolled at theirs): left alone.
+        assert!(!d.flipped_too_long(-0.9, -0.9, 5000.0));
+        // Speed from how it moves: none the first frame, then about right.
+        assert_eq!(d.measure([0.0; 3], 0.0), None);
+        let mut v = [0.0; 3];
+        for f in 1..20 {
+            v = d.measure([0.16 * f as f32, 0.0, 0.0], 16.0 * f64::from(f)).unwrap();
+        }
+        assert!((v[0] - 10.0).abs() < 0.05, "{v:?}");
+        // Put somewhere: measured from there, at the speed it was given.
+        d.moved_to([100.0, 0.0, 0.0], [3.0, 0.0, 0.0], 400.0);
+        let v = d.measure([100.048, 0.0, 0.0], 416.0).unwrap();
+        assert!((v[0] - 3.0).abs() < 0.01, "{v:?}");
+    }
+
+    #[test]
+    fn input_tuning_is_kept_in_range() {
+        let t = InputTuning { enabled: false, k: 99.0, cap_mps: -1.0, blend: f32::NAN, snap_m: 0.1, native: true }.clamped();
+        assert_eq!(t, InputTuning { enabled: false, k: 10.0, cap_mps: 0.0, blend: 0.3, snap_m: 1.0, native: true });
+        assert_eq!(InputTuning::default(), InputTuning::DEFAULT);
+        set_input_tuning(InputTuning { k: 50.0, ..InputTuning::DEFAULT });
+        assert_eq!(input_tuning().k, 10.0);
+        set_input_tuning(InputTuning::DEFAULT);
     }
 }

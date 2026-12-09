@@ -149,6 +149,13 @@ pub struct CoopCarRender {
     pub steering: i8,
     /// What its controller read from the game (None: an older build, set nothing from `flags`).
     pub status: Option<VehStatus>,
+    /// Its driver's controls with its newest state, and that state's age (ms): None when nobody
+    /// is at its wheel in its controller's game, or they run an older build
+    /// ([`cars::inputs_wanted`] decides whether the copy is driven by them).
+    pub inputs: Option<(VehInputs, f64)>,
+    /// With `inputs`: where a copy driven by them should be now (its newest state carried along
+    /// its velocity, [`interp::Track::now_target`]), pulled towards by velocity instead of `pos`.
+    pub now: Option<VehicleState>,
 }
 
 /// A car that needs a copy in this game, and where to put it.
@@ -1457,6 +1464,8 @@ impl Session {
                 health: st.health,
                 steering: st.steering,
                 status: d.status,
+                inputs: d.inputs,
+                now: d.now,
             });
         }
         for c in &self.book.cars {
@@ -2567,11 +2576,16 @@ mod tests {
         });
         assert!(ok, "the test player's car is drawn with them at the wheel");
         // What their game says comes along through the server: the car's status (which parts
-        // are real, the exact steering angle, damage) and the player's health.
-        let all = vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE | vstat::SIREN_STATE;
+        // are real, the exact steering angle, damage, its driver's controls) and the player's
+        // health. The controls come with a recent state, and where a copy driven by them should be.
+        let all = vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE | vstat::SIREN_STATE | vstat::INPUTS;
         let ok = tick_until(&mut local, 3, |a, _| {
             let car_ok = a.cars.iter().any(|c| {
-                c.entity == spawned && c.steering == 38 && c.status.is_some_and(|st| st.have == all && st.steer == 0.3 && st.engine < 255)
+                c.entity == spawned
+                    && c.steering == 38
+                    && c.status.is_some_and(|st| st.have == all && st.steer == 0.3 && st.engine < 255)
+                    && c.inputs.is_some_and(|(i, age)| (i.throttle - 0.35).abs() < 0.005 && i.steer == 0.3 && age < cars::INPUTS_STALE_MS)
+                    && c.now.is_some()
             });
             let peer_ok = a.peers.iter().any(|p| p.name == "LoopbackP2" && p.ped_status.is_some_and(|h| h.max_health == 200.0));
             car_ok && peer_ok
