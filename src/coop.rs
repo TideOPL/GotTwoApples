@@ -2,10 +2,14 @@
 //!
 //! The trainer always plays on a `tides-server`: a dedicated one ("Join Server...", "Start Server
 //! On This PC"), or one this game runs on a thread of its own ("Host in Your Game", through
-//! `tides_server::start`), so hosting and the dedicated server behave exactly the same. 20 times
-//! a second the trainer sends the player's state and every car it simulates; from the server's
-//! snapshots it draws everyone else a little in the past ([`interp`]) and keeps track of which car
-//! is which and who simulates it ([`cars`]).
+//! `tides_server::start`), so hosting and the dedicated server behave exactly the same. The
+//! trainer sends the player's state at the rate the server asks for (30 a second by default, 20
+//! on an older server) and every car it simulates 20 times a second. Other players are drawn
+//! where they are now: their newest state carried forward along its velocity
+//! ([`interp::Track::dead_reckon`]); a server of this build passes each player's state on the
+//! moment it arrives (`PLAYER_UPDATE`), besides its 20 Hz snapshots ([`PlayerTuning`] turns this
+//! off). Cars and traffic are drawn a little in the past from the snapshots ([`interp`]), and the
+//! trainer keeps track of which car is which and who simulates it ([`cars`]).
 //!
 //! - Nothing runs while co-op is off: one relaxed atomic load a frame.
 //! - Packets are received on a small thread that stamps each one as it arrives, so the
@@ -49,8 +53,12 @@ pub const COOP_MODE_CLIENT: u8 = 2;
 /// What the player is told when the server runs another version.
 pub const VERSION_MISMATCH_TEXT: &str = "The server runs a different Tide's Trainer version: everyone needs the same build";
 
-/// How often the player's state (and their cars') is sent.
+/// How often the states of the cars this game simulates are sent (the player's own state goes at
+/// [`Session::player_rate`]).
 const SEND_EVERY: Duration = Duration::from_millis(1000 / TICK_RATE as u64);
+/// The most players are drawn ahead of the estimated server clock to make up for the trip here
+/// ([`PlayerTuning::ping_lead_pct`]).
+const MAX_PING_LEAD_MS: f64 = 100.0;
 /// A player missing from snapshots this long (server time) is gone.
 const PLAYER_TIMEOUT_MS: f64 = 1000.0;
 /// Players this trainer keeps track of at once.
@@ -243,8 +251,15 @@ pub struct CoopStatus {
     pub ping_samples: usize,
     /// Snapshots lost lately (percent).
     pub loss_pct: u8,
-    /// How far in the past others are drawn (ms).
+    /// How far in the past others are drawn (ms): cars, and players when they are not drawn now.
     pub render_delay_ms: u32,
+    /// Players are drawn where they are now ([`PlayerTuning::dead_reckoning`]), this far ahead of
+    /// the estimated server clock (ms) to make up for the trip.
+    pub players_now: bool,
+    pub player_lead_ms: u32,
+    /// States a second this player sends, and whether the server passes them on at once.
+    pub state_hz: u8,
+    pub player_updates: bool,
     /// "Share Traffic", what this player is in it, whose traffic is shown, and the copies shown.
     pub share_traffic: bool,
     pub traffic_role: RoleKind,
@@ -317,6 +332,32 @@ struct RemotePlayer {
     ped_looks: Option<PedLooks>,
 }
 
+impl RemotePlayer {
+    /// Takes their state `seq` (from a snapshot or a player update, stamped `server_ms`) and what
+    /// came with it. A state older than one taken already is left out, with its records (a
+    /// snapshot can arrive after the update that passed on a newer state): the actions' counters
+    /// never go back. The same state again still brings its records (snapshots carry the looks).
+    fn take_state(&mut self, seq: u16, state: &PlayerState, ext: &[u8], server_ms: f64, clock_now: Option<f64>) {
+        if self.seq.is_some_and(|s| s != seq && !seq_newer(seq, s)) {
+            return;
+        }
+        if self.seq != Some(seq) {
+            self.track.push(server_ms, *state, clock_now);
+            self.seq = Some(seq);
+            self.latest = *state;
+        }
+        if let Some(a) = ext::find(ext, ext::TAG_ACTIONS).and_then(ActionState::from_bytes) {
+            self.actions = Some(a);
+        }
+        if let Some(h) = ext::find(ext, ext::TAG_PED_STATUS).and_then(PedStatus::from_bytes) {
+            self.ped_status = Some(h);
+        }
+        if let Some(l) = ext::find(ext, ext::TAG_PED_LOOKS).and_then(PedLooks::from_bytes) {
+            self.ped_looks = Some(l);
+        }
+    }
+}
+
 /// Why a session ended.
 enum End {
     Closed(Closed),
@@ -334,7 +375,12 @@ struct Session {
     players: Vec<RemotePlayer>,
     book: CarBook,
     world: WorldSync,
+    /// When the cars' states were last sent (20 Hz), and when the player's own state is due next.
     last_tx: Option<Instant>,
+    next_state: Option<Instant>,
+    /// Player updates taken in (other players' states passed on at once) and own states sent.
+    updates_rx: u64,
+    states_tx: u64,
     looks_sent: Option<(u32, Instant)>,
     /// Packets in a row from the server that could not be read.
     malformed: u32,
@@ -615,6 +661,84 @@ pub fn set_traffic_settings(share: bool, copy_pop: u8, skip_pop: u16) {
     TRAFFIC_SKIP_POP.store(skip_pop, Ordering::Relaxed);
 }
 
+/// How other players are drawn, and how often this player's state is sent (`[coop] player_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerTuning {
+    /// Draw other players where they are now: their newest state carried forward along its
+    /// velocity ([`interp::Track::dead_reckon`]). Off: drawn about 100 ms in the past, between
+    /// two states, as cars are.
+    pub dead_reckoning: bool,
+    /// The most a newest state is carried forward (ms, at most 500); past it, they stand still.
+    pub predict_ms: u16,
+    /// How quickly a prediction that turned out wrong is put right (ms, at most 1000; 0 = jump).
+    pub blend_ms: u16,
+    /// Share of the round trip to the server added to how far ahead players are drawn (percent,
+    /// at most 100): the server clock as estimated here runs behind by the trip from the server,
+    /// and a state took the trip from its player to get there. At most [`MAX_PING_LEAD_MS`].
+    pub ping_lead_pct: u8,
+    /// States a second this player sends: 0 = the rate the server asks for (30 by default, 20 on
+    /// an older server), else 10 to 60.
+    pub send_hz: u8,
+}
+
+impl PlayerTuning {
+    pub const DEFAULT: Self = Self {
+        dead_reckoning: true,
+        predict_ms: interp::MAX_PREDICT_MS as u16,
+        blend_ms: interp::BLEND_MS as u16,
+        ping_lead_pct: 100,
+        send_hz: 0,
+    };
+
+    /// The same with every value in its range.
+    pub fn clamped(self) -> Self {
+        Self {
+            predict_ms: self.predict_ms.min(500),
+            blend_ms: self.blend_ms.min(1000),
+            ping_lead_pct: self.ping_lead_pct.min(100),
+            send_hz: if self.send_hz == 0 { 0 } else { self.send_hz.clamp(10, MAX_PLAYER_RATE) },
+            ..self
+        }
+    }
+
+    pub fn prediction(&self) -> interp::Prediction {
+        interp::Prediction { max_ms: f64::from(self.predict_ms), blend_ms: f64::from(self.blend_ms), snap_m: interp::SNAP_ERROR_M }
+    }
+
+    /// How far ahead of the estimated server clock players are drawn (ms), for a ping.
+    pub fn lead_ms(&self, ping_ms: Option<u32>) -> f64 {
+        ping_ms.map_or(0.0, |p| f64::from(p) * f64::from(self.ping_lead_pct) / 100.0).min(MAX_PING_LEAD_MS)
+    }
+}
+
+impl Default for PlayerTuning {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+static PLAYER_TUNING: Mutex<PlayerTuning> = Mutex::new(PlayerTuning::DEFAULT);
+
+/// How other players are drawn and how often this player's state is sent, from the config
+/// (`[coop] player_dead_reckoning`, `player_predict_ms`, `player_blend_ms`, `player_ping_lead`,
+/// `player_send_hz`). Takes effect on the next frame.
+pub fn set_player_tuning(t: PlayerTuning) {
+    *PLAYER_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = t.clamped();
+}
+
+pub fn player_tuning() -> PlayerTuning {
+    *PLAYER_TUNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// When a state sent at `hz` a second is due next, after one went out at `now` (`due` was when it
+/// was due): a fixed schedule, so the rate holds on average whatever the frame rate, never
+/// catching up a burst after a stall.
+fn next_due(due: Option<Instant>, now: Instant, hz: u8) -> Instant {
+    let every = Duration::from_secs_f64(1.0 / f64::from(hz.max(1)));
+    let next = due.unwrap_or(now) + every;
+    if next <= now { now + every } else { next }
+}
+
 /// The traffic tuning from the config (`[coop] traffic_*`): ranges, caps, rates, grace, hits.
 pub fn set_traffic_tuning(t: traffic::Settings) {
     *TRAFFIC_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = t.clamped();
@@ -661,6 +785,10 @@ pub fn status() -> CoopStatus {
         ping_samples: s.map_or(0, |s| s.rtt.len()),
         loss_pct: s.map_or(0, |s| s.loss_pct),
         render_delay_ms: s.map_or(0, |s| s.render_delay_ms),
+        players_now: player_tuning().dead_reckoning,
+        player_lead_ms: player_tuning().lead_ms(s.and_then(|s| s.rtt.iter().min().copied())).round() as u32,
+        state_hz: s.filter(|s| s.client.is_joined()).map_or(0, Session::player_rate),
+        player_updates: s.is_some_and(|s| s.client.player_updates()),
         share_traffic: COOP_SHARE_TRAFFIC.load(Ordering::Relaxed),
         traffic_role: s.map_or(RoleKind::Solo, |s| s.traffic.role.role),
         traffic_owner: s.map_or(0, |s| s.traffic.role.owner),
@@ -695,10 +823,13 @@ pub fn status_line(st: &CoopStatus) -> String {
     if let Some(p) = st.ping_ms {
         s.push_str(&format!(", ping {p} ms"));
     }
+    let players = if st.players_now { format!("players drawn now (+{} ms), cars", st.player_lead_ms) } else { "players and cars".to_owned() };
     s.push_str(&format!(
-        ", lost {}%, drawn {} ms behind, sent {} received {}, traffic {}",
+        ", lost {}%, {players} drawn {} ms behind, {} states/s{}, sent {} received {}, traffic {}",
         st.loss_pct,
         st.render_delay_ms,
+        st.state_hz,
+        if st.player_updates { " passed on at once" } else { "" },
         st.tx_packets,
         st.rx_packets,
         traffic_line(st)
@@ -761,6 +892,9 @@ impl Session {
             book: CarBook::new(0),
             world: WorldSync::default(),
             last_tx: None,
+            next_state: None,
+            updates_rx: 0,
+            states_tx: 0,
             looks_sent: None,
             malformed: 0,
             last_hello_tx: None,
@@ -789,6 +923,19 @@ impl Session {
 
     fn send_due(&self, now: Instant) -> bool {
         self.client.is_joined() && self.last_tx.is_none_or(|t| now.duration_since(t) >= SEND_EVERY)
+    }
+
+    /// States a second the player's own state is sent: [`PlayerTuning::send_hz`], else the rate
+    /// the server asks for (20, its tick rate, when it is an older one).
+    fn player_rate(&self) -> u8 {
+        match player_tuning().send_hz {
+            0 => self.client.player_rate(),
+            hz => hz.clamp(10, MAX_PLAYER_RATE),
+        }
+    }
+
+    fn state_due(&self, now: Instant) -> bool {
+        self.client.is_joined() && self.next_state.is_none_or(|t| now >= t)
     }
 
     /// Receives, sends and works out what to draw. Returns why the session ended, if it did.
@@ -842,9 +989,15 @@ impl Session {
         self.drop_missing_players(out);
         self.hand_traffic_to_cars(now, out);
         let clock_now = self.client.clock.now(now).map(|v| v as f64);
-        if self.send_due(now) {
-            self.last_tx = Some(now);
-            self.send_states(now, clock_now, local);
+        let (state_due, cars_due) = (self.state_due(now), self.send_due(now));
+        if state_due || cars_due {
+            if state_due {
+                self.next_state = Some(next_due(self.next_state, now, self.player_rate()));
+            }
+            if cars_due {
+                self.last_tx = Some(now);
+            }
+            self.send_states(now, clock_now, local, state_due, cars_due);
         }
         self.traffic.settings = traffic_tuning();
         if let Some((cars, peds)) = &local.traffic_seen {
@@ -931,6 +1084,12 @@ impl Session {
             }
             ClientEvent::Snapshot(s) => {
                 self.on_snapshot(s, at, local, sync_world, out, view);
+                None
+            }
+            ClientEvent::PlayerUpdate(u) => {
+                let server_ms = self.client.clock.unwrap(u.server_time) as f64;
+                let clock_now = self.client.clock.now(at).map(|v| v as f64);
+                self.on_player_update(&u, server_ms, clock_now);
                 None
             }
             ClientEvent::TrafficRole(r) => {
@@ -1065,19 +1224,15 @@ impl Session {
         }
         p.last_ms = server_ms;
         p.name.clone_from(&e.name);
-        if p.seq.is_none_or(|s| seq_newer(e.seq, s)) {
-            p.track.push(server_ms, e.state, clock_now);
-            p.seq = Some(e.seq);
-            p.latest = e.state;
-        }
-        if let Some(a) = ext::find(&e.ext, ext::TAG_ACTIONS).and_then(ActionState::from_bytes) {
-            p.actions = Some(a);
-        }
-        if let Some(h) = ext::find(&e.ext, ext::TAG_PED_STATUS).and_then(PedStatus::from_bytes) {
-            p.ped_status = Some(h);
-        }
-        if let Some(l) = ext::find(&e.ext, ext::TAG_PED_LOOKS).and_then(PedLooks::from_bytes) {
-            p.ped_looks = Some(l);
+        p.take_state(e.seq, &e.state, &e.ext, server_ms, clock_now);
+    }
+
+    /// A player's state the server passed on the moment it arrived. Only players a snapshot
+    /// already brought (it says who they are, and when they leave).
+    fn on_player_update(&mut self, u: &PlayerUpdate, server_ms: f64, clock_now: Option<f64>) {
+        if let Some(p) = self.players.iter_mut().find(|p| p.id == u.id) {
+            self.updates_rx += 1;
+            p.take_state(u.seq, &u.state, &u.ext, server_ms, clock_now);
         }
     }
 
@@ -1157,7 +1312,9 @@ impl Session {
         }
     }
 
-    fn send_states(&mut self, now: Instant, clock_now: Option<f64>, local: &LocalCoopFrame) {
+    /// Works out the seat, then sends the player's state (`state`: at [`Session::player_rate`])
+    /// and the states of the cars this game simulates (`cars`: 20 times a second).
+    fn send_states(&mut self, now: Instant, clock_now: Option<f64>, local: &LocalCoopFrame, state: bool, cars: bool) {
         let now_ms = clock_now.unwrap_or(self.newest_ms);
         let seat = self.local_seat(now, local);
         // At the wheel of a traffic copy: it is the player's car now (registered with a link).
@@ -1171,6 +1328,15 @@ impl Session {
         for l in self.book.take_forget() {
             self.client.forget_vehicle(l);
         }
+        if state {
+            self.send_player_state(now, local, seat, vehicle_id);
+        }
+        if cars {
+            self.send_car_states(now, now_ms, local, seat);
+        }
+    }
+
+    fn send_player_state(&mut self, now: Instant, local: &LocalCoopFrame, seat: Option<(LocalSeat, u8)>, vehicle_id: u16) {
         let mut state = PlayerState {
             pos: local.pos,
             vel: local.vel,
@@ -1199,8 +1365,12 @@ impl Session {
         }
         let world = World { hour: local.hour, minute: local.minute, weather: local.weather_id };
         if let Some(b) = self.client.state(world, &state, &e) {
+            self.states_tx += 1;
             self.send(&b);
         }
+    }
+
+    fn send_car_states(&mut self, now: Instant, now_ms: f64, local: &LocalCoopFrame, seat: Option<(LocalSeat, u8)>) {
         for r in self.book.reports() {
             let Some((st, status)) = local.car_states.iter().find(|(ent, _, _)| *ent == r.entity).map(|x| (x.1, x.2)) else {
                 continue;
@@ -1233,9 +1403,18 @@ impl Session {
 
     fn render(&mut self, clock_now: f64, out: &mut CoopTickActions) {
         let mut delay = 0.0f64;
+        let tuning = player_tuning();
+        // Players where they are now (their newest state carried forward), a little ahead of the
+        // estimated server clock to make up for the trip; or in the past, as cars.
+        let (now_ms, prediction) = (clock_now + tuning.lead_ms(self.rtt.iter().min().copied()), tuning.prediction());
         for p in &mut self.players {
-            delay = delay.max(p.track.delay_ms());
-            let Some(s) = p.track.sample(clock_now) else { continue };
+            let sampled = if tuning.dead_reckoning {
+                p.track.dead_reckon_with(now_ms, &prediction)
+            } else {
+                delay = delay.max(p.track.delay_ms());
+                p.track.sample(clock_now)
+            };
+            let Some(s) = sampled else { continue };
             p.drawn = s.state;
             let st = s.state;
             let seat_in = (st.in_vehicle() && st.vehicle_id != 0)
@@ -1582,7 +1761,9 @@ fn run_loopback_player(sock: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool
     let mut client = Client::new("LoopbackP2", Instant::now());
     let start = Instant::now();
     let mut buf = [0u8; COOP_MAX_PACKET + 1];
+    // Its state at the rate the server asks for, its car's 20 times a second.
     let mut next = Instant::now();
+    let mut next_car = next;
     while !stop.load(Ordering::Relaxed) {
         for _ in 0..64 {
             match sock.recv_from(&mut buf) {
@@ -1617,6 +1798,12 @@ fn run_loopback_player(sock: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool
             if car_model != 0 {
                 ps.flags = pflag::IN_VEHICLE;
                 ps.vehicle_id = client.vehicle_id_for(1).unwrap_or(0);
+            }
+            if car_model != 0 && Instant::now() >= next_car {
+                next_car += SEND_EVERY;
+                if next_car <= Instant::now() {
+                    next_car = Instant::now() + SEND_EVERY;
+                }
                 // Going round counter-clockwise: the wheel turned a little to the left.
                 let (flags, health, steering, status) = sync::test_player_car(t, 0.3).encode();
                 let vs = VehicleState { model: car_model, pos, rot: quat_from_heading(heading), vel, health, steering, flags };
@@ -1633,7 +1820,7 @@ fn run_loopback_player(sock: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool
                 send(&b);
             }
         }
-        next += SEND_EVERY;
+        next += Duration::from_secs_f64(1.0 / f64::from(client.player_rate().max(1)));
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);
@@ -2097,6 +2284,92 @@ mod tests {
     }
 
     #[test]
+    fn player_states_go_out_at_their_rate_whatever_the_frame_rate() {
+        let t0 = Instant::now();
+        for (hz, frame_ms) in [(30u8, 16.667f64), (30, 6.94), (30, 33.3), (60, 16.667), (60, 7.0), (20, 16.667), (45, 11.0)] {
+            let (mut due, mut sent, mut ms) = (None::<Instant>, 0u32, 0.0f64);
+            while ms < 10_000.0 {
+                let now = t0 + Duration::from_micros((ms * 1000.0) as u64);
+                if due.is_none_or(|d| now >= d) {
+                    due = Some(next_due(due, now, hz));
+                    sent += 1;
+                }
+                ms += frame_ms;
+            }
+            // Never more than asked; as many as the frames allow.
+            let most = (f64::from(hz).min(1000.0 / frame_ms) * 10.0).round() as u32;
+            assert!(sent <= most + 1 && sent + most / 20 + 1 >= most, "{hz} Hz at {frame_ms} ms frames: {sent} in 10 s (want {most})");
+        }
+        // After a stall, no burst: the next one is a whole interval later.
+        let late = t0 + Duration::from_secs(5);
+        assert_eq!(next_due(Some(t0), late, 30), late + Duration::from_secs_f64(1.0 / 30.0));
+        assert_eq!(next_due(None, t0, 30), t0 + Duration::from_secs_f64(1.0 / 30.0));
+    }
+
+    #[test]
+    fn player_tuning_is_kept_in_range_and_leads_by_the_trip() {
+        let t = PlayerTuning { dead_reckoning: false, predict_ms: 9000, blend_ms: 5000, ping_lead_pct: 250, send_hz: 200 }.clamped();
+        assert_eq!(t, PlayerTuning { dead_reckoning: false, predict_ms: 500, blend_ms: 1000, ping_lead_pct: 100, send_hz: 60 });
+        assert_eq!(PlayerTuning { send_hz: 3, ..PlayerTuning::DEFAULT }.clamped().send_hz, 10);
+        assert_eq!(PlayerTuning { send_hz: 0, ..PlayerTuning::DEFAULT }.clamped().send_hz, 0, "0 = as the server asks");
+        let d = PlayerTuning::default();
+        assert!(d.dead_reckoning && d.send_hz == 0);
+        assert_eq!(d.prediction(), interp::Prediction::default());
+        // The whole round trip by default, at most MAX_PING_LEAD_MS; nothing before a ping.
+        assert_eq!((d.lead_ms(None), d.lead_ms(Some(40)), d.lead_ms(Some(400))), (0.0, 40.0, MAX_PING_LEAD_MS));
+        assert_eq!(PlayerTuning { ping_lead_pct: 50, ..d }.lead_ms(Some(40)), 20.0);
+        set_player_tuning(PlayerTuning { blend_ms: 60_000, ..d });
+        assert_eq!(player_tuning().blend_ms, 1000);
+        set_player_tuning(PlayerTuning::DEFAULT);
+    }
+
+    #[test]
+    fn a_late_snapshot_never_takes_a_player_back_after_an_update() {
+        let mut p = RemotePlayer {
+            id: 2,
+            name: "Ann".into(),
+            seq: None,
+            track: Track::default(),
+            latest: PlayerState::default(),
+            drawn: PlayerState::default(),
+            last_ms: 0.0,
+            ped_ptr: 0,
+            actions: None,
+            ped_status: None,
+            ped_looks: None,
+        };
+        let at = |x: f32| PlayerState { pos: [x, 0.0, 0.0], vel: [5.0, 0.0, 0.0], ..PlayerState::default() };
+        let rec = |shots: u16, looks: Option<u32>| {
+            let mut e = Vec::new();
+            ext::push(&mut e, ext::TAG_ACTIONS, &ActionState { shots, ..ActionState::default() }.to_bytes());
+            if let Some(v) = looks {
+                ext::push(&mut e, ext::TAG_PED_LOOKS, &PedLooks { version: v, outfit: 1, items: vec![] }.to_bytes());
+            }
+            e
+        };
+        // Updates 10 and 11 (stamped as they reached the server).
+        p.take_state(10, &at(0.0), &rec(1, None), 1000.0, None);
+        p.take_state(11, &at(0.2), &rec(2, None), 1033.0, None);
+        // The snapshot of 1050 carries state 10, arriving late: neither the state nor its
+        // actions (one shot fewer) are taken; the track keeps the newer one.
+        p.take_state(10, &at(0.0), &rec(1, Some(7)), 1050.0, None);
+        assert_eq!((p.seq, p.latest.pos[0], p.actions.unwrap().shots), (Some(11), 0.2, 2));
+        assert!(p.ped_looks.is_none());
+        assert_eq!(p.track.newest_ms(), Some(1033.0));
+        // The snapshot with state 11 again: its records (the looks) are taken, the track is not
+        // pushed twice.
+        p.take_state(11, &at(0.2), &rec(2, Some(7)), 1100.0, None);
+        assert_eq!(p.ped_looks.as_ref().map(|l| l.version), Some(7));
+        assert_eq!(p.track.newest_ms(), Some(1033.0));
+        // Newer, through either way: taken (seq wraps).
+        p.take_state(12, &at(0.4), &rec(3, None), 1066.0, None);
+        assert_eq!((p.seq, p.actions.unwrap().shots), (Some(12), 3));
+        p.seq = Some(u16::MAX);
+        p.take_state(0, &at(0.6), &rec(4, None), 1200.0, None);
+        assert_eq!((p.seq, p.actions.unwrap().shots), (Some(0), 4));
+    }
+
+    #[test]
     fn world_sync_sets_the_clock_once_then_only_on_changes() {
         let mut ws = WorldSync::default();
         let t0 = Instant::now();
@@ -2304,7 +2577,20 @@ mod tests {
             car_ok && peer_ok
         });
         assert!(ok, "the car's status and the player's health arrive with their states");
+        // Players: states sent 30 times a second, passed on at once by the server (the test
+        // player's come here as player updates), drawn where they are now.
+        let counts = || runtime().session.as_ref().map_or((0, 0), |s| (s.updates_rx, s.states_tx));
+        let (rx0, tx0) = counts();
+        let t0 = Instant::now();
+        tick_until(&mut local, 2, |_, _| false);
+        let (rx1, tx1) = counts();
+        let secs = t0.elapsed().as_secs_f64();
+        let (rx_hz, tx_hz) = ((rx1 - rx0) as f64 / secs, (tx1 - tx0) as f64 / secs);
+        assert!((24.0..=36.0).contains(&tx_hz), "own states sent {tx_hz:.1} a second");
+        assert!(rx_hz >= 20.0, "the test player's states passed on at once: {rx_hz:.1} a second");
         let st = status();
+        assert!(st.players_now && st.player_updates && st.state_hz == DEFAULT_PLAYER_RATE, "{st:?}");
+        assert!(status_line(&st).contains("players drawn now") && status_line(&st).contains("30 states/s passed on at once"), "{}", status_line(&st));
         assert_eq!(st.peer_count, 1);
         assert_eq!(st.cars_shown, 1);
         assert_eq!(st.server_players, 2);

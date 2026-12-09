@@ -213,7 +213,7 @@ fn old_and_future_trainers_are_turned_away() {
 
     // A trainer from the future gets our own refusal, whose version byte tells it what we run.
     let future = UdpSocket::bind(("127.0.0.1", port(8))).unwrap();
-    let mut hello = Packet::Hello(Hello { nonce: 9, name: "Future".into() }).encode();
+    let mut hello = Packet::Hello(Hello { nonce: 9, name: "Future".into(), caps: 0 }).encode();
     hello[4] = COOP_PROTO_VER + 1;
     future.send_to(&hello, to).unwrap();
     let answer = recv(&future);

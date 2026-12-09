@@ -50,7 +50,7 @@ tides-bots: fake co-op players that walk, drive and report sync quality
 
   tides-bots [--server ADDR:PORT] [--count N] [--loss PERCENT] [--jitter MS]
              [--seconds S] [--drive PERCENT] [--passengers N] [--seed N] [--name PREFIX]
-             [--local-port N] [--traffic] [--police] [--quiet]
+             [--local-port N] [--traffic] [--police] [--old N] [--quiet]
 
   --server      the tides-server to join (default 127.0.0.1:7788)
   --count       how many bots (default 4; the server takes 8 players by default)
@@ -59,6 +59,8 @@ tides-bots: fake co-op players that walk, drive and report sync quality
   --seconds     how long to run (default 30)
   --drive       share of bots that get in a car, in percent (default 50)
   --passengers  how many of the others ride along with a driver each (default 0)
+  --old         the last N bots play builds from before player updates: they ask for none
+                and send their state 20 times a second (default 0)
   --seed        repeat a run's movements and network losses (default random)
   --name        bot names are this and a number (default Bot)
   --local-port  the first bot's UDP port, the others count up (default any free port)
@@ -119,6 +121,7 @@ fn parse_args() -> BotsConfig {
             "--seconds" | "-t" => cfg.seconds = num("a number of seconds", 1.0, 86_400.0) as f32,
             "--drive" => cfg.drive_percent = num("a percentage", 0.0, 100.0) as f32,
             "--passengers" => cfg.passengers = num("a whole number", 0.0, 255.0) as usize,
+            "--old" => cfg.old_players = num("a whole number", 0.0, 255.0) as usize,
             "--seed" => cfg.seed = v.parse().unwrap_or_else(|_| fail("--seed must be a whole number")),
             "--name" => {
                 if v.is_empty() || v.len() > 9 || !v.chars().all(|c| c.is_ascii_graphic()) {

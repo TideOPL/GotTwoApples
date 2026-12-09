@@ -228,6 +228,10 @@ pub struct PlayerTraffic {
     pub round2: bool,
     /// Owner: the parts of its sets as they come.
     pub asm: SetAssembler,
+    /// Owner: a whole list or a complete set came in since it became the owner. Until then
+    /// followers of builds before round 2 are sent nothing: a list made from the first parts of
+    /// a new owner's first set would leave out the copies they show (they keep those meanwhile).
+    pub whole_in: bool,
     /// Owner: a whole set came in that round 2 followers have not been sent yet, and entries
     /// moved since the last set or update they were sent.
     pub set_fresh: bool,

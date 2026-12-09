@@ -79,7 +79,7 @@ fn roundtrip(p: Packet) -> Packet {
 
 #[test]
 fn every_packet_kind_roundtrips() {
-    roundtrip(Packet::Hello(Hello { nonce: 0xDEAD_BEEF, name: "Tester".into() }));
+    roundtrip(Packet::Hello(Hello { nonce: 0xDEAD_BEEF, name: "Tester".into(), caps: caps::PLAYER_UPDATES }));
     roundtrip(Packet::State(StateMsg {
         session: 99,
         seq: 65535,
@@ -98,7 +98,10 @@ fn every_packet_kind_roundtrips() {
         info: ServerInfo { players: 2, max_players: 8 },
         stream_radius: 500,
         server_name: "Tide's Server".into(),
+        caps: caps::PLAYER_UPDATES,
+        player_rate: DEFAULT_PLAYER_RATE,
     }));
+    roundtrip(Packet::PlayerUpdate(PlayerUpdate { server_time: 123_456, id: 2, seq: 65535, state: player(2), ext: ped_looks_ext() }));
     for r in [
         DisconnectReason::ServerStopped,
         DisconnectReason::Kicked,
@@ -208,7 +211,7 @@ fn big_snapshots_split_into_packets_that_each_stand_alone() {
 fn other_versions_and_bad_packets_are_told_apart() {
     let v1_hello = v1::probe_hello(5, "Old").encode();
     assert_eq!(Packet::decode(&v1_hello), Err(DecodeError::Version(1)));
-    let mut v3 = Packet::Hello(Hello { nonce: 1, name: "New".into() }).encode();
+    let mut v3 = Packet::Hello(Hello { nonce: 1, name: "New".into(), caps: 0 }).encode();
     v3[4] = 3;
     assert_eq!(Packet::decode(&v3), Err(DecodeError::Version(3)));
     assert_eq!(Packet::decode(b"GET / HTTP/1.1"), Err(DecodeError::NotOurs));
@@ -289,6 +292,8 @@ fn welcome_for(c: &mut Client, t: Instant) -> Welcome {
         info: ServerInfo { players: 1, max_players: 8 },
         stream_radius: 500,
         server_name: "S".into(),
+        caps: caps::PLAYER_UPDATES,
+        player_rate: DEFAULT_PLAYER_RATE,
     }
 }
 
@@ -1110,3 +1115,135 @@ fn client_reports_dispatch_sets_and_passes_dispatch_on() {
     let d = TrafficMsg::encode_dispatch_set(1, 7, 1, &[tcar(1, 0.0)], &[]);
     assert!(matches!(c.receive(&d[0], t), Some(ClientEvent::Dispatch(m)) if m.owner == 7));
 }
+
+// ---- Player updates (states passed on at once) and the capability bytes --------------------------
+
+/// What a build before the capability bytes writes for a `HELLO` and a `WELCOME`: the same fields,
+/// ending at the name.
+fn old_hello(nonce: u32, name: &str) -> Vec<u8> {
+    let mut b = b"MYCP".to_vec();
+    b.extend_from_slice(&[COOP_PROTO_VER, PKT_HELLO]);
+    b.extend_from_slice(&nonce.to_le_bytes());
+    b.push(name.len() as u8);
+    b.extend_from_slice(name.as_bytes());
+    b
+}
+
+fn old_welcome(w: &Welcome) -> Vec<u8> {
+    let mut b = b"MYCP".to_vec();
+    b.extend_from_slice(&[COOP_PROTO_VER, PKT_WELCOME]);
+    b.extend_from_slice(&w.nonce.to_le_bytes());
+    b.extend_from_slice(&w.session.to_le_bytes());
+    b.extend_from_slice(&w.player_id.to_le_bytes());
+    b.push(w.tick_rate);
+    b.extend_from_slice(&w.server_time.to_le_bytes());
+    b.extend_from_slice(&[w.info.players, w.info.max_players]);
+    b.extend_from_slice(&w.stream_radius.to_le_bytes());
+    b.push(w.server_name.len() as u8);
+    b.extend_from_slice(w.server_name.as_bytes());
+    b
+}
+
+#[test]
+fn hello_and_welcome_only_grow_at_their_end() {
+    // New packets are the old bytes plus the new fields: builds before them read the same
+    // fields and stop at the name (the decoder ignores what follows the fields it knows).
+    let hello = Packet::Hello(Hello { nonce: 77, name: "Ann".into(), caps: caps::PLAYER_UPDATES }).encode();
+    let old = old_hello(77, "Ann");
+    assert_eq!(&hello[..old.len()], &old[..]);
+    assert_eq!(&hello[old.len()..], &[caps::PLAYER_UPDATES]);
+    // An old build's HELLO reads as asking for nothing.
+    assert_eq!(Packet::decode(&old), Ok(Packet::Hello(Hello { nonce: 77, name: "Ann".into(), caps: 0 })));
+
+    let w = Welcome {
+        nonce: 77,
+        session: 9,
+        player_id: 4,
+        tick_rate: TICK_RATE,
+        server_time: 1234,
+        info: ServerInfo { players: 2, max_players: 8 },
+        stream_radius: 500,
+        server_name: "Srv".into(),
+        caps: caps::PLAYER_UPDATES,
+        player_rate: 45,
+    };
+    let new = Packet::Welcome(w.clone()).encode();
+    let old = old_welcome(&w);
+    assert_eq!(&new[..old.len()], &old[..]);
+    assert_eq!(&new[old.len()..], &[caps::PLAYER_UPDATES, 45]);
+    // An old server's WELCOME reads as offering nothing.
+    assert_eq!(Packet::decode(&old), Ok(Packet::Welcome(Welcome { caps: 0, player_rate: 0, ..w })));
+}
+
+#[test]
+fn the_client_asks_for_updates_and_sends_at_the_rate_the_server_says() {
+    let t = Instant::now();
+    // This build asks for player updates in its HELLO (every resend the same).
+    let mut c = Client::new("Tester", t);
+    assert_eq!(c.caps(), caps::PLAYER_UPDATES);
+    assert_eq!(c.player_rate(), TICK_RATE, "before joining: the tick rate");
+    let w = welcome_for(&mut c, t);
+    let Ok(Packet::Hello(h)) = Packet::decode(&old_hello(1, "x")) else { panic!() };
+    assert_eq!(h.caps, 0);
+    c.receive(&Packet::Welcome(Welcome { player_rate: 45, ..w.clone() }).encode(), t);
+    assert!(c.player_updates());
+    assert_eq!(c.player_rate(), 45);
+
+    // A server that asks for more than the most there may be: capped.
+    let mut fast = Client::new("Fast", t);
+    let w2 = welcome_for(&mut fast, t);
+    fast.receive(&Packet::Welcome(Welcome { player_rate: 200, ..w2 }).encode(), t);
+    assert_eq!(fast.player_rate(), MAX_PLAYER_RATE);
+
+    // An old server (its WELCOME ends at the name): no updates, states at its tick rate.
+    let mut o = Client::new("Tester", t);
+    let w3 = welcome_for(&mut o, t);
+    assert!(matches!(o.receive(&old_welcome(&w3), t), Some(ClientEvent::Joined(j)) if j.caps == 0 && j.player_rate == 0));
+    assert!(!o.player_updates());
+    assert_eq!(o.player_rate(), TICK_RATE);
+
+    // A new server that does not pass states on (player_updates = false): the same.
+    let mut n = Client::new("Tester", t);
+    let w4 = welcome_for(&mut n, t);
+    n.receive(&Packet::Welcome(Welcome { caps: 0, player_rate: TICK_RATE, ..w4 }).encode(), t);
+    assert!(!n.player_updates());
+    assert_eq!(n.player_rate(), TICK_RATE);
+
+    // A client acting as an older build asks for nothing and keeps the tick rate.
+    let mut b = Client::new("Old", t).with_caps(0);
+    b.poll(t);
+    let Ok(Packet::Hello(h)) = Packet::decode(&b.take_outgoing()[0]) else { panic!() };
+    assert_eq!(h.caps, 0);
+    b.receive(&Packet::Welcome(Welcome { nonce: h.nonce, player_rate: 45, ..w.clone() }).encode(), t);
+    assert!(b.is_joined() && !b.player_updates());
+    assert_eq!(b.player_rate(), TICK_RATE);
+}
+
+#[test]
+fn player_updates_pass_through_the_client_once_joined() {
+    let t = Instant::now();
+    let mut c = Client::new("Tester", t);
+    let u = PlayerUpdate { server_time: 5050, id: 2, seq: 31, state: player(2), ext: ped_looks_ext() };
+    let raw = Packet::PlayerUpdate(u.clone()).encode();
+    assert!(raw.len() <= COOP_MAX_PACKET);
+    // Before joining: not ours to take.
+    assert_eq!(c.receive(&raw, t), None);
+    let w = welcome_for(&mut c, t);
+    c.receive(&Packet::Welcome(w).encode(), t);
+    assert_eq!(c.receive(&raw, t), Some(ClientEvent::PlayerUpdate(u)));
+    // They do not move the clock estimate (snapshots do).
+    assert_eq!(c.clock.now(t), None);
+    // An update with the biggest extension records still fits a packet, cut at a record.
+    let mut big = Vec::new();
+    ext::push(&mut big, ext::TAG_ACTIONS, &actions().to_bytes());
+    for _ in 0..8 {
+        ext::push(&mut big, ext::TAG_VEH_LOOKS, &car_looks().to_bytes());
+    }
+    let raw = Packet::PlayerUpdate(PlayerUpdate { server_time: 1, id: 2, seq: 1, state: player(2), ext: big }).encode();
+    assert!(raw.len() <= COOP_MAX_PACKET, "{} bytes", raw.len());
+    let Ok(Packet::PlayerUpdate(d)) = Packet::decode(&raw) else { panic!() };
+    assert!(ext::find(&d.ext, ext::TAG_ACTIONS).is_some() && d.ext.len() <= MAX_EXT);
+    // Cut short: unreadable, as every kind.
+    assert_eq!(Packet::decode(&raw[..HEADER_SIZE + 20]), Err(DecodeError::Malformed));
+}
+

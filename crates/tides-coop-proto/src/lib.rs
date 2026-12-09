@@ -2,7 +2,9 @@
 //! they can never disagree about a packet. The design follows ProjectVI's player sync (MIT,
 //! github.com/Tronkster/ProjectVI, `docs/protocol.md`): the server owns every car, sends each
 //! player a snapshot of what is near them 20 times a second, and stamps it with its own clock so
-//! clients can draw everyone smoothly a little in the past.
+//! clients can draw everyone smoothly. Players' own states also go out the moment they arrive
+//! (30 a second by default) to clients that ask, so a friend can be drawn where they are now
+//! ([`PKT_PLAYER_UPDATE`], docs/research/leonida/NOTES.md, proposal 3).
 //!
 //! # Packets
 //!
@@ -17,11 +19,11 @@
 //!
 //! | kind | direction | after the 6-byte header |
 //! | --- | --- | --- |
-//! | [`PKT_HELLO`] 1 | client → server | nonce u32 (random, non-zero, the same for every resend), name (u8 length + UTF-8) |
+//! | [`PKT_HELLO`] 1 | client → server | nonce u32 (random, non-zero, the same for every resend), name (u8 length + UTF-8), capabilities u8 ([`caps`]; builds before it end at the name) |
 //! | [`PKT_STATE`] 2 | client → server | session u32, seq u16, own world (hour u8, minute u8, weather i32), [`PlayerState`], then extension records to the end |
 //! | [`PKT_BYE`] 3 | client → server | session u32 |
 //! | [`PKT_VEHICLE_STATE`] 4 | client → server | session u32, seq u16, vehicle id u16 (0 = register), local id u16, [`VehicleState`], then extension records to the end |
-//! | [`PKT_WELCOME`] 5 | server → client | nonce u32, session u32, player id u16, tick rate u8, server time u32, players u8, max players u8, stream radius u16 (m), server name (u8 length + UTF-8) |
+//! | [`PKT_WELCOME`] 5 | server → client | nonce u32, session u32, player id u16, tick rate u8, server time u32, players u8, max players u8, stream radius u16 (m), server name (u8 length + UTF-8), capabilities u8 ([`caps`]), player rate u8 (states a second to send; servers before these end at the name) |
 //! | [`PKT_KICK`] 6 | server → client | reason u8 ([`DisconnectReason`]): a refused `HELLO`, a kick, a ban, a timeout, the server stopping |
 //! | [`PKT_SNAPSHOT`] 7 | server → client | tick u32, server time u32, part u8, parts u8, players u8, max players u8, world flags u8 (1 = apply), hour u8, minute u8, weather i32, then a u8 count of player entries, the entries, a u8 count of vehicle entries, the entries |
 //! | [`PKT_VEHICLE_ASSIGN`] 8 | server → client | local id u16, vehicle id u16 |
@@ -31,6 +33,7 @@
 //! | [`PKT_TRAFFIC_HIT`] 12 | both (round 2 only) | session u32 (0 from the server), u8 count of [`TrafficHit`]s (length u8, id u16, flags u8 (1 = car), kind u8, seq u16, value u8, part health 3×u8, attacker u16: 12 bytes) |
 //! | [`PKT_DISPATCH_REPORT`] 13 | client → server (police only) | session u32, seq u16, then the traffic lists of the player's own dispatched units (sets in parts) |
 //! | [`PKT_DISPATCH`] 14 | server → client (police only) | server time u32, the player the units were sent for u16, seq u16, then their traffic lists (sets in parts) |
+//! | [`PKT_PLAYER_UPDATE`] 15 | server → client (only to clients whose `HELLO` has [`caps::PLAYER_UPDATES`]) | server time u32 (when the state arrived), player id u16, seq u16, [`PlayerState`], then extension records to the end |
 //!
 //! Records:
 //!
@@ -77,7 +80,8 @@
 //! # Server rules
 //!
 //! - `HELLO` gets `WELCOME` (a resend with the same nonce from the same address gets the same
-//!   session), or `KICK` (full, banned). After that, packets must carry the session and come from
+//!   session), or `KICK` (full, banned). Fields added at the end of `HELLO` and `WELCOME`
+//!   ([`caps`]) are read as 0 when missing, so every v2 build still joins every v2 server. After that, packets must carry the session and come from
 //!   the address that joined; anything else is ignored.
 //! - A packet with `MYCP` and another version is refused, at most once a second per address: a v1
 //!   `HELLO`/`STATE` with a v1 server `BYE` (reason [`DisconnectReason::VersionMismatch`]), which old
@@ -108,6 +112,14 @@
 //! - Extension records are relayed as they came. The newest [`ActionState`] and [`PedStatus`] of a
 //!   player and the newest [`VehStatus`] of a car go in every snapshot (they are states); looks go
 //!   out once each time they arrive.
+//! - Player updates (server [`caps::PLAYER_UPDATES`], on by default): `WELCOME` says so and asks for
+//!   `STATE`s at [`Welcome::player_rate`] a second ([`DEFAULT_PLAYER_RATE`], at most
+//!   [`MAX_PLAYER_RATE`]). Each accepted `STATE` is passed on at once as a `PLAYER_UPDATE` (the
+//!   state as accepted, a refused seat claim on foot, with the extension records it carried less
+//!   [`ext::TAG_TRAFFIC`]) to every other player within the stream radius whose `HELLO` asked for
+//!   it; a player's states closer together than half the asked interval are not passed on (the
+//!   next snapshot has them). Snapshots are unchanged: they still carry every player, for every
+//!   client, 20 times a second.
 //! - A player silent for 10 s is dropped and sent `KICK` (timed out).
 //! - Traffic ([`traffic`]), only for clients whose `STATE` carries [`ext::TAG_TRAFFIC`] (older
 //!   builds never get the new packets). Sharing players are grouped: a sharing player within 80 m
@@ -119,7 +131,9 @@
 //!   on change and twice a second. Owners' reports are passed to their followers at most 10 times
 //!   a second (pedestrians 5), at most 16 cars and 12 pedestrians, nearest to the follower first,
 //!   with server ids from the vehicle id space; a report entry flagged [`traffic::tflag::ADOPTED`]
-//!   keeps the id it carries when that id was the group's previous owner's. A registering
+//!   keeps the id it carries when that id was the group's previous owner's. A new owner's
+//!   followers of builds before round 2 get nothing until its first whole list or complete set
+//!   is in (a list of its first set's first parts would leave out the copies they show). A registering
 //!   `VEHICLE_STATE` with a [`ext::TAG_TRAFFIC_LINK`] turns that traffic car into a vehicle with
 //!   the same id; its owner is told in its role ([`TrafficRole::taken`]).
 //! - Traffic, round 2 (clients whose capability has [`traffic::cap::ROUND2`]): owners report sets
@@ -152,10 +166,18 @@
 //! - Report the seat the player really sits in; when the game cannot say, follow [`seat`]: a
 //!   passenger stays a passenger until they leave the car, and never claims seat 0 of a car
 //!   another player drives.
-//! - Send `STATE` every tick with a seq one higher each time, and a `VEHICLE_STATE` for every car
-//!   the snapshots say you control (and for a car you got into as driver, with vehicle id 0 until it
-//!   is assigned). Don't spawn a copy of a car you registered: `VEHICLE_ASSIGN` says which id it is.
-//! - Draw others about two snapshot intervals (100 ms) in the past. Estimate the server clock as
+//! - Send `STATE` with a seq one higher each time: at [`Welcome::player_rate`] a second when the
+//!   server's `WELCOME` has [`caps::PLAYER_UPDATES`], else every tick. Send a `VEHICLE_STATE` every
+//!   tick (20 a second) for every car the snapshots say you control (and for a car you got into as
+//!   driver, with vehicle id 0 until it is assigned). Don't spawn a copy of a car you registered:
+//!   `VEHICLE_ASSIGN` says which id it is.
+//! - Ask for player updates in `HELLO` ([`client::Client`] does). A `PLAYER_UPDATE` is a player's
+//!   state stamped with the server time it arrived: take it like that player's entry in a snapshot
+//!   of that time (a seq not newer than one already taken is a repeat). Only clients that asked
+//!   get them, so builds before them never see the kind.
+//! - Draw others about two snapshot intervals (100 ms) in the past (the trainer draws players
+//!   where they are now instead: their newest state carried forward along its velocity by its
+//!   age, at most 250 ms, and keeps this for cars). Estimate the server clock as
 //!   local time plus the largest (snapshot server time − local arrival time) of the last 40
 //!   snapshots: the snapshot that waited least ([`client::ServerClock`]). Push a player's state
 //!   into its history only when its seq changes, a car's when its seq or controller changes.
@@ -197,8 +219,14 @@ pub const MAX_NAME_BYTES: usize = 32;
 pub const MAX_COOP_PEERS: usize = 8;
 /// Default UDP port.
 pub const DEFAULT_COOP_PORT: u16 = 7788;
-/// Snapshots a second, and how often clients send their state.
+/// Snapshots a second, and how often clients send their cars' states (and their own, to a server
+/// that does not pass player states on at once: [`caps::PLAYER_UPDATES`]).
 pub const TICK_RATE: u8 = 20;
+/// Player states a second a server that passes them on at once asks for by default
+/// ([`Welcome::player_rate`]).
+pub const DEFAULT_PLAYER_RATE: u8 = 30;
+/// The most player states a second a server may ask for.
+pub const MAX_PLAYER_RATE: u8 = 60;
 /// Default stream radius (m): players and cars farther away are not sent.
 pub const DEFAULT_STREAM_RADIUS: u16 = 500;
 /// Cars one player can register.
@@ -229,6 +257,19 @@ pub const PKT_DISPATCH_REPORT: u8 = 13;
 /// server → client, police only: a player's dispatched units ([`TrafficMsg`], sets; `owner` is the
 /// player they were sent for).
 pub const PKT_DISPATCH: u8 = 14;
+/// server → client, only to clients whose `HELLO` asked for it ([`caps::PLAYER_UPDATES`]): another
+/// player's state, passed on the moment it arrived ([`PlayerUpdate`]).
+pub const PKT_PLAYER_UPDATE: u8 = 15;
+
+/// Capability bits of the byte at the end of `HELLO` ([`Hello::caps`]: what the client asks for)
+/// and of `WELCOME` ([`Welcome::caps`]: what the server does). Builds before them neither send
+/// nor read that byte, which reads as 0: nothing asked, nothing offered.
+pub mod caps {
+    /// `HELLO`: send me other players' states as they arrive ([`crate::PKT_PLAYER_UPDATE`]).
+    /// `WELCOME`: this server passes player states on at once, so send yours at
+    /// [`crate::Welcome::player_rate`] a second.
+    pub const PLAYER_UPDATES: u8 = 1 << 0;
+}
 
 /// [`PlayerState::flags`] bits.
 pub mod pflag {
@@ -482,6 +523,8 @@ impl VehicleState {
 pub struct Hello {
     pub nonce: u32,
     pub name: String,
+    /// [`caps`] bits: what this client asks for (0 from builds before it).
+    pub caps: u8,
 }
 
 /// server → client: joined.
@@ -495,6 +538,26 @@ pub struct Welcome {
     pub info: ServerInfo,
     pub stream_radius: u16,
     pub server_name: String,
+    /// [`caps`] bits: what this server does (0 from servers before it).
+    pub caps: u8,
+    /// With [`caps::PLAYER_UPDATES`]: player states a second to send (0 from servers before it:
+    /// send at `tick_rate`).
+    pub player_rate: u8,
+}
+
+/// server → client ([`PKT_PLAYER_UPDATE`]): one other player's state, sent the moment the server
+/// accepted it, only to clients that asked ([`caps::PLAYER_UPDATES`]) and are within the stream
+/// radius. The same state also goes in the next snapshot, as for every client.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerUpdate {
+    /// The server time it arrived (and was passed on) at.
+    pub server_time: u32,
+    pub id: u16,
+    /// The seq of the `STATE` it came in.
+    pub seq: u16,
+    pub state: PlayerState,
+    /// The extension records that `STATE` carried (less what only the server reads).
+    pub ext: Vec<u8>,
 }
 
 /// client → server: the player's state, every tick.
@@ -696,6 +759,8 @@ pub enum Packet {
     DispatchReport(TrafficReport),
     /// Police: a player's dispatched units (same layout as traffic; `owner` = that player).
     Dispatch(TrafficMsg),
+    /// Another player's state, passed on at once (to clients that asked).
+    PlayerUpdate(PlayerUpdate),
 }
 
 /// The version byte of a `MYCP` packet of any version.
@@ -720,6 +785,7 @@ impl Packet {
             Self::TrafficHits(_) => PKT_TRAFFIC_HIT,
             Self::DispatchReport(_) => PKT_DISPATCH_REPORT,
             Self::Dispatch(_) => PKT_DISPATCH,
+            Self::PlayerUpdate(_) => PKT_PLAYER_UPDATE,
         }
     }
 
@@ -744,7 +810,8 @@ impl Packet {
         }
         match self {
             Self::Hello(h) => {
-                w.u32(h.nonce).name(&h.name);
+                // The capability byte goes last: builds before it stop reading at the name.
+                w.u32(h.nonce).name(&h.name).u8(h.caps);
             }
             Self::State(s) => {
                 w.u32(s.session).u16(s.seq).u8(s.world.hour).u8(s.world.minute).i32(s.world.weather);
@@ -762,6 +829,8 @@ impl Packet {
             Self::Welcome(m) => {
                 w.u32(m.nonce).u32(m.session).u16(m.player_id).u8(m.tick_rate).u32(m.server_time);
                 w.u8(m.info.players).u8(m.info.max_players).u16(m.stream_radius).name(&m.server_name);
+                // Builds before these stop reading at the name.
+                w.u8(m.caps).u8(m.player_rate);
             }
             Self::Kick(reason) => {
                 w.u8(*reason as u8);
@@ -785,6 +854,11 @@ impl Packet {
             }
             Self::TrafficRole(t) => t.write(&mut w),
             Self::TrafficHits(h) => h.write(&mut w),
+            Self::PlayerUpdate(u) => {
+                w.u32(u.server_time).u16(u.id).u16(u.seq);
+                u.state.write(&mut w);
+                w.bytes(ext::fit(&u.ext, MAX_EXT));
+            }
             Self::Snapshot(_) => unreachable!(),
         }
         w.0
@@ -803,7 +877,8 @@ impl Packet {
         let rest = |r: &R| buf[r.1..].to_vec();
         let p = (|| {
             Some(match buf[5] {
-                PKT_HELLO => Self::Hello(Hello { nonce: r.u32()?, name: r.name()? }),
+                // A missing capability byte is a build before it: nothing asked.
+                PKT_HELLO => Self::Hello(Hello { nonce: r.u32()?, name: r.name()?, caps: r.u8().unwrap_or(0) }),
                 PKT_STATE => {
                     let (session, seq) = (r.u32()?, r.u16()?);
                     let world = World { hour: r.u8()?.min(23), minute: r.u8()?.min(59), weather: r.i32()? };
@@ -825,6 +900,9 @@ impl Packet {
                     info: ServerInfo { players: r.u8()?, max_players: r.u8()? },
                     stream_radius: r.u16()?,
                     server_name: r.name()?,
+                    // Missing from servers before them: nothing offered.
+                    caps: r.u8().unwrap_or(0),
+                    player_rate: r.u8().unwrap_or(0),
                 }),
                 PKT_KICK => Self::Kick(DisconnectReason::from_u32(u32::from(r.u8()?)).unwrap_or(DisconnectReason::Unknown)),
                 PKT_SNAPSHOT => Self::Snapshot(Snapshot::read(&mut r)?),
@@ -851,6 +929,11 @@ impl Packet {
                 }
                 PKT_TRAFFIC_ROLE => Self::TrafficRole(TrafficRole::read(&mut r)?),
                 PKT_TRAFFIC_HIT => Self::TrafficHits(TrafficHits::read(&mut r)?),
+                PKT_PLAYER_UPDATE => {
+                    let (server_time, id, seq) = (r.u32()?, r.u16()?, r.u16()?);
+                    let state = PlayerState::read(&mut r)?;
+                    Self::PlayerUpdate(PlayerUpdate { server_time, id, seq, state, ext: rest(&r) })
+                }
                 _ => return None,
             })
         })();

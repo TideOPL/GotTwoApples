@@ -92,6 +92,9 @@ pub struct BotsConfig {
     pub traffic: bool,
     /// With `traffic`: the second bot is wanted and reports its police units ([`police`]).
     pub police: bool,
+    /// The last this many bots play builds from before player updates: they ask for none (and
+    /// must get none) and send their state 20 times a second.
+    pub old_players: usize,
 }
 
 impl Default for BotsConfig {
@@ -117,6 +120,7 @@ impl Default for BotsConfig {
             naive_passengers: false,
             traffic: false,
             police: false,
+            old_players: 0,
         }
     }
 }
@@ -337,6 +341,8 @@ pub struct BotReport {
     pub never_saw: Vec<String>,
     /// Packets lost by the simulated network, out and in.
     pub lost: (u64, u64),
+    /// It played a build from before player updates.
+    pub old_build: bool,
 }
 
 /// What a run found.
@@ -430,6 +436,17 @@ impl Report {
             "  (join: HELLO to WELCOME; rtt: own car state to the snapshot carrying it; relay: one bot's state to another bot; \
              handovers: seen/done; claims: made/given up/refused by the server at least once)"
         );
+        let secs = self.elapsed.as_secs_f64().max(0.001);
+        let states: Vec<String> = self
+            .bots
+            .iter()
+            .map(|b| {
+                let relay = b.stats.relay.mean().map_or("-".to_owned(), |m| format!("{m:.0} ms"));
+                let old = if b.old_build { ", older build" } else { "" };
+                format!("{} sent {:.0}/s, got {} updates (relay {relay}{old})", b.name, b.stats.states_sent as f64 / secs, b.stats.updates)
+            })
+            .collect();
+        let _ = writeln!(s, "Player states: {}", states.join("; "));
         let _ = writeln!(
             s,
             "Checks: {} driven-car entries (driver = controller), {} car-in-tick entries (one controller each), {} cars registered, {} hand-overs",
@@ -567,7 +584,11 @@ pub fn run(cfg: &BotsConfig, out: &mut dyn FnMut(&str)) -> std::io::Result<Repor
         let driver = drivers > 0 && (i + 1) * drivers / n > i * drivers / n;
         let model = 0x7B07_0000_0000 | run_tag | i as u64;
         let join_at = start + cfg.join_gap * i as u32;
-        bots.push(Bot::new(i, driver, model, sock, cfg, imp, rng.next_u64(), join_at, start));
+        let mut b = Bot::new(i, driver, model, sock, cfg, imp, rng.next_u64(), join_at, start);
+        if i + cfg.old_players.min(n) >= n {
+            b.act_as_older_build(start);
+        }
+        bots.push(b);
     }
     // Passengers: the first bots that do not drive, each with a driver of its own.
     let driver_idx: Vec<usize> = bots.iter().filter(|b| b.driver).map(|b| b.idx).collect();
@@ -708,7 +729,17 @@ fn report(cfg: &BotsConfig, bots: Vec<Bot>, sh: Shared, drivers: usize, elapsed:
             refused_relays: sh.refused_relays[b.idx],
             never_saw,
             lost: (b.link.lost_out, b.link.lost_in),
+            old_build: b.old_build,
         });
+        // A build that asks for player updates, on a server that sends them, among others.
+        if !b.old_build
+            && b.client.player_updates()
+            && joined.len() > 1
+            && st.joined_at.is_some_and(|t| end.duration_since(t) >= Duration::from_secs(3))
+            && st.updates == 0
+        {
+            problems.push(format!("{} asked for player updates and the server said it sends them, but none came", b.name));
+        }
     }
     // Looks go out about once a second: anyone in for 3 s should have had theirs through.
     for b in &bots {

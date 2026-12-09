@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use tides_coop_proto::{DEFAULT_COOP_PORT, DEFAULT_STREAM_RADIUS, MAX_COOP_PEERS};
+use tides_coop_proto::{DEFAULT_COOP_PORT, DEFAULT_PLAYER_RATE, DEFAULT_STREAM_RADIUS, MAX_COOP_PEERS, MAX_PLAYER_RATE};
+
+/// The fewest player states a second `player_rate` may ask for.
+pub const MIN_PLAYER_RATE: u8 = 10;
 
 /// Who decides the time of day and the weather for everyone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +64,11 @@ pub struct Config {
     pub traffic_hz: u32,
     pub traffic_update_hz: u32,
     pub traffic_kbps: u32,
+    /// Players' movement (`[players]`): pass each player's state on to the players near them the
+    /// moment it arrives (builds that ask for it; older ones get it in the 20 Hz snapshots), and
+    /// how many states a second each trainer is asked to send (10 to 60).
+    pub player_updates: bool,
+    pub player_rate: u8,
 }
 
 impl Default for Config {
@@ -80,6 +88,8 @@ impl Default for Config {
             traffic_hz: 10,
             traffic_update_hz: 20,
             traffic_kbps: 48,
+            player_updates: true,
+            player_rate: DEFAULT_PLAYER_RATE,
         }
     }
 }
@@ -131,6 +141,15 @@ traffic_hz = 10
 traffic_update_hz = 20
 ; Most KB a second one player is sent for traffic (4 to 1000); updates are left out first.
 traffic_kbps = 48
+
+[players]
+; Players' own movement. Each trainer sends where its player is this many times a second
+; (10 to 60), and the server passes it on to the players near them the moment it arrives, so
+; friends are drawn where they are now. More is smoother and costs more upload: about 4 KB a
+; second for each pair of players at 30. Cars and traffic stay at 20 a second.
+player_rate = 30
+; false = player states only go out with everything else, 20 times a second (as before).
+player_updates = true
 ";
 
 pub fn parse_time(s: &str) -> Option<(u8, u8)> {
@@ -212,6 +231,14 @@ impl Config {
                 self.stream_radius = r;
             }
             "upnp" => self.upnp = parse_bool(v).ok_or(format!("upnp: true or false, not {v}"))?,
+            "player_updates" => self.player_updates = parse_bool(v).ok_or(format!("player_updates: true or false, not {v}"))?,
+            "player_rate" => {
+                let n: u8 = v.parse().map_err(|_| format!("player_rate: not a number: {v}"))?;
+                if !(MIN_PLAYER_RATE..=MAX_PLAYER_RATE).contains(&n) {
+                    return Err(format!("player_rate: {MIN_PLAYER_RATE} to {MAX_PLAYER_RATE}"));
+                }
+                self.player_rate = n;
+            }
             "traffic_cars" | "traffic_peds" | "traffic_hz" | "traffic_update_hz" | "traffic_kbps" => {
                 let key = key.to_ascii_lowercase();
                 let n: u32 = v.parse().map_err(|_| format!("{key}: not a number: {v}"))?;
@@ -302,6 +329,19 @@ upnp = maybe").len(), 1);
         assert!(!c.upnp, "a bad value leaves the setting alone");
         assert!(c.apply_ini("upnp = yes").is_empty());
         assert!(c.upnp);
+    }
+
+    #[test]
+    fn player_update_settings_are_read_and_checked() {
+        let d = Config::default();
+        assert_eq!((d.player_updates, d.player_rate), (true, 30));
+        assert!(DEFAULT_INI.contains("[players]") && DEFAULT_INI.contains("player_rate = 30") && DEFAULT_INI.contains("player_updates = true"));
+        let mut c = Config::default();
+        assert!(c.apply_ini("[players]\nplayer_rate = 60\nplayer_updates = off").is_empty());
+        assert_eq!((c.player_updates, c.player_rate), (false, 60));
+        let p = c.apply_ini("player_rate = 9\nplayer_rate = 61\nplayer_rate = fast\nplayer_updates = maybe");
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert_eq!((c.player_updates, c.player_rate), (false, 60), "bad values leave the settings alone");
     }
 
     #[test]

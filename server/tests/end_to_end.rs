@@ -1,7 +1,7 @@
 //! The real server on a real UDP port, run the way the `tides-server` program runs it, joined by two
 //! players speaking protocol v2 through `tides_coop_proto::client`: joining, snapshots both ways
-//! with their extension records, a car the server owns, world sync, the server clock, kicking and
-//! stopping.
+//! with their extension records, player states passed on at once (player updates), a car the
+//! server owns, world sync, the server clock, kicking and stopping.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -91,11 +91,12 @@ fn two_players_meet_on_a_real_server_then_one_is_kicked() {
     let (mut saw_buddy, mut saw_buddy_looks, mut saw_car, mut saw_car_looks, mut world_ok, mut info_ok) = (false, false, false, false, false, false);
     let (mut buddy_saw_tester, mut tester_states, mut tester_looks_seen, mut buddy_controls) = (false, 0u32, 0u32, false);
     let (mut last_tester_seq, mut last_server_time) = (None, 0u32);
+    let mut buddy_updates = 0u32;
     let mut buddy_car: Option<u16> = None;
     let until = Instant::now() + Duration::from_secs(10);
     let mut frame = 0u32;
     while Instant::now() < until
-        && !(saw_buddy && saw_buddy_looks && saw_car && saw_car_looks && world_ok && info_ok && buddy_saw_tester && buddy_controls && tester_states >= 30)
+        && !(saw_buddy && saw_buddy_looks && saw_car && saw_car_looks && world_ok && info_ok && buddy_saw_tester && buddy_controls && tester_states >= 30 && buddy_updates >= 10)
     {
         frame += 1;
         let buddy_id = buddy.client.player_id();
@@ -125,6 +126,14 @@ fn two_players_meet_on_a_real_server_then_one_is_kicked() {
                         }
                     }
                     assert_eq!(s.controlled_by(tester.client.player_id().unwrap()).count(), 0);
+                }
+                ClientEvent::PlayerUpdate(u) => {
+                    // Buddy's state the moment the server took it, with the actions it carried.
+                    assert_eq!(Some(u.id), buddy_id, "only buddy's states come to tester");
+                    assert_eq!(u.state.weapon_hash, 0x1234_5678);
+                    assert_eq!(ext::find(&u.ext, ext::TAG_ACTIONS).and_then(ActionState::from_bytes), Some(buddy_actions));
+                    assert!(ext::find(&u.ext, ext::TAG_TRAFFIC).is_none());
+                    buddy_updates += 1;
                 }
                 ClientEvent::Closed(c) => panic!("tester closed early: {}", c.message()),
                 ClientEvent::Assigned { .. } => panic!("tester registered nothing"),
@@ -197,6 +206,7 @@ fn two_players_meet_on_a_real_server_then_one_is_kicked() {
     assert!(saw_car && saw_car_looks, "tester sees buddy's car, moving, and how it looks");
     assert!(buddy_controls, "buddy's snapshots say buddy controls the car");
     assert!(buddy_saw_tester, "buddy sees what tester is doing");
+    assert!(tester.client.player_updates() && buddy_updates >= 10, "buddy's states reach tester at once too ({buddy_updates} updates)");
     assert!(tester_looks_seen >= 1, "looks are relayed");
     assert!(tester_looks_seen < tester_states, "looks are not in every update ({tester_looks_seen} of {tester_states})");
     assert!(world_ok, "the server's fixed clock and weather reach the players");

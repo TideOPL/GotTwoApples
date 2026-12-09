@@ -8,9 +8,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::time::{Duration, Instant};
 
 use crate::{
-    COOP_PROTO_VER, DecodeError, DisconnectReason, Hello, Packet, PlayerState, Snapshot, StateMsg, TICK_RATE,
-    TrafficCar, TrafficHit, TrafficHits, TrafficMsg, TrafficPed, TrafficReport, TrafficRole, VehicleMsg, VehicleState, Welcome, World, v1,
-    version_mismatch_message,
+    COOP_PROTO_VER, DecodeError, DisconnectReason, Hello, MAX_PLAYER_RATE, Packet, PlayerState, PlayerUpdate, Snapshot, StateMsg, TICK_RATE,
+    TrafficCar, TrafficHit, TrafficHits, TrafficMsg, TrafficPed, TrafficReport, TrafficRole, VehicleMsg, VehicleState, Welcome, World, caps,
+    v1, version_mismatch_message,
 };
 
 /// How often an unanswered `HELLO` is sent again.
@@ -83,6 +83,9 @@ pub enum ClientEvent {
     TrafficHits(TrafficHits),
     /// Police: another player's dispatched units (`owner` is that player).
     Dispatch(TrafficMsg),
+    /// Another player's state, passed on by the server the moment it arrived (only when our
+    /// `HELLO` asked for them: [`Client::with_caps`]).
+    PlayerUpdate(PlayerUpdate),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,10 +98,12 @@ enum Phase {
 /// One connection to a server, without the socket.
 ///
 /// Call [`Client::poll`] every frame and send what [`Client::take_outgoing`] returns; hand every
-/// datagram from the server to [`Client::receive`]; send [`Client::state`] and [`Client::vehicle`]
-/// packets every tick once joined.
+/// datagram from the server to [`Client::receive`]; once joined, send [`Client::state`] packets at
+/// [`Client::player_rate`] a second and [`Client::vehicle`] packets every tick.
 pub struct Client {
     name: String,
+    /// What our `HELLO` asks for ([`caps`]).
+    caps: u8,
     nonce: u32,
     probe_id: u32,
     phase: Phase,
@@ -122,6 +127,7 @@ impl Client {
     pub fn new(name: &str, now: Instant) -> Self {
         Self {
             name: name.to_owned(),
+            caps: caps::PLAYER_UPDATES,
             nonce: random_u32(),
             probe_id: random_u32(),
             phase: Phase::Joining,
@@ -141,8 +147,38 @@ impl Client {
         }
     }
 
+    /// The same client asking for `caps` ([`caps`] bits) in its `HELLO` instead of everything
+    /// this build knows (0 = act as a build before them: test bots of an "older build").
+    pub fn with_caps(mut self, caps: u8) -> Self {
+        self.caps = caps;
+        self
+    }
+
+    /// What our `HELLO` asks for.
+    pub fn caps(&self) -> u8 {
+        self.caps
+    }
+
     pub fn is_joined(&self) -> bool {
         self.phase == Phase::Joined
+    }
+
+    /// The server passes other players' states on to us at once ([`ClientEvent::PlayerUpdate`]):
+    /// we asked, and its `WELCOME` says it does.
+    pub fn player_updates(&self) -> bool {
+        self.caps & caps::PLAYER_UPDATES != 0 && self.welcome.as_ref().is_some_and(|w| w.caps & caps::PLAYER_UPDATES != 0)
+    }
+
+    /// How many `STATE`s a second to send: the rate the server asks for when it passes them on at
+    /// once (and we know about that), else its tick rate (an older server only uses one per tick).
+    pub fn player_rate(&self) -> u8 {
+        match &self.welcome {
+            Some(w) if self.caps & caps::PLAYER_UPDATES != 0 && w.caps & caps::PLAYER_UPDATES != 0 && w.player_rate > 0 => {
+                w.player_rate.min(MAX_PLAYER_RATE)
+            }
+            Some(w) => w.tick_rate.max(1),
+            None => TICK_RATE,
+        }
     }
 
     /// Why the connection ended, once it has.
@@ -192,7 +228,7 @@ impl Client {
                 }
                 self.hellos += 1;
                 self.last_hello = Some(now);
-                self.out.push(Packet::Hello(Hello { nonce: self.nonce, name: self.name.clone() }).encode());
+                self.out.push(Packet::Hello(Hello { nonce: self.nonce, name: self.name.clone(), caps: self.caps }).encode());
                 if self.hellos > V1_PROBE_AFTER {
                     self.probed_v1 = true;
                     self.out.push(v1::probe_hello(self.probe_id, &self.name).encode());
@@ -273,11 +309,17 @@ impl Client {
                 self.last_rx = Some(now);
                 Some(ClientEvent::Dispatch(d))
             }
+            Packet::PlayerUpdate(u) if self.phase == Phase::Joined => {
+                // Stamped by the server like a snapshot, but not fed to the clock estimate: it
+                // looks back over the last 40 snapshots, and updates would shorten that window.
+                self.last_rx = Some(now);
+                Some(ClientEvent::PlayerUpdate(u))
+            }
             _ => None,
         }
     }
 
-    /// Our `STATE` for this tick (None until joined).
+    /// Our `STATE` (None until joined): at [`Client::player_rate`] a second.
     pub fn state(&mut self, world: World, state: &PlayerState, ext: &[u8]) -> Option<Vec<u8>> {
         let session = self.welcome.as_ref().filter(|_| self.phase == Phase::Joined)?.session;
         self.seq = self.seq.wrapping_add(1);
