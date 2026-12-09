@@ -2,7 +2,9 @@
 //! they can never disagree about a packet. The design follows ProjectVI's player sync (MIT,
 //! github.com/Tronkster/ProjectVI, `docs/protocol.md`): the server owns every car, sends each
 //! player a snapshot of what is near them 20 times a second, and stamps it with its own clock so
-//! clients can draw everyone smoothly a little in the past.
+//! clients can draw everyone smoothly. Players' own states also go out the moment they arrive
+//! (30 a second by default) to clients that ask, so a friend can be drawn where they are now
+//! ([`PKT_PLAYER_UPDATE`], docs/research/leonida/NOTES.md, proposal 3).
 //!
 //! # Packets
 //!
@@ -17,11 +19,11 @@
 //!
 //! | kind | direction | after the 6-byte header |
 //! | --- | --- | --- |
-//! | [`PKT_HELLO`] 1 | client → server | nonce u32 (random, non-zero, the same for every resend), name (u8 length + UTF-8) |
+//! | [`PKT_HELLO`] 1 | client → server | nonce u32 (random, non-zero, the same for every resend), name (u8 length + UTF-8), capabilities u8 ([`caps`]; builds before it end at the name) |
 //! | [`PKT_STATE`] 2 | client → server | session u32, seq u16, own world (hour u8, minute u8, weather i32), [`PlayerState`], then extension records to the end |
 //! | [`PKT_BYE`] 3 | client → server | session u32 |
 //! | [`PKT_VEHICLE_STATE`] 4 | client → server | session u32, seq u16, vehicle id u16 (0 = register), local id u16, [`VehicleState`], then extension records to the end |
-//! | [`PKT_WELCOME`] 5 | server → client | nonce u32, session u32, player id u16, tick rate u8, server time u32, players u8, max players u8, stream radius u16 (m), server name (u8 length + UTF-8) |
+//! | [`PKT_WELCOME`] 5 | server → client | nonce u32, session u32, player id u16, tick rate u8, server time u32, players u8, max players u8, stream radius u16 (m), server name (u8 length + UTF-8), capabilities u8 ([`caps`]), player rate u8 (states a second to send; servers before these end at the name) |
 //! | [`PKT_KICK`] 6 | server → client | reason u8 ([`DisconnectReason`]): a refused `HELLO`, a kick, a ban, a timeout, the server stopping |
 //! | [`PKT_SNAPSHOT`] 7 | server → client | tick u32, server time u32, part u8, parts u8, players u8, max players u8, world flags u8 (1 = apply), hour u8, minute u8, weather i32, then a u8 count of player entries, the entries, a u8 count of vehicle entries, the entries |
 //! | [`PKT_VEHICLE_ASSIGN`] 8 | server → client | local id u16, vehicle id u16 |
@@ -31,6 +33,8 @@
 //! | [`PKT_TRAFFIC_HIT`] 12 | both (round 2 only) | session u32 (0 from the server), u8 count of [`TrafficHit`]s (length u8, id u16, flags u8 (1 = car), kind u8, seq u16, value u8, part health 3×u8, attacker u16: 12 bytes) |
 //! | [`PKT_DISPATCH_REPORT`] 13 | client → server (police only) | session u32, seq u16, then the traffic lists of the player's own dispatched units (sets in parts) |
 //! | [`PKT_DISPATCH`] 14 | server → client (police only) | server time u32, the player the units were sent for u16, seq u16, then their traffic lists (sets in parts) |
+//! | [`PKT_PLAYER_UPDATE`] 15 | server → client (only to clients whose `HELLO` has [`caps::PLAYER_UPDATES`]) | server time u32 (when the state arrived), player id u16, seq u16, [`PlayerState`], then extension records to the end |
+//! | [`PKT_LIFE`] 16 | both (only clients whose `HELLO` has [`caps::LIFE_EVENTS`], to a server whose `WELCOME` has it) | session u32 (0 from the server), player id u16 (who saw it; 0 from a client), u8 count of [`LifeEvent`]s (id u16, kind u8, model u64, position 3×f32: 23 bytes) |
 //!
 //! Records:
 //!
@@ -40,17 +44,19 @@
 //!   id 0 (others draw the player where they are).
 //! - [`VehicleState`] (52 bytes): model u64 (the hash the game uses), position 3×f32, rotation
 //!   quaternion 4×f32 (x, y, z, w), velocity 3×f32, health i16 (engine health × 1000: 1000 new, 0
-//!   broken), steering i8 (the game's steering angle clamped to ±1, × 127), flags u8 ([`vflag`]:
-//!   engine, headlights, siren, horn, destroyed, high beams). Which of these were read from the
-//!   game (and not left at their defaults) is in the car's [`VehStatus`] record: without one,
-//!   receivers apply none of them.
+//!   broken), steering i8 (the steering as a fraction of the car's full lock, −1..=1, × 127), flags
+//!   u8 ([`vflag`]: engine, headlights, siren, horn, destroyed, high beams). Which of these were
+//!   read from the game (and not left at their defaults) is in the car's [`VehStatus`] record:
+//!   without one, receivers apply none of them. The driver's throttle, brake and handbrake ride in
+//!   that record too ([`vstat::INPUTS`], [`VehInputs`]), so copies can be driven by them.
 //! - Snapshot player entry: player id u16, seq u16 (their last accepted `STATE`), name (u8 length +
 //!   UTF-8), [`PlayerState`], extension records (u16 length + bytes).
 //! - Snapshot vehicle entry: vehicle id u16, controller u16 (the player who simulates it, 0 =
 //!   nobody), seq u16 (the controller's last accepted `VEHICLE_STATE`), [`VehicleState`],
 //!   extension records (u16 length + bytes).
 //! - Extension records ([`ext`]): `[tag u8][len u8][len bytes]`, unknown tags skipped. Tags:
-//!   [`ActionState`] (every `STATE`), [`PedLooks`] (about once a second, on `STATE`), [`VehLooks`]
+//!   [`ActionState`] (every `STATE`; builds that read the wanted level add it at the end,
+//!   [`WantedLevel`]), [`PedLooks`] (about once a second, on `STATE`), [`VehLooks`]
 //!   (about once a second, on `VEHICLE_STATE`; its optional kit and preset at the end are read only
 //!   by builds that know them), [`PedStatus`] (every `STATE` whose health could be read) and
 //!   [`VehStatus`] (every `VEHICLE_STATE`). At most [`MAX_EXT`] bytes per state, cut at a record.
@@ -77,7 +83,8 @@
 //! # Server rules
 //!
 //! - `HELLO` gets `WELCOME` (a resend with the same nonce from the same address gets the same
-//!   session), or `KICK` (full, banned). After that, packets must carry the session and come from
+//!   session), or `KICK` (full, banned). Fields added at the end of `HELLO` and `WELCOME`
+//!   ([`caps`]) are read as 0 when missing, so every v2 build still joins every v2 server. After that, packets must carry the session and come from
 //!   the address that joined; anything else is ignored.
 //! - A packet with `MYCP` and another version is refused, at most once a second per address: a v1
 //!   `HELLO`/`STATE` with a v1 server `BYE` (reason [`DisconnectReason::VersionMismatch`]), which old
@@ -108,7 +115,22 @@
 //! - Extension records are relayed as they came. The newest [`ActionState`] and [`PedStatus`] of a
 //!   player and the newest [`VehStatus`] of a car go in every snapshot (they are states); looks go
 //!   out once each time they arrive.
+//! - Player updates (server [`caps::PLAYER_UPDATES`], on by default): `WELCOME` says so and asks for
+//!   `STATE`s at [`Welcome::player_rate`] a second ([`DEFAULT_PLAYER_RATE`], at most
+//!   [`MAX_PLAYER_RATE`]). Each accepted `STATE` is passed on at once as a `PLAYER_UPDATE` (the
+//!   state as accepted, a refused seat claim on foot, with the extension records it carried less
+//!   [`ext::TAG_TRAFFIC`]) to every other player within the stream radius whose `HELLO` asked for
+//!   it; a player's states closer together than half the asked interval are not passed on (the
+//!   next snapshot has them). Snapshots are unchanged: they still carry every player, for every
+//!   client, 20 times a second.
 //! - A player silent for 10 s is dropped and sent `KICK` (timed out).
+//! - Kill / wreck events ([`PKT_LIFE`], server [`caps::LIFE_EVENTS`]): a client tells what its
+//!   player killed or wrecked of its own game's people and cars (not copies of shared traffic) with
+//!   the model and where; the server passes each event (at most [`LIFE_EVENTS_PER_SECOND`] a
+//!   second per player) to every other player whose `HELLO` asked for them and who is within
+//!   [`LIFE_RANGE_M`] of it, stamped with the sender's id. The receiver applies it to its own nearest
+//!   person or car of that model within a few metres (the fallback when traffic is not shared
+//!   between them, docs/research/leonida/NOTES.md proposal 7).
 //! - Traffic ([`traffic`]), only for clients whose `STATE` carries [`ext::TAG_TRAFFIC`] (older
 //!   builds never get the new packets). Sharing players are grouped: a sharing player within 80 m
 //!   of a group member (or of another sharing player) joins that group; a follower further than
@@ -119,7 +141,9 @@
 //!   on change and twice a second. Owners' reports are passed to their followers at most 10 times
 //!   a second (pedestrians 5), at most 16 cars and 12 pedestrians, nearest to the follower first,
 //!   with server ids from the vehicle id space; a report entry flagged [`traffic::tflag::ADOPTED`]
-//!   keeps the id it carries when that id was the group's previous owner's. A registering
+//!   keeps the id it carries when that id was the group's previous owner's. A new owner's
+//!   followers of builds before round 2 get nothing until its first whole list or complete set
+//!   is in (a list of its first set's first parts would leave out the copies they show). A registering
 //!   `VEHICLE_STATE` with a [`ext::TAG_TRAFFIC_LINK`] turns that traffic car into a vehicle with
 //!   the same id; its owner is told in its role ([`TrafficRole::taken`]).
 //! - Traffic, round 2 (clients whose capability has [`traffic::cap::ROUND2`]): owners report sets
@@ -152,10 +176,18 @@
 //! - Report the seat the player really sits in; when the game cannot say, follow [`seat`]: a
 //!   passenger stays a passenger until they leave the car, and never claims seat 0 of a car
 //!   another player drives.
-//! - Send `STATE` every tick with a seq one higher each time, and a `VEHICLE_STATE` for every car
-//!   the snapshots say you control (and for a car you got into as driver, with vehicle id 0 until it
-//!   is assigned). Don't spawn a copy of a car you registered: `VEHICLE_ASSIGN` says which id it is.
-//! - Draw others about two snapshot intervals (100 ms) in the past. Estimate the server clock as
+//! - Send `STATE` with a seq one higher each time: at [`Welcome::player_rate`] a second when the
+//!   server's `WELCOME` has [`caps::PLAYER_UPDATES`], else every tick. Send a `VEHICLE_STATE` every
+//!   tick (20 a second) for every car the snapshots say you control (and for a car you got into as
+//!   driver, with vehicle id 0 until it is assigned). Don't spawn a copy of a car you registered:
+//!   `VEHICLE_ASSIGN` says which id it is.
+//! - Ask for player updates in `HELLO` ([`client::Client`] does). A `PLAYER_UPDATE` is a player's
+//!   state stamped with the server time it arrived: take it like that player's entry in a snapshot
+//!   of that time (a seq not newer than one already taken is a repeat). Only clients that asked
+//!   get them, so builds before them never see the kind.
+//! - Draw others about two snapshot intervals (100 ms) in the past (the trainer draws players
+//!   where they are now instead: their newest state carried forward along its velocity by its
+//!   age, at most 250 ms, and keeps this for cars). Estimate the server clock as
 //!   local time plus the largest (snapshot server time − local arrival time) of the last 40
 //!   snapshots: the snapshot that waited least ([`client::ServerClock`]). Push a player's state
 //!   into its history only when its seq changes, a car's when its seq or controller changes.
@@ -165,6 +197,9 @@
 //!   arrives with another model is a different car: remove the old one, spawn the new one.
 //! - Drop a player or car missing from snapshots for 1 s (out of range or gone). Give up on the
 //!   server after 10 s without a packet. Send `BYE` when leaving.
+//! - Kill / wreck events: send them only when the server's `WELCOME` has [`caps::LIFE_EVENTS`];
+//!   each event has an id of the sender's (the same id for a resend), so a receiver applies it once.
+//!   Ignore events from players whose traffic you share (their kills reach you as traffic).
 //! - Traffic: a follower hides its own traffic and shows the newest list of its current owner
 //!   (lists of another owner are ignored, so the old copies stay until the new owner's first list
 //!   arrives); an owner reports every 100 ms. A follower that becomes owner or solo keeps its
@@ -197,8 +232,14 @@ pub const MAX_NAME_BYTES: usize = 32;
 pub const MAX_COOP_PEERS: usize = 8;
 /// Default UDP port.
 pub const DEFAULT_COOP_PORT: u16 = 7788;
-/// Snapshots a second, and how often clients send their state.
+/// Snapshots a second, and how often clients send their cars' states (and their own, to a server
+/// that does not pass player states on at once: [`caps::PLAYER_UPDATES`]).
 pub const TICK_RATE: u8 = 20;
+/// Player states a second a server that passes them on at once asks for by default
+/// ([`Welcome::player_rate`]).
+pub const DEFAULT_PLAYER_RATE: u8 = 30;
+/// The most player states a second a server may ask for.
+pub const MAX_PLAYER_RATE: u8 = 60;
 /// Default stream radius (m): players and cars farther away are not sent.
 pub const DEFAULT_STREAM_RADIUS: u16 = 500;
 /// Cars one player can register.
@@ -229,6 +270,32 @@ pub const PKT_DISPATCH_REPORT: u8 = 13;
 /// server → client, police only: a player's dispatched units ([`TrafficMsg`], sets; `owner` is the
 /// player they were sent for).
 pub const PKT_DISPATCH: u8 = 14;
+/// server → client, only to clients whose `HELLO` asked for it ([`caps::PLAYER_UPDATES`]): another
+/// player's state, passed on the moment it arrived ([`PlayerUpdate`]).
+pub const PKT_PLAYER_UPDATE: u8 = 15;
+/// both: kill / wreck events with a position ([`LifeEvents`]).
+pub const PKT_LIFE: u8 = 16;
+/// Kill / wreck events at most this many in one packet.
+pub const MAX_LIFE_EVENTS: usize = 16;
+/// The server passes a kill / wreck event to the players within this distance of it (m).
+pub const LIFE_RANGE_M: f32 = 300.0;
+/// Kill / wreck events a second the server takes from one player (resends included).
+pub const LIFE_EVENTS_PER_SECOND: u32 = 30;
+/// The most stars a wanted level has ([`WantedLevel`]).
+pub const MAX_WANTED_STARS: u8 = 6;
+
+/// Capability bits of the byte at the end of `HELLO` ([`Hello::caps`]: what the client asks for)
+/// and of `WELCOME` ([`Welcome::caps`]: what the server does). Builds before them neither send
+/// nor read that byte, which reads as 0: nothing asked, nothing offered.
+pub mod caps {
+    /// `HELLO`: send me other players' states as they arrive ([`crate::PKT_PLAYER_UPDATE`]).
+    /// `WELCOME`: this server passes player states on at once, so send yours at
+    /// [`crate::Welcome::player_rate`] a second.
+    pub const PLAYER_UPDATES: u8 = 1 << 0;
+    /// `HELLO`: send me other players' kill / wreck events ([`crate::PKT_LIFE`]). `WELCOME`: this
+    /// server passes them on, so send yours.
+    pub const LIFE_EVENTS: u8 = 1 << 1;
+}
 
 /// [`PlayerState::flags`] bits.
 pub mod pflag {
@@ -424,8 +491,9 @@ pub struct VehicleState {
     pub vel: [f32; 3],
     /// Engine health × 1000 (1000 new, 0 broken): [`engine_health_to_i16`].
     pub health: i16,
-    /// The game's steering angle clamped to ±1, × 127 ([`steering_to_i8`]); the exact angle is
-    /// in [`VehStatus::steer`].
+    /// The steering, a fraction of the car's full lock (−1..=1), × 127 ([`steering_to_i8`]); the
+    /// exact value is in [`VehStatus::steer`], the driver's other controls in [`VehStatus`] too
+    /// ([`vstat::INPUTS`]).
     pub steering: i8,
     /// [`vflag`] bits.
     pub flags: u8,
@@ -482,6 +550,8 @@ impl VehicleState {
 pub struct Hello {
     pub nonce: u32,
     pub name: String,
+    /// [`caps`] bits: what this client asks for (0 from builds before it).
+    pub caps: u8,
 }
 
 /// server → client: joined.
@@ -495,6 +565,112 @@ pub struct Welcome {
     pub info: ServerInfo,
     pub stream_radius: u16,
     pub server_name: String,
+    /// [`caps`] bits: what this server does (0 from servers before it).
+    pub caps: u8,
+    /// With [`caps::PLAYER_UPDATES`]: player states a second to send (0 from servers before it:
+    /// send at `tick_rate`).
+    pub player_rate: u8,
+}
+
+/// server → client ([`PKT_PLAYER_UPDATE`]): one other player's state, sent the moment the server
+/// accepted it, only to clients that asked ([`caps::PLAYER_UPDATES`]) and are within the stream
+/// radius. The same state also goes in the next snapshot, as for every client.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerUpdate {
+    /// The server time it arrived (and was passed on) at.
+    pub server_time: u32,
+    pub id: u16,
+    /// The seq of the `STATE` it came in.
+    pub seq: u16,
+    pub state: PlayerState,
+    /// The extension records that `STATE` carried (less what only the server reads).
+    pub ext: Vec<u8>,
+}
+
+/// What a kill / wreck event says happened ([`LifeEvent::kind`]).
+pub mod life {
+    /// A person killed.
+    pub const KILLED: u8 = 1;
+    /// A car wrecked (its engine dead).
+    pub const WRECKED: u8 = 2;
+    /// A car blown up.
+    pub const EXPLODED: u8 = 3;
+
+    /// A kind this build knows (others are dropped by readers, so kinds can be added).
+    pub fn known(kind: u8) -> bool {
+        matches!(kind, KILLED | WRECKED | EXPLODED)
+    }
+
+    /// The kind is about a car.
+    pub fn is_car(kind: u8) -> bool {
+        matches!(kind, WRECKED | EXPLODED)
+    }
+}
+
+/// One kill or wreck the sender's player did to its own game's people or cars (not copies of
+/// shared traffic): what, of which model, where.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LifeEvent {
+    /// The sender's id for it, the same in a resend (receivers apply each id once).
+    pub id: u16,
+    /// [`life`] kind.
+    pub kind: u8,
+    /// The person's or car's model hash.
+    pub model: u64,
+    pub pos: [f32; 3],
+}
+
+impl LifeEvent {
+    pub const SIZE: usize = 23;
+
+    /// A kind this build knows, a model, and a finite position in range.
+    pub fn is_valid(&self) -> bool {
+        life::known(self.kind) && self.model != 0 && self.pos.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+    }
+
+    fn write(&self, w: &mut W) {
+        w.u16(self.id).u8(self.kind).u64(self.model).f32s(&self.pos);
+    }
+
+    fn read(r: &mut R) -> Option<Self> {
+        Some(Self { id: r.u16()?, kind: r.u8()?, model: r.u64()?, pos: r.f32s()? })
+    }
+}
+
+/// [`PKT_LIFE`]: kill / wreck events. From a client: its session and `from` 0; from the server:
+/// session 0 and `from` = the player who saw them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LifeEvents {
+    pub session: u32,
+    pub from: u16,
+    pub events: Vec<LifeEvent>,
+}
+
+impl LifeEvents {
+    fn write(&self, w: &mut W) {
+        let n = self.events.len().min(MAX_LIFE_EVENTS);
+        w.u32(self.session).u16(self.from).u8(n as u8);
+        for e in &self.events[..n] {
+            e.write(w);
+        }
+    }
+
+    /// Events of kinds this build does not know, or with impossible numbers, are left out.
+    fn read(r: &mut R) -> Option<Self> {
+        let (session, from, n) = (r.u32()?, r.u16()?, usize::from(r.u8()?));
+        if n > MAX_LIFE_EVENTS {
+            return None;
+        }
+        let mut events = Vec::with_capacity(n);
+        for _ in 0..n {
+            // Not `?` on the position alone: a non-finite float ends the read (malformed).
+            let e = LifeEvent::read(r)?;
+            if e.is_valid() {
+                events.push(e);
+            }
+        }
+        Some(Self { session, from, events })
+    }
 }
 
 /// client → server: the player's state, every tick.
@@ -696,6 +872,10 @@ pub enum Packet {
     DispatchReport(TrafficReport),
     /// Police: a player's dispatched units (same layout as traffic; `owner` = that player).
     Dispatch(TrafficMsg),
+    /// Another player's state, passed on at once (to clients that asked).
+    PlayerUpdate(PlayerUpdate),
+    /// Kill / wreck events (both ways, only with [`caps::LIFE_EVENTS`]).
+    Life(LifeEvents),
 }
 
 /// The version byte of a `MYCP` packet of any version.
@@ -720,6 +900,8 @@ impl Packet {
             Self::TrafficHits(_) => PKT_TRAFFIC_HIT,
             Self::DispatchReport(_) => PKT_DISPATCH_REPORT,
             Self::Dispatch(_) => PKT_DISPATCH,
+            Self::PlayerUpdate(_) => PKT_PLAYER_UPDATE,
+            Self::Life(_) => PKT_LIFE,
         }
     }
 
@@ -744,7 +926,8 @@ impl Packet {
         }
         match self {
             Self::Hello(h) => {
-                w.u32(h.nonce).name(&h.name);
+                // The capability byte goes last: builds before it stop reading at the name.
+                w.u32(h.nonce).name(&h.name).u8(h.caps);
             }
             Self::State(s) => {
                 w.u32(s.session).u16(s.seq).u8(s.world.hour).u8(s.world.minute).i32(s.world.weather);
@@ -762,6 +945,8 @@ impl Packet {
             Self::Welcome(m) => {
                 w.u32(m.nonce).u32(m.session).u16(m.player_id).u8(m.tick_rate).u32(m.server_time);
                 w.u8(m.info.players).u8(m.info.max_players).u16(m.stream_radius).name(&m.server_name);
+                // Builds before these stop reading at the name.
+                w.u8(m.caps).u8(m.player_rate);
             }
             Self::Kick(reason) => {
                 w.u8(*reason as u8);
@@ -785,6 +970,12 @@ impl Packet {
             }
             Self::TrafficRole(t) => t.write(&mut w),
             Self::TrafficHits(h) => h.write(&mut w),
+            Self::PlayerUpdate(u) => {
+                w.u32(u.server_time).u16(u.id).u16(u.seq);
+                u.state.write(&mut w);
+                w.bytes(ext::fit(&u.ext, MAX_EXT));
+            }
+            Self::Life(l) => l.write(&mut w),
             Self::Snapshot(_) => unreachable!(),
         }
         w.0
@@ -803,7 +994,8 @@ impl Packet {
         let rest = |r: &R| buf[r.1..].to_vec();
         let p = (|| {
             Some(match buf[5] {
-                PKT_HELLO => Self::Hello(Hello { nonce: r.u32()?, name: r.name()? }),
+                // A missing capability byte is a build before it: nothing asked.
+                PKT_HELLO => Self::Hello(Hello { nonce: r.u32()?, name: r.name()?, caps: r.u8().unwrap_or(0) }),
                 PKT_STATE => {
                     let (session, seq) = (r.u32()?, r.u16()?);
                     let world = World { hour: r.u8()?.min(23), minute: r.u8()?.min(59), weather: r.i32()? };
@@ -825,6 +1017,9 @@ impl Packet {
                     info: ServerInfo { players: r.u8()?, max_players: r.u8()? },
                     stream_radius: r.u16()?,
                     server_name: r.name()?,
+                    // Missing from servers before them: nothing offered.
+                    caps: r.u8().unwrap_or(0),
+                    player_rate: r.u8().unwrap_or(0),
                 }),
                 PKT_KICK => Self::Kick(DisconnectReason::from_u32(u32::from(r.u8()?)).unwrap_or(DisconnectReason::Unknown)),
                 PKT_SNAPSHOT => Self::Snapshot(Snapshot::read(&mut r)?),
@@ -851,6 +1046,12 @@ impl Packet {
                 }
                 PKT_TRAFFIC_ROLE => Self::TrafficRole(TrafficRole::read(&mut r)?),
                 PKT_TRAFFIC_HIT => Self::TrafficHits(TrafficHits::read(&mut r)?),
+                PKT_PLAYER_UPDATE => {
+                    let (server_time, id, seq) = (r.u32()?, r.u16()?, r.u16()?);
+                    let state = PlayerState::read(&mut r)?;
+                    Self::PlayerUpdate(PlayerUpdate { server_time, id, seq, state, ext: rest(&r) })
+                }
+                PKT_LIFE => Self::Life(LifeEvents::read(&mut r)?),
                 _ => return None,
             })
         })();
@@ -1095,6 +1296,32 @@ pub struct ActionState {
     pub anim_seq: u8,
     /// Walk style (movement style hash), 0 = the character's own.
     pub walk_style: u32,
+    /// The player's wanted level, from builds that read it (None: an older build, or not read:
+    /// unknown, never "not wanted"). Sent as one byte after the fields above, which builds before
+    /// it never read.
+    pub wanted: Option<WantedLevel>,
+}
+
+/// A player's wanted level as sent in [`ActionState::wanted`]: one byte, the stars (0 to
+/// [`MAX_WANTED_STARS`]) in bits 0-6 and [`WantedLevel::COPIED`] in bit 7.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WantedLevel {
+    pub stars: u8,
+    /// These stars were copied from a friend (not earned in the sender's own game): others do
+    /// not copy them on, so two friends never keep each other wanted.
+    pub copied: bool,
+}
+
+impl WantedLevel {
+    pub const COPIED: u8 = 0x80;
+
+    pub fn to_byte(self) -> u8 {
+        self.stars.min(MAX_WANTED_STARS) | if self.copied { Self::COPIED } else { 0 }
+    }
+
+    pub fn from_byte(b: u8) -> Self {
+        Self { stars: (b & !Self::COPIED).min(MAX_WANTED_STARS), copied: b & Self::COPIED != 0 }
+    }
 }
 
 impl ActionState {
@@ -1103,6 +1330,9 @@ impl ActionState {
         w.u32(self.flags).f32(self.aim_at[0]).f32(self.aim_at[1]).f32(self.aim_at[2]);
         w.u16(self.shots).u8(self.jumps).u8(self.ragdolls).u8(self.melees).u8(self.stance);
         w.u32(self.anim_dict).u32(self.anim_clip).u8(self.anim_flags).u8(self.anim_seq).u32(self.walk_style);
+        if let Some(l) = self.wanted {
+            w.u8(l.to_byte());
+        }
         w.0
     }
 
@@ -1121,6 +1351,8 @@ impl ActionState {
             anim_flags: r.u8()?,
             anim_seq: r.u8()?,
             walk_style: r.u32()?,
+            // Missing from builds before it: unknown.
+            wanted: r.u8().map(WantedLevel::from_byte),
         })
     }
 }
@@ -1273,16 +1505,51 @@ pub mod vstat {
     pub const DAMAGE: u8 = 1 << 5;
     /// [`crate::VehStatus::siren_state`] was read (police: the emergency light and siren state).
     pub const SIREN_STATE: u8 = 1 << 6;
+    /// The driver's controls were read: [`crate::VehStatus::throttle`], `brake` and `handbrake`,
+    /// with the steering in `steer` ([`STEER`] is always set with it). Only for a car with the
+    /// sender at the wheel; builds before it never set it, and a record too short to hold the
+    /// controls reads without it ([`crate::VehStatus::inputs`]).
+    pub const INPUTS: u8 = 1 << 7;
+}
+
+/// A driver's controls, as the car's control-input component holds them
+/// (docs/research/carinput/NOTES.md §2): steering as a fraction of full lock (−1 left .. 1),
+/// throttle (−1..=1; cars that reverse on the brake keep it 0..=1), brake (0..=1) and handbrake.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehInputs {
+    pub steer: f32,
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: bool,
+}
+
+impl VehInputs {
+    /// Nothing pressed, wheel straight.
+    pub const NEUTRAL: Self = Self { steer: 0.0, throttle: 0.0, brake: 0.0, handbrake: false };
+
+    /// The same as it goes on the wire and comes back ([`VehStatus::set_inputs`]): steering
+    /// exact (an f32) but within ±1, throttle in 1/127 steps (±1), brake in 1/255 steps (0..=1);
+    /// not a number reads as 0.
+    pub fn quantised(self) -> Self {
+        Self {
+            steer: if self.steer.is_finite() { self.steer.clamp(-1.0, 1.0) } else { 0.0 },
+            throttle: unit_from_i8(steering_to_i8(self.throttle)),
+            brake: health_from_u8(health_to_u8(self.brake)),
+            handbrake: self.handbrake,
+        }
+    }
 }
 
 /// What a car's sender read from the game (sent with every `VEHICLE_STATE`): which parts of the
 /// [`VehicleState`] are real, and what does not fit in it.
 ///
-/// Layout: have u8 ([`vstat`] bits), steering angle f32 (as the game gives it, not clamped),
-/// engine, body and petrol tank health u8 each (0..=255 for 0..=1), raw headlight state u8 (the
-/// game's 3-bit value), then the siren state u8 (0-5; police builds, [`vstat::SIREN_STATE`]; a
-/// 9-byte record from an older build reads as 0). Bytes after them are ignored, so fields can be
-/// added at the end.
+/// Layout: have u8 ([`vstat`] bits), steering f32 (a fraction of the car's full lock, as the game
+/// gives it, not clamped), engine, body and petrol tank health u8 each (0..=255 for 0..=1), raw
+/// headlight state u8 (the game's 3-bit value), then the siren state u8 (0-5; police builds,
+/// [`vstat::SIREN_STATE`]; a 9-byte record from an older build reads as 0), then the driver's
+/// controls ([`vstat::INPUTS`]): throttle i8 (−1..=1 × 127), brake u8 (0..=1 × 255), handbrake u8
+/// (bit 0; the other bits are 0); a 10-byte record from an older build reads without them. Bytes
+/// after them are ignored, so fields can be added at the end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VehStatus {
     pub have: u8,
@@ -1293,16 +1560,33 @@ pub struct VehStatus {
     pub light_state: u8,
     /// The emergency light and siren state (0 = off, up to 5), as the game has it.
     pub siren_state: u8,
+    /// The driver's throttle × 127 ([`vstat::INPUTS`]; 0 without it).
+    pub throttle: i8,
+    /// The driver's brake × 255 ([`vstat::INPUTS`]; 0 without it).
+    pub brake: u8,
+    /// The driver's handbrake is on ([`vstat::INPUTS`]; off without it).
+    pub handbrake: bool,
 }
 
 impl Default for VehStatus {
     fn default() -> Self {
-        Self { have: 0, steer: 0.0, engine: 255, body: 255, petrol: 255, light_state: 0, siren_state: 0 }
+        Self {
+            have: 0,
+            steer: 0.0,
+            engine: 255,
+            body: 255,
+            petrol: 255,
+            light_state: 0,
+            siren_state: 0,
+            throttle: 0,
+            brake: 0,
+            handbrake: false,
+        }
     }
 }
 
 impl VehStatus {
-    pub const SIZE: usize = 10;
+    pub const SIZE: usize = 13;
 
     pub fn has(&self, bit: u8) -> bool {
         self.have & bit != 0
@@ -1311,14 +1595,51 @@ impl VehStatus {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = W(Vec::with_capacity(Self::SIZE));
         w.u8(self.have).f32(self.steer).u8(self.engine).u8(self.body).u8(self.petrol).u8(self.light_state).u8(self.siren_state);
+        w.u8(self.throttle as u8).u8(self.brake).u8(u8::from(self.handbrake));
         w.0
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = R(b, 0);
-        let mut st = Self { have: r.u8()?, steer: r.f32()?, engine: r.u8()?, body: r.u8()?, petrol: r.u8()?, light_state: r.u8()?, siren_state: 0 };
+        let mut st = Self {
+            have: r.u8()?,
+            steer: r.f32()?,
+            engine: r.u8()?,
+            body: r.u8()?,
+            petrol: r.u8()?,
+            light_state: r.u8()?,
+            ..Self::default()
+        };
         st.siren_state = r.u8().unwrap_or(0);
+        // The controls only count with their bit, and only whole: a record cut before them (an
+        // older build) has none.
+        match (r.u8(), r.u8(), r.u8()) {
+            (Some(t), Some(b), Some(h)) if st.has(vstat::INPUTS) => (st.throttle, st.brake, st.handbrake) = (t as i8, b, h & 1 != 0),
+            _ => st.have &= !vstat::INPUTS,
+        }
         Some(st)
+    }
+
+    /// Sets the driver's controls: the steering in `steer` (with [`vstat::STEER`]) and the rest
+    /// quantised, with [`vstat::INPUTS`].
+    pub fn set_inputs(&mut self, i: VehInputs) {
+        let q = i.quantised();
+        self.have |= vstat::STEER | vstat::INPUTS;
+        self.steer = q.steer;
+        self.throttle = steering_to_i8(q.throttle);
+        self.brake = health_to_u8(q.brake);
+        self.handbrake = q.handbrake;
+    }
+
+    /// The driver's controls, when the sender read them ([`vstat::INPUTS`] and [`vstat::STEER`]):
+    /// steering within ±1, throttle −1..=1, brake 0..=1.
+    pub fn inputs(&self) -> Option<VehInputs> {
+        (self.has(vstat::INPUTS) && self.has(vstat::STEER)).then(|| VehInputs {
+            steer: if self.steer.is_finite() { self.steer.clamp(-1.0, 1.0) } else { 0.0 },
+            throttle: unit_from_i8(self.throttle),
+            brake: health_from_u8(self.brake),
+            handbrake: self.handbrake,
+        })
     }
 
     /// Engine, body and petrol tank health (0..=1).
@@ -1337,9 +1658,15 @@ pub fn health_from_u8(b: u8) -> f32 {
     f32::from(b) / 255.0
 }
 
-/// The game's steering angle as [`VehicleState::steering`]: clamped to ±1, × 127.
+/// The steering (a fraction of full lock), or any −1..=1 control such as the throttle, as one
+/// byte ([`VehicleState::steering`], [`VehStatus::throttle`]): clamped to ±1, × 127.
 pub fn steering_to_i8(angle: f32) -> i8 {
     if angle.is_finite() { (angle.clamp(-1.0, 1.0) * 127.0).round() as i8 } else { 0 }
+}
+
+/// One byte of [`steering_to_i8`] back to −1..=1 (−128, never sent, reads as −1).
+pub fn unit_from_i8(v: i8) -> f32 {
+    (f32::from(v) / 127.0).clamp(-1.0, 1.0)
 }
 
 /// An engine health share (0..=1) as [`VehicleState::health`] (0..=1000).

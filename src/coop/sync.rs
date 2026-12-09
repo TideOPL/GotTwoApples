@@ -434,6 +434,10 @@ pub struct CarReading {
     pub steer: Option<f32>,
     /// Engine, body and petrol tank health (0..=1).
     pub damage: Option<[f32; 3]>,
+    /// The driver's throttle, brake and handbrake, read from the car's control-input component
+    /// (only for the car the local player drives; docs/research/carinput/NOTES.md §7). Sent with
+    /// the steering, so only when `steer` was read too.
+    pub controls: Option<(f32, f32, bool)>,
 }
 
 impl CarReading {
@@ -478,6 +482,11 @@ impl CarReading {
             st.have |= vstat::STEER;
             st.steer = a;
             steering = tides_coop_proto::steering_to_i8(a);
+            if let Some((throttle, brake, handbrake)) = self.controls {
+                st.set_inputs(tides_coop_proto::VehInputs { steer: a, throttle, brake, handbrake });
+                // The exact steering as read, as before (set_inputs keeps it within ±1).
+                st.steer = a;
+            }
         }
         let mut health = 1000i16;
         if let Some([engine, body, petrol]) = self.damage {
@@ -532,6 +541,9 @@ pub fn test_player_car(t: f32, steer: f32) -> CarReading {
         horn: Some(on(0.0, 0.6) || on(17.0, 18.0)),
         steer: Some(steer),
         damage: Some([1.0 - 0.6 * p / 20.0, 1.0 - 0.3 * p / 20.0, 1.0]),
+        // A light throttle round its circle, so the copy is driven by its controls
+        // (docs/research/carinput) and one person can check that in game.
+        controls: Some((0.35, 0.0, false)),
     }
 }
 
@@ -841,9 +853,11 @@ mod tests {
             horn: Some(false),
             steer: Some(0.3),
             damage: Some([0.5, 0.25, 1.0]),
+            controls: None,
         };
         let (flags, health, steering, st) = r.encode();
         assert_eq!(flags, vflag::ENGINE_ON | vflag::LIGHTS | vflag::SIREN);
+        assert_eq!(st.inputs(), None, "no controls read: none sent");
         assert_eq!((health, steering), (500, 38));
         assert_eq!(st.have, vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE);
         assert_eq!((st.steer, st.light_state, st.engine, st.body, st.petrol), (0.3, 5, 128, 64, 255));
@@ -861,6 +875,25 @@ mod tests {
         let p = plan_car(&mut ap, flags, Some(&st), true, 0.0);
         assert_eq!((p.engine, p.lights, p.siren, p.steer), (Some(true), Some(true), Some(true), Some(0.3)));
         assert!(p.damage.is_some_and(|d| (d[1] - 0.25).abs() < 0.01));
+    }
+
+    #[test]
+    fn the_drivers_controls_are_sent_with_the_steering_only() {
+        // At the wheel: throttle, brake and handbrake go with the exact steering.
+        let r = CarReading { steer: Some(-1.25), controls: Some((0.6, 0.2, true)), ..CarReading::default() };
+        let (_, _, steering, st) = r.encode();
+        assert_eq!(steering, -127);
+        assert_eq!(st.have, vstat::STEER | vstat::INPUTS);
+        assert_eq!(st.steer, -1.25, "the steering as read, as before");
+        let back = VehStatus::from_bytes(&st.to_bytes()).unwrap().inputs().unwrap();
+        assert_eq!((back.steer, back.handbrake), (-1.0, true), "a copy is steered within full lock");
+        assert!((back.throttle - 0.6).abs() < 0.005 && (back.brake - 0.2).abs() < 0.003, "{back:?}");
+        // Controls read but no steering (its key missing): none sent, so a copy is never driven
+        // straight by mistake.
+        let (_, _, _, st) = CarReading { controls: Some((1.0, 0.0, false)), ..CarReading::default() }.encode();
+        assert_eq!((st.have, st.inputs()), (0, None));
+        // The test player drives its round with them.
+        assert!(test_player_car(3.0, 0.3).encode().3.inputs().is_some());
     }
 
     #[test]
@@ -892,8 +925,11 @@ mod tests {
         assert_eq!(flags, vflag::ENGINE_ON | vflag::LIGHTS | vflag::HIGH_BEAMS);
         assert_eq!(steering, 38);
         assert!(health < 1000 && health > 700);
-        assert_eq!(st.have, vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE | vstat::SIREN_STATE);
+        assert_eq!(st.have, vstat::ENGINE | vstat::LIGHTS | vstat::SIREN | vstat::HORN | vstat::STEER | vstat::DAMAGE | vstat::SIREN_STATE | vstat::INPUTS);
         assert_eq!(st.siren_state, 0);
+        // Its controls: a light throttle round the circle (a copy is driven by them).
+        let i = st.inputs().unwrap();
+        assert!((i.steer - 0.3).abs() < 1e-6 && (i.throttle - 0.35).abs() < 0.005 && i.brake == 0.0 && !i.handbrake, "{i:?}");
         assert_eq!(test_player_car(13.0, 0.0).encode().0, vflag::ENGINE_ON | vflag::SIREN);
         assert_eq!(test_player_car(13.0, 0.0).encode().3.siren_state, 1, "the siren state goes with the siren");
         assert_eq!(test_player_car(16.0, 0.0).encode().0, 0, "engine off");

@@ -1,6 +1,9 @@
 //! One bot: a full protocol v2 client ([`Client`]) on its own socket, with a body that walks or
-//! drives, and a view of the world built from snapshots the way the trainer builds it (a buffer of
-//! states per player and car, drawn [`RENDER_DELAY_MS`] in the past on the estimated server clock).
+//! drives, and a view of the world built from snapshots and player updates the way the trainer
+//! builds it (a buffer of states per player and car, drawn [`RENDER_DELAY_MS`] in the past on the
+//! estimated server clock). It sends its own state at the rate the server asks for (30 a second by
+//! default) and its cars' 20 times a second, as the trainer does; a bot acting as an older build
+//! ([`Bot::act_as_older_build`]) asks for no player updates and sends everything 20 times a second.
 //! Everything it notices goes into its [`BotStats`] and the run's [`Shared`] checks.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -10,7 +13,8 @@ use std::time::{Duration, Instant};
 use tides_coop_proto::client::{Client, ClientEvent, Closed, ENTITY_TIMEOUT, Interpolator, RENDER_DELAY_MS};
 use tides_coop_proto::seat::{SeatInput, SeatKeeper};
 use tides_coop_proto::{
-    ActionState, Packet, PedLooks, PedStatus, PlayerState, Snapshot, TICK_RATE, VehLooks, VehStatus, VehicleState, World, act, ext, pflag, seq_newer,
+    ActionState, Packet, PedLooks, PedStatus, PlayerEntry, PlayerState, PlayerUpdate, Snapshot, TICK_RATE, VehLooks, VehStatus, VehicleState, World, act, ext,
+    pflag, seq_newer,
 };
 
 use super::mover::{self, Drive, Walker};
@@ -48,6 +52,9 @@ pub struct BotStats {
     pub closed: Option<Closed>,
     /// Snapshot ticks received (each counted once, however many parts it came in).
     pub snapshots: u64,
+    /// Player updates received (other players' states passed on at once), and own states sent.
+    pub updates: u64,
+    pub states_sent: u64,
     /// Ticks that never arrived (a late one that turns up is taken off again).
     pub missed: i64,
     /// Ticks that arrived after a newer one.
@@ -210,7 +217,9 @@ pub struct Bot {
     area: [f32; 3],
     drive_secs: (f32, f32),
     walk_secs: (f32, f32),
+    /// When the next own state is due (the server's player rate), and the next cars' (20 Hz).
     next_tick: Instant,
+    next_car_tick: Instant,
     last_tick: Instant,
     next_frame: Instant,
     next_looks: Instant,
@@ -246,6 +255,8 @@ pub struct Bot {
     pub traffic: BotTraffic,
     /// The police scenario (`--police`).
     pub police: BotPolice,
+    /// Plays a build from before player updates ([`Bot::act_as_older_build`]).
+    pub old_build: bool,
 }
 
 impl Bot {
@@ -272,6 +283,7 @@ impl Bot {
             drive_secs: cfg.drive_secs,
             walk_secs: cfg.walk_secs,
             next_tick: now,
+            next_car_tick: now,
             last_tick: now,
             next_frame: now,
             next_looks: now,
@@ -297,7 +309,15 @@ impl Bot {
             traffic: BotTraffic::new(idx % 4 == 3),
             // The second bot to join is wanted: it follows the first one's traffic.
             police: BotPolice::new(cfg.police && idx == 1, idx % 4 == 3),
+            old_build: false,
         }
+    }
+
+    /// Plays a build from before player updates: its `HELLO` asks for none (the server must send
+    /// it none), and it sends its state 20 times a second. Call before it starts joining.
+    pub fn act_as_older_build(&mut self, now: Instant) {
+        self.old_build = true;
+        self.client = Client::new(&self.name, now).with_caps(0);
     }
 
     /// Walks away to (or back from) somewhere else at once (the traffic scenario's leaver).
@@ -372,6 +392,7 @@ impl Bot {
                     sh.traffic.round1.insert(w.player_id);
                 }
                 self.next_tick = now;
+                self.next_car_tick = now;
                 self.last_tick = now;
                 sh.names.insert(w.player_id, self.name.clone());
                 if self.ride_with.is_some() {
@@ -406,6 +427,7 @@ impl Bot {
                 }
             }
             ClientEvent::Snapshot(s) => self.on_snapshot(&s, now, sh),
+            ClientEvent::PlayerUpdate(u) => self.on_player_update(&u, now, sh),
             ClientEvent::TrafficRole(r) => {
                 if !self.traffic_on {
                     sh.problem("traffic-unasked", format!("{} was sent a traffic role without saying it shares traffic", self.name));
@@ -452,7 +474,9 @@ impl Bot {
             ClientEvent::TrafficHits(h) => {
                 let (traffic, police) = super::police::split_hits(&h);
                 if !traffic.hits.is_empty() {
-                    for p in self.traffic.on_hits(&traffic, self.me(), now) {
+                    let me = self.me();
+                    let following: Vec<u16> = sh.traffic.followers.iter().filter(|(_, o)| **o == me).map(|(f, _)| *f).collect();
+                    for p in self.traffic.on_hits(&traffic, me, &following, now) {
                         sh.problem("traffic-hit", p);
                     }
                 }
@@ -460,6 +484,15 @@ impl Bot {
                     for p in self.police.on_hits(&police, self.me()) {
                         sh.problem("police-hit", p);
                     }
+                }
+            }
+            ClientEvent::Life(l) => {
+                // Bots kill nothing: the server must never invent events, or send one back to
+                // the player who saw it.
+                if l.from == self.me() {
+                    sh.problem("life-echo", format!("{} was sent its own kill / wreck events back", self.name));
+                } else {
+                    sh.problem("life-unsent", format!("{} was sent {} kill / wreck events from player {} although no bot sends any", self.name, l.events.len(), l.from));
                 }
             }
             ClientEvent::Dispatch(m) => {
@@ -517,75 +550,8 @@ impl Bot {
             driven.insert(own_claim);
         }
         for e in &s.players {
-            self.stats.seen_players.insert(e.id);
-            if e.state.is_driving() && sh.passenger_pids.contains(&e.id) {
-                sh.problem(
-                    "passenger-shown-driving",
-                    format!("{} sees passenger {} at the wheel of car {} (tick {})", self.name, e.name, e.state.vehicle_id, s.tick),
-                );
-            }
-            let p = self.players.entry(e.id).or_insert_with(|| SeenPlayer {
-                interp: Interpolator::default(),
-                latest: e.state,
-                seq: e.seq.wrapping_sub(1),
-                last_seen: now,
-                last_push: i64::MIN,
-            });
-            p.last_seen = now;
-            let new_seq = seq_newer(e.seq, p.seq);
-            if new_seq {
-                p.seq = e.seq;
-                p.latest = e.state;
-                p.interp.push(ms, e.state);
-                p.last_push = p.last_push.max(ms);
-            }
-            // What came with the state: the actions record (every state), looks (now and then).
-            let sender = sh.pid_bot.get(&e.id).copied();
-            match ext::find(&e.ext, ext::TAG_ACTIONS).map(ActionState::from_bytes) {
-                Some(Some(a)) => {
-                    if let Some(sent) = sender.and_then(|b| sh.sent_state(b, e.seq)) {
-                        if sent.actions == a {
-                            self.stats.actions_from.insert(e.id);
-                        } else {
-                            sh.problem("actions-changed", format!("{} got {}'s actions for seq {} changed in transit", self.name, e.name, e.seq));
-                        }
-                    } else if sender.is_none() {
-                        self.stats.actions_from.insert(e.id);
-                    }
-                }
-                Some(None) => sh.problem("actions-malformed", format!("{} got an unreadable actions record from {}", self.name, e.name)),
-                None => {}
-            }
-            match ext::find(&e.ext, ext::TAG_PED_STATUS).map(PedStatus::from_bytes) {
-                Some(Some(h)) => match sender.and_then(|b| sh.sent_state(b, e.seq)) {
-                    Some(sent) if sent.health == h => {
-                        self.stats.health_from.insert(e.id);
-                    }
-                    Some(_) => sh.problem("health-changed", format!("{} got {}'s health for seq {} changed in transit", self.name, e.name, e.seq)),
-                    None => {
-                        if sender.is_none() {
-                            self.stats.health_from.insert(e.id);
-                        }
-                    }
-                },
-                Some(None) => sh.problem("health-malformed", format!("{} got an unreadable health record from {}", self.name, e.name)),
-                None => {}
-            }
-            if let Some(b) = ext::find(&e.ext, ext::TAG_PED_LOOKS) {
-                match (PedLooks::from_bytes(b), sender) {
-                    (Some(l), Some(bot)) if l == mover::ped_looks_for(bot) => {
-                        self.stats.ped_looks_from.insert(e.id);
-                        sh.ped_looks_ok.insert(bot);
-                    }
-                    (_, Some(_)) => sh.problem("ped-looks-changed", format!("{} got {}'s looks changed in transit", self.name, e.name)),
-                    _ => {}
-                }
-            }
-            if new_seq && let Some(bot) = sender {
-                sh.on_new_state(bot, e.seq, e.state, now, &mut self.stats);
-            }
+            self.on_player_state(e, ms, now, sh, &format!("tick {}", s.tick));
         }
-
         for v in &s.vehicles {
             self.stats.seen_cars.insert(v.id);
             sh.on_car_in_tick(s.tick, v.id, v.controller, driven.contains(&v.id), &self.name);
@@ -679,6 +645,92 @@ impl Bot {
         }
     }
 
+    /// Another player's state, from a snapshot entry or a player update (`whence`, for problems):
+    /// counted, checked against what they sent, and pushed to be drawn when its seq is new.
+    fn on_player_state(&mut self, e: &PlayerEntry, ms: i64, now: Instant, sh: &mut Shared, whence: &str) {
+        self.stats.seen_players.insert(e.id);
+        if e.state.is_driving() && sh.passenger_pids.contains(&e.id) {
+            sh.problem(
+                "passenger-shown-driving",
+                format!("{} sees passenger {} at the wheel of car {} ({whence})", self.name, e.name, e.state.vehicle_id),
+            );
+        }
+        let p = self.players.entry(e.id).or_insert_with(|| SeenPlayer {
+            interp: Interpolator::default(),
+            latest: e.state,
+            seq: e.seq.wrapping_sub(1),
+            last_seen: now,
+            last_push: i64::MIN,
+        });
+        p.last_seen = now;
+        let new_seq = seq_newer(e.seq, p.seq);
+        if new_seq {
+            p.seq = e.seq;
+            p.latest = e.state;
+            p.interp.push(ms, e.state);
+            p.last_push = p.last_push.max(ms);
+        }
+        // What came with the state: the actions record (every state), looks (now and then).
+        let sender = sh.pid_bot.get(&e.id).copied();
+        match ext::find(&e.ext, ext::TAG_ACTIONS).map(ActionState::from_bytes) {
+            Some(Some(a)) => {
+                if let Some(sent) = sender.and_then(|b| sh.sent_state(b, e.seq)) {
+                    if sent.actions == a {
+                        self.stats.actions_from.insert(e.id);
+                    } else {
+                        sh.problem("actions-changed", format!("{} got {}'s actions for seq {} changed in transit", self.name, e.name, e.seq));
+                    }
+                } else if sender.is_none() {
+                    self.stats.actions_from.insert(e.id);
+                }
+            }
+            Some(None) => sh.problem("actions-malformed", format!("{} got an unreadable actions record from {}", self.name, e.name)),
+            None => {}
+        }
+        match ext::find(&e.ext, ext::TAG_PED_STATUS).map(PedStatus::from_bytes) {
+            Some(Some(h)) => match sender.and_then(|b| sh.sent_state(b, e.seq)) {
+                Some(sent) if sent.health == h => {
+                    self.stats.health_from.insert(e.id);
+                }
+                Some(_) => sh.problem("health-changed", format!("{} got {}'s health for seq {} changed in transit", self.name, e.name, e.seq)),
+                None => {
+                    if sender.is_none() {
+                        self.stats.health_from.insert(e.id);
+                    }
+                }
+            },
+            Some(None) => sh.problem("health-malformed", format!("{} got an unreadable health record from {}", self.name, e.name)),
+            None => {}
+        }
+        if let Some(b) = ext::find(&e.ext, ext::TAG_PED_LOOKS) {
+            match (PedLooks::from_bytes(b), sender) {
+                (Some(l), Some(bot)) if l == mover::ped_looks_for(bot) => {
+                    self.stats.ped_looks_from.insert(e.id);
+                    sh.ped_looks_ok.insert(bot);
+                }
+                (_, Some(_)) => sh.problem("ped-looks-changed", format!("{} got {}'s looks changed in transit", self.name, e.name)),
+                _ => {}
+            }
+        }
+        if new_seq && let Some(bot) = sender {
+            sh.on_new_state(bot, e.seq, e.state, now, &mut self.stats);
+        }
+    }
+
+    /// Another player's state passed on at once: taken like their entry in a snapshot of that time
+    /// (an older build must never get one).
+    fn on_player_update(&mut self, u: &PlayerUpdate, now: Instant, sh: &mut Shared) {
+        if self.old_build {
+            sh.problem("update-to-older-build", format!("{} acts as an older build and still got player {}'s update", self.name, u.id));
+            return;
+        }
+        self.stats.updates += 1;
+        let ms = self.client.clock.unwrap(u.server_time);
+        let name = sh.names.get(&u.id).cloned().unwrap_or_default();
+        let e = PlayerEntry { id: u.id, seq: u.seq, name, state: u.state, ext: u.ext.clone() };
+        self.on_player_state(&e, ms, now, sh, &format!("update at {} ms", u.server_time));
+    }
+
     /// Samples every interpolator as a frame would.
     fn render(&mut self, now: Instant) {
         if now < self.next_frame {
@@ -716,21 +768,41 @@ impl Bot {
         Duration::from_secs_f32(self.rng.range(lo, hi.max(lo)))
     }
 
-    /// Moves the body on and sends this tick's `STATE` and `VEHICLE_STATE`s (20 times a second).
+    /// Moves the body on and sends its `STATE` (at the rate the server asks for: 30 a second by
+    /// default, 20 for an older build or server), and 20 times a second its `VEHICLE_STATE`s,
+    /// traffic and police, as the trainer does.
     pub fn tick(&mut self, now: Instant, sh: &mut Shared) {
-        if !self.client.is_joined() || now < self.next_tick {
+        let (state_due, cars_due) = (now >= self.next_tick, now >= self.next_car_tick);
+        if !self.client.is_joined() || !(state_due || cars_due) {
             return;
         }
-        self.next_tick += TICK;
-        if self.next_tick <= now {
-            self.next_tick = now + TICK;
+        if state_due {
+            let every = Duration::from_secs_f64(1.0 / f64::from(self.client.player_rate().max(1)));
+            self.next_tick += every;
+            if self.next_tick <= now {
+                self.next_tick = now + every;
+            }
+        }
+        if cars_due {
+            self.next_car_tick += TICK;
+            if self.next_car_tick <= now {
+                self.next_car_tick = now + TICK;
+            }
         }
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.25);
         self.last_tick = now;
         self.step_phase(now, dt, sh);
-
-        // STATE.
         let (state, claim) = self.body();
+        if state_due {
+            self.send_state(now, state, claim, sh);
+        }
+        if cars_due {
+            self.send_cars(now, state, sh);
+        }
+    }
+
+    /// This tick's `STATE` (and the checks on what it claims).
+    fn send_state(&mut self, now: Instant, state: PlayerState, claim: u16, sh: &mut Shared) {
         if let Phase::Riding { vid, .. } = self.phase
             && vid != 0
             && claim == vid
@@ -766,9 +838,13 @@ impl Bot {
             if let Ok(Packet::State(m)) = Packet::decode(&bytes) {
                 sh.log_sent(self.idx, SentState { seq: m.seq, at: now, claim, actions, health, refusal_seen: false });
             }
+            self.stats.states_sent += 1;
             self.link.send(bytes, now);
         }
+    }
 
+    /// This 20 Hz tick's traffic and police reports and hits, and `VEHICLE_STATE`s.
+    fn send_cars(&mut self, now: Instant, state: PlayerState, sh: &mut Shared) {
         // Our traffic, when we own a group's.
         if self.traffic_on {
             let mut points = vec![state.pos];

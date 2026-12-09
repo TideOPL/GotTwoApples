@@ -3,7 +3,10 @@
 //! Players join from the trainer's Online menu. The server owns every car: each one has a single
 //! controller, the player whose game simulates it, and everyone else draws it from the server's
 //! snapshots. Every tick (20 Hz) each player gets a snapshot of the players and cars near them,
-//! stamped with the server's clock so the trainer can draw them smoothly. The server also keeps the
+//! stamped with the server's clock so the trainer can draw them smoothly. Players' own states
+//! (sent 30 times a second by default, `player_rate`) are also passed on the moment they arrive to
+//! the players near them whose build asks for it (`PLAYER_UPDATE`), so friends can be drawn where
+//! they are now; cars and traffic keep the tick. The server also keeps the
 //! time of day and weather the same for everyone (see [`WorldMode`]) and takes console commands
 //! (`help`).
 //!
@@ -28,10 +31,10 @@ use std::time::{Duration, Instant};
 pub use config::{Config, WorldMode};
 pub use upnp::{UpnpState, UpnpStatus};
 use tides_coop_proto::{
-    COOP_MAX_PACKET, COOP_PROTO_VER, DecodeError, DisconnectReason, HEADER_SIZE, Hello, MAX_EXT, MAX_VEHICLES_PER_PLAYER,
-    Packet, PlayerEntry, PlayerState, ServerInfo, Snapshot, StateMsg, TICK_RATE, VehicleEntry, VehicleMsg, VehicleState,
+    COOP_MAX_PACKET, COOP_PROTO_VER, DecodeError, DisconnectReason, HEADER_SIZE, Hello, MAX_EXT, MAX_PLAYER_RATE, MAX_VEHICLES_PER_PLAYER,
+    Packet, PlayerEntry, PlayerState, PlayerUpdate, ServerInfo, Snapshot, StateMsg, TICK_RATE, VehicleEntry, VehicleMsg, VehicleState, caps,
     ListKind, RoleKind, TrafficHits, TrafficLink, TrafficMsg, TrafficReport, TrafficRole, Welcome, World, client::random_u32, ext,
-    seq_newer, v1,
+    seq_newer, v1, LIFE_EVENTS_PER_SECOND, LIFE_RANGE_M, LifeEvents,
 };
 
 /// A player silent this long is dropped (and sent a `KICK`, timed out).
@@ -62,8 +65,8 @@ pub const ADDRESS_MOVE_AFTER: Duration = Duration::from_secs(3);
 /// passenger never takes the car from under them).
 pub const DRIVER_SEAT_HOLD: Duration = Duration::from_secs(1);
 const HELLOS_PER_SECOND_PER_IP: u32 = 5;
-/// Clients send at the tick rate; this leaves room for bursts.
-const STATES_PER_SECOND: u32 = 90;
+/// Clients send at most [`MAX_PLAYER_RATE`] a second; this leaves room for bursts.
+const STATES_PER_SECOND: u32 = 2 * MAX_PLAYER_RATE as u32;
 /// A client reports every car it controls, so this allows for a car park's worth.
 const VEHICLE_STATES_PER_SECOND: u32 = 1000;
 const MAX_SEAT: u8 = 15;
@@ -98,6 +101,17 @@ pub struct Player {
     pub last_rx: Instant,
     /// The last accepted `STATE`'s seq.
     pub seq: Option<u16>,
+    /// Their build asked for other players' states as they arrive ([`caps::PLAYER_UPDATES`]).
+    pub updates: bool,
+    /// Their build asked for other players' kill / wreck events ([`caps::LIFE_EVENTS`]).
+    pub life: bool,
+    life_budget: Budget,
+    /// Kill / wreck events of theirs passed on (one per recipient) and left out (over the
+    /// budget, or too far from them).
+    pub life_passed: u64,
+    pub life_dropped: u64,
+    /// When their state was last passed on at once.
+    last_update_out: Option<Instant>,
     pub state: Option<PlayerState>,
     /// The player's own time and weather, from their last `STATE`.
     pub world: Option<World>,
@@ -306,8 +320,22 @@ impl Server {
         Some(World { hour, minute, weather })
     }
 
+    /// What this server offers in `WELCOME`: whether it passes player states on at once, and at
+    /// what rate players should send them.
+    pub fn player_offer(&self) -> (u8, u8) {
+        if self.cfg.player_updates { (caps::PLAYER_UPDATES, self.cfg.player_rate.clamp(1, MAX_PLAYER_RATE)) } else { (0, TICK_RATE) }
+    }
+
+    /// The capability bits of this server's `WELCOME`: [`Server::player_offer`]'s, and kill /
+    /// wreck events when they are on.
+    pub fn welcome_caps(&self) -> u8 {
+        self.player_offer().0 | if self.cfg.life_events { caps::LIFE_EVENTS } else { 0 }
+    }
+
     fn welcome(&self, i: usize, now: Instant) -> Vec<u8> {
         let p = &self.players[i];
+        let (_, player_rate) = self.player_offer();
+        let caps = self.welcome_caps();
         Packet::Welcome(Welcome {
             nonce: p.nonce,
             session: p.session,
@@ -317,6 +345,8 @@ impl Server {
             info: self.info(),
             stream_radius: self.cfg.stream_radius,
             server_name: self.cfg.name.clone(),
+            caps,
+            player_rate,
         })
         .encode()
     }
@@ -348,10 +378,7 @@ impl Server {
         match pkt {
             Packet::Hello(h) => self.on_hello(src, h, now),
             Packet::State(s) => match self.session(src, s.session, now) {
-                Some(i) => {
-                    self.on_state(i, s, now);
-                    Vec::new()
-                }
+                Some(i) => self.on_state(i, s, now),
                 None => Vec::new(),
             },
             Packet::VehicleState(v) => match self.session(src, v.session, now) {
@@ -360,6 +387,10 @@ impl Server {
             },
             Packet::TrafficHits(h) => match self.session(src, h.session, now) {
                 Some(i) => self.on_traffic_hits(i, h, now),
+                None => Vec::new(),
+            },
+            Packet::Life(l) => match self.session(src, l.session, now) {
+                Some(i) => self.on_life(i, l, now),
                 None => Vec::new(),
             },
             Packet::TrafficReport(t) => {
@@ -452,6 +483,12 @@ impl Server {
             joined: now,
             last_rx: now,
             seq: None,
+            updates: h.caps & caps::PLAYER_UPDATES != 0,
+            life: h.caps & caps::LIFE_EVENTS != 0,
+            life_budget: Budget::default(),
+            life_passed: 0,
+            life_dropped: 0,
+            last_update_out: None,
             state: None,
             world: None,
             ext: Vec::new(),
@@ -485,15 +522,16 @@ impl Server {
         Some(i)
     }
 
-    fn on_state(&mut self, i: usize, s: StateMsg, now: Instant) {
+    /// Takes a player's `STATE`; returns the `PLAYER_UPDATE`s that pass it on at once.
+    fn on_state(&mut self, i: usize, s: StateMsg, now: Instant) -> Vec<Datagram> {
         let second = self.second(now);
         let p = &mut self.players[i];
         if !p.budget.take(second, STATES_PER_SECOND) {
-            return;
+            return Vec::new();
         }
         // Late or repeated: a newer one already arrived.
         if p.seq.is_some_and(|last| !seq_newer(s.seq, last)) {
-            return;
+            return Vec::new();
         }
         let state = self.check_seat(i, s.state, now);
         let p = &mut self.players[i];
@@ -509,6 +547,36 @@ impl Server {
         let relayed = ext::without(ext::fit(&s.ext, MAX_EXT), ext::TAG_TRAFFIC);
         ext::merge(&mut p.ext, &relayed);
         self.update_driver(i, now);
+        self.pass_state_on(i, relayed, now)
+    }
+
+    /// Player `i`'s state just accepted, as a `PLAYER_UPDATE` to every other player within the
+    /// stream radius whose build asked for them (none when `player_updates` is off). States closer
+    /// together than half the asked interval are not passed on: the next one, or the snapshot,
+    /// carries them.
+    fn pass_state_on(&mut self, i: usize, ext: Vec<u8>, now: Instant) -> Vec<Datagram> {
+        if !self.cfg.player_updates {
+            return Vec::new();
+        }
+        let p = &self.players[i];
+        let (Some(state), Some(seq)) = (p.state, p.seq) else { return Vec::new() };
+        let gap = Duration::from_millis(500 / u64::from(self.cfg.player_rate.clamp(1, MAX_PLAYER_RATE)));
+        if p.last_update_out.is_some_and(|t| now.saturating_duration_since(t) < gap) {
+            return Vec::new();
+        }
+        let r2 = f32::from(self.cfg.stream_radius).powi(2);
+        let to: Vec<SocketAddr> = self
+            .players
+            .iter()
+            .filter(|o| o.id != p.id && o.updates && o.pos().is_some_and(|vp| dist2(vp, state.pos) <= r2))
+            .map(|o| o.addr)
+            .collect();
+        if to.is_empty() {
+            return Vec::new();
+        }
+        let bytes = Packet::PlayerUpdate(PlayerUpdate { server_time: self.server_time(now), id: p.id, seq, state, ext }).encode();
+        self.players[i].last_update_out = Some(now);
+        to.into_iter().map(|a| (a, bytes.clone())).collect()
     }
 
     /// The state to keep: as reported, or on foot when the seat it claims cannot be had.
@@ -724,6 +792,7 @@ impl Server {
         pt.moved_fresh = true;
         if let Some((_, peds)) = &whole {
             pt.set_fresh = true;
+            pt.whole_in = true;
             pt.peds_fresh |= peds.is_some();
         }
     }
@@ -778,6 +847,42 @@ impl Server {
         let p = &mut self.players[i];
         p.traffic.hits_dropped += dropped;
         p.traffic.hits_passed += sent;
+        out
+    }
+
+    /// A player's kill / wreck events: each passed on (stamped with their id) to every other
+    /// player who asked for them and is within [`LIFE_RANGE_M`] of it. Events further than that
+    /// from the sender, or over [`LIFE_EVENTS_PER_SECOND`], are left out; nothing goes when the
+    /// server has them off.
+    fn on_life(&mut self, i: usize, l: LifeEvents, now: Instant) -> Vec<Datagram> {
+        let second = self.second(now);
+        let r2 = LIFE_RANGE_M * LIFE_RANGE_M;
+        let on = self.cfg.life_events;
+        let p = &mut self.players[i];
+        let (me, at) = (p.id, p.pos());
+        let mut keep = Vec::new();
+        for e in l.events {
+            let near_me = at.is_some_and(|a| dist2(a, e.pos) <= r2);
+            if on && p.life_budget.take(second, LIFE_EVENTS_PER_SECOND) && near_me {
+                keep.push(e);
+            } else {
+                p.life_dropped += 1;
+            }
+        }
+        if keep.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut passed = 0u64;
+        for o in self.players.iter().filter(|o| o.id != me && o.life) {
+            let Some(op) = o.pos() else { continue };
+            let events: Vec<_> = keep.iter().filter(|e| dist2(op, e.pos) <= r2).copied().collect();
+            if !events.is_empty() {
+                passed += events.len() as u64;
+                out.push((o.addr, Packet::Life(LifeEvents { session: 0, from: me, events }).encode()));
+            }
+        }
+        self.players[i].life_passed += passed;
         out
     }
 
@@ -857,6 +962,7 @@ impl Server {
                     // A new owner's reports start a new run of seqs.
                     t.report_seq = None;
                     t.asm = Default::default();
+                    t.whole_in = false;
                 }
                 if before.0 != RoleKind::Solo || t.role != RoleKind::Solo {
                     let what = match t.role {
@@ -917,7 +1023,8 @@ impl Server {
             let owner = o.id;
             let ot = &o.traffic;
             // Round 1: every report has the car list; pedestrians ride along with every other one.
-            let cars1 = ot.cars_fresh && since(ot.last_cars, traffic::CARS_EVERY);
+            // Not before the owner's first whole list or set (see `whole_in`).
+            let cars1 = ot.whole_in && ot.cars_fresh && since(ot.last_cars, traffic::CARS_EVERY);
             let peds1 = cars1 && ot.peds_fresh && since(ot.last_peds, traffic::PEDS_EVERY);
             // Round 2: a set when there is a new one, else an update of what moved.
             let set = ot.set_fresh && since(ot.last_set, limits.set_every);
@@ -1185,6 +1292,15 @@ impl Server {
         }
     }
 
+    fn fmt_player_updates(&self) -> String {
+        let (caps, rate) = self.player_offer();
+        if caps == 0 {
+            return format!("{TICK_RATE} states a second, in the snapshots (player_updates = false)");
+        }
+        let fast = self.players.iter().filter(|p| p.updates).count();
+        format!("{rate} states a second, passed on at once to {fast} of {} players (older builds get them in the snapshots)", self.players.len())
+    }
+
     fn name_of(&self, id: u16) -> String {
         if id == 0 { "nobody".to_owned() } else { self.player(id).map_or_else(|| format!("#{id}"), |p| p.name.clone()) }
     }
@@ -1374,6 +1490,7 @@ impl Server {
                     self.cfg.stream_radius
                 ));
                 say(&mut r, format!("World: {}", self.fmt_world()));
+                say(&mut r, format!("Players' movement: {}", self.fmt_player_updates()));
                 say(&mut r, format!("Internet: {}", self.upnp.get().describe(self.cfg.port)));
             }
             "stop" | "quit" | "exit" => {
@@ -1729,8 +1846,18 @@ mod tests {
     }
 
     impl Tc {
+        /// A player of a build from before player updates (its `HELLO` asks for nothing).
         fn join(s: &mut Server, n: u8, name: &str, t: Instant) -> Self {
-            let out = s.on_datagram(addr(n), &Packet::Hello(Hello { nonce: 1000 + u32::from(n), name: name.into() }).encode(), t);
+            Self::join_with(s, n, name, 0, t)
+        }
+
+        /// A player of this build: asks for other players' states as they arrive.
+        fn join_new(s: &mut Server, n: u8, name: &str, t: Instant) -> Self {
+            Self::join_with(s, n, name, caps::PLAYER_UPDATES, t)
+        }
+
+        fn join_with(s: &mut Server, n: u8, name: &str, caps: u8, t: Instant) -> Self {
+            let out = s.on_datagram(addr(n), &Packet::Hello(Hello { nonce: 1000 + u32::from(n), name: name.into(), caps }).encode(), t);
             let w = decode_to(&out, addr(n))
                 .into_iter()
                 .find_map(|p| if let Packet::Welcome(w) = p { Some(w) } else { None })
@@ -1767,16 +1894,162 @@ mod tests {
         }
     }
 
+    fn life_to(out: &[Datagram], to: SocketAddr) -> Vec<LifeEvents> {
+        decode_to(out, to).into_iter().filter_map(|p| if let Packet::Life(l) = p { Some(l) } else { None }).collect()
+    }
+
+    fn kill_at(id: u16, x: f32) -> tides_coop_proto::LifeEvent {
+        tides_coop_proto::LifeEvent { id, kind: tides_coop_proto::life::KILLED, model: 0xC0FFEE, pos: [x, 0.0, 0.0] }
+    }
+
+    impl Tc {
+        fn life(&self, s: &mut Server, events: Vec<tides_coop_proto::LifeEvent>, t: Instant) -> Vec<Datagram> {
+            s.on_datagram(self.addr, &Packet::Life(LifeEvents { session: self.session, from: 0, events }).encode(), t)
+        }
+    }
+
+    #[test]
+    fn kill_and_wreck_events_go_to_the_players_near_them_who_asked() {
+        let t = Instant::now();
+        let mut s = Server::new(Config::default(), t);
+        let all = caps::PLAYER_UPDATES | caps::LIFE_EVENTS;
+        let mut ann = Tc::join_with(&mut s, 1, "Ann", all, t);
+        let mut bob = Tc::join_with(&mut s, 2, "Bob", all, t);
+        let mut old = Tc::join_new(&mut s, 3, "Old", t);
+        let mut far = Tc::join_with(&mut s, 4, "Far", all, t);
+        ann.at(&mut s, on_foot(0.0), t);
+        bob.at(&mut s, on_foot(100.0), t);
+        old.at(&mut s, on_foot(50.0), t);
+        far.at(&mut s, on_foot(1_000.0), t);
+        // Ann kills a man 40 m from her: Bob (60 m from it) gets it with Ann's id; not Ann, not
+        // a build that did not ask, not Far (960 m off).
+        let out = ann.life(&mut s, vec![kill_at(7, 40.0)], t);
+        assert_eq!(life_to(&out, bob.addr), vec![LifeEvents { session: 0, from: ann.id, events: vec![kill_at(7, 40.0)] }]);
+        assert!(life_to(&out, ann.addr).is_empty() && life_to(&out, old.addr).is_empty() && life_to(&out, far.addr).is_empty());
+        assert_eq!(out.len(), 1);
+        // Each event goes only to those within LIFE_RANGE_M of it; one further than that from Ann
+        // herself is left out.
+        let out = ann.life(&mut s, vec![kill_at(8, -250.0), kill_at(9, 250.0), kill_at(10, 900.0)], t);
+        assert_eq!(life_to(&out, bob.addr), vec![LifeEvents { session: 0, from: ann.id, events: vec![kill_at(9, 250.0)] }]);
+        assert!(life_to(&out, far.addr).is_empty(), "900 m from Ann: not hers to tell");
+        assert_eq!((s.players[0].life_passed, s.players[0].life_dropped), (2, 1));
+        // A packet from someone without the session: ignored.
+        let stranger = s.on_datagram(addr(9), &Packet::Life(LifeEvents { session: 1, from: 0, events: vec![kill_at(1, 60.0)] }).encode(), t);
+        assert!(stranger.is_empty());
+        // At most LIFE_EVENTS_PER_SECOND a second from one player.
+        let mut passed = 0;
+        for i in 0..4u16 {
+            let out = bob.life(&mut s, (0..16).map(|k| kill_at(i * 16 + k, 90.0)).collect(), t + Duration::from_millis(1_500));
+            passed += life_to(&out, ann.addr).iter().map(|l| l.events.len()).sum::<usize>();
+        }
+        assert_eq!(passed, LIFE_EVENTS_PER_SECOND as usize);
+        let out = bob.life(&mut s, vec![kill_at(999, 90.0)], t + Duration::from_millis(2_600));
+        assert_eq!(life_to(&out, ann.addr).len(), 1, "a new second, a new budget");
+    }
+
+    #[test]
+    fn a_server_with_life_events_off_says_so_and_passes_none() {
+        let t = Instant::now();
+        let mut s = Server::new(Config { life_events: false, ..Config::default() }, t);
+        let all = caps::PLAYER_UPDATES | caps::LIFE_EVENTS;
+        let out = s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: 5, name: "Ann".into(), caps: all }).encode(), t);
+        let Packet::Welcome(w) = &decode_to(&out, addr(1))[0] else { panic!() };
+        assert_eq!(w.caps, caps::PLAYER_UPDATES);
+        let mut ann = Tc { addr: addr(1), session: w.session, id: w.player_id, seq: 0, vseq: 0 };
+        let mut bob = Tc::join_with(&mut s, 2, "Bob", all, t);
+        ann.at(&mut s, on_foot(0.0), t);
+        bob.at(&mut s, on_foot(10.0), t);
+        assert!(ann.life(&mut s, vec![kill_at(1, 5.0)], t).is_empty());
+        assert_eq!(s.players[0].life_dropped, 1);
+    }
+
+    fn updates_to(out: &[Datagram], to: SocketAddr) -> Vec<PlayerUpdate> {
+        decode_to(out, to).into_iter().filter_map(|p| if let Packet::PlayerUpdate(u) = p { Some(u) } else { None }).collect()
+    }
+
+    #[test]
+    fn player_states_are_passed_on_at_once_to_builds_that_ask() {
+        let t = Instant::now();
+        let mut s = Server::new(Config { stream_radius: 300, ..Config::default() }, t);
+        let mut ann = Tc::join_new(&mut s, 1, "Ann", t);
+        let mut bob = Tc::join_new(&mut s, 2, "Bob", t);
+        let mut old = Tc::join(&mut s, 3, "Old", t);
+        let mut far = Tc::join_new(&mut s, 4, "Far", t);
+        // Everyone somewhere first: a player with no position yet is sent nothing.
+        assert!(bob.send(&mut s, on_foot(10.0), NOON, &[], t).is_empty(), "nobody else has a position yet");
+        old.at(&mut s, on_foot(20.0), t);
+        far.at(&mut s, on_foot(5000.0), t);
+
+        let mut e = Vec::new();
+        ext::push(&mut e, ext::TAG_ACTIONS, &ActionState { shots: 3, ..ActionState::default() }.to_bytes());
+        ext::push(&mut e, ext::TAG_TRAFFIC, &tides_coop_proto::traffic::capability(true));
+        let t1 = t + Duration::from_millis(500);
+        let out = ann.send(&mut s, on_foot(1.0), NOON, &e, t1);
+        // Only Bob: not Ann herself, not the older build, not the player out of range.
+        assert_eq!(out.len(), 1, "{out:?}");
+        let u = updates_to(&out, bob.addr);
+        assert_eq!(u.len(), 1);
+        assert_eq!((u[0].id, u[0].seq, u[0].state.pos, u[0].server_time), (ann.id, ann.seq, [1.0, 0.0, 0.0], s.server_time(t1)));
+        assert_eq!(ext::find(&u[0].ext, ext::TAG_ACTIONS).and_then(ActionState::from_bytes).map(|a| a.shots), Some(3), "with what it carried");
+        assert!(ext::find(&u[0].ext, ext::TAG_TRAFFIC).is_none(), "the capability record is for the server only");
+
+        // The tick is unchanged: Ann is in everyone's snapshot near her, whatever their build, and
+        // no update goes out with it.
+        let snap = s.tick(t1 + Duration::from_millis(10));
+        assert!(snapshot(&snap, bob.addr).players.iter().any(|p| p.id == ann.id && p.seq == ann.seq));
+        assert!(snapshot(&snap, old.addr).players.iter().any(|p| p.id == ann.id && p.seq == ann.seq));
+        assert!(snapshot(&snap, far.addr).players.is_empty());
+        assert!(snap.iter().all(|(_, b)| !matches!(Packet::decode(b), Ok(Packet::PlayerUpdate(_)))));
+
+        // Closer together than half the asked interval (30 a second: 16 ms): not passed on.
+        assert!(ann.send(&mut s, on_foot(1.1), NOON, &[], t1 + Duration::from_millis(5)).is_empty());
+        let out = ann.send(&mut s, on_foot(1.2), NOON, &[], t1 + Duration::from_millis(33));
+        assert_eq!(updates_to(&out, bob.addr).len(), 1);
+        // Late or repeated: dropped, so not passed on either.
+        assert!(ann.send_seq(&mut s, ann.seq, on_foot(9.0), NOON, &[], t1 + Duration::from_millis(66)).is_empty());
+        // An older build's states are passed on too (the receiver is who asks).
+        let out = old.send(&mut s, on_foot(21.0), NOON, &[], t1 + Duration::from_millis(70));
+        assert_eq!((updates_to(&out, bob.addr).len(), updates_to(&out, ann.addr).len(), out.len()), (1, 1, 2));
+        // A seat claim the server turns down goes on as on foot, as it does in snapshots.
+        let out = ann.send(&mut s, seated(1.3, 77, 0), NOON, &[], t1 + Duration::from_millis(100));
+        let u = updates_to(&out, bob.addr);
+        assert!(u.len() == 1 && !u[0].state.in_vehicle(), "{u:?}");
+        // Walking out of Bob's range: no more updates for him (Far is still too far).
+        let out = ann.send(&mut s, on_foot(400.0), NOON, &[], t1 + Duration::from_millis(133));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_server_with_player_updates_off_sends_none_and_asks_for_the_tick_rate() {
+        let t = Instant::now();
+        let mut s = Server::new(Config { player_updates: false, ..Config::default() }, t);
+        let out = s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: 5, name: "Ann".into(), caps: caps::PLAYER_UPDATES }).encode(), t);
+        let Packet::Welcome(w) = &decode_to(&out, addr(1))[0] else { panic!() };
+        assert_eq!((w.caps, w.player_rate), (caps::LIFE_EVENTS, TICK_RATE), "kill / wreck events stay on");
+        let mut ann = Tc { addr: addr(1), session: w.session, id: w.player_id, seq: 0, vseq: 0 };
+        let mut bob = Tc::join_new(&mut s, 2, "Bob", t);
+        bob.at(&mut s, on_foot(2.0), t);
+        assert!(ann.send(&mut s, on_foot(1.0), NOON, &[], t).is_empty());
+        // The rate the server asks for comes from the config (and only with updates on).
+        let mut s = Server::new(Config { player_rate: 45, ..Config::default() }, t);
+        let out = s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: 5, name: "Ann".into(), caps: 0 }).encode(), t);
+        let Packet::Welcome(w) = &decode_to(&out, addr(1))[0] else { panic!() };
+        assert_eq!((w.caps, w.player_rate), (caps::PLAYER_UPDATES | caps::LIFE_EVENTS, 45), "every build is told; older ones ignore it");
+        assert!(s.command("status", t).output.iter().any(|l| l.contains("45 states a second, passed on at once to 0 of 1")));
+    }
+
     #[test]
     fn joining_resending_and_rejoining() {
         let t = Instant::now();
         let mut s = Server::new(Config::default(), t);
-        let hello = Packet::Hello(Hello { nonce: 7, name: " Ann\u{1F600}!".into() }).encode();
+        let hello = Packet::Hello(Hello { nonce: 7, name: " Ann\u{1F600}!".into(), caps: 0 }).encode();
         let first = s.on_datagram(addr(1), &hello, t);
         let again = s.on_datagram(addr(1), &hello, t);
         let (Packet::Welcome(a), Packet::Welcome(b)) = (&decode_to(&first, addr(1))[0], &decode_to(&again, addr(1))[0]) else { panic!() };
         assert_eq!((a.session, a.player_id), (b.session, b.player_id), "a resend gets the same session");
         assert_eq!((a.nonce, a.tick_rate, a.stream_radius, a.server_name.as_str()), (7, TICK_RATE, 500, "Tide's Server"));
+        // Every WELCOME says the server passes player states on, and at what rate to send them.
+        assert_eq!((a.caps, a.player_rate), (caps::PLAYER_UPDATES | caps::LIFE_EVENTS, 30));
         assert_eq!(s.players.len(), 1);
         assert_eq!(s.players[0].name, "Ann!", "names are cleaned");
         // A restart: same address, new nonce, replaces the old self.
@@ -2172,7 +2445,9 @@ mod tests {
         ext::push(&mut e, ext::TAG_PED_LOOKS, &PedLooks { version: 2, outfit: 0x55, items: vec![1, 2] }.to_bytes());
         ann.send(&mut s, on_foot(1.0), NOON, &e, t);
         let id = ann.register(&mut s, 1, car(1.0, 0xAA), t);
-        let st = VehStatus { have: vstat::LIGHTS | vstat::STEER | vstat::DAMAGE, steer: -0.42, engine: 100, body: 200, petrol: 255, light_state: 3, siren_state: 0 };
+        let mut st = VehStatus { have: vstat::LIGHTS | vstat::STEER | vstat::DAMAGE, steer: -0.42, engine: 100, body: 200, petrol: 255, light_state: 3, ..VehStatus::default() };
+        // The driver's controls ride at the end of the record: passed on byte for byte.
+        st.set_inputs(tides_coop_proto::VehInputs { steer: -0.42, throttle: 0.75, brake: 0.1, handbrake: true });
         let mut ce = Vec::new();
         ext::push(&mut ce, ext::TAG_VEH_STATUS, &st.to_bytes());
         ext::push(&mut ce, ext::TAG_VEH_LOOKS, &VehLooks { version: 4, livery: 2, mods: vec![(1, 2)], kit: None }.to_bytes());
@@ -2221,7 +2496,7 @@ mod tests {
     fn other_newer_versions_are_refused_in_ours() {
         let t = Instant::now();
         let mut s = Server::new(Config::default(), t);
-        let mut v3 = Packet::Hello(Hello { nonce: 1, name: "Future".into() }).encode();
+        let mut v3 = Packet::Hello(Hello { nonce: 1, name: "Future".into(), caps: 0 }).encode();
         v3[4] = 3;
         let out = s.on_datagram(addr(1), &v3, t);
         assert_eq!(out.len(), 1);
@@ -2274,7 +2549,7 @@ mod tests {
         let t = Instant::now();
         let mut s = Server::new(Config { max_players: 1, ..Config::default() }, t);
         Tc::join(&mut s, 1, "Ann", t);
-        let out = s.on_datagram(addr(2), &Packet::Hello(Hello { nonce: 5, name: "Bob".into() }).encode(), t);
+        let out = s.on_datagram(addr(2), &Packet::Hello(Hello { nonce: 5, name: "Bob".into(), caps: 0 }).encode(), t);
         assert_eq!(kicks_to(&out, addr(2)), [DisconnectReason::ServerFull]);
         assert_eq!(s.players.len(), 1);
     }
@@ -2289,7 +2564,7 @@ mod tests {
         assert!(s.command("kick bob", t).output[0].contains("more than one"));
         let r = s.command("ban 3", t);
         assert_eq!(kicks_to(&r.send, addr(3)), [DisconnectReason::Banned]);
-        let back = s.on_datagram(addr(3), &Packet::Hello(Hello { nonce: 77, name: "Bobby".into() }).encode(), t);
+        let back = s.on_datagram(addr(3), &Packet::Hello(Hello { nonce: 77, name: "Bobby".into(), caps: 0 }).encode(), t);
         assert_eq!(kicks_to(&back, addr(3)), [DisconnectReason::Banned]);
         assert_eq!(s.players.len(), 2);
         let r = s.command("kick bob", t);
@@ -2324,10 +2599,10 @@ mod tests {
         let t = Instant::now();
         let mut s = Server::new(Config::default(), t);
         let answered = (0..20u32)
-            .filter(|n| !s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: n + 1, name: "Spam".into() }).encode(), t).is_empty())
+            .filter(|n| !s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: n + 1, name: "Spam".into(), caps: 0 }).encode(), t).is_empty())
             .count();
         assert_eq!(answered, HELLOS_PER_SECOND_PER_IP as usize);
-        assert!(!s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: 99, name: "Spam".into() }).encode(), t + Duration::from_secs(1)).is_empty());
+        assert!(!s.on_datagram(addr(1), &Packet::Hello(Hello { nonce: 99, name: "Spam".into(), caps: 0 }).encode(), t + Duration::from_secs(1)).is_empty());
     }
 
     /// The capability of a build before round 2 that shares traffic (most traffic tests: the
@@ -2536,6 +2811,35 @@ mod tests {
                 assert!(s.on_datagram(p.addr, raw, t).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn older_followers_get_no_list_from_the_first_parts_of_a_new_owners_set() {
+        let mut s = Server::new(Config::default(), Instant::now());
+        let (ann, _cat, bob, t) = round2_group(&mut s);
+        let cars: Vec<_> = (1..=40).map(|k| tcar(k, f32::from(k) * 5.0, 0)).collect();
+        let peds: Vec<_> = (1..=30).map(|k| tped(k, f32::from(k) * 3.0)).collect();
+        let parts = TrafficReport::encode_set(ann.session, 1, &cars, Some(&peds));
+        assert!(parts.len() >= 2);
+        // The new owner's first set, its last part first (the first one held up on the way):
+        // Bob (an older build) is sent nothing yet. A list of what came would not be the cars
+        // nearest him, and leave out the copies he shows.
+        s.on_datagram(ann.addr, &parts[parts.len() - 1], t);
+        let t1 = t + TICK;
+        assert!(traffic_to(&s.tick(t1), bob.addr).is_empty());
+        // The rest: the whole list, the 16 nearest him.
+        for p in &parts[..parts.len() - 1] {
+            s.on_datagram(ann.addr, p, t1);
+        }
+        let msgs = traffic_to(&s.tick(t1 + TICK), bob.addr);
+        assert_eq!(msgs.len(), 1);
+        let mut xs: Vec<f32> = msgs[0].cars.iter().map(|c| c.pos[0]).collect();
+        xs.sort_by(f32::total_cmp);
+        assert_eq!((msgs[0].kind, xs.len(), xs[0], xs[15]), (ListKind::Whole, 16, 20.0, 95.0), "Bob is at 60 m");
+        // From then on each report counts again, parts included.
+        let upd = Packet::TrafficReport(TrafficReport { session: ann.session, seq: 2, kind: ListKind::Partial, cars: vec![tcar(12, 61.0, 0)], peds: None });
+        s.on_datagram(ann.addr, &upd.encode(), t1 + TICK);
+        assert_eq!(traffic_to(&s.tick(t1 + TICK * 3), bob.addr).len(), 1);
     }
 
     #[test]

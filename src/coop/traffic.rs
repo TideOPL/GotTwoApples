@@ -117,7 +117,7 @@ const EXPLODED_FOR: Duration = Duration::from_secs(3);
 const ECHO_M: f32 = 25.0;
 const ECHO_FOR: Duration = Duration::from_secs(3);
 /// Part health at or below this is gone (engine: wrecked; engine and petrol tank: blown up).
-const DEAD_PART: f32 = 0.002;
+pub const DEAD_PART: f32 = 0.002;
 /// Part health and health changes smaller than these are not worth a hit or a setter call.
 const PART_STEP: f32 = 0.03;
 const HEALTH_STEP: f32 = 0.04;
@@ -172,6 +172,9 @@ pub struct Settings {
     /// Copies can be hurt here and what is done to them is sent to their owner; hits from
     /// followers are applied to this game's traffic.
     pub hits: bool,
+    /// A follower fades its own leftover traffic out over this long (ms) before removing it
+    /// ([`FadeBook`]); 0 = removed at once, as before.
+    pub fade_ms: u32,
 }
 
 impl Default for Settings {
@@ -187,6 +190,7 @@ impl Default for Settings {
             near_m: 150.0,
             grace_ms: 1500,
             hits: true,
+            fade_ms: DEFAULT_FADE_MS,
         }
     }
 }
@@ -206,6 +210,7 @@ impl Settings {
             near_m: self.near_m.clamp(30.0, 300.0),
             grace_ms: self.grace_ms.min(10_000),
             hits: self.hits,
+            fade_ms: self.fade_ms.min(MAX_FADE_MS),
         }
     }
 
@@ -213,6 +218,385 @@ impl Settings {
     fn every(hz: u32) -> Duration {
         Duration::from_micros(900_000 / u64::from(hz.clamp(1, 20)))
     }
+}
+
+/// A follower's own leftover traffic fades out over this long by default (ms), and at most.
+pub const DEFAULT_FADE_MS: u32 = 1000;
+pub const MAX_FADE_MS: u32 = 5000;
+
+// ---- A follower's own traffic: faded out, then removed (docs/research/leonida/NOTES.md,
+// proposal 6). The sweep in `hook.rs` decides what may go (never police units, other players'
+// people, copies, cars with a player in them; every removal through its guarded remove); this
+// book only says when.
+
+/// How often `hook.rs` puts the fading alpha on (20 steps a second look smooth enough).
+pub const FADE_STEP: Duration = Duration::from_millis(50);
+/// Most of this game's own people and cars fading at once, and fades started per sweep.
+pub const FADE_MAX: usize = 48;
+pub const FADE_STARTS_PER_SWEEP: usize = 16;
+/// A fade a sweep has not seen for this long (it went out of the sweep's reach, or the sweep
+/// stopped) is called off: the entity is made solid again.
+pub const FADE_STALE_MS: u64 = 3_000;
+
+/// The alpha (255 solid, 0 unseen) `elapsed_ms` into a fade of `fade_ms`.
+pub fn fade_alpha(elapsed_ms: u64, fade_ms: u32) -> u8 {
+    if fade_ms == 0 {
+        return 0;
+    }
+    let left = 1.0 - (elapsed_ms as f32 / fade_ms as f32).clamp(0.0, 1.0);
+    (left * 255.0).round() as u8
+}
+
+/// One of this game's own people or cars fading out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fading {
+    pub entity: u64,
+    pub car: bool,
+    /// Whoever sat in the car when its fade began (faded with it).
+    pub riders: Vec<u64>,
+    pub since_ms: u64,
+    /// When a sweep last found it removable.
+    seen_ms: u64,
+}
+
+/// What the sweep is to do with an entity it may remove ([`FadeBook::removable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FadeStep {
+    /// Its fade began now: leave it.
+    Started,
+    /// Still fading: leave it.
+    Fading,
+    /// Faded out (or fading is off): remove it now, within the sweep's limits.
+    Remove,
+    /// No room for another fade this sweep: leave it for a later one.
+    Wait,
+}
+
+/// The follower's fades.
+#[derive(Clone, Debug, Default)]
+pub struct FadeBook {
+    fading: Vec<Fading>,
+    /// Fades started since the last [`FadeBook::take_counts`], and entities removed after one.
+    started: u32,
+    finished: u32,
+}
+
+impl FadeBook {
+    pub const fn new() -> Self {
+        Self { fading: Vec::new(), started: 0, finished: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.fading.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fading.is_empty()
+    }
+
+    pub fn is_fading(&self, entity: u64) -> bool {
+        self.fading.iter().any(|f| f.entity == entity || f.riders.contains(&entity))
+    }
+
+    /// A sweep found `entity` removable (`car`, with `riders` in it). `starts_left`: fades this
+    /// sweep may still start (counted down). With `fade_ms` 0 everything goes at once.
+    pub fn removable(&mut self, entity: u64, car: bool, riders: &[u64], now_ms: u64, fade_ms: u32, starts_left: &mut usize) -> FadeStep {
+        if fade_ms == 0 {
+            return FadeStep::Remove;
+        }
+        if let Some(f) = self.fading.iter_mut().find(|f| f.entity == entity) {
+            f.seen_ms = now_ms;
+            for r in riders {
+                if !f.riders.contains(r) {
+                    f.riders.push(*r);
+                }
+            }
+            return if now_ms.saturating_sub(f.since_ms) >= u64::from(fade_ms) { FadeStep::Remove } else { FadeStep::Fading };
+        }
+        if *starts_left == 0 || self.fading.len() >= FADE_MAX {
+            return FadeStep::Wait;
+        }
+        *starts_left -= 1;
+        self.started += 1;
+        self.fading.push(Fading { entity, car, riders: riders.to_vec(), since_ms: now_ms, seen_ms: now_ms });
+        FadeStep::Started
+    }
+
+    /// `entity` was asked to go (it and its riders are forgotten).
+    pub fn removed(&mut self, entity: u64) {
+        let before = self.fading.len();
+        self.fading.retain(|f| f.entity != entity);
+        if self.fading.len() < before {
+            self.finished += 1;
+        }
+    }
+
+    /// A sweep found `entity` must stay after all (a cop while wanted, a player got in, ...): its
+    /// fade is called off. Returns what to make solid again (it and its riders), if it was fading.
+    pub fn keep(&mut self, entity: u64) -> Vec<u64> {
+        match self.fading.iter().position(|f| f.entity == entity) {
+            Some(i) => {
+                let f = self.fading.swap_remove(i);
+                std::iter::once(f.entity).chain(f.riders).collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// `entity` is gone from the game (removed by anyone): forgotten, as a fading entity or a rider.
+    pub fn gone(&mut self, entity: u64) {
+        self.fading.retain(|f| f.entity != entity);
+        for f in &mut self.fading {
+            f.riders.retain(|&r| r != entity);
+        }
+    }
+
+    /// The alphas to put on now, every fading entity and its riders; fades no sweep has seen for
+    /// [`FADE_STALE_MS`] are called off (returned second: make them solid again).
+    pub fn alphas(&mut self, now_ms: u64, fade_ms: u32) -> (Vec<(u64, u8)>, Vec<u64>) {
+        let mut solid = Vec::new();
+        self.fading.retain(|f| {
+            let stale = now_ms.saturating_sub(f.seen_ms) >= FADE_STALE_MS;
+            if stale {
+                solid.push(f.entity);
+                solid.extend(&f.riders);
+            }
+            !stale
+        });
+        let alphas = self
+            .fading
+            .iter()
+            .flat_map(|f| {
+                let a = fade_alpha(now_ms.saturating_sub(f.since_ms), fade_ms);
+                std::iter::once((f.entity, a)).chain(f.riders.iter().map(move |&r| (r, a)))
+            })
+            .collect();
+        (alphas, solid)
+    }
+
+    /// Following ended: every fade is called off (returned: make them solid again).
+    pub fn clear(&mut self) -> Vec<u64> {
+        self.fading.drain(..).flat_map(|f| std::iter::once(f.entity).chain(f.riders)).collect()
+    }
+
+    /// (fades started, entities removed after one) since the last call.
+    pub fn take_counts(&mut self) -> (u32, u32) {
+        (std::mem::take(&mut self.started), std::mem::take(&mut self.finished))
+    }
+}
+
+// ---- An owner's traffic, nearest to the nearest group player first (proposal 6).
+
+/// An owner's scan reaches this much past its own radius at most, for group members further off.
+pub const GROUP_REACH_MAX_M: f32 = 150.0;
+
+/// How far from the owner (`me`) its traffic scan must look so that every group player
+/// (`points`) has its `radius` around it covered (up to [`GROUP_REACH_MAX_M`] more).
+pub fn group_scan_reach(me: [f32; 3], points: &[[f32; 3]], radius: f32) -> f32 {
+    let far = points.iter().map(|p| dist2(me, *p).sqrt()).fold(0.0f32, f32::max);
+    radius + far.min(GROUP_REACH_MAX_M)
+}
+
+/// Candidates within `radius` of any group player (`points`, the owner among them), nearest to
+/// their nearest player first, at most `limit` (the closest are sent first).
+pub fn rank_for_group<T>(items: &mut Vec<T>, pos: impl Fn(&T) -> [f32; 3], points: &[[f32; 3]], radius: f32, limit: usize) {
+    let r2 = radius * radius;
+    items.retain(|t| points.iter().any(|p| dist2(pos(t), *p) <= r2));
+    nearest_first(items, pos, points, limit);
+}
+
+// ---- Kill / wreck events with a position (proposal 7): the fallback for players whose traffic
+// is not shared. The sender reads its own people and cars near the player ([`LifeSeen`]) and
+// tells what its player killed or wrecked; a receiver applies it to its own nearest one of that
+// model ([`life_match`]).
+
+/// How often `hook.rs` reads this game's own people and cars near the player for kills / wrecks.
+pub const LIFE_WATCH_EVERY: Duration = Duration::from_millis(250);
+/// Within this of the player (m).
+pub const LIFE_WATCH_M: f32 = 80.0;
+/// A receiver takes its nearest person / car of the model within this of the event (m).
+pub const LIFE_MATCH_PED_M: f32 = 3.0;
+pub const LIFE_MATCH_CAR_M: f32 = 5.0;
+/// Each event goes this many times, this far apart (one id: applied once).
+const LIFE_SENDS: u8 = 2;
+const LIFE_RESEND_EVERY: Duration = Duration::from_millis(200);
+/// Events taken in are remembered this long (a resend is not applied again).
+const LIFE_SEEN_KEEP: Duration = Duration::from_secs(10);
+/// An entity not read for this long is forgotten (out of reach, gone).
+const LIFE_FORGET: Duration = Duration::from_secs(2);
+/// At most this many events waiting to go.
+const LIFE_QUEUE_MAX: usize = 32;
+
+/// One of this game's own people or cars (not a copy, not a player's) as `hook.rs` read it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LifeSeen {
+    pub entity: u64,
+    pub car: bool,
+    pub model: u64,
+    pub pos: [f32; 3],
+    /// A person: dead. A car: its engine is dead (wrecked).
+    pub dead: bool,
+    /// A car: blown up (engine and petrol tank gone).
+    pub blown: bool,
+}
+
+impl LifeSeen {
+    /// 0 fine, 1 dead / wrecked, 2 blown up.
+    fn stage(&self) -> u8 {
+        if self.car && self.blown {
+            2
+        } else {
+            u8::from(self.dead)
+        }
+    }
+}
+
+/// The kill / wreck events of this game's player: what changed since the last reading, the
+/// resends, and the events other players sent (each once).
+#[derive(Clone, Debug, Default)]
+pub struct LifeBook {
+    /// (entity, model, stage, last read).
+    known: Vec<(u64, u64, u8, Instant)>,
+    next_id: u16,
+    /// Events to send: (event, sends so far, last sent).
+    out: Vec<(tides_coop_proto::LifeEvent, u8, Option<Instant>)>,
+    /// (from, id, when) of events taken in.
+    taken: Vec<(u16, u16, Instant)>,
+    /// Counts for the log: events of ours, events taken in, events from players whose traffic we
+    /// share (left out).
+    pub told: u32,
+    pub taken_in: u32,
+    pub ignored: u32,
+    last_scan: Option<Instant>,
+    /// Entities another player's event was applied to here, and when: what happens to them is
+    /// not ours to tell (it would go back as an event of ours).
+    applied: Vec<(u64, Instant)>,
+}
+
+impl LifeBook {
+    /// Whether `hook.rs` should read this game's people and cars now (every [`LIFE_WATCH_EVERY`]).
+    pub fn scan_due(&mut self, now: Instant) -> bool {
+        if self.last_scan.is_some_and(|t| now.saturating_duration_since(t) < LIFE_WATCH_EVERY) {
+            return false;
+        }
+        self.last_scan = Some(now);
+        true
+    }
+
+    /// What `hook.rs` read now. Returns the kills and wrecks since the last reading that
+    /// `mine(kind, pos)` says the player did (they are queued to be sent). An entity seen for
+    /// the first time already dead or wrecked brings nothing.
+    pub fn observe(&mut self, seen: &[LifeSeen], mine: impl Fn(u8, [f32; 3]) -> bool, now: Instant) -> Vec<tides_coop_proto::LifeEvent> {
+        use tides_coop_proto::life;
+        let mut events = Vec::new();
+        for s in seen {
+            let stage = s.stage();
+            let before = match self.known.iter_mut().find(|k| k.0 == s.entity) {
+                Some(k) if k.1 == s.model => {
+                    let b = k.2;
+                    k.2 = k.2.max(stage);
+                    k.3 = now;
+                    Some(b)
+                }
+                Some(k) => {
+                    // The slot holds another person / car now.
+                    *k = (s.entity, s.model, stage, now);
+                    None
+                }
+                None => {
+                    self.known.push((s.entity, s.model, stage, now));
+                    None
+                }
+            };
+            let Some(before) = before else { continue };
+            if stage <= before || self.applied.iter().any(|a| a.0 == s.entity) {
+                continue;
+            }
+            let kind = match (s.car, stage) {
+                (false, _) => life::KILLED,
+                (true, 2) => life::EXPLODED,
+                (true, _) => life::WRECKED,
+            };
+            if !mine(kind, s.pos) {
+                continue;
+            }
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let e = tides_coop_proto::LifeEvent { id: self.next_id, kind, model: s.model, pos: s.pos };
+            if self.out.len() < LIFE_QUEUE_MAX {
+                self.out.push((e, 0, None));
+            }
+            self.told += 1;
+            events.push(e);
+        }
+        self.known.retain(|k| now.saturating_duration_since(k.3) < LIFE_FORGET);
+        self.applied.retain(|a| now.saturating_duration_since(a.1) < LIFE_SEEN_KEEP);
+        events
+    }
+
+    /// Another player's event was applied to `entity` here: its death / wreck is not told back.
+    pub fn applied_to(&mut self, entity: u64, now: Instant) {
+        self.applied.retain(|a| a.0 != entity);
+        self.applied.push((entity, now));
+    }
+
+    /// The events to send now (new ones, and resends [`LIFE_RESEND_EVERY`] apart).
+    pub fn take_out(&mut self, now: Instant) -> Vec<tides_coop_proto::LifeEvent> {
+        let mut v = Vec::new();
+        for (e, n, last) in &mut self.out {
+            if last.is_none_or(|t| now.saturating_duration_since(t) >= LIFE_RESEND_EVERY) {
+                *n += 1;
+                *last = Some(now);
+                v.push(*e);
+            }
+        }
+        self.out.retain(|(_, n, _)| *n < LIFE_SENDS);
+        v
+    }
+
+    /// Events player `from` sent: the ones not taken in before. `shared`: we share traffic with
+    /// them (their kills reach us as traffic), so none are taken.
+    pub fn accept(&mut self, from: u16, events: &[tides_coop_proto::LifeEvent], shared: bool, now: Instant) -> Vec<tides_coop_proto::LifeEvent> {
+        self.taken.retain(|t| now.saturating_duration_since(t.2) < LIFE_SEEN_KEEP);
+        if shared {
+            self.ignored += events.len() as u32;
+            return Vec::new();
+        }
+        let mut v = Vec::new();
+        for e in events {
+            if self.taken.iter().any(|t| t.0 == from && t.1 == e.id) {
+                continue;
+            }
+            self.taken.push((from, e.id, now));
+            self.taken_in += 1;
+            v.push(*e);
+        }
+        v
+    }
+
+    /// `entity` is gone from the game (its slot may hold someone else next).
+    pub fn forget_entity(&mut self, entity: u64) {
+        self.known.retain(|k| k.0 != entity);
+    }
+}
+
+/// The receiver's pick for an event: its nearest person (or car, as the kind says) of the
+/// event's model within [`LIFE_MATCH_PED_M`] / [`LIFE_MATCH_CAR_M`], that the event would still
+/// change (alive; a car not yet wrecked, or not yet blown up).
+pub fn life_match(ev: &tides_coop_proto::LifeEvent, candidates: &[LifeSeen]) -> Option<u64> {
+    use tides_coop_proto::life;
+    let car = life::is_car(ev.kind);
+    let max = if car { LIFE_MATCH_CAR_M } else { LIFE_MATCH_PED_M };
+    candidates
+        .iter()
+        .filter(|c| c.car == car && c.model == ev.model)
+        .filter(|c| match ev.kind {
+            life::EXPLODED => !c.blown,
+            _ => !c.dead && !c.blown,
+        })
+        .map(|c| (dist2(c.pos, ev.pos), c.entity))
+        .filter(|(d2, _)| *d2 <= max * max)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, e)| e)
 }
 
 /// A copy of one of the owner's cars.
@@ -2739,5 +3123,173 @@ mod tests {
         assert_eq!(old.scan_due(t0 + ms(100)), Some(false));
         let many: Vec<SeenCar> = (0..40).map(|i| seen_car(0x1000 + i, i as f32, None)).collect();
         assert_eq!(old.build_report(&many, None, &[[0.0; 3]], t0).0.len(), MAX_CARS);
+    }
+
+    #[test]
+    fn a_followers_own_traffic_fades_out_over_a_second_before_it_is_removed() {
+        let mut f = FadeBook::new();
+        let (car, rider, walker) = (0xC00, 0xD00, 0xE00);
+        let mut starts = FADE_STARTS_PER_SWEEP;
+        // Fading off: removed at once, as before.
+        assert_eq!(f.removable(car, true, &[rider], 0, 0, &mut starts), FadeStep::Remove);
+        assert!(f.is_empty() && starts == FADE_STARTS_PER_SWEEP);
+        // First sweep: the fade begins (the car with whoever sits in it).
+        assert_eq!(f.removable(car, true, &[rider], 1_000, 1_000, &mut starts), FadeStep::Started);
+        assert_eq!(f.removable(walker, false, &[], 1_000, 1_000, &mut starts), FadeStep::Started);
+        assert_eq!(starts, FADE_STARTS_PER_SWEEP - 2);
+        assert!(f.is_fading(car) && f.is_fading(rider) && f.is_fading(walker));
+        // The alpha goes down over the second: solid, half, gone.
+        assert_eq!(f.alphas(1_000, 1_000).0, vec![(car, 255), (rider, 255), (walker, 255)]);
+        assert_eq!(f.alphas(1_500, 1_000).0[0], (car, 128));
+        assert_eq!(fade_alpha(1_000, 1_000), 0);
+        assert_eq!(fade_alpha(5_000, 1_000), 0);
+        // Sweeps during the fade leave it; after it, it is removed (then forgotten).
+        assert_eq!(f.removable(car, true, &[rider], 1_500, 1_000, &mut starts), FadeStep::Fading);
+        assert_eq!(f.removable(car, true, &[rider], 2_000, 1_000, &mut starts), FadeStep::Remove);
+        f.removed(car);
+        assert!(!f.is_fading(car) && !f.is_fading(rider));
+        assert_eq!(f.take_counts(), (2, 1));
+        assert_eq!(f.take_counts(), (0, 0));
+    }
+
+    #[test]
+    fn fades_respect_their_limits_and_what_must_stay_is_made_solid_again() {
+        let mut f = FadeBook::new();
+        // At most FADE_STARTS_PER_SWEEP new fades a sweep, FADE_MAX at once.
+        let mut starts = FADE_STARTS_PER_SWEEP;
+        let started = (0..40u64).filter(|&i| f.removable(0x1000 + i, false, &[], 0, 1_000, &mut starts) == FadeStep::Started).count();
+        assert_eq!(started, FADE_STARTS_PER_SWEEP);
+        assert_eq!(f.removable(0x9999, false, &[], 0, 1_000, &mut 0), FadeStep::Wait);
+        for sweep in 0..10u64 {
+            let mut starts = FADE_STARTS_PER_SWEEP;
+            for i in 0..100u64 {
+                let _ = f.removable(0x2000 + sweep * 100 + i, false, &[], 0, 1_000, &mut starts);
+            }
+        }
+        assert_eq!(f.len(), FADE_MAX);
+        // A cop while wanted, a car a player got into: the fade is called off, it and its riders
+        // are made solid again.
+        let mut f = FadeBook::new();
+        let mut starts = 4;
+        f.removable(0xA, true, &[0xB], 0, 1_000, &mut starts);
+        f.removable(0xC, false, &[], 0, 1_000, &mut starts);
+        assert_eq!(f.keep(0xA), vec![0xA, 0xB]);
+        assert_eq!(f.keep(0xA), Vec::<u64>::new(), "once");
+        // A rider gone from the game is dropped; a fade no sweep saw for FADE_STALE_MS is called off.
+        f.removable(0xD, true, &[0xE, 0xF], 0, 1_000, &mut starts);
+        f.gone(0xE);
+        assert_eq!(f.alphas(500, 1_000).0.iter().map(|a| a.0).collect::<Vec<_>>(), vec![0xC, 0xD, 0xF]);
+        let _ = f.removable(0xD, true, &[], 2_000, 1_000, &mut starts);
+        let (alphas, solid) = f.alphas(FADE_STALE_MS + 100, 1_000);
+        assert_eq!(solid, vec![0xC]);
+        assert_eq!(alphas, vec![(0xD, 0), (0xF, 0)]);
+        // Following ended: everything solid again.
+        assert_eq!(f.clear(), vec![0xD, 0xF]);
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn an_owner_sends_what_is_nearest_to_the_nearest_group_player_first() {
+        let owner = [0.0, 0.0, 0.0];
+        let follower = [200.0, 0.0, 0.0];
+        // The scan reaches past the owner's radius to cover the follower's, up to 150 m more.
+        assert_eq!(group_scan_reach(owner, &[], 320.0), 320.0);
+        assert_eq!(group_scan_reach(owner, &[follower], 320.0), 470.0);
+        assert_eq!(group_scan_reach(owner, &[[50.0, 0.0, 0.0]], 320.0), 370.0);
+        // Cars at 10 m from the owner, 5 m from the follower, 100 m from both, and beyond both.
+        let mut cars = vec![("mid", [100.0, 0.0, 0.0]), ("by owner", [10.0, 0.0, 0.0]), ("by follower", [205.0, 0.0, 0.0]), ("far", [600.0, 0.0, 0.0])];
+        rank_for_group(&mut cars, |c| c.1, &[owner, follower], 320.0, 8);
+        assert_eq!(cars.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["by follower", "by owner", "mid"]);
+        // Within the cap: the closest to anyone are kept, whoever is closest to them.
+        let mut cars = vec![("a", [60.0, 0.0, 0.0]), ("b", [195.0, 0.0, 0.0]), ("c", [2.0, 0.0, 0.0])];
+        rank_for_group(&mut cars, |c| c.1, &[owner, follower], 320.0, 2);
+        assert_eq!(cars.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["c", "b"]);
+        // Alone: nearest to the owner, within its radius.
+        let mut cars = vec![("a", [60.0, 0.0, 0.0]), ("b", [330.0, 0.0, 0.0]), ("c", [2.0, 0.0, 0.0])];
+        rank_for_group(&mut cars, |c| c.1, &[owner], 320.0, 8);
+        assert_eq!(cars.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["c", "a"]);
+    }
+
+    fn person(entity: u64, x: f32, dead: bool) -> LifeSeen {
+        LifeSeen { entity, car: false, model: 0xAB, pos: [x, 0.0, 0.0], dead, blown: false }
+    }
+
+    fn vehicle(entity: u64, x: f32, dead: bool, blown: bool) -> LifeSeen {
+        LifeSeen { entity, car: true, model: 0xCA, pos: [x, 0.0, 0.0], dead, blown }
+    }
+
+    #[test]
+    fn kills_and_wrecks_of_your_own_are_told_once_each_and_sent_twice() {
+        use tides_coop_proto::life;
+        let t0 = Instant::now();
+        let mut b = LifeBook::default();
+        let yours = |_: u8, _: [f32; 3]| true;
+        // First reading: already dead people / wrecked cars bring nothing.
+        assert!(b.observe(&[person(1, 5.0, false), person(2, 6.0, true), vehicle(3, 9.0, false, false), vehicle(4, 9.0, true, true)], yours, t0).is_empty());
+        // Person 1 dies, car 3 is wrecked: two events with their own ids.
+        let ev = b.observe(&[person(1, 5.5, true), vehicle(3, 9.0, true, false)], yours, t0 + ms(250));
+        assert_eq!(ev.iter().map(|e| (e.id, e.kind, e.model)).collect::<Vec<_>>(), vec![(1, life::KILLED, 0xAB), (2, life::WRECKED, 0xCA)]);
+        assert_eq!(ev[0].pos, [5.5, 0.0, 0.0]);
+        // Then car 3 blows up: one more; the dead stay dead (nothing again).
+        let ev = b.observe(&[person(1, 5.5, true), vehicle(3, 9.0, true, true)], yours, t0 + ms(500));
+        assert_eq!(ev.iter().map(|e| (e.id, e.kind)).collect::<Vec<_>>(), vec![(3, life::EXPLODED)]);
+        assert!(b.observe(&[person(1, 5.5, true), vehicle(3, 9.0, true, true)], yours, t0 + ms(750)).is_empty());
+        assert_eq!(b.told, 3);
+        // Each goes twice, 200 ms apart, then no more.
+        assert_eq!(b.take_out(t0 + ms(750)).len(), 3);
+        assert!(b.take_out(t0 + ms(800)).is_empty());
+        assert_eq!(b.take_out(t0 + ms(960)).len(), 3);
+        assert!(b.take_out(t0 + ms(2_000)).is_empty());
+        // Not the player's (someone else's shot, far away): not told.
+        assert!(b.observe(&[person(7, 50.0, false)], yours, t0 + ms(1_000)).is_empty());
+        assert!(b.observe(&[person(7, 50.0, true)], |_, _| false, t0 + ms(1_250)).is_empty());
+        // A slot that holds another person now is a new person (no event for the swap).
+        assert!(b.observe(&[person(8, 1.0, false)], yours, t0 + ms(1_500)).is_empty());
+        assert!(b.observe(&[LifeSeen { model: 0xEE, ..person(8, 1.0, true) }], yours, t0 + ms(1_750)).is_empty());
+        // One another player's event was applied to: not told back.
+        b.observe(&[person(9, 1.0, false)], yours, t0 + ms(2_000));
+        b.applied_to(9, t0 + ms(2_100));
+        assert!(b.observe(&[person(9, 1.0, true)], yours, t0 + ms(2_250)).is_empty());
+        // Watched four times a second.
+        assert!(b.scan_due(t0));
+        assert!(!b.scan_due(t0 + ms(200)));
+        assert!(b.scan_due(t0 + LIFE_WATCH_EVERY));
+    }
+
+    #[test]
+    fn other_players_events_are_taken_once_unless_their_traffic_is_shared() {
+        use tides_coop_proto::{LifeEvent, life};
+        let t0 = Instant::now();
+        let mut b = LifeBook::default();
+        let e = |id: u16| LifeEvent { id, kind: life::KILLED, model: 0xAB, pos: [0.0; 3] };
+        assert_eq!(b.accept(2, &[e(1), e(2)], false, t0), vec![e(1), e(2)]);
+        // A resend, or the same ids again: once.
+        assert!(b.accept(2, &[e(1), e(2)], false, t0 + ms(200)).is_empty());
+        // Another player's ids are theirs.
+        assert_eq!(b.accept(3, &[e(1)], false, t0 + ms(200)), vec![e(1)]);
+        // A player whose traffic we share: their kills reach us as traffic.
+        assert!(b.accept(4, &[e(5)], true, t0).is_empty());
+        assert_eq!((b.taken_in, b.ignored), (3, 1));
+        // Ids are remembered for a while, then may come again (the counter wrapped).
+        assert_eq!(b.accept(2, &[e(1)], false, t0 + LIFE_SEEN_KEEP + ms(1)), vec![e(1)]);
+    }
+
+    #[test]
+    fn an_event_is_applied_to_the_nearest_living_one_of_its_model_within_a_few_metres() {
+        use tides_coop_proto::{LifeEvent, life};
+        let kill = LifeEvent { id: 1, kind: life::KILLED, model: 0xAB, pos: [0.0; 3] };
+        let people = [person(1, 2.5, false), person(2, 1.0, true), person(3, 1.5, false), LifeSeen { model: 0xEE, ..person(4, 0.2, false) }, vehicle(5, 0.1, false, false)];
+        // The nearest living one of that model (not the dead one, not another model, not a car).
+        assert_eq!(life_match(&kill, &people), Some(3));
+        assert_eq!(life_match(&kill, &[person(1, LIFE_MATCH_PED_M + 0.1, false)]), None, "too far");
+        assert_eq!(life_match(&kill, &[]), None);
+        // Cars: a wreck needs a car still running, a blast one not yet blown up.
+        let wreck = LifeEvent { kind: life::WRECKED, model: 0xCA, ..kill };
+        let blast = LifeEvent { kind: life::EXPLODED, ..wreck };
+        let cars = [vehicle(6, 1.0, true, false), vehicle(7, 4.0, false, false)];
+        assert_eq!(life_match(&wreck, &cars), Some(7));
+        assert_eq!(life_match(&blast, &cars), Some(6));
+        assert_eq!(life_match(&blast, &[vehicle(8, 1.0, true, true)]), None);
+        assert_eq!(life_match(&wreck, &[vehicle(9, LIFE_MATCH_CAR_M + 0.5, false, false)]), None);
     }
 }

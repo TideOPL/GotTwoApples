@@ -1,7 +1,8 @@
 //! Six bots against a server running in this process, over a bad network (10% of packets lost and
 //! up to 30 ms of jitter, both ways): everyone must see everyone, every driven car must have
-//! exactly one controller, and a car must change hands. The bots are the `tides-bots` program's
-//! own code (`src/bots`).
+//! exactly one controller, and a car must change hands; player states are passed on at once to the
+//! builds that ask, never to an older one. The bots are the `tides-bots` program's own code
+//! (`src/bots`).
 
 #[path = "../src/bots/mod.rs"]
 #[allow(dead_code)]
@@ -32,6 +33,8 @@ fn six_bots_over_a_lossy_network_stay_in_sync() {
         // Short drives and walks, so cars change hands a few times in the run.
         drive_secs: (1.5, 2.5),
         walk_secs: (0.5, 1.0),
+        // The last bot plays a build from before player updates.
+        old_players: 1,
         ..BotsConfig::default()
     };
     let mut lines = Vec::new();
@@ -42,6 +45,22 @@ fn six_bots_over_a_lossy_network_stay_in_sync() {
 
     assert!(report.ok(), "the bots found problems:\n{summary}");
     assert_eq!(report.drivers, 3);
+
+    // Player states: this build's bots send 30 a second and get the others' passed on at once
+    // (sooner than in the next snapshot); the older build sends 20 and gets none, only snapshots.
+    let secs = report.elapsed.as_secs_f64();
+    let (old, new): (Vec<_>, Vec<_>) = report.bots.iter().partition(|b| b.old_build);
+    assert_eq!((old.len(), new.len()), (1, 5));
+    let rate = |b: &bots::BotReport| b.stats.states_sent as f64 / secs;
+    for b in &new {
+        assert!(rate(b) > 24.0 && rate(b) < 33.0, "{} sent {:.1} states a second\n{summary}", b.name, rate(b));
+        assert!(b.stats.updates as f64 > 20.0 * secs, "{} got {} player updates\n{summary}", b.name, b.stats.updates);
+    }
+    assert!(rate(old[0]) > 16.0 && rate(old[0]) < 22.0, "the older build sent {:.1} a second\n{summary}", rate(old[0]));
+    assert_eq!(old[0].stats.updates, 0);
+    let relay_new = new.iter().filter_map(|b| b.stats.relay.mean()).sum::<f64>() / new.len() as f64;
+    let relay_old = old[0].stats.relay.mean().expect("the older build measured relays");
+    assert!(relay_new + 10.0 < relay_old, "states passed on at once arrive sooner: {relay_new:.0} ms vs {relay_old:.0} ms\n{summary}");
 
     // Everyone joined and saw everyone.
     let ids: Vec<u16> = report.bots.iter().map(|b| b.stats.player_id.unwrap_or_else(|| panic!("{} never joined\n{summary}", b.name))).collect();

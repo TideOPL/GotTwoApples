@@ -359,9 +359,10 @@ impl BotTraffic {
         client.traffic_hits(&[h])
     }
 
-    /// Owners: hits on our traffic (the server passes on only what our followers did). Returns
-    /// problems.
-    pub fn on_hits(&mut self, h: &TrafficHits, me: u16, now: Instant) -> Vec<String> {
+    /// Owners: hits on our traffic (the server passes on only what our followers did: players
+    /// our role names, or `following`, those whose own role says they follow us while ours is a
+    /// packet behind). Returns problems.
+    pub fn on_hits(&mut self, h: &TrafficHits, me: u16, following: &[u16], now: Instant) -> Vec<String> {
         let mut problems = Vec::new();
         if self.role.role != RoleKind::Owner || self.round1 {
             let late = !self.round1
@@ -375,7 +376,7 @@ impl BotTraffic {
         }
         let t = self.street.map_or(0.0, |(_, since)| now.duration_since(since).as_secs_f32());
         for hit in &h.hits {
-            if hit.attacker == 0 || hit.attacker == me || !self.role.members.contains(&hit.attacker) {
+            if hit.attacker == 0 || hit.attacker == me || !(self.role.members.contains(&hit.attacker) || following.contains(&hit.attacker)) {
                 problems.push(format!("a hit on player {me}'s traffic came from player {}, not one of its followers {:?}", hit.attacker, self.role.members));
             }
             if hit.car || hit.kind != hit::KILLED || !self.hits_seen.insert((hit.attacker, hit.seq)) {
@@ -504,6 +505,10 @@ pub struct SharedTraffic {
     pub new_owner: Option<u16>,
     /// Players that play a build before round 2.
     pub round1: HashSet<u16>,
+    /// Each bot that follows someone's traffic, by its own latest role (follower → owner), as of
+    /// the last [`SharedTraffic::check_roles`]: when a player joins a group the server tells both
+    /// at once, and the owner's role can arrive a resend (500 ms) after the follower's first hit.
+    pub followers: HashMap<u16, u16>,
 }
 
 /// Whether `l` is the look patrol car `model` was sent with.
@@ -575,6 +580,7 @@ impl SharedTraffic {
     /// other, or a follower of a non-owner, for longer than [`ROLE_SLACK`] are problems.
     pub fn check_roles(&mut self, roles: &[(u16, TrafficRole, [f32; 3])], now: Instant) -> Vec<(String, String)> {
         let mut out = Vec::new();
+        self.followers = roles.iter().filter(|(_, r, _)| r.role == RoleKind::Follower).map(|(id, r, _)| (*id, r.owner)).collect();
         let owners: Vec<&(u16, TrafficRole, [f32; 3])> = roles.iter().filter(|(_, r, _)| r.role == RoleKind::Owner).collect();
         let mut pairs = Vec::new();
         for (i, a) in owners.iter().enumerate() {
@@ -606,5 +612,37 @@ impl SharedTraffic {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hits_count_from_followers_by_either_sides_latest_role() {
+        let t0 = Instant::now();
+        let mut b = BotTraffic::new(false);
+        let role = |members: Vec<u16>| TrafficRole { role: RoleKind::Owner, owner: 1, members, taken: vec![], round2: true, police: true };
+        b.on_role(role(vec![3, 4]), t0, [0.0; 3]);
+        let kill = |attacker: u16, seq: u16| TrafficHits {
+            session: 0,
+            hits: vec![TrafficHit { id: OWN_KEY_BASE + 1, car: false, kind: hit::KILLED, seq, attacker, ..TrafficHit::default() }],
+        };
+        // A follower our role names: fine.
+        assert!(b.on_hits(&kill(3, 1), 1, &[], t0).is_empty());
+        // Player 2 just joined: its role says it follows us, ours is a packet behind. Fine.
+        assert!(b.on_hits(&kill(2, 1), 1, &[2], t0).is_empty());
+        // A player neither side says follows us: the server passed on what it should not have.
+        let p = b.on_hits(&kill(5, 1), 1, &[2], t0);
+        assert!(p.len() == 1 && p[0].contains("from player 5"), "{p:?}");
+        assert_eq!(b.hits_got, 3, "applied all the same: the problem is what fails the run");
+        // And the rules on roles: Ann (2) follows a player who owns, Cat (6) someone who does not.
+        let mut sh = SharedTraffic::default();
+        let r = |role: RoleKind, owner: u16| TrafficRole { role, owner, members: vec![], taken: vec![], round2: true, police: true };
+        sh.check_roles(&[(1, r(RoleKind::Owner, 1), [0.0; 3]), (2, r(RoleKind::Follower, 1), [0.0; 3]), (6, r(RoleKind::Follower, 9), [0.0; 3])], t0);
+        assert_eq!(sh.followers.get(&2), Some(&1));
+        assert_eq!(sh.followers.get(&6), Some(&9));
+        assert!(!sh.followers.contains_key(&1));
     }
 }

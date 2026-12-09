@@ -1337,9 +1337,24 @@ fn ensure_input_thread() {
         let _ = std::thread::Builder::new()
             .name("menyoo-dx12-input".into())
             .spawn(|| {
+                let mut last_wp_poll = std::time::Instant::now()
+                    .checked_sub(Duration::from_millis(500))
+                    .unwrap_or_else(std::time::Instant::now);
                 loop {
                     poll_keyboard_now();
                     tick_larp_hold();
+                    // Lightweight 2 Hz read-only waypoint tracker poll when menu is closed
+                    // so pins placed/moved while paused in the Pause Map are captured immediately.
+                    if !cfg!(test)
+                        && enabled()
+                        && !BRIDGE.menu_open.load(Ordering::Relaxed)
+                        && last_wp_poll.elapsed() >= Duration::from_millis(500)
+                    {
+                        last_wp_poll = std::time::Instant::now();
+                        if let Some((base, rvas)) = hook::active_base_and_rvas() {
+                            let _ = trainer::read_active_waypoint_detailed(base, &rvas);
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(8));
                 }
             });
@@ -2348,10 +2363,16 @@ pub fn record_present_overlay(
         }
         return false;
     }
+    // Match physical overlay canvas & GPU texture 1:1 to the live DX12 backbuffer
+    // resolution (e.g. 2560x1440, 3840x2160, 3440x1440) so text and edges render razor-sharp
+    // with zero bilinear upscaling blur.
+    let resized = rt.renderer.set_output_size(size.0, size.1);
+    let canvas_size = (rt.renderer.canvas.width, rt.renderer.canvas.height);
     // Re-rasterize on dirty flag, live SDK v2 plugin 2D draws, or P2P Co-Op 3D nametags
-    // (throttled to ~30 Hz), or immediately if the GPU surface was just created / recreated
-    // or external HUD elements just turned off and need a transparent clear frame.
-    let need_gpu_upload = gpu::surface_needs_upload(device);
+    // (throttled to ~30 Hz), or immediately if the GPU surface was just created / recreated,
+    // the swapchain resolution changed, or external HUD elements just turned off.
+    let need_gpu_upload =
+        resized || gpu::surface_needs_upload(device, canvas_size.0, canvas_size.1);
     let should_render = need_gpu_upload
         || need_ext_clear
         || ((rt.state.dirty || has_ext_draws)
@@ -2369,7 +2390,16 @@ pub fn record_present_overlay(
     } else {
         rt.renderer.last_upload_rect()
     };
-    gpu::record_overlay_rect(device, list, back, format, size, dirty_pixels, dirty_rect)
+    gpu::record_overlay_rect(
+        device,
+        list,
+        back,
+        format,
+        size,
+        canvas_size,
+        dirty_pixels,
+        dirty_rect,
+    )
 }
 
 /// Cached optional real DirectX 12 3D gameplay backdrop PNG (`frame-3655.png` / `backdrop.png`)

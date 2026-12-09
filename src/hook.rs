@@ -2569,9 +2569,13 @@ struct CoopPeerSide {
     leader_try: Option<Instant>,
     /// Last time a standing person was turned to face the way the player faces.
     face_at: Option<Instant>,
-    /// Pace of the last walk order (0 none, 1 walk, 2 run, 3 sprint) and when it was given.
+    /// Pace of the last walk order (0 none, 1 walk, 2 run, 3 sprint) and when it was given. With
+    /// go-straight walking (`coop::loco`): non-zero while an order of ours is in place; the
+    /// action code sets 0 when it replaces the copy's task.
     pace: u8,
     pace_at: Option<Instant>,
+    /// Go-straight walking (`coop::loco`, no hidden leader).
+    loco: crate::coop::loco::Walker,
     /// Since when the person has been well behind; if the walk orders never work, they are moved
     /// directly instead (the old way).
     far_since: Option<Instant>,
@@ -2627,7 +2631,7 @@ struct CoopPeerSide {
 }
 
 /// What has been done to a car shown for co-op (its look), per car.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CoopCarSide {
     entity: u64,
     looks_ver: u32,
@@ -2642,6 +2646,12 @@ struct CoopCarSide {
     damage_logged: Option<[f32; 3]>,
     /// Police: the siren state set on it (after its look).
     siren_state: crate::coop::sync::SirenApply,
+    /// Its co-op id (for the logs once it is no longer drawn).
+    vehicle_id: u16,
+    /// Driven by its driver's controls (docs/research/carinput).
+    inputs: CarInputSide,
+    /// Its entity id when that started: the release write goes to this car only.
+    inputs_id: Option<u32>,
 }
 
 impl CoopCarSide {
@@ -2657,6 +2667,9 @@ impl CoopCarSide {
             horn_logged: false,
             damage_logged: None,
             siren_state: crate::coop::sync::SirenApply::default(),
+            vehicle_id: 0,
+            inputs: CarInputSide::default(),
+            inputs_id: None,
         }
     }
 }
@@ -2675,6 +2688,7 @@ impl CoopPeerSide {
             face_at: None,
             pace: 0,
             pace_at: None,
+            loco: crate::coop::loco::Walker::default(),
             far_since: None,
             follow_broken: false,
             acts_seen: None,
@@ -3035,9 +3049,436 @@ fn read_coop_car_reading(base: u64, rvas: &RvaTable, veh: u64, horn_ped: Option<
         let f: extern "system" fn(u64) -> f32 =
             unsafe { std::mem::transmute((base + rvas.fn_veh_get_steering_from_comp) as usize) };
         r.steer = Some(f(c)).filter(|a| a.is_finite());
+        // At its wheel: your throttle, brake and handbrake too, so copies of it are driven by them
+        // (docs/research/carinput/NOTES.md §11.2).
+        if horn_ped.is_some() {
+            r.controls = read_car_controls(base, rvas, c);
+            log_our_car_inputs(c, r.steer, r.controls);
+        }
     }
     r.damage = read_car_parts(base, rvas, veh);
     r
+}
+
+// ---- Co-op: car copies driven by their driver's own controls -------------------------------
+//
+// docs/research/carinput/NOTES.md §11: every car's control-input component (steering, throttle,
+// brake, handbrake keyed by `joaat(name) << 32`) is written each frame for a copy whose driver
+// sends their controls, with the forced flag, so the game's own physics drives it; a light
+// velocity correction keeps it on their track (`coop::cars::correct`). What to write and when is
+// `coop::cars` (tested there); this is the game side.
+
+/// The control-input component's cached steering wheel angle (radians, NOTES §2).
+const CI_WHEEL_ANGLE_OFF: u64 = 0x148;
+/// Its current values: count (u32) and pointer to 16-byte entries `{u32 0, u32 hash, value(8)}`.
+const CI_VALUES_COUNT_OFF: u64 = 0x1C;
+const CI_VALUES_PTR_OFF: u64 = 0x20;
+
+/// Your car's throttle, brake and handbrake from its control-input component `comp` (None when
+/// a getter key is missing: then no controls are sent and copies are moved by velocity).
+fn read_car_controls(base: u64, rvas: &RvaTable, comp: u64) -> Option<(f32, f32, bool)> {
+    if rvas.fn_veh_get_throttle_from_comp == 0 || rvas.fn_veh_get_brake_from_comp == 0 || rvas.fn_veh_get_handbrake_from_comp == 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            crate::coop::coop_log(
+                "carinput: veh_get_throttle_from_comp / veh_get_brake_from_comp / veh_get_handbrake_from_comp not in rvas.json: your controls are not sent, copies of your car are moved by velocity",
+            );
+        }
+        return None;
+    }
+    // SAFETY: verified `(Comp*) -> f32` / `(Comp*) -> bool` getters (NOTES §7); `comp` is the
+    // component `veh_steer_comp` returned this frame (non-null).
+    let get_f = |rva: u64| {
+        let f: extern "system" fn(u64) -> f32 = unsafe { std::mem::transmute((base + rva) as usize) };
+        f(comp)
+    };
+    let throttle = get_f(rvas.fn_veh_get_throttle_from_comp);
+    let brake = get_f(rvas.fn_veh_get_brake_from_comp);
+    let hb: extern "system" fn(u64) -> u8 = unsafe { std::mem::transmute((base + rvas.fn_veh_get_handbrake_from_comp) as usize) };
+    let handbrake = hb(comp) & 1 != 0;
+    (throttle.is_finite() && brake.is_finite()).then_some((throttle, brake, handbrake))
+}
+
+static CARINPUT_SENDER_LOG: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `carinput: our car inputs ...`, once a second while you drive (NOTES §12.2).
+fn log_our_car_inputs(comp: u64, steer: Option<f32>, controls: Option<(f32, f32, bool)>) {
+    let now = Instant::now();
+    let mut at = CARINPUT_SENDER_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+        return;
+    }
+    *at = Some(now);
+    let wheel = trainer::safe_read::<f32>((comp + CI_WHEEL_ANGLE_OFF) as usize).filter(|a| a.is_finite());
+    let (t, b, h) = controls.map_or(("?".to_owned(), "?".to_owned(), "?".to_owned()), |(t, b, h)| (format!("{t:.2}"), format!("{b:.2}"), u8::from(h).to_string()));
+    crate::coop::coop_log(&format!(
+        "carinput: our car inputs steer {} thr {t} brk {b} hb {h} wheel {} mrad (comp {comp:#x})",
+        steer.map_or_else(|| "?".to_owned(), |s| format!("{s:.2}")),
+        wheel.map_or_else(|| "?".to_owned(), |w| format!("{:.0}", w * 1000.0)),
+    ));
+}
+
+/// How a copy's controls are written (NOTES §11.5): straight into its component, or through the
+/// script native's implementation (fallback 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CiWriter {
+    Store,
+    Native,
+}
+
+impl CiWriter {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Store => "veh_ci_store, forced",
+            Self::Native => "veh_set_ci_float_h, forced (fallback 2)",
+        }
+    }
+}
+
+/// The way to write controls with these keys and this tuning (None: neither key, so copies are
+/// moved by velocity as before).
+fn car_input_writer(rvas: &RvaTable, t: &crate::coop::cars::InputTuning) -> Option<CiWriter> {
+    let store = rvas.fn_veh_ci_store != 0 && rvas.ped_entity_id != 0;
+    let native = rvas.fn_veh_set_ci_float_h != 0;
+    match (t.native, store, native) {
+        (true, _, true) | (_, false, true) => Some(CiWriter::Native),
+        (_, true, _) => Some(CiWriter::Store),
+        _ => None,
+    }
+}
+
+/// A control-input value as the component stores it: `{f32, u32 type}` (type 0 = float), read
+/// with an aligned 16-byte load, so it is 16-aligned (NOTES §11.1).
+#[repr(C, align(16))]
+struct CiValue {
+    v: f32,
+    ty: u32,
+    _pad: [u32; 2],
+}
+
+/// Writes the four controls into copy `veh` for this frame (forced: wins against every other
+/// writer). False when the copy has no id or script handle (nothing written).
+fn write_car_inputs(base: u64, rvas: &RvaTable, writer: CiWriter, veh: u64, i: &crate::coop::cars::VehInputs) -> bool {
+    use crate::coop::cars::{CI_FORCED, CI_KEYS, ci_key64, input_values};
+    let vals = input_values(i);
+    match writer {
+        CiWriter::Store => {
+            let Some(id) = coop_entity_id(rvas, veh) else {
+                return false;
+            };
+            // SAFETY: verified `veh_ci_store(u32 id, u64 key64, const CiValue* /*16-aligned*/, u32
+            // flags)` (NOTES §3, §11.1); it finds the component from the id, null-checks it and
+            // refuses unknown or disabled keys itself.
+            let f: extern "system" fn(u32, u64, *const CiValue, u32) = unsafe { std::mem::transmute((base + rvas.fn_veh_ci_store) as usize) };
+            for ((_, hash), v) in CI_KEYS.iter().zip(vals) {
+                let val = CiValue { v, ty: 0, _pad: [0; 2] };
+                f(id, ci_key64(*hash), &val, CI_FORCED);
+            }
+        }
+        CiWriter::Native => {
+            let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+                return false;
+            };
+            // SAFETY: verified `veh_set_ci_float_h(&ScriptHandle, u64 hash /*joaat, low 32 bits*/,
+            // f32, u32 flags)` (NOTES §9): resolves the handle and the component and null-checks both.
+            let f: extern "system" fn(*const trainer::ScriptHandle, u64, f32, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_ci_float_h) as usize) };
+            for ((_, hash), v) in CI_KEYS.iter().zip(vals) {
+                f(&h, u64::from(*hash), v, CI_FORCED);
+            }
+        }
+    }
+    true
+}
+
+/// What the copy's component holds for the four keys (the value if written in the last resolve
+/// or latched, else the key's default): the read-back check. None without `veh_ci_fetch` or a
+/// component.
+fn read_car_inputs_back(base: u64, rvas: &RvaTable, comp: Option<u64>) -> Option<[f32; 4]> {
+    use crate::coop::cars::{CI_KEYS, ci_key64};
+    let comp = comp?;
+    if rvas.fn_veh_ci_fetch == 0 {
+        return None;
+    }
+    // SAFETY: verified `veh_ci_fetch(Comp*, CiValue* out8, u64 key64) -> CiValue*` (NOTES §7):
+    // returns the stored value or `out` filled with the default; `comp` is non-null.
+    let f: extern "system" fn(u64, *mut CiValue, u64) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_veh_ci_fetch) as usize) };
+    let mut got = [0.0f32; 4];
+    for (g, (_, hash)) in got.iter_mut().zip(CI_KEYS) {
+        let mut out = CiValue { v: 0.0, ty: 0, _pad: [0; 2] };
+        let p = f(comp, &mut out, ci_key64(hash));
+        let (v, ty) = if p == (&raw const out) as u64 {
+            (out.v, out.ty & 0xFF)
+        } else {
+            (trainer::safe_read::<f32>(p as usize)?, trainer::safe_read::<u8>((p + 4) as usize)?.into())
+        };
+        // An int value reads as 0.0, as the game's own float getter does (NOTES §7).
+        *g = if ty == 0 && v.is_finite() { v } else { 0.0 };
+    }
+    Some(got)
+}
+
+/// One key's definition (`veh_ci_def_of`) and its current value's enabled and flags bytes.
+struct CiKeyInfo {
+    ty: u32,
+    default: f32,
+    min: f32,
+    max: f32,
+    mode: u32,
+    flags: u32,
+    enabled: Option<u8>,
+    value_flags: Option<u8>,
+}
+
+/// What copy `veh`'s component says about one key (None: no definition, so the car does not
+/// have it). Read once per copy, not per frame.
+fn read_ci_key(base: u64, rvas: &RvaTable, comp: u64, hash: u32) -> Option<CiKeyInfo> {
+    if rvas.fn_veh_ci_def_of == 0 {
+        return None;
+    }
+    // SAFETY: verified `veh_ci_def_of(Comp*, u64 key64) -> KeyDef*` or null (NOTES §2).
+    let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_veh_ci_def_of) as usize) };
+    let d = f(comp, crate::coop::cars::ci_key64(hash));
+    if d < 0x10000 {
+        return None;
+    }
+    let rd_u = |o: u64| trainer::safe_read::<u32>((d + o) as usize);
+    let rd_f = |o: u64| trainer::safe_read::<f32>((d + o) as usize);
+    let mut info = CiKeyInfo { ty: rd_u(0)?, default: rd_f(4)?, min: rd_f(8)?, max: rd_f(0xC)?, mode: rd_u(0x10)?, flags: rd_u(0x14)?, enabled: None, value_flags: None };
+    // The current value's entry: `{u32 0, u32 hash, value(8)}`, enabled at value+5, flags at +6.
+    let n = trainer::safe_read::<u32>((comp + CI_VALUES_COUNT_OFF) as usize).unwrap_or(0).min(64);
+    let entries = trainer::safe_read::<u64>((comp + CI_VALUES_PTR_OFF) as usize).unwrap_or(0);
+    if entries > 0x10000 {
+        for k in 0..u64::from(n) {
+            let e = entries + 16 * k;
+            if trainer::safe_read::<u32>((e + 4) as usize) == Some(hash) {
+                info.enabled = trainer::safe_read::<u8>((e + 8 + 5) as usize);
+                info.value_flags = trainer::safe_read::<u8>((e + 8 + 6) as usize);
+                break;
+            }
+        }
+    }
+    Some(info)
+}
+
+/// What a copy's side knows about driving it by its driver's controls.
+#[derive(Clone, Default)]
+struct CarInputSide {
+    drive: crate::coop::cars::InputDrive,
+    /// The four keys' ranges, from their definitions (the read-back clamps to them).
+    ranges: crate::coop::cars::KeyRanges,
+    /// The definitions were logged (once per copy).
+    defs_logged: bool,
+    /// `veh_set_ci_enabled_h` was tried (once per copy, NOTES §11.5 fallback 1).
+    enable_tried: bool,
+    /// The copy has no control component (logged once).
+    no_comp_logged: bool,
+}
+
+/// Logs the four keys' definitions of a copy once (NOTES §12.1), keeps their ranges, and turns
+/// on any key found off (fallback 1).
+fn log_copy_ci_defs(base: u64, rvas: &RvaTable, ci: &mut CarInputSide, id: u16, veh: u64, comp: u64) {
+    use crate::coop::cars::CI_KEYS;
+    ci.defs_logged = true;
+    let mut off = Vec::new();
+    for (k, (name, hash)) in CI_KEYS.iter().enumerate() {
+        match read_ci_key(base, rvas, comp, *hash) {
+            Some(d) => {
+                ci.ranges[k] = (d.min.is_finite() && d.max.is_finite() && d.min <= d.max).then_some((d.min, d.max));
+                crate::coop::coop_log(&format!(
+                    "carinput: copy #{id} comp {comp:#x} def {name} type {} default {:.2} min {:.2} max {:.2} mode {} flags {:#x} enabled {} (value flags {})",
+                    d.ty,
+                    d.default,
+                    d.min,
+                    d.max,
+                    d.mode,
+                    d.flags,
+                    d.enabled.map_or_else(|| "?".to_owned(), |e| e.to_string()),
+                    d.value_flags.map_or_else(|| "?".to_owned(), |f| format!("{f:#x}")),
+                ));
+                if d.enabled == Some(0) {
+                    off.push((*name, *hash));
+                }
+            }
+            None if rvas.fn_veh_ci_def_of == 0 => {}
+            None => crate::coop::coop_log(&format!("carinput: copy #{id} comp {comp:#x}: no definition for {name} (writes to it are refused)")),
+        }
+    }
+    if !off.is_empty() {
+        ci.enable_tried = true;
+        enable_copy_ci_keys(base, rvas, id, veh, &off, "found off");
+    }
+}
+
+/// `veh_set_ci_enabled_h(&h, hash, true)` for these keys (NOTES §11.5 fallback 1).
+fn enable_copy_ci_keys(base: u64, rvas: &RvaTable, id: u16, veh: u64, keys: &[(&str, u32)], why: &str) {
+    if rvas.fn_veh_set_ci_enabled_h == 0 {
+        crate::coop::coop_log(&format!("carinput: copy #{id}: keys {why} and veh_set_ci_enabled_h not in rvas.json: left as they are"));
+        return;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return;
+    };
+    // SAFETY: verified `veh_set_ci_enabled_h(&ScriptHandle, u64 hash, bool)` (NOTES §9); resolves
+    // and null-checks the handle and the component.
+    let f: extern "system" fn(*const trainer::ScriptHandle, u64, u8) = unsafe { std::mem::transmute((base + rvas.fn_veh_set_ci_enabled_h) as usize) };
+    for (name, hash) in keys {
+        f(&h, u64::from(*hash), 1);
+        crate::coop::coop_log(&format!("carinput: copy #{id}: key {name} {why}, enabling"));
+    }
+}
+
+/// Engine on and kept on with nobody in it (the copy's wheels need it to drive), once when a
+/// copy starts being driven by its driver's controls. Not when its driver's engine is off.
+fn start_copy_engine(base: u64, rvas: &RvaTable, car: &crate::coop::CoopCarRender) {
+    use crate::coop::vstat;
+    let Some(h) = get_entity_script_handle(base, rvas, car.entity) else {
+        return;
+    };
+    let off = car.status.is_some_and(|s| s.has(vstat::ENGINE)) && car.flags & crate::coop::vflag::ENGINE_ON == 0;
+    if !off && rvas.fn_veh_set_engine_on_h != 0 {
+        // SAFETY: verified `veh_set_engine_on_h(&h, on, instantly, disable_autostart)` (as
+        // `apply_coop_car_status`); the copy is live (checked by the caller).
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8, u8, u8) = unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_on_h) as usize) };
+        f(&h, 1, 1, 1);
+    }
+    if rvas.fn_veh_keep_engine_on_abandoned_h != 0 {
+        // SAFETY: verified `veh_keep_engine_on_abandoned_h(&ScriptHandle, bool)` (NOTES §11.1).
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe { std::mem::transmute((base + rvas.fn_veh_keep_engine_on_abandoned_h) as usize) };
+        f(&h, 1);
+    }
+}
+
+/// Drives a copy whose driver sends their controls (`coop::cars::inputs_wanted` said yes):
+/// writes them for this frame and pulls the copy towards its track by velocity
+/// (`coop::cars::correct`), putting it there past the snap distance, after a jump in the track
+/// or when it lay upside down for a second. Logs want/got once a second.
+#[allow(clippy::too_many_arguments)]
+fn drive_coop_car_by_inputs(
+    base: u64,
+    rvas: &RvaTable,
+    ci: &mut CarInputSide,
+    car: &crate::coop::CoopCarRender,
+    writer: CiWriter,
+    inputs: &crate::coop::cars::VehInputs,
+    tuning: &crate::coop::cars::InputTuning,
+    now_ms: f64,
+) {
+    use crate::coop::cars::{Correction, YAW_FIX_DEG, YAW_FIX_SHARE, correct};
+    use crate::coop::interp;
+    let comp = coop_comp(base, rvas, rvas.fn_veh_steer_comp, car.entity);
+    if comp.is_none() && !ci.no_comp_logged && rvas.fn_veh_steer_comp != 0 {
+        ci.no_comp_logged = true;
+        crate::coop::coop_log(&format!(
+            "carinput: copy #{}: no control component (id {:#x}): its controls cannot be read back",
+            car.vehicle_id,
+            coop_entity_id(rvas, car.entity).unwrap_or(0)
+        ));
+    }
+    if let Some(c) = comp
+        && !ci.defs_logged
+    {
+        log_copy_ci_defs(base, rvas, ci, car.vehicle_id, car.entity, c);
+    }
+    // Read back what last frame's write left, then write this frame's.
+    let got = read_car_inputs_back(base, rvas, comp);
+    ci.drive.check_readback(got, &ci.ranges);
+    // Fallback 1: a second written and never once read back as written: turn the keys on.
+    let s = ci.drive.stats;
+    if !ci.enable_tried && s.checked >= 60 && s.won == 0 {
+        ci.enable_tried = true;
+        enable_copy_ci_keys(base, rvas, car.vehicle_id, car.entity, &crate::coop::cars::CI_KEYS, "never read back as written");
+    }
+    if write_car_inputs(base, rvas, writer, car.entity, inputs) {
+        ci.drive.wrote(inputs);
+    }
+    // The correction, towards where a copy driven by these controls should be now.
+    let target = car.now.map_or((car.pos, car.vel, car.rot), |n| (n.pos, n.vel, n.rot));
+    let Some((r, f, u, cur)) = trainer::read_entity_basis_and_pos(car.entity, rvas) else {
+        return;
+    };
+    let measured = ci.drive.measure(cur, now_ms);
+    let copy_vel = measured.unwrap_or(target.1);
+    let (tr, tf, tu) = interp::basis_from_quat(target.2);
+    let flipped = ci.drive.flipped_too_long(u[2], tu[2], now_ms);
+    let c = correct(tuning, target.0, target.1, cur, copy_vel, car.snapped || flipped);
+    let speed = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    ci.drive.stats.note(&c, speed(copy_vel), speed(target.1));
+    match c.action {
+        Correction::Snap => {
+            let _ = teleport_entity_native(base, rvas, car.entity, target.0, Some((tr, tf)), false);
+            set_entity_velocity_native(base, rvas, car.entity, target.1);
+            ci.drive.moved_to(target.0, target.1, now_ms);
+        }
+        action => {
+            // Heading: left to the steering, unless well off.
+            let have = interp::quat_from_basis(r, f, u);
+            let yaw_off = {
+                let (h, t) = (f[1].atan2(f[0]).to_degrees(), tf[1].atan2(tf[0]).to_degrees());
+                (t - h + 540.0).rem_euclid(360.0) - 180.0
+            };
+            let fixed = yaw_off.abs() > YAW_FIX_DEG && {
+                let (nr, nf, _) = interp::basis_from_quat(interp::slerp(have, target.2, YAW_FIX_SHARE));
+                teleport_entity_native(base, rvas, car.entity, cur, Some((nr, nf)), false)
+            };
+            match action {
+                Correction::Velocity(v) => set_entity_velocity_native(base, rvas, car.entity, v),
+                // Put back the velocity it had, in case turning it took it away.
+                _ if fixed => set_entity_velocity_native(base, rvas, car.entity, copy_vel),
+                _ => {}
+            }
+        }
+    }
+    if let Some(line) = ci.drive.stats.line_due(car.vehicle_id, now_ms) {
+        crate::coop::coop_log(&line);
+    }
+}
+
+/// Once when a copy starts being driven by its driver's controls: engine on, and what is used.
+fn start_coop_car_inputs(base: u64, rvas: &RvaTable, car: &crate::coop::CoopCarRender, writer: CiWriter) {
+    start_copy_engine(base, rvas, car);
+    let (driver, _) = read_vehicle_seats(base, rvas, car.entity);
+    crate::coop::coop_log(&format!(
+        "carinput: copy #{} driven by its driver's controls ({}; read-back {}; driver seat {}; engine kept on {})",
+        car.vehicle_id,
+        writer.describe(),
+        if rvas.fn_veh_ci_fetch != 0 && rvas.fn_veh_steer_comp != 0 { "on" } else { "off: veh_ci_fetch or veh_steer_comp not in rvas.json" },
+        match driver {
+            Some(_) => "taken (their copy, fallback 3 ready)",
+            None => "empty (their copy not seated yet)",
+        },
+        if rvas.fn_veh_keep_engine_on_abandoned_h != 0 { "yes" } else { "no: veh_keep_engine_on_abandoned_h not in rvas.json" },
+    ));
+}
+
+/// The once-only note of why copies are moved by velocity as before (a missing key, or turned off).
+fn log_car_inputs_unavailable(why: crate::coop::cars::InputsOff) {
+    use crate::coop::cars::InputsOff;
+    static SAID: Mutex<Option<InputsOff>> = Mutex::new(None);
+    if !matches!(why, InputsOff::TurnedOff | InputsOff::NoWriter) {
+        return;
+    }
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said == Some(why) {
+        return;
+    }
+    *said = Some(why);
+    crate::coop::coop_log(match why {
+        InputsOff::NoWriter => "carinput: veh_ci_store (and veh_set_ci_float_h) not in rvas.json: car copies are moved by velocity (fallback 4)",
+        _ => "carinput: [coop] car_inputs = false: car copies are moved by velocity (fallback 4)",
+    });
+}
+
+/// Ends driving a copy by its driver's controls: what `InputsOff::release_write` says is
+/// written once (the copy would otherwise keep the last controls), and the release line.
+fn release_coop_car_inputs(base: u64, rvas: &RvaTable, ci: &mut CarInputSide, id: u16, veh: u64, write: Option<crate::coop::cars::VehInputs>, why: crate::coop::cars::InputsOff) {
+    let tuning = crate::coop::cars::input_tuning();
+    if let Some(w) = write
+        && let Some(writer) = car_input_writer(rvas, &tuning)
+    {
+        let _ = write_car_inputs(base, rvas, writer, veh, &w);
+    }
+    crate::coop::coop_log(&ci.drive.stats.release_line(id, why));
 }
 
 /// A car's engine, body and petrol tank health (0..=1: one minus the part's damage, NOTES §11 of
@@ -3130,9 +3571,13 @@ fn log_coop_car_reading(veh: u64, model: u64, flags: u8, status: &crate::coop::V
 /// steering), as `coop::sync::plan_car` says: switches when they change, the horn while held.
 fn apply_coop_car_status(base: u64, rvas: &RvaTable, side: &mut CoopCarSide, car: &crate::coop::CoopCarRender, now: Instant) {
     use crate::coop::sync::{CarPlan, HornAction, plan_car};
-    let Some(status) = car.status else {
+    let Some(mut status) = car.status else {
         return;
     };
+    if side.inputs.drive.is_on() {
+        // Steered by its driver's own steering (docs/research/carinput): no steer bias on top.
+        status.have &= !crate::coop::vstat::STEER;
+    }
     let wheeled = *side.wheeled.get_or_insert_with(|| {
         let w = vehicle_is_road_class_safe(car.entity, rvas);
         crate::coop::coop_log(&format!(
@@ -5542,6 +5987,20 @@ pub fn auto_install_env() -> bool {
 
 pub fn is_installed() -> bool {
     HOOK_INSTALLED.load(Ordering::Acquire)
+}
+
+/// Non-blocking snapshot of the hooked module base and RVA table for lightweight read-only
+/// background observers (such as 2 Hz waypoint recency tracking while paused in the Pause Map).
+pub fn active_base_and_rvas() -> Option<(u64, Arc<RvaTable>)> {
+    if !HOOK_INSTALLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = HOOK_STATE.try_lock().ok()?;
+    let active = guard.as_ref()?;
+    if active.base == 0 || !active.rvas.loaded {
+        return None;
+    }
+    Some((active.base, Arc::clone(&active.rvas)))
 }
 
 pub fn tick_count() -> u64 {
@@ -20688,6 +21147,7 @@ fn apply_clear_waypoint(base: u64, rvas: &RvaTable) {
     let clear_wp: extern "system" fn(u32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_waypoint_off) as usize) };
     clear_wp(2);
+    trainer::reset_waypoint_tracker();
 }
 
 /// Safe cross-map teleport: resolves exact World HeightMap ground Z and arms a short (~0.55s)
@@ -20707,6 +21167,7 @@ fn apply_teleport_safe(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
         dx * dx + dy * dy > 80.0 * 80.0
     });
     write_entity_pos(base, rvas, target, true);
+    trainer::mark_waypoint_teleported([target[0], target[1]]);
     if far_warp {
         if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
             *g = Some((target, 18));
@@ -31144,10 +31605,13 @@ fn traffic_missing_once(bit: u8, what: &str) {
 #[derive(Clone, Copy, Debug)]
 struct TrafficPedSide {
     entity: u64,
+    /// The older walk orders (`[coop] loco = false`, or go-straight missing from rvas.json): the
+    /// point, when, and the pace (0 standing, 1 walk, 2 run, 3 sprint).
     target: [f32; 3],
     at: Option<Instant>,
-    /// 0 standing, 1 walk, 2 run, 3 sprint.
     pace: u8,
+    /// Go-straight orders with a continuous pace (`coop::loco`).
+    walker: crate::coop::loco::Walker,
 }
 
 /// `task_go_straight_to_coord_h`'s second argument, as its native handler (0x044C5BE0) copies it
@@ -31524,7 +31988,7 @@ const CAR_POLICE_EVERY: Duration = Duration::from_secs(3);
 /// Police log lines answering the in-game tests (T2 police tag, T3 dispatch while following, T4
 /// population of dispatched units, T6 sirens on copies, own police cars), and a follower's stars,
 /// units, guard and stand-in reports: (said, last) per topic.
-static POLICE_SAID: Mutex<[(u32, Option<Instant>); 11]> = Mutex::new([(0, None); 11]);
+static POLICE_SAID: Mutex<[(u32, Option<Instant>); 12]> = Mutex::new([(0, None); 12]);
 /// Followers: crimes on copies reported for them (no one in their game can), and the guard that
 /// lifts the hold while they are wanted and no unit comes (NOTES "Followers and wanted levels").
 static POLICE_STAND_IN: Mutex<crate::coop::police::StandIn> = Mutex::new(crate::coop::police::StandIn::new());
@@ -31554,6 +32018,7 @@ const POLICE_STARS_T: usize = 7;
 const POLICE_UNITS: usize = 8;
 const POLICE_STAND_IN_T: usize = 9;
 const POLICE_NOT_YOURS: usize = 10;
+const POLICE_WANTED_COPY: usize = 11;
 
 #[derive(Clone, Copy, Debug)]
 struct CarPoliceRead {
@@ -31911,19 +32376,42 @@ fn scan_own_dispatch(
     (cars, peds)
 }
 
-/// For an owner: its own traffic near it, as the followers will see it. `with_peds`: also the
-/// people (every other read).
+/// An owner's traffic candidates in `pool`: within `radius` of any group player (`group`, the
+/// owner first), nearest to their nearest player first, at most `limit`. With the owner alone it
+/// is the pool's nearest to the owner, as before; with followers the scan reaches past them
+/// (`coop::traffic::group_scan_reach`) and keeps what is closest to whoever is closest.
+fn group_candidates(base: u64, rvas: &RvaTable, pool: u64, group: &[[f32; 3]], radius: f32, exclude: &[u64], limit: usize) -> Vec<u64> {
+    use crate::coop::traffic::{group_scan_reach, rank_for_group};
+    let me = group[0];
+    if group.len() <= 1 {
+        return trainer::find_nearby_entities_in_pool(base, rvas, pool, me, radius, exclude, limit).into_iter().map(|(_, e)| e).collect();
+    }
+    let reach = group_scan_reach(me, &group[1..], radius);
+    let mut c: Vec<(u64, [f32; 3])> = trainer::find_nearby_entities_in_pool(base, rvas, pool, me, reach, exclude, limit * 4)
+        .into_iter()
+        .filter_map(|(_, e)| trainer::read_entity_basis_and_pos(e, rvas).map(|(_, _, _, p)| (e, p)))
+        .collect();
+    rank_for_group(&mut c, |x| x.1, group, radius, limit);
+    c.into_iter().map(|x| x.0).collect()
+}
+
+/// For an owner: its own traffic near it and its group (`members`: where the other players of
+/// the group are), as the followers will see it, nearest to the nearest player first.
+/// `with_peds`: also the people (every other read).
 fn scan_own_traffic(
     base: u64,
     rvas: &RvaTable,
     local_ped: u64,
     cur_veh: Option<u64>,
     pos: [f32; 3],
+    members: &[[f32; 3]],
     with_peds: bool,
     now: Instant,
 ) -> (Vec<crate::coop::traffic::SeenCar>, Option<Vec<crate::coop::traffic::SeenPed>>) {
     use tides_coop_proto::traffic::{MAX_CARS_SET, MAX_PEDS_SET};
     let radius = crate::coop::traffic_tuning().radius_m;
+    let mut group = vec![pos];
+    group.extend_from_slice(members);
     let skip = crate::coop::traffic_skip_pop();
     let exclude = traffic_exclusions(base, rvas, local_ped, cur_veh);
     let peers = coop_peer_peds();
@@ -31935,7 +32423,7 @@ fn scan_own_traffic(
     let mut census = ([0u16; 16], [0u16; 16], 0u32);
     let mut in_cars: Vec<u64> = Vec::new();
     let mut cars = Vec::new();
-    for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, radius, &exclude, MAX_CARS_SET) {
+    for v in group_candidates(base, rvas, rvas.vehicle_pool, &group, radius, &exclude, MAX_CARS_SET) {
         let (driver, occupants) = read_vehicle_seats(base, rvas, v);
         in_cars.extend(&occupants);
         if view.scan_skips_car(v, &occupants) {
@@ -31971,7 +32459,7 @@ fn scan_own_traffic(
     trim_car_police_reads(now);
     let peds = with_peds.then(|| {
         let mut out = Vec::new();
-        for (_, q) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, radius, &exclude, MAX_PEDS_SET) {
+        for q in group_candidates(base, rvas, rvas.ped_pool, &group, radius, &exclude, MAX_PEDS_SET) {
             // People in cars travel with them; dispatched units on their own path.
             if in_cars.contains(&q) {
                 continue;
@@ -32027,12 +32515,112 @@ fn scan_own_traffic(
     (cars, peds)
 }
 
+/// A follower's own traffic fading out before the sweep removes it (`coop::traffic::FadeBook`).
+static FADES: Mutex<crate::coop::traffic::FadeBook> = Mutex::new(crate::coop::traffic::FadeBook::new());
+/// When the fading alpha was last put on, and when the fade counts were last said.
+static FADE_AT: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
+/// "Fading is off (key missing)" said once.
+static FADE_MISSING_SAID: AtomicBool = AtomicBool::new(false);
+
+/// How long the follower's own traffic fades (ms): `[coop] traffic_fade_ms`, or 0 (removed at
+/// once, as before) without `set_entity_alpha` in rvas.json (said once).
+fn fade_ms_now(rvas: &RvaTable) -> u32 {
+    let ms = crate::coop::traffic_tuning().fade_ms;
+    if ms > 0 && rvas.fn_set_entity_alpha == 0 {
+        if !FADE_MISSING_SAID.swap(true, Ordering::Relaxed) {
+            crate::coop::coop_log("traffic: set_entity_alpha missing from rvas.json: as a follower, your own leftover traffic is removed at once (not faded out)");
+        }
+        return 0;
+    }
+    ms
+}
+
+/// Whether the guarded removal would take `ent` now (`destroy_entity_checked`'s checks, nothing
+/// asked): live under its own id, its delete record there and not queued or being removed, and not
+/// asked for lately. A fade starts only then, so nothing is left unseen that cannot go.
+fn removal_would_go(base: u64, rvas: &RvaTable, ent: u64) -> bool {
+    use crate::coop::removal::{self, Verdict};
+    if rvas.fn_destroy_entity == 0 || ent <= 0x10000 {
+        return false;
+    }
+    let id = coop_entity_id(rvas, ent).unwrap_or(0);
+    if REMOVALS.lock().unwrap_or_else(|e| e.into_inner()).asked_lately(ent, id, Instant::now()) {
+        return false;
+    }
+    removal::decide(probe_removal(base, rvas, ent, id).0, false, true) == Verdict::Remove
+}
+
+/// Makes `ents` solid again, those still live (a fade called off).
+fn unfade(base: u64, rvas: &RvaTable, ents: &[u64]) {
+    for &e in ents {
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, e) || trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, e) {
+            apply_entity_alpha_value(base, rvas, e, 255);
+        }
+    }
+}
+
+/// Every frame: the fading alpha on the follower's own traffic that is fading out (20 steps a
+/// second); everything solid again when following ended or a fade went stale.
+fn fade_frame(base: u64, rvas: &RvaTable, follower: bool, now: Instant) {
+    let mut book = FADES.lock().unwrap_or_else(|e| e.into_inner());
+    if book.is_empty() {
+        return;
+    }
+    if !follower {
+        let back = book.clear();
+        drop(book);
+        unfade(base, rvas, &back);
+        return;
+    }
+    let (due, say) = {
+        let mut at = FADE_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let due = at.0.is_none_or(|t| now.saturating_duration_since(t) >= crate::coop::traffic::FADE_STEP);
+        if due {
+            at.0 = Some(now);
+        }
+        let say = at.1.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
+        if say {
+            at.1 = Some(now);
+        }
+        (due, say)
+    };
+    if say {
+        let (started, removed) = book.take_counts();
+        if started > 0 || removed > 0 {
+            crate::coop::coop_log(&format!(
+                "traffic: following: {started} of your own people / cars started fading out ({} ms) and {removed} were removed after their fade in the last 10 s; {} fading now (police units, other players' people and copies are never faded or removed)",
+                crate::coop::traffic_tuning().fade_ms,
+                book.len()
+            ));
+        }
+    }
+    if !due {
+        return;
+    }
+    let (alphas, solid) = book.alphas(coop_ms(now) as u64, fade_ms_now(rvas).max(1));
+    let mut gone = Vec::new();
+    for (e, a) in alphas {
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, e) || trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, e) {
+            apply_entity_alpha_value(base, rvas, e, a);
+        } else {
+            gone.push(e);
+        }
+    }
+    for e in gone {
+        book.gone(e);
+    }
+    drop(book);
+    unfade(base, rvas, &solid);
+}
+
 /// For a follower: removes this game's own leftover traffic near the player, at most
 /// `SWEEP_PER_TICK` requests a tick, whoever sits in a car before the car. Every request goes
 /// through `destroy_entity_checked` (live this tick under its own id, delete record checked, never
 /// twice), and a kind is swept only while its population is held at 0 (`removal::sweep_kinds`):
 /// without the hold the game makes new traffic as fast as it goes. People in cars go with their
-/// car, never alone. Returns how many it asked to go.
+/// car, never alone. With `[coop] traffic_fade_ms` (1 s), what may go fades out first and is
+/// removed by a later sweep once faded ([`fade_frame`] puts the alpha on); what must stay after
+/// all (a cop while wanted, a player got in) is made solid again. Returns how many it asked to go.
 fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option<u64>, pos: [f32; 3], copies: &[u64]) -> usize {
     use crate::coop::removal::{self, Verdict};
     use crate::coop::traffic::{SWEEP_PER_TICK, SWEEP_RADIUS_M};
@@ -32085,22 +32673,45 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
     let skip = crate::coop::traffic_skip_pop();
     let skipped = |e: u64| read_entity_pop(rvas, e).is_some_and(|(p, _)| skip & (1 << p) != 0);
     let mut done = 0usize;
+    // Fades: started this sweep at most FADE_STARTS_PER_SWEEP; a fade called off makes the
+    // entity solid again.
+    use crate::coop::traffic::{FADE_STARTS_PER_SWEEP, FadeStep};
+    let fade_ms = fade_ms_now(rvas);
+    let now_ms = coop_ms(Instant::now()) as u64;
+    let mut fades = FADES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut starts_left = FADE_STARTS_PER_SWEEP;
+    let mut solid: Vec<u64> = Vec::new();
     // Everyone sitting in a car near here: they go with their car, or not at all.
     let mut in_cars: Vec<u64> = Vec::new();
     for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, SWEEP_RADIUS_M, &exclude, 48) {
         let occupants = read_vehicle_seats(base, rvas, v).1;
         in_cars.extend(&occupants);
-        if !do_cars || done >= SWEEP_PER_TICK || skipped(v) {
+        if !do_cars || skipped(v) {
             continue;
         }
         if keep_law && (veh_is_law(base, rvas, v) == Some(true) || occupants.iter().any(|&o| is_cop(o))) {
             law_kept += 1;
+            solid.extend(fades.keep(v));
             continue;
         }
         if occupants.iter().any(|&o| o == local_ped || peers.contains(&o) || exclude.binary_search(&o).is_ok() || is_player_ped(base, rvas, o)) {
             if view.manned(&occupants) {
                 note_dispatch_car(v, Instant::now());
             }
+            solid.extend(fades.keep(v));
+            continue;
+        }
+        if done >= SWEEP_PER_TICK {
+            continue;
+        }
+        // A fade starts only on what the guarded removal would take (the car and everyone in it).
+        if fade_ms > 0
+            && !fades.is_fading(v)
+            && (starts_left == 0 || !removal_would_go(base, rvas, v) || !occupants.iter().all(|&o| removal_would_go(base, rvas, o)))
+        {
+            continue;
+        }
+        if fades.removable(v, true, &occupants, now_ms, fade_ms, &mut starts_left) != FadeStep::Remove {
             continue;
         }
         if done + occupants.len() + 1 > SWEEP_PER_TICK {
@@ -32111,10 +32722,16 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
         if removal::car_may_follow(&verdicts) {
             if destroy_entity_checked(base, rvas, v, true, "sweep") == Verdict::Remove {
                 done += 1;
+                fades.removed(v);
+            } else {
+                // Not taken after all (torn down, queued): seen again, or solid again if it stays.
+                solid.extend(fades.keep(v));
             }
         } else {
             let mut book = REMOVALS.lock().unwrap_or_else(|e| e.into_inner());
             book.tally.cars_kept = book.tally.cars_kept.saturating_add(1);
+            drop(book);
+            solid.extend(fades.keep(v));
         }
     }
     if do_people && done < SWEEP_PER_TICK {
@@ -32127,13 +32744,29 @@ fn sweep_own_traffic(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option
             }
             if is_cop(q) {
                 law_kept += 1;
+                solid.extend(fades.keep(q));
+                continue;
+            }
+            if fade_ms > 0 && !fades.is_fading(q) && (starts_left == 0 || !removal_would_go(base, rvas, q)) {
+                continue;
+            }
+            if fades.removable(q, false, &[], now_ms, fade_ms, &mut starts_left) != FadeStep::Remove {
                 continue;
             }
             if destroy_entity_checked(base, rvas, q, true, "sweep") == Verdict::Remove {
                 done += 1;
+                fades.removed(q);
+            } else {
+                solid.extend(fades.keep(q));
             }
         }
     }
+    // What the exclusions now cover (a player got in, a copy, a unit) stops fading too.
+    for &e in &exclude {
+        solid.extend(fades.keep(e));
+    }
+    drop(fades);
+    unfade(base, rvas, &solid);
     if !view.is_empty() || law_kept > 0 {
         let _ = police_log(
             POLICE_SWEEP,
@@ -32341,10 +32974,354 @@ fn apply_traffic_hit(base: u64, rvas: &RvaTable, o: &crate::coop::traffic::HitOr
     }
 }
 
-/// Walks a pedestrian copy to where the owner's person is: a go-straight order towards a little
-/// ahead of them at their pace (renewed every second, or when they turn or change pace), small
-/// drifts eased back without stopping the walk, a jump or more than 3 m put right.
-fn walk_traffic_ped(base: u64, rvas: &RvaTable, side: &mut TrafficPedSide, d: &crate::coop::traffic::PedDraw, now: Instant) {
+/// Walks a pedestrian copy to where the owner's person is (`coop::loco`, as friends' copies):
+/// a go-straight order towards a point a quarter second (plus a speed term) ahead of them,
+/// renewed only when that point moves or turns and never within 8 frames of the last; a
+/// continuous move blend every frame; a turn when standing; no position writes; put right only
+/// past `loco_snap_m`, after a jump or without progress. With `[coop] loco = false` or without
+/// the go-straight key: the older walk orders ([`walk_traffic_ped_old`]).
+fn walk_traffic_ped(base: u64, rvas: &RvaTable, side: &mut TrafficPedSide, d: &crate::coop::traffic::PedDraw, frame: u64, now: Instant) {
+    use crate::coop::loco;
+    let s = loco::settings();
+    if !walk_mode(rvas, &s) {
+        walk_traffic_ped_old(base, rvas, side, d, now);
+        return;
+    }
+    let st = &d.sampled.state;
+    let Some((_, f, _, here)) = trainer::read_entity_basis_and_pos(d.entity, rvas) else {
+        return;
+    };
+    let input = loco::Input {
+        frame,
+        pos: st.pos,
+        vel: st.vel,
+        heading_deg: st.heading_deg,
+        here,
+        here_heading_deg: (-f[0]).atan2(f[1]).to_degrees(),
+        snapped: d.sampled.snapped,
+    };
+    let plan = {
+        let mut budget = LOCO_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        side.walker.plan(&s, &input, &mut budget, false)
+    };
+    if plan.snap.is_some() {
+        let (sn, cs) = st.heading_deg.to_radians().sin_cos();
+        let _ = teleport_entity_native(base, rvas, d.entity, st.pos, Some(([cs, sn, 0.0], [-sn, cs, 0.0])), false);
+        set_entity_velocity_native(base, rvas, d.entity, [0.0, 0.0, 0.0]);
+        walk_note(false, &plan, None, true);
+        return;
+    }
+    let (blend, given) = carry_out_walk_plan(base, rvas, d.entity, &s, &plan);
+    if !given {
+        // The order could not be given (no script handle): asked again past the floor.
+        side.walker.forget();
+    }
+    walk_note(false, &plan, blend, given);
+}
+
+/// Task orders given to co-op copies this frame, all copies together (`coop::loco::Budget`).
+static LOCO_BUDGET: Mutex<crate::coop::loco::Budget> = Mutex::new(crate::coop::loco::Budget::new());
+
+/// The "Co-op: walk:" lines: counts since the last line, and what was said once.
+#[derive(Default)]
+struct WalkLog {
+    since: Option<Instant>,
+    friends: crate::coop::loco::Stats,
+    traffic: crate::coop::loco::Stats,
+    /// How copies are walked as last said (true: go-straight orders), with the tuning then.
+    mode_said: Option<(bool, crate::coop::loco::Settings, bool, bool)>,
+    turn_missing_said: bool,
+    game_blend_odd_said: bool,
+    snap_said_at: Option<Instant>,
+}
+
+static WALK_LOG: Mutex<Option<WalkLog>> = Mutex::new(None);
+
+fn with_walk_log<R>(f: impl FnOnce(&mut WalkLog) -> R) -> R {
+    let mut g = WALK_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(WalkLog::default))
+}
+
+/// Whether copies are walked with go-straight orders (`coop::loco`): `[coop] loco` on and the
+/// go-straight and move-blend keys in rvas.json. Says so (and the tuning) when it changes.
+fn walk_mode(rvas: &RvaTable, s: &crate::coop::loco::Settings) -> bool {
+    let keys = rvas.fn_task_go_straight_to_coord_h != 0 && rvas.fn_set_ped_desired_move_blend_ratio != 0;
+    let on = s.enabled && keys;
+    let now = (on, *s, rvas.fn_task_achieve_heading_h != 0, rvas.fn_ped_get_move_blend_ratio_for_speed != 0);
+    with_walk_log(|log| {
+        if log.mode_said != Some(now) {
+            log.mode_said = Some(now);
+            crate::coop::coop_log(&if on {
+                format!(
+                    "walk: copies of players and traffic people walk with go-straight orders: lead {} ms + {} ms per m/s ahead, new order when that point moves {} m or turns {} deg (at least {} frames apart, at most {} orders a frame), pace from {} (walk/run/sprint {}/{}/{} m/s, catch-up {} m/s per m), standing turns past {} deg ({}), put right past {} m or after {} frames without progress",
+                    s.lead_ms,
+                    s.lead_speed_ms,
+                    s.renew_m,
+                    s.renew_deg,
+                    s.min_frames,
+                    s.orders_per_frame,
+                    if s.game_blend && now.3 { "the game's speed-to-blend map" } else { "our walk/run/sprint map" },
+                    s.walk_mps,
+                    s.run_mps,
+                    s.sprint_mps,
+                    s.catchup,
+                    s.turn_deg,
+                    if now.2 { "achieve-heading orders" } else { "task_achieve_heading_h missing from rvas.json: not turned" },
+                    s.snap_m,
+                    s.stuck_frames,
+                )
+            } else if !s.enabled {
+                "walk: [coop] loco = false: players' copies follow a hidden leader and traffic people get the older walk orders".to_owned()
+            } else {
+                "walk: task_go_straight_to_coord_h or set_ped_desired_move_blend_ratio is missing from rvas.json: players' copies follow a hidden leader and traffic people get the older walk orders".to_owned()
+            });
+        }
+    });
+    on
+}
+
+/// Counts a copy's plan (orders only when they were given) and the blend set on it.
+fn walk_note(friend: bool, plan: &crate::coop::loco::Plan, blend: Option<(f32, bool)>, given: bool) {
+    with_walk_log(|log| {
+        let st = if friend { &mut log.friends } else { &mut log.traffic };
+        if given {
+            st.note(plan);
+        } else {
+            st.note(&crate::coop::loco::Plan { go: None, turn: None, ..*plan });
+        }
+        if let Some((b, game)) = blend {
+            st.blend(b, game);
+        }
+    });
+}
+
+/// How many copies were walked this frame (the line says the most).
+fn walk_log_copies(friend: bool, n: usize) {
+    with_walk_log(|log| {
+        let st = if friend { &mut log.friends } else { &mut log.traffic };
+        st.copies = st.copies.max(u32::try_from(n).unwrap_or(u32::MAX));
+    });
+}
+
+/// Every 5 s: one "Co-op: walk:" line for players' copies and one for traffic people, when
+/// anything was walked.
+fn walk_log_tick(now: Instant) {
+    let lines = with_walk_log(|log| {
+        let since = *log.since.get_or_insert(now);
+        let secs = now.saturating_duration_since(since).as_secs_f32();
+        if secs < 5.0 {
+            return Vec::new();
+        }
+        let lines: Vec<String> = [log.friends.line("players' copies", secs), log.traffic.line("traffic people", secs)].into_iter().flatten().collect();
+        log.friends = crate::coop::loco::Stats::default();
+        log.traffic = crate::coop::loco::Stats::default();
+        log.since = Some(now);
+        lines
+    });
+    for l in lines {
+        crate::coop::coop_log(&l);
+    }
+}
+
+/// Gives a walk plan's pace and orders to a copy: the move blend for its speed (the game's map
+/// when it answers sanely, else ours), the go-straight order (blend at least 1, as ViceOnline),
+/// the turn order. Returns the blend set (and whether it was the game's) and false when an order
+/// could not be given (no script handle).
+fn carry_out_walk_plan(
+    base: u64,
+    rvas: &RvaTable,
+    ent: u64,
+    s: &crate::coop::loco::Settings,
+    plan: &crate::coop::loco::Plan,
+) -> (Option<(f32, bool)>, bool) {
+    use crate::coop::loco;
+    let blend = plan.speed.map(|v| {
+        let game = (s.game_blend && rvas.fn_ped_get_move_blend_ratio_for_speed != 0).then(|| {
+            // SAFETY: `_PED_GET_MOVE_BLEND_RATIO_FOR_SPEED`'s implementation `(CPed*, f32 m/s) -> f32`
+            // (its handler 0x04BD3050 resolves the ped with 0x0526E340 and passes the speed in
+            // xmm1; the result comes back in xmm0; a null ped gives 0.0). `ent` is live this frame.
+            let f: extern "system" fn(u64, f32) -> f32 =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_get_move_blend_ratio_for_speed) as usize) };
+            f(ent, v)
+        });
+        let (b, from_game) = loco::pick_blend(s, v, game);
+        if let Some(g) = game
+            && !from_game
+        {
+            with_walk_log(|log| {
+                if !log.game_blend_odd_said {
+                    log.game_blend_odd_said = true;
+                    crate::coop::coop_log(&format!(
+                        "walk: the game's speed-to-blend answer looked wrong ({g} for {v:.2} m/s): our walk/run/sprint map is used whenever that happens (set loco_game_blend = false to always use ours)"
+                    ));
+                }
+            });
+        }
+        (b, from_game)
+    });
+    let mut given = true;
+    if let Some(go) = plan.go {
+        let b = blend.map_or(1.0, |(b, _)| b).max(1.0);
+        given &= walk_go_straight(base, rvas, ent, go.target, go.heading_deg, b);
+    }
+    if let Some(h) = plan.turn {
+        given &= walk_turn(base, rvas, ent, h);
+    }
+    if let Some((b, _)) = blend {
+        // After the order: the pace of this frame is the continuous one.
+        // SAFETY: verified `set_ped_desired_move_blend_ratio(CPed*, f32 0..=3)` (NOTES 3.2).
+        let set_blend: extern "system" fn(u64, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_desired_move_blend_ratio) as usize) };
+        set_blend(ent, b.clamp(0.0, 3.0));
+    }
+    (blend, given)
+}
+
+/// A go-straight order: to `target` at `blend`, no timeout, turning to `heading_deg` on arrival.
+fn walk_go_straight(base: u64, rvas: &RvaTable, ent: u64, target: [f32; 3], heading_deg: f32, blend: f32) -> bool {
+    if rvas.fn_task_go_straight_to_coord_h == 0 || !target.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, ent) else {
+        return false;
+    };
+    let params = GoStraightParams {
+        target: [target[0], target[1], target[2], 0.0],
+        move_blend: blend.clamp(0.0, 3.0),
+        timeout_ms: -1,
+        flag: 0,
+        _pad18: [0; 3],
+        unknown_1c: crate::coop::loco::SLIDE_M,
+        // The implementation wraps it with ±π (0x011F2B40): radians. 40000 is its "no final
+        // heading" value (constant 0x0615B728).
+        final_heading: if heading_deg.is_finite() { heading_deg.to_radians() } else { 40000.0 },
+        face_entity: [0; 4],
+        _pad34: [0; 3],
+        face_pos: [0.0; 4],
+    };
+    // SAFETY: `task_go_straight_to_coord_h(&ScriptHandle, &GoStraightParams)`, layout at its struct.
+    let go: extern "system" fn(*const trainer::ScriptHandle, *const GoStraightParams) =
+        unsafe { std::mem::transmute((base + rvas.fn_task_go_straight_to_coord_h) as usize) };
+    go(&h, &params);
+    true
+}
+
+/// A turn-to-heading order (TASK_ACHIEVE_HEADING, 1.5 s timeout). Without its key: not turned
+/// (said once), and not counted as a failure.
+fn walk_turn(base: u64, rvas: &RvaTable, ent: u64, heading_deg: f32) -> bool {
+    if rvas.fn_task_achieve_heading_h == 0 {
+        with_walk_log(|log| {
+            if !log.turn_missing_said {
+                log.turn_missing_said = true;
+                crate::coop::coop_log("walk: task_achieve_heading_h is missing from rvas.json: standing copies are not turned to face the way they face");
+            }
+        });
+        return true;
+    }
+    if !heading_deg.is_finite() {
+        return false;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, ent) else {
+        return false;
+    };
+    // SAFETY: TASK_ACHIEVE_HEADING's implementation `(&ScriptHandle, f32 heading, i32 timeout ms)`:
+    // its handler 0x044C42E0 copies arg cells 0-1 (the handle) and passes cell 2 in xmm1 and cell 3
+    // in r8d; the implementation wraps the heading with ±π, so radians.
+    let turn: extern "system" fn(*const trainer::ScriptHandle, f32, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_task_achieve_heading_h) as usize) };
+    turn(&h, heading_deg.to_radians(), crate::coop::loco::TURN_TIMEOUT_MS);
+    true
+}
+
+/// Walks the copy of another player on foot (`coop::loco`): go-straight orders towards a point a
+/// little ahead of them, renewed only on change and never within `loco_min_frames` of the last;
+/// a continuous pace every frame; a turn when standing; no position writes. Put where they are
+/// only past `loco_snap_m`, after a jump, or without progress. Emotes and gunfire keep the small
+/// nudges they had (a walk order would stop them); jumps, falls and punches play out.
+#[allow(clippy::too_many_arguments)]
+fn walk_coop_peer(
+    base: u64,
+    rvas: &RvaTable,
+    st: &mut CoopPeerSide,
+    p_ptr: u64,
+    peer: &crate::coop::RemotePeerRenderState,
+    hold: u8,
+    s: &crate::coop::loco::Settings,
+    frame: u64,
+    now: Instant,
+) {
+    use crate::coop::loco;
+    let Some((_, f, _, here)) = trainer::read_entity_basis_and_pos(p_ptr, rvas) else {
+        return;
+    };
+    let target_pos = peer.interp_pos;
+    let err = [target_pos[0] - here[0], target_pos[1] - here[1], target_pos[2] - here[2]];
+    let dist = (err[0].powi(2) + err[1].powi(2) + err[2].powi(2)).sqrt();
+    if st.pace == 0 {
+        // A shot, an emote, a punch or a fall took over the copy's task: ordered afresh.
+        st.loco.forget();
+    }
+    if hold == 2 && dist <= 10.0 {
+        // Mid-jump, falling over or punching: let it play out.
+        st.loco.forget();
+        st.pace = 0;
+        return;
+    }
+    if hold == 1 && dist <= s.snap_m && !peer.snapped {
+        // An emote or gunfire is playing: a walk order would stop it, so only nudge them.
+        if dist > 0.5 {
+            let _ = set_entity_position_light(p_ptr, [here[0] + err[0] * 0.2, here[1] + err[1] * 0.2, here[2] + err[2] * 0.2]);
+        }
+        st.loco.forget();
+        st.pace = 0;
+        return;
+    }
+    let input = loco::Input {
+        frame,
+        pos: target_pos,
+        vel: peer.vel,
+        heading_deg: peer.interp_heading_deg,
+        here,
+        here_heading_deg: (-f[0]).atan2(f[1]).to_degrees(),
+        snapped: peer.snapped,
+    };
+    let plan = {
+        let mut budget = LOCO_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        st.loco.plan(s, &input, &mut budget, true)
+    };
+    if let Some(why) = plan.snap {
+        let (sn, cs) = peer.interp_heading_deg.to_radians().sin_cos();
+        let _ = teleport_entity_native(base, rvas, p_ptr, target_pos, Some(([cs, sn, 0.0], [-sn, cs, 0.0])), false);
+        set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+        st.pace = 0;
+        walk_note(true, &plan, None, true);
+        let say = with_walk_log(|log| {
+            let due = log.snap_said_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
+            if due {
+                log.snap_said_at = Some(now);
+            }
+            due
+        });
+        if say {
+            crate::coop::coop_log(&format!("walk: {}'s copy put where they are: {} ({:.1} m off)", peer.name, why.word(), plan.err_m));
+        }
+        return;
+    }
+    let (blend, given) = carry_out_walk_plan(base, rvas, p_ptr, s, &plan);
+    if given && (plan.go.is_some() || plan.turn.is_some()) {
+        // An order of ours is in place (the action code sets 0 when it replaces it).
+        st.pace = 1;
+    }
+    if !given {
+        st.loco.forget();
+    }
+    walk_note(true, &plan, blend, given);
+}
+
+/// The older walk orders for a pedestrian copy: a go-straight order towards a little ahead of them
+/// at their pace (renewed every second, or when they turn or change pace), small drifts eased
+/// back without stopping the walk, a jump or more than 3 m put right.
+fn walk_traffic_ped_old(base: u64, rvas: &RvaTable, side: &mut TrafficPedSide, d: &crate::coop::traffic::PedDraw, now: Instant) {
     let st = &d.sampled.state;
     let Some((_, _, _, here)) = trainer::read_entity_basis_and_pos(d.entity, rvas) else {
         return;
@@ -32386,7 +33363,8 @@ fn walk_traffic_ped(base: u64, rvas: &RvaTable, side: &mut TrafficPedSide, d: &c
             flag: 0,
             _pad18: [0; 3],
             unknown_1c: 0.0,
-            final_heading: st.heading_deg,
+            // Radians: the implementation wraps it with ±π (0x011F2B40).
+            final_heading: st.heading_deg.to_radians(),
             face_entity: [0; 4],
             _pad34: [0; 3],
             face_pos: [0.0; 4],
@@ -32697,6 +33675,210 @@ fn note_copy_crimes(crimes: &[crate::coop::police::CrimeSeen], pos: [f32; 3], in
     }
 }
 
+// ---- A friend's stars (docs/research/leonida/NOTES.md proposal 5, `coop::police::WantedCopy`).
+
+/// Copies a near friend's stars when they have more, and flags ours as copied.
+static WANTED_COPY: Mutex<crate::coop::police::WantedCopy> = Mutex::new(crate::coop::police::WantedCopy::new());
+/// Our wanted level as last read (four times a second), and when.
+static WANTED_READ: Mutex<(Option<Instant>, Option<i32>)> = Mutex::new((None, None));
+
+/// The trainer's options that keep the player unwanted: then no stars are reported or copied.
+fn wanted_allowed() -> bool {
+    LOOP_MASK.load(Ordering::Relaxed) & (LOOP_NEVER_WANTED | LOOP_IGNORED_BY_ALL) == 0 && LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_NO_OPEN_CARRY_PANIC == 0
+}
+
+/// The player's wanted level, read at most four times a second; None without the keys to read it
+/// (then others are told nothing, rather than "not wanted").
+fn local_wanted(base: u64, rvas: &RvaTable, ped: u64, now: Instant) -> Option<i32> {
+    if !((rvas.fn_get_wanted_comp_ex != 0 && rvas.wanted_level_off != 0) || rvas.fn_get_ped_net_player != 0) || ped <= 0x10000 {
+        return None;
+    }
+    let mut r = WANTED_READ.lock().unwrap_or_else(|e| e.into_inner());
+    if r.0.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(250)) {
+        *r = (Some(now), Some(read_live_wanted_level(base, rvas, ped)));
+    }
+    r.1
+}
+
+/// The wanted level to send with the player's actions (copied stars flagged as such).
+fn wanted_to_send(base: u64, rvas: &RvaTable, ped: u64, now: Instant) -> Option<tides_coop_proto::WantedLevel> {
+    local_wanted(base, rvas, ped, now).map(|w| WANTED_COPY.lock().unwrap_or_else(|e| e.into_inner()).level(w))
+}
+
+/// A co-op friend within `[coop] wanted_share_m` (200 m) with more stars than you: yours are
+/// raised to theirs through the game's own `SET_PLAYER_WANTED_LEVEL` path, at most once every
+/// 3 s; never lowered, never from stars that were copied themselves, never while "Never wanted",
+/// "Ignored by all" or "No open-carry panic" is on.
+fn copy_friends_stars(base: u64, rvas: &RvaTable, ped: u64, pos: [f32; 3], peers: &[crate::coop::RemotePeerRenderState], now: Instant) {
+    use crate::coop::police::FriendWanted;
+    let share_m = crate::coop::share_tuning().wanted_m;
+    if share_m == 0 || peers.is_empty() {
+        return;
+    }
+    let Some(mine) = local_wanted(base, rvas, ped, now) else { return };
+    let friends: Vec<FriendWanted> =
+        peers.iter().map(|p| FriendWanted { id: p.peer_id, pos: p.interp_pos, wanted: p.actions.and_then(|a| a.wanted) }).collect();
+    let order = WANTED_COPY.lock().unwrap_or_else(|e| e.into_inner()).due(mine, pos, &friends, f32::from(share_m), wanted_allowed(), coop_ms(now) as u64);
+    let Some(o) = order else { return };
+    if rvas.fn_set_wanted_level == 0 {
+        police_missing_once(4, "set_wanted_level missing from rvas.json: a friend's stars are not copied to you");
+        return;
+    }
+    // SAFETY: verified `(CPed*, i32 level, u8, u8, u8)`; called with 1, 1, 1 as the inner of
+    // `SET_PLAYER_WANTED_LEVEL` (0x03E952C0) does: raising goes through the game's crime path,
+    // reported, and starts its response (NOTES "Followers and wanted levels").
+    let f: extern "system" fn(u64, i32, u8, u8, u8) = unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
+    f(ped, o.stars, 1, 1, 1);
+    let got = read_live_wanted_level(base, rvas, ped);
+    *WANTED_READ.lock().unwrap_or_else(|e| e.into_inner()) = (Some(now), Some(got));
+    WANTED_COPY.lock().unwrap_or_else(|e| e.into_inner()).done(&o, got);
+    let msg = if got >= o.stars {
+        format!("copied player #{}'s {} stars ({:.0} m away; you had {mine}, now {got})", o.from, o.stars, o.dist_m)
+    } else {
+        format!("tried to copy player #{}'s {} stars ({:.0} m away), but the game keeps your wanted level at {got} (wanted levels off or capped here)", o.from, o.stars, o.dist_m)
+    };
+    let _ = police_log_gap(POLICE_WANTED_COPY, 60, Duration::ZERO, &msg);
+}
+
+// ---- Kill / wreck events with a position (proposal 7, `coop::traffic::LifeBook`).
+
+/// "Co-op: life: ..." lines of this side (applied events): at most 20 a minute.
+static LIFE_SAID: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+
+fn life_log(msg: &str) {
+    let mut g = LIFE_SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        *g = (Some(Instant::now()), 0);
+    }
+    if g.1 < 20 {
+        g.1 += 1;
+        drop(g);
+        crate::coop::coop_log(msg);
+    }
+}
+
+/// One of this game's own people or cars as kill / wreck events see it. A car whose part health
+/// cannot be read is left out (a wreck could not be told).
+fn life_seen_of(base: u64, rvas: &RvaTable, e: u64, car: bool) -> Option<crate::coop::traffic::LifeSeen> {
+    use crate::coop::traffic::DEAD_PART;
+    let model = read_entity_model_hash64(e);
+    if model == 0 {
+        return None;
+    }
+    let (_, _, _, p) = trainer::read_entity_basis_and_pos(e, rvas)?;
+    if car {
+        let parts = read_car_parts(base, rvas, e)?;
+        let dead = parts[0] <= DEAD_PART;
+        Some(crate::coop::traffic::LifeSeen { entity: e, car: true, model, pos: p, dead, blown: dead && parts[2] <= DEAD_PART })
+    } else {
+        let dead = is_ped_dead_safe(base, rvas, e) || read_ped_health(base, rvas, e).is_some_and(|(cur, _)| cur <= 0.0);
+        Some(crate::coop::traffic::LifeSeen { entity: e, car: false, model, pos: p, dead, blown: false })
+    }
+}
+
+/// What is never this game's own for kill / wreck events: the player and their car, other
+/// players' people, the session's cars and every traffic copy (their kills go as hits). Sorted.
+fn life_exclusions(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option<u64>) -> Vec<u64> {
+    let mut ex = traffic_exclusions(base, rvas, local_ped, cur_veh);
+    ex.extend(crate::coop::traffic_entities());
+    ex.extend(coop_peer_peds());
+    ex.sort_unstable();
+    ex.dedup();
+    ex
+}
+
+/// A car someone of `ex` or a player sits in.
+fn life_car_taken(base: u64, rvas: &RvaTable, v: u64, ex: &[u64]) -> bool {
+    read_vehicle_seats(base, rvas, v).1.iter().any(|&o| ex.binary_search(&o).is_ok() || is_player_ped(base, rvas, o))
+}
+
+/// This game's own people and cars within `LIFE_WATCH_M` of the player, for kill / wreck events.
+fn scan_own_life(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option<u64>, pos: [f32; 3]) -> Vec<crate::coop::traffic::LifeSeen> {
+    use crate::coop::traffic::LIFE_WATCH_M;
+    let ex = life_exclusions(base, rvas, local_ped, cur_veh);
+    let mut out = Vec::new();
+    for (_, q) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, LIFE_WATCH_M, &ex, 40) {
+        if !is_player_ped(base, rvas, q)
+            && let Some(l) = life_seen_of(base, rvas, q, false)
+        {
+            out.push(l);
+        }
+    }
+    for (_, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, LIFE_WATCH_M, &ex, 24) {
+        if !life_car_taken(base, rvas, v, &ex)
+            && let Some(l) = life_seen_of(base, rvas, v, true)
+        {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// Another player's kill / wreck event (`from`): done to this game's own nearest person or car of
+/// that model within a few metres of where it happened (`coop::traffic::life_match`), if there is
+/// one. Never to a copy, a player or a player's car.
+fn apply_life_event(base: u64, rvas: &RvaTable, from: u16, e: &tides_coop_proto::LifeEvent, local_ped: u64, cur_veh: Option<u64>, pos: [f32; 3]) {
+    use crate::coop::traffic::{LIFE_MATCH_CAR_M, LIFE_MATCH_PED_M, life_match};
+    use tides_coop_proto::life;
+    let car = life::is_car(e.kind);
+    let (pool, max) = if car { (rvas.vehicle_pool, LIFE_MATCH_CAR_M) } else { (rvas.ped_pool, LIFE_MATCH_PED_M) };
+    let ex = life_exclusions(base, rvas, local_ped, cur_veh);
+    let cands: Vec<crate::coop::traffic::LifeSeen> = trainer::find_nearby_entities_in_pool(base, rvas, pool, e.pos, max, &ex, 8)
+        .into_iter()
+        .filter(|&(_, x)| if car { !life_car_taken(base, rvas, x, &ex) } else { !is_player_ped(base, rvas, x) })
+        .filter_map(|(_, x)| life_seen_of(base, rvas, x, car))
+        .collect();
+    let what = match e.kind {
+        life::KILLED => "killed a person",
+        life::WRECKED => "wrecked a car",
+        _ => "blew up a car",
+    };
+    let far = crate::coop::interp::dist(e.pos, pos);
+    let Some(ent) = life_match(e, &cands) else {
+        life_log(&format!(
+            "life: player #{from} {what} (model {:#x}) {far:.0} m from you: no {} of that model within {max:.0} m of it here, nothing done",
+            e.model,
+            if car { "car" } else { "person" }
+        ));
+        return;
+    };
+    let off = cands.iter().find(|c| c.entity == ent).map_or(0.0, |c| crate::coop::interp::dist(c.pos, e.pos));
+    crate::coop::life_applied(ent);
+    let done = match e.kind {
+        life::KILLED => {
+            let ok = set_ped_health_value(base, rvas, ent, 0.0);
+            if !ok {
+                traffic_missing_once(2, "get_ped_health_comp or health_comp_set_health missing from rvas.json: people cannot be hurt or killed by hits");
+            }
+            ok
+        }
+        life::WRECKED => {
+            let have = read_car_parts(base, rvas, ent).unwrap_or([1.0; 3]);
+            let ok = set_car_parts(base, rvas, ent, [0.0, have[1], have[2]]);
+            if !ok {
+                traffic_missing_once(0, "the car part health setters are missing from rvas.json: car damage is not passed on");
+            }
+            ok
+        }
+        _ => {
+            if rvas.fn_add_explosion_native == 0 && rvas.fn_add_explosion == 0 {
+                traffic_missing_once(1, "add_explosion_native and add_explosion are missing from rvas.json: cars are not blown up by hits");
+                false
+            } else if let Some((_, _, _, p)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+                spawn_explosion_at(base, rvas, 1, [p[0], p[1], p[2] + 0.4]);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    life_log(&format!(
+        "life: player #{from} {what} (model {:#x}) {far:.0} m from you: your own nearest one of that model ({ent:#x}, {off:.1} m from where it happened) {}",
+        e.model,
+        if done { "got the same" } else { "could not be (key missing)" }
+    ));
+}
+
 fn step_coop_traffic(
     base: u64,
     rvas: &RvaTable,
@@ -32711,11 +33893,16 @@ fn step_coop_traffic(
 ) {
     TRAFFIC_FOLLOWER.store(t.follower, Ordering::Relaxed);
     POLICE_SHARING.store(t.police, Ordering::Relaxed);
-    // Followers: when the player fires (whose a copy's death is, for the police stand-in).
-    if t.follower && coop_ped_bool(base, rvas.fn_ped_is_shooting, local_ped) == Some(true) {
+    // Followers: when the player fires (whose a copy's death is, for the police stand-in); with
+    // kill / wreck events on, any role (whose kill of their own people it is).
+    if (t.follower || crate::coop::share_tuning().life_events) && coop_ped_bool(base, rvas.fn_ped_is_shooting, local_ped) == Some(true) {
         *POLICE_SHOT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     }
     police_watch(base, rvas, local_ped, t.follower, now);
+    // Other players' kills and wrecks, where traffic is not shared with them.
+    for (from, e) in &t.life_orders {
+        apply_life_event(base, rvas, *from, e, local_ped, cur_veh, pos);
+    }
     if TRAFFIC_DAMAGEABLE.swap(t.damageable, Ordering::Relaxed) != t.damageable && t.follower {
         crate::coop::coop_log(if t.damageable {
             "traffic: the copies can be shot, run over and blown up here: what you do to them is sent to their owner's game"
@@ -32796,6 +33983,8 @@ fn step_coop_traffic(
             health: 1000,
             steering: s.steering,
             status: None,
+            inputs: None,
+            now: None,
         };
         drive_coop_car(base, rvas, &render);
     }
@@ -32830,19 +34019,28 @@ fn step_coop_traffic(
                 // Lying there: walked again from scratch when back on their feet.
                 if let Some(s) = sides.iter_mut().find(|s| s.entity == p.entity) {
                     (s.at, s.pace) = (None, 0);
+                    s.walker.forget();
                 }
                 continue;
             }
             let i = match sides.iter().position(|s| s.entity == p.entity) {
                 Some(i) => i,
                 None => {
-                    sides.push(TrafficPedSide { entity: p.entity, target: p.sampled.state.pos, at: None, pace: 0 });
+                    sides.push(TrafficPedSide {
+                        entity: p.entity,
+                        target: p.sampled.state.pos,
+                        at: None,
+                        pace: 0,
+                        walker: crate::coop::loco::Walker::default(),
+                    });
                     sides.len() - 1
                 }
             };
-            walk_traffic_ped(base, rvas, &mut sides[i], p, now);
+            walk_traffic_ped(base, rvas, &mut sides[i], p, tick, now);
         }
+        walk_log_copies(false, sides.len());
     }
+    walk_log_tick(now);
     // Followers with hits on (and anyone showing another player's police units): the copies near
     // the player, read for what was done to them here.
     if t.damageable {
@@ -33038,6 +34236,9 @@ fn release_population_hold_direct(base: u64, rvas: &RvaTable) {
 /// population hold, the removal queue (what the sweep left of 8 this tick) and, after a session,
 /// taken-over traffic that ends up far away.
 fn step_traffic_world(base: u64, rvas: &RvaTable, loops_ex: u64, has_coop: bool) {
+    // A follower's own traffic fading out; made solid again once following (or co-op) ended,
+    // here because this still runs on the tick the hold is let go.
+    fade_frame(base, rvas, has_coop && TRAFFIC_FOLLOWER.load(Ordering::Relaxed), Instant::now());
     step_population_hold(base, rvas, loops_ex, has_coop);
     let budget = crate::coop::traffic::SWEEP_PER_TICK.saturating_sub(TRAFFIC_SWEPT_THIS_TICK.swap(0, Ordering::Relaxed));
     let queued = crate::coop::take_traffic_destroys(budget);
@@ -33156,7 +34357,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         -1
     };
 
-    let (my_actions, my_status, my_looks, my_car_looks) = coop_local_actions_and_looks(
+    let (mut my_actions, my_status, my_looks, my_car_looks) = coop_local_actions_and_looks(
         base,
         rvas,
         ped,
@@ -33173,9 +34374,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         .map_or_else(Vec::new, |ents| read_coop_car_states(base, rvas, &ents, cur_veh, driver_ped, vel, now));
     // Your own traffic, read for the players who show it (only while you own it: sets 10 times a
     // second, near-car updates in between).
-    let traffic_seen = crate::coop::traffic_scan_request().map(|with_peds| scan_own_traffic(base, rvas, ped, cur_veh, pos, with_peds, now));
+    let traffic_seen = crate::coop::traffic_scan_request().map(|(with_peds, members)| scan_own_traffic(base, rvas, ped, cur_veh, pos, &members, with_peds, now));
     // Police: the units your wanted level brought, for the players near (whoever owns the traffic).
     let dispatch_seen = crate::coop::dispatch_scan_request().then(|| scan_own_dispatch(base, rvas, ped, cur_veh, pos, now));
+    // Your stars, for friends near (they copy them when they have fewer).
+    my_actions.wanted = wanted_to_send(base, rvas, ped, now);
+    // Kill / wreck events: your own people and cars near you, four times a second.
+    let life_seen = crate::coop::life_scan_request().then(|| {
+        let shot_ms_ago = POLICE_SHOT_AT.lock().unwrap_or_else(|e| e.into_inner()).map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        (scan_own_life(base, rvas, ped, cur_veh, pos), crate::coop::police::PlayerNow { pos, shot_ms_ago, in_car: cur_veh.is_some() })
+    });
     let local_frame = crate::coop::LocalCoopFrame {
         ped_model,
         pos,
@@ -33196,6 +34404,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         car_states,
         traffic_seen,
         dispatch_seen,
+        life_seen,
     };
     coop_try_enter_peer_car(base, rvas, pos, cur_veh.is_some());
     let actions = {
@@ -33255,24 +34464,65 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
 
     let _prof_players = crate::profiler::scope(crate::profiler::Sect::CoopPlayers);
-    // ---- Cars others simulate: one copy each, moved to where the car is this frame.
+    // ---- Cars others simulate: one copy each, driven by its driver's controls when they send
+    // them (docs/research/carinput), else moved to where the car is this frame.
     {
+        use crate::coop::cars::{InputStep, InputsOff, inputs_wanted};
+        let tuning = crate::coop::cars::input_tuning();
+        let writer = car_input_writer(rvas, &tuning);
+        let now_ms = coop_ms(now);
         let mut car_side = COOP_CAR_SIDE.lock().unwrap_or_else(|e| e.into_inner());
+        // Copies no longer drawn (yours now, or out of range) let go of the controls once, if
+        // they are still the same car.
+        for c in car_side.iter_mut().filter(|c| c.inputs.drive.is_on() && !actions.cars.iter().any(|r| r.entity == c.entity)) {
+            let same = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, c.entity)
+                && c.inputs_id.is_some()
+                && coop_entity_id(rvas, c.entity) == c.inputs_id;
+            let why = if same { InputsOff::NotDrawn } else { InputsOff::Removed };
+            if let InputStep::Release(w, why) = c.inputs.drive.step(Err(why)) {
+                release_coop_car_inputs(base, rvas, &mut c.inputs, c.vehicle_id, c.entity, w, why);
+            }
+        }
         car_side.retain(|c| actions.cars.iter().any(|r| r.entity == c.entity));
         for car in &actions.cars {
+            let i = car_side.iter().position(|c| c.entity == car.entity);
             if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, car.entity) {
                 // The car you sit in is never taken for gone (co-op logs the failed check).
                 crate::coop::car_entity_gone(car.entity, Some(car.entity) == cur_veh);
+                if let Some(c) = i.map(|i| &mut car_side[i])
+                    && let InputStep::Release(w, why) = c.inputs.drive.step(Err(InputsOff::Removed))
+                {
+                    release_coop_car_inputs(base, rvas, &mut c.inputs, car.vehicle_id, car.entity, w, why);
+                }
                 continue;
             }
-            drive_coop_car(base, rvas, car);
-            let i = match car_side.iter().position(|c| c.entity == car.entity) {
+            let i = match i {
                 Some(i) => i,
                 None => {
                     car_side.push(CoopCarSide::new(car.entity));
                     car_side.len() - 1
                 }
             };
+            car_side[i].vehicle_id = car.vehicle_id;
+            let you_drive = at_wheel && Some(car.entity) == cur_veh;
+            let want = inputs_wanted(&tuning, writer.is_some(), car.inputs, you_drive);
+            if let Err(why) = want {
+                log_car_inputs_unavailable(why);
+            }
+            let side = &mut car_side[i];
+            match (side.inputs.drive.step(want), writer) {
+                (InputStep::Start(inp), Some(w)) => {
+                    side.inputs_id = coop_entity_id(rvas, car.entity);
+                    start_coop_car_inputs(base, rvas, car, w);
+                    drive_coop_car_by_inputs(base, rvas, &mut side.inputs, car, w, &inp, &tuning, now_ms);
+                }
+                (InputStep::Drive(inp), Some(w)) => drive_coop_car_by_inputs(base, rvas, &mut side.inputs, car, w, &inp, &tuning, now_ms),
+                (InputStep::Release(w, why), _) => {
+                    release_coop_car_inputs(base, rvas, &mut side.inputs, car.vehicle_id, car.entity, w, why);
+                    drive_coop_car(base, rvas, car);
+                }
+                _ => drive_coop_car(base, rvas, car),
+            }
             if let Some(l) = &car.looks {
                 apply_coop_car_looks(base, rvas, &mut car_side[i], l, now);
             }
@@ -33291,6 +34541,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     // ---- Shared traffic: sweep, copies moved and spawned.
     step_coop_traffic(base, rvas, &actions.traffic, ped, cur_veh, at_wheel, pos, !actions.spawn_cars.is_empty(), tick, now);
+    // A near friend with more stars raises yours.
+    copy_friends_stars(base, rvas, ped, pos, &actions.peers, now);
 
     // ---- Other players.
     let mut side = COOP_PEER_SIDE.lock().unwrap_or_else(|e| e.into_inner());
@@ -33306,6 +34558,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Your own seat, which nobody else is put in.
     let my_seat = cur_veh.map(|v| (v, game_seat.or(local_seat).unwrap_or(0)));
     let due = |t: Option<Instant>, secs: f32| t.is_none_or(|t| now.duration_since(t).as_secs_f32() >= secs);
+    let loco_s = crate::coop::loco::settings();
+    let mut walked = 0usize;
     for peer in actions.peers {
         let target_pos = peer.interp_pos;
         let target_heading = peer.interp_heading_deg;
@@ -33405,7 +34659,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         } else if !seated && peer.in_vehicle {
             // In a car not shown here (yet): kept with it, lightly (no task reset, no velocity).
             let _ = set_entity_position_light(p_ptr, target_pos);
+        } else if !seated && !swimming && walk_mode(rvas, &loco_s) {
+            // On foot: walked with go-straight orders and a continuous pace (`coop::loco`); the
+            // hidden leader is not needed.
+            if st.leader != 0 {
+                destroy_coop_leaders(base, rvas, [st.leader]);
+                st.leader = 0;
+            }
+            walked += 1;
+            walk_coop_peer(base, rvas, st, p_ptr, &peer, hold, &loco_s, tick, now);
         } else if !seated {
+            // Swimming, `[coop] loco = false` or the go-straight keys missing: the copy follows a
+            // hidden leader, as before.
             let (sn, cs) = target_heading.to_radians().sin_cos();
             let basis = ([cs, sn, 0.0], [-sn, cs, 0.0]);
             // The hidden copy stands exactly where they are.
@@ -33525,6 +34790,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         // How they look.
         apply_coop_peer_looks(base, rvas, st, p_ptr, &peer, now);
     }
+    walk_log_copies(true, walked);
     drop(side);
     if !crate::coop::is_active() {
         // The session ended this tick (kicked, server gone, another version).
