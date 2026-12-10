@@ -12,8 +12,9 @@
 //!    have their own dedicated order budget and are always served first; traffic
 //!    can never starve remote players.
 
-/// Minimum on-foot teleport threshold in metres (`max(3.0 m, speed * 0.3 s)`).
-pub const ON_FOOT_SNAP_MIN_M: f32 = 3.0;
+/// Minimum on-foot teleport threshold in metres (`max(4.5 m, speed * 0.3 s)`).
+/// Gate 2: at 3.0 m a sprinting copy, which trails ~3 m behind, teleported every ~0.5 s.
+pub const ON_FOOT_SNAP_MIN_M: f32 = 4.5;
 /// Velocity lookahead multiplier (seconds) for on-foot teleport threshold.
 pub const ON_FOOT_SNAP_SPEED_S: f32 = 0.3;
 
@@ -65,9 +66,9 @@ pub const SLIDE_M: f32 = 0.25;
 pub const DEFAULT_DT_S: f32 = 1.0 / 60.0;
 
 /// Speed-scaled on-foot correction threshold (m): teleport ONLY beyond
-/// `max(3.0 m, speed * 0.3 s)`.
+/// `max(4.5 m, speed * 0.3 s)`.
 ///
-/// Non-finite or negative speeds clamp cleanly to `3.0 m`.
+/// Non-finite or negative speeds clamp cleanly to `4.5 m`.
 #[inline]
 pub fn correction_threshold_m(speed_mps: f32) -> f32 {
     if !speed_mps.is_finite() || speed_mps <= 0.0 {
@@ -768,7 +769,7 @@ impl Walker {
     }
 
     /// Computes this frame's movement plan using the speed-scaled correction
-    /// threshold `max(3.0 m, speed * 0.3 s)` and separate [`PedOrderBudget`].
+    /// threshold `max(4.5 m, speed * 0.3 s)` and separate [`PedOrderBudget`].
     pub fn plan(
         &mut self,
         s: &LocoSettings,

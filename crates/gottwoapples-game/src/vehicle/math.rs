@@ -42,6 +42,40 @@ pub const AIRCRAFT_ROT_FIX_DEG: f32 = 0.25;
 /// airborne updates or routine snaps (`CPortalTracker` 64-slot ring overflow risk).
 pub const GROUND_FAR_WARP_M: f32 = 100.0;
 
+/// Below this target speed (m/s, ~22 km/h) road/bike copies use "low-speed ground" handling:
+/// only heading is corrected (pitch/roll left to suspension), vertical velocity is left to
+/// gravity unless far off, and pitch/roll angular velocity is not written. Gate 2: writing
+/// the remote's tilt, vertical pull and full angular velocity every frame made slow cars hop.
+pub const GROUND_LOW_SPEED_MPS: f32 = 6.0;
+/// Vertical error (m) under which a low-speed ground copy's vertical velocity is untouched.
+pub const GROUND_Z_DEADBAND_M: f32 = 1.0;
+/// Tilt difference (deg) above which a low-speed ground copy gets a full (non yaw-only) fix.
+pub const GROUND_TILT_FULL_FIX_DEG: f32 = 25.0;
+/// Heading error (deg) under which a low-speed ground copy's heading is left alone.
+pub const GROUND_LOW_SPEED_YAW_FIX_DEG: f32 = 3.0;
+/// Standstill: target and copy slower than this (m/s) with small error -> no writes at all.
+pub const GROUND_STANDSTILL_MPS: f32 = 0.5;
+/// Standstill position error (m) under which a parked copy is left to rest on its wheels.
+pub const GROUND_STANDSTILL_ERR_M: f32 = 0.6;
+
+/// `cur` turned about world Z so its heading matches `target`, keeping `cur`'s pitch/roll.
+pub fn yaw_only_target(cur: [f32; 4], target: [f32; 4]) -> [f32; 4] {
+    let cur = normalize_quat(cur);
+    let (_, cf, _) = basis_from_quat(cur);
+    let (_, tf, _) = basis_from_quat(normalize_quat(target));
+    let half = 0.5 * yaw_diff_deg(cf, tf).to_radians();
+    let (s, c) = half.sin_cos();
+    normalize_quat(quat_mul([0.0, 0.0, s, c], cur))
+}
+
+/// Angle (deg) between the up axes of two rotations (pitch/roll difference).
+pub fn tilt_diff_deg(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let (_, _, ua) = basis_from_quat(normalize_quat(a));
+    let (_, _, ub) = basis_from_quat(normalize_quat(b));
+    let d = (ua[0] * ub[0] + ua[1] * ub[1] + ua[2] * ub[2]).clamp(-1.0, 1.0);
+    d.acos().to_degrees()
+}
+
 // ---------------------------------------------------------------------------
 // Basic 3D vector helpers
 // ---------------------------------------------------------------------------
@@ -540,6 +574,33 @@ pub fn compute_vehicle_blend(
     let dt = if dt_s.is_finite() { dt_s.clamp(0.001, 0.25) } else { 1.0 / 60.0 };
     let horizon = cfg.blend_horizon_s.max(dt).max(0.05);
 
+    // Low-speed ground handling (see GROUND_LOW_SPEED_MPS).
+    let low_speed_ground = class.is_road_or_bike() && target_speed < GROUND_LOW_SPEED_MPS;
+    let (low_rot_target, low_tilt, low_yaw_off) = if low_speed_ground {
+        let cur_q = normalize_quat(cur_rot);
+        let (_, cf, _) = basis_from_quat(cur_q);
+        let (_, tf, _) = basis_from_quat(proj_rot);
+        let tilt = tilt_diff_deg(cur_q, proj_rot);
+        let target = if tilt > GROUND_TILT_FULL_FIX_DEG {
+            proj_rot
+        } else {
+            yaw_only_target(cur_q, proj_rot)
+        };
+        (target, tilt, yaw_diff_deg(cf, tf).abs())
+    } else {
+        (proj_rot, 0.0, 0.0)
+    };
+    if low_speed_ground
+        && target_speed < GROUND_STANDSTILL_MPS
+        && vec3_len(cur_vel) < GROUND_STANDSTILL_MPS
+        && err_m < GROUND_STANDSTILL_ERR_M
+        && low_yaw_off < GROUND_LOW_SPEED_YAW_FIX_DEG
+        && low_tilt <= GROUND_TILT_FULL_FIX_DEG
+    {
+        // Parked: let it rest on its suspension, no velocity/matrix writes.
+        return MotionCommand::Hold { err_m };
+    }
+
     // Critically damped / monotonic exponential convergence onto the projected
     // remote trajectory `(proj_pos, proj_vel)`:
     // - `alpha = 1 - exp(-dt / horizon)` -> exact gain `k = alpha / dt` so
@@ -575,12 +636,25 @@ pub fn compute_vehicle_blend(
     if pull_len > cap && pull_len > 1e-6 {
         pull = vec3_scale(pull, cap / pull_len);
     }
-    let want_vel = vec3_add(proj_vel, pull);
+    let mut want_vel = vec3_add(proj_vel, pull);
+    if low_speed_ground && err[2].abs() < GROUND_Z_DEADBAND_M {
+        // Leave vertical motion to gravity and suspension.
+        want_vel[2] = cur_vel[2];
+    }
 
     // Compute orientation SLERP target according to vehicle class & drive mode.
     let cur_q = normalize_quat(cur_rot);
     let angle_off = quat_angle_deg(cur_q, proj_rot);
-    let next_rot = if is_air {
+    let next_rot = if low_speed_ground {
+        if low_tilt > GROUND_TILT_FULL_FIX_DEG {
+            Some(slerp(cur_q, proj_rot, 0.30))
+        } else if low_yaw_off > GROUND_LOW_SPEED_YAW_FIX_DEG {
+            let t = (dt / cfg.kinematic_rot_horizon_s.max(0.03)).clamp(0.10, 0.35);
+            Some(slerp(cur_q, low_rot_target, t))
+        } else {
+            None
+        }
+    } else if is_air {
         // Aircraft ALWAYS get full 3D quaternion SLERP (pitch + roll + yaw).
         if angle_off > AIRCRAFT_ROT_FIX_DEG {
             let t = (dt / cfg.aircraft_rot_horizon_s.max(0.02)).clamp(0.15, 0.65);
@@ -621,7 +695,10 @@ pub fn compute_vehicle_blend(
         {
             return MotionCommand::Hold { err_m };
         }
-        let stepped_vel = vec3_add(cur_vel, vec3_scale(vel_off, blend_k));
+        let mut stepped_vel = vec3_add(cur_vel, vec3_scale(vel_off, blend_k));
+        if low_speed_ground && err[2].abs() < GROUND_Z_DEADBAND_M {
+            stepped_vel[2] = cur_vel[2];
+        }
         return MotionCommand::Blend {
             vel: stepped_vel,
             rot: next_rot,
@@ -631,7 +708,13 @@ pub fn compute_vehicle_blend(
         };
     }
 
-    let ang_opt = (is_air || vec3_len(proj_ang_vel) > 1e-4).then_some(proj_ang_vel);
+    let ang_opt = if low_speed_ground {
+        // Yaw rate only: pitch/roll belong to the copy's own suspension.
+        (target_speed >= GROUND_STANDSTILL_MPS && proj_ang_vel[2].abs() > 1e-4)
+            .then_some([0.0, 0.0, proj_ang_vel[2]])
+    } else {
+        (is_air || vec3_len(proj_ang_vel) > 1e-4).then_some(proj_ang_vel)
+    };
     MotionCommand::Blend {
         vel: want_vel,
         rot: next_rot,
@@ -647,6 +730,80 @@ mod tests {
 
     fn kmh_to_mps(kmh: f32) -> f32 {
         kmh / 3.6
+    }
+
+    #[test]
+    fn low_speed_ground_copy_is_left_on_its_suspension() {
+        let cfg = BlendConfig::default();
+        let level = quat_from_heading_deg(0.0);
+        // Remote is pitched 8 degrees (going over a kerb) at 2 m/s; copy level, slight z error.
+        let pitched = normalize_quat(quat_mul([0.0698, 0.0, 0.0, 0.9976], level));
+        let cmd = compute_vehicle_blend(
+            &cfg,
+            VehicleClass::Road,
+            false,
+            [0.0, 0.0, 0.0],
+            level,
+            [0.0, 2.0, -0.3],
+            [0.0, 0.2, 0.15],
+            pitched,
+            [0.0, 2.0, 0.4],
+            [1.0, 0.0, 0.3],
+            0.0,
+            1.0 / 60.0,
+            false,
+        );
+        match cmd {
+            MotionCommand::Blend { vel, rot, ang_vel, .. } => {
+                assert_eq!(vel[2], -0.3, "vertical velocity must be left to gravity");
+                assert!(rot.is_none(), "no pitch fix for small tilt: {rot:?}");
+                let w = ang_vel.expect("yaw rate");
+                assert_eq!((w[0], w[1]), (0.0, 0.0));
+                assert!((w[2] - 0.3).abs() < 1e-6);
+            }
+            other => panic!("expected Blend, got {other:?}"),
+        }
+
+        // Parked within tolerance: no writes at all.
+        let parked = compute_vehicle_blend(
+            &cfg,
+            VehicleClass::Road,
+            true,
+            [0.0, 0.0, 0.0],
+            level,
+            [0.0, 0.0, 0.0],
+            [0.3, 0.2, 0.1],
+            pitched,
+            [0.0, 0.0, 0.0],
+            [0.2, 0.0, 0.0],
+            0.0,
+            1.0 / 60.0,
+            false,
+        );
+        assert!(matches!(parked, MotionCommand::Hold { .. }), "{parked:?}");
+
+        // Heading off by 30 degrees at low speed: yaw-only fix keeps the copy's pitch/roll.
+        let turned = quat_from_heading_deg(30.0);
+        let cmd = compute_vehicle_blend(
+            &cfg,
+            VehicleClass::Road,
+            false,
+            [0.0, 0.0, 0.0],
+            level,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            normalize_quat(quat_mul([0.0698, 0.0, 0.0, 0.9976], turned)),
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            0.0,
+            1.0 / 60.0,
+            false,
+        );
+        let MotionCommand::Blend { rot: Some(q), .. } = cmd else {
+            panic!("expected heading fix, got {cmd:?}");
+        };
+        assert!(tilt_diff_deg(q, level) < 0.5, "pitch/roll must stay the copy's own");
+        assert!(quat_angle_deg(q, level) > 1.0, "heading must move toward target");
     }
 
     #[test]

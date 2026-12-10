@@ -43,7 +43,7 @@ use crate::net::InboundMsg;
 use crate::session::{RosterChange, RosterPlayer};
 use crate::sync::players::blips::{PlayerBlipManager, PlayerBlipTarget};
 use crate::sync::players::seat::{
-    SEAT_RETRY_INTERVAL, SeatDecision, SeatInput, decide_vehicle_seat, detach_ped_from_vehicle,
+    SEAT_LOST_GRACE, SEAT_RETRY_INTERVAL, SeatDecision, SeatInput, decide_vehicle_seat, detach_ped_from_vehicle,
     hide_ped_copy, is_vehicle_live, park_hidden_ped_near, unhide_ped_copy,
     warp_ped_into_vehicle_seat,
 };
@@ -110,6 +110,8 @@ struct RemotePlayer {
     hidden_for_vehicle: bool,
     last_seat_try: Option<Instant>,
     last_seat_target: Option<(u64, u8)>,
+    /// Since when the remote's vehicle copy has been unresolved / not live while they drive.
+    seat_lost_since: Option<Instant>,
     was_remote_dead: bool,
 }
 
@@ -130,6 +132,7 @@ impl RemotePlayer {
             hidden_for_vehicle: false,
             last_seat_try: None,
             last_seat_target: None,
+            seat_lost_since: None,
             was_remote_dead: false,
         }
     }
@@ -879,6 +882,17 @@ impl SyncModule for PlayerSyncModule {
                     .last_seat_try
                     .is_none_or(|t| ctx.now.saturating_duration_since(t) >= SEAT_RETRY_INTERVAL);
 
+                if !remote_in_vehicle || veh_live {
+                    remote.seat_lost_since = None;
+                } else if remote.seat_lost_since.is_none() {
+                    remote.seat_lost_since = Some(ctx.now);
+                }
+                let seat_lost_grace = remote
+                    .seat_lost_since
+                    .is_none_or(|t| ctx.now.saturating_duration_since(t) < SEAT_LOST_GRACE);
+                let seated_vehicle_live = copy.active_vehicle_ptr != 0
+                    && is_vehicle_live(veh_slab, copy.active_vehicle_ptr);
+
                 let seat_decision = decide_vehicle_seat(&SeatInput {
                     remote_in_vehicle,
                     vehicle_net_id: target.vehicle_net_id,
@@ -891,6 +905,8 @@ impl SyncModule for PlayerSyncModule {
                     local_occupies_same_seat: local_same_seat,
                     seat_retry_due,
                     target_pos: target.pos,
+                    seated_vehicle_live,
+                    seat_lost_grace,
                 });
 
                 match seat_decision {
@@ -952,6 +968,11 @@ impl SyncModule for PlayerSyncModule {
                         copy.walker.forget();
                     }
                     SeatDecision::DetachAndHide { pos } => {
+                        seat_log = Some(format!(
+                            "[players] pulled copy {:#x} for '{}' (#{player_id}) out of veh {:#x} and hid it (net_id={}, resolved={}, live={veh_live}, seated_live={seated_vehicle_live})",
+                            copy.entity, remote.name, copy.active_vehicle_ptr, target.vehicle_net_id,
+                            resolved_veh.is_some()
+                        ));
                         detach_ped_from_vehicle(gt, &ped_ctx, copy.entity);
                         copy.active_vehicle_ptr = 0;
                         copy.active_seat = None;
@@ -1507,6 +1528,8 @@ mod tests {
             local_occupies_same_seat: false,
             seat_retry_due: true,
             target_pos: pos,
+            seated_vehicle_live: false,
+            seat_lost_grace: false,
         };
 
         // 1. Plain on foot.
@@ -1611,6 +1634,29 @@ mod tests {
         };
         assert_eq!(
             decide_vehicle_seat(&car_gone),
+            SeatDecision::DetachAndHide { pos }
+        );
+
+        // 7b. Brief lookup gap while the seated car is still live -> stay seated (grace).
+        let lookup_gap = SeatInput {
+            seated_vehicle_live: true,
+            seat_lost_grace: true,
+            ..car_gone
+        };
+        assert_eq!(
+            decide_vehicle_seat(&lookup_gap),
+            SeatDecision::KeepInSeat {
+                veh_entity: 0x2000_5000,
+                seat: 0,
+            }
+        );
+        // ...but once the grace runs out the copy is pulled out and hidden.
+        let gap_expired = SeatInput {
+            seat_lost_grace: false,
+            ..lookup_gap
+        };
+        assert_eq!(
+            decide_vehicle_seat(&gap_expired),
             SeatDecision::DetachAndHide { pos }
         );
 

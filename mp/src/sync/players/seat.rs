@@ -44,7 +44,17 @@ pub struct SeatInput {
     pub seat_retry_due: bool,
     /// Last known / interpolated world position of the remote player.
     pub target_pos: [f32; 3],
+    /// Whether the vehicle this copy is seated in (`currently_seated_veh`) is still live.
+    pub seated_vehicle_live: bool,
+    /// True while the remote's vehicle has been unresolved/not live for less than
+    /// [`SEAT_LOST_GRACE`]: a seated copy stays put instead of being pulled out and hidden.
+    /// (Gate 2: one-tick lookup gaps pulled copies out of cars ~2k times a session, making
+    /// them invisible and re-seated over and over.)
+    pub seat_lost_grace: bool,
 }
+
+/// How long a seated copy stays in its car while the remote's vehicle copy cannot be resolved.
+pub const SEAT_LOST_GRACE: Duration = Duration::from_millis(2_000);
 
 /// Action returned by [`decide_vehicle_seat`] for the game-thread executor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,7 +141,16 @@ pub fn decide_vehicle_seat(i: &SeatInput) -> SeatDecision {
             }
         }
         None => {
-            if i.currently_seated_veh != 0 {
+            if i.currently_seated_veh != 0
+                && i.seated_vehicle_live
+                && i.seat_lost_grace
+                && !i.currently_hidden
+            {
+                SeatDecision::KeepInSeat {
+                    veh_entity: i.currently_seated_veh,
+                    seat: i.currently_seated_seat.unwrap_or(i.seat),
+                }
+            } else if i.currently_seated_veh != 0 {
                 SeatDecision::DetachAndHide { pos: i.target_pos }
             } else {
                 SeatDecision::HideNearPosition {

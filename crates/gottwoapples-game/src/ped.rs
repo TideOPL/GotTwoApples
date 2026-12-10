@@ -1232,6 +1232,9 @@ pub fn spawn_player_copy(
             unsafe { core::mem::transmute((ctx.base + fn_add_world) as usize) };
         f(new_ped, 0, 0, 0, 0, 0);
     }
+    // Story characters (the player models) have no default clothes: without an outfit the copy
+    // exists but is never drawn (Gate 2: players invisible to each other). Same as the trainer.
+    dress_metaped(gt, ctx, new_ped);
     let fn_reset_alpha = resolve_rva(
         ctx.rvas,
         "reset_entity_alpha",
@@ -1284,6 +1287,154 @@ pub fn spawn_player_copy(
         frame: 0,
         despawned: false,
     })
+}
+
+/// Native 12-byte `MetaPedOutfitHandle`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MetaPedOutfitHandle {
+    outfit_hash: u32,
+    metaped_key: u32,
+    flags: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct AlignedZero32([u64; 4]);
+
+/// First outfit for `metaped_key` in `g_MetaPedOutfitStore` (selectable first), as the trainer's
+/// `first_metaped_outfit_for_key`.
+fn first_metaped_outfit_for_key(ctx: &PedContext<'_>, metaped_key: u32) -> Option<u32> {
+    let store_rva = ctx.rvas.get("meta_ped_outfit_store")?;
+    if metaped_key == 0 {
+        return None;
+    }
+    let store = veh_read::<u64>((ctx.base + store_rva) as usize)?;
+    if (store as usize) < USER_MIN_ADDR {
+        return None;
+    }
+    let cap = veh_read::<u32>(store as usize)?;
+    let buckets = veh_read::<u64>((store + 0x08) as usize)?;
+    if cap == 0 || !cap.is_power_of_two() || cap > 65_536 || (buckets as usize) < USER_MIN_ADDR {
+        return None;
+    }
+    let mask = cap - 1;
+    let mut idx = metaped_key & mask;
+    let mut bucket = None;
+    for _ in 0..cap.min(4096) {
+        let b = buckets + u64::from(idx) * 0x18;
+        let k = veh_read::<u32>(b as usize)?;
+        if k == 0 {
+            break;
+        }
+        if k == metaped_key {
+            bucket = Some(b);
+            break;
+        }
+        idx = (idx + 1) & mask;
+    }
+    let b = bucket?;
+    let count = veh_read::<u32>((b + 0x0c) as usize)?;
+    let arr = veh_read::<u64>((b + 0x10) as usize)?;
+    if count == 0 || (arr as usize) < USER_MIN_ADDR {
+        return None;
+    }
+    let mut fallback = None;
+    for k in 0..count.min(128) {
+        let entry = arr + u64::from(k) * 0x20;
+        let Some(oh) = veh_read::<u32>(entry as usize) else {
+            break;
+        };
+        if oh == 0 {
+            continue;
+        }
+        if veh_read::<u8>((entry + 0x18) as usize).unwrap_or(0) != 0 {
+            return Some(oh);
+        }
+        fallback.get_or_insert(oh);
+    }
+    fallback
+}
+
+/// Puts a random valid outfit on a freshly created MetaPed copy (port of the trainer's
+/// `apply_metaped_outfit_for_ped(.., 0)` for non-local peds). No-op for non-MetaPeds (animals).
+fn dress_metaped(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
+    if ctx.base == 0 || (ped as usize) < USER_MIN_ADDR {
+        return;
+    }
+    let Some(ent_id) = read_entity_field::<u32>(ctx.ped_slab, ped, ctx.rvas.ped_entity_id) else {
+        return;
+    };
+    // Has a CMetaPedData component? (`get_ped_metaped_data(ent_id) -> ptr`).
+    if let Some(check) = ctx
+        .rvas
+        .get("get_ped_metaped_data")
+        .or_else(|| ctx.rvas.get("get_ped_metaped_comp"))
+        .or_else(|| ctx.rvas.get("check_ped_has_metaped"))
+    {
+        let f: extern "system" fn(u32) -> u64 =
+            unsafe { core::mem::transmute((ctx.base + check) as usize) };
+        if (f(ent_id) as usize) < USER_MIN_ADDR {
+            return;
+        }
+    }
+    let Some(model_info) = veh_read::<u64>((ped + 0x20) as usize) else {
+        return;
+    };
+    if (model_info as usize) < USER_MIN_ADDR {
+        return;
+    }
+    let Some(model_id) = veh_read::<u32>((model_info + 0x5c) as usize) else {
+        return;
+    };
+
+    let mut oh = MetaPedOutfitHandle::default();
+    if let Some(pick) = ctx.rvas.get("pick_random_metaped_outfit") {
+        // SAFETY: verified `PickRandomMetaPedOutfit(&mut handle12, u32 model_id, *const u8 filter=null)`.
+        let f: extern "system" fn(*mut MetaPedOutfitHandle, u32, *const u8) -> *mut MetaPedOutfitHandle =
+            unsafe { core::mem::transmute((ctx.base + pick) as usize) };
+        f(&mut oh, model_id, core::ptr::null());
+    }
+    if oh.outfit_hash == 0
+        && let Some(lookup) = ctx.rvas.get("lookup_metaped_outfit")
+        && let Some(mp_key) = veh_read::<u32>((model_info + 0x21c) as usize)
+        && let Some(store_oh) = first_metaped_outfit_for_key(ctx, mp_key)
+    {
+        // SAFETY: verified `LookupMetaPedOutfit(&mut handle12, u32 model_id, u32 outfit_hash)`.
+        let f: extern "system" fn(*mut MetaPedOutfitHandle, u32, u32) -> *mut MetaPedOutfitHandle =
+            unsafe { core::mem::transmute((ctx.base + lookup) as usize) };
+        f(&mut oh, model_id, store_oh);
+    }
+    if oh.outfit_hash == 0 {
+        return;
+    }
+
+    if let Some(apply) = ctx.rvas.get("stream_and_apply_metaped_outfit") {
+        let mut token = [0u32; 4];
+        let zero = AlignedZero32::default();
+        // SAFETY: verified `StreamAndApplyMetaPedOutfit(&mut token, CPed*, mode=2, &handle, detail=0, &zero)`.
+        let f: extern "system" fn(
+            *mut [u32; 4],
+            u64,
+            u8,
+            *const MetaPedOutfitHandle,
+            u8,
+            *const AlignedZero32,
+        ) = unsafe { core::mem::transmute((ctx.base + apply) as usize) };
+        f(&mut token, ped, 2, &oh, 0, &zero);
+    } else if let Some(apply) = ctx.rvas.get("apply_metaped_outfit_direct") {
+        let (za, zb) = (AlignedZero32::default(), AlignedZero32::default());
+        // SAFETY: verified `ApplyMetaPedOutfitDirect(CPed*, &handle, mode=2, 0, &zero32, &zero32)`.
+        let f: extern "system" fn(
+            u64,
+            *const MetaPedOutfitHandle,
+            u8,
+            u32,
+            *const AlignedZero32,
+            *const AlignedZero32,
+        ) -> u8 = unsafe { core::mem::transmute((ctx.base + apply) as usize) };
+        let _ = f(ped, &oh, 2, 0, &za, &zb);
+    }
 }
 
 /// Applies the 4PlayersCoop AI-lock recipe on `ped`: mission entity + owner 6,
@@ -3272,27 +3423,26 @@ mod tests {
 
     #[test]
     fn correction_threshold_scales_with_speed() {
-        // Below 10 m/s: floor is 3.0 m.
-        assert!((correction_threshold_m(0.0) - 3.0).abs() < 1e-5);
-        assert!((correction_threshold_m(1.5) - 3.0).abs() < 1e-5); // walk
-        assert!((correction_threshold_m(4.0) - 3.0).abs() < 1e-5); // run
-        assert!((correction_threshold_m(7.0) - 3.0).abs() < 1e-5); // sprint
-        assert!((correction_threshold_m(10.0) - 3.0).abs() < 1e-5); // inflection point
+        // Below 15 m/s: floor is 4.5 m.
+        assert!((correction_threshold_m(0.0) - 4.5).abs() < 1e-5);
+        assert!((correction_threshold_m(1.5) - 4.5).abs() < 1e-5); // walk
+        assert!((correction_threshold_m(4.0) - 4.5).abs() < 1e-5); // run
+        assert!((correction_threshold_m(7.0) - 4.5).abs() < 1e-5); // sprint
+        assert!((correction_threshold_m(15.0) - 4.5).abs() < 1e-5); // inflection point
 
-        // Above 10 m/s: scales linearly at `speed * 0.3 s`.
-        assert!((correction_threshold_m(15.0) - 4.5).abs() < 1e-5);
+        // Above 15 m/s: scales linearly at `speed * 0.3 s`.
         assert!((correction_threshold_m(20.0) - 6.0).abs() < 1e-5);
         assert!((correction_threshold_m(30.0) - 9.0).abs() < 1e-5);
 
         // Defensive handling of negative / NaN speeds.
-        assert!((correction_threshold_m(-5.0) - 3.0).abs() < 1e-5);
-        assert!((correction_threshold_m(f32::NAN) - 3.0).abs() < 1e-5);
+        assert!((correction_threshold_m(-5.0) - 4.5).abs() < 1e-5);
+        assert!((correction_threshold_m(f32::NAN) - 4.5).abs() < 1e-5);
 
         // Verify Walker::plan enforces speed-scaled threshold (teleports ONLY beyond it).
         let settings = LocoSettings::DEFAULT;
         let mut budget = PedOrderBudget::default();
 
-        // At walking speed (1.5 m/s -> threshold 3.0 m): 2.8 m does NOT snap, 3.2 m DOES snap.
+        // At walking speed (1.5 m/s -> threshold 4.5 m): 2.8 m does NOT snap, 4.7 m DOES snap.
         let mut w_walk = Walker::default();
         let near = w_walk.plan(
             &settings,
@@ -3307,13 +3457,13 @@ mod tests {
             PedOrderTier::Friend,
         );
         assert_eq!(near.snap, None);
-        assert!((near.snap_threshold_m - 3.0).abs() < 1e-5);
+        assert!((near.snap_threshold_m - 4.5).abs() < 1e-5);
 
         let far = w_walk.plan(
             &settings,
             &LocoInput {
                 frame: 2,
-                pos: [3.2, 0.0, 0.0],
+                pos: [4.7, 0.0, 0.0],
                 vel: [1.5, 0.0, 0.0],
                 here: [0.0, 0.0, 0.0],
                 ..LocoInput::default()

@@ -193,7 +193,7 @@ impl LiveLockEngine {
             return false;
         }
         if self.lock.is_none() {
-            let lock = MissionLock::new(title_base, rvas, MissionLockConfig::default());
+            let lock = MissionLock::new(title_base, rvas, live_lock_config());
             let resolver = LiveGameBackend::new(title_base, rvas);
             self.lock = Some(SendMissionLock(lock));
             self.resolver = Some(resolver);
@@ -337,6 +337,78 @@ impl LockEngine for LiveLockEngine {
             autosave_before,
             autosave_after,
         }
+    }
+}
+
+/// Mission lock settings from `mp.ini` `[mission_lock]` (see [`parse_mission_lock_ini`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissionLockIni {
+    /// Activity types switched off via `_SET_ACTIVITY_TYPE_ENABLED` (bitmask, masked with
+    /// `0x1EFC`). Default `0`: at Gate 2 the default `0x1EFC` (which disabled types 4 and 7)
+    /// also killed the map, the phone and the wanted-level HUD. Which type is "missions" is
+    /// still to be found (S3 Test T3), one bit at a time.
+    pub block_activity_types: u32,
+    /// `_SET_SUPPRESS_AMBIENT_EVENTS` while in MP. Default `true`.
+    pub suppress_ambient_events: bool,
+}
+
+impl Default for MissionLockIni {
+    fn default() -> Self {
+        Self {
+            block_activity_types: 0,
+            suppress_ambient_events: true,
+        }
+    }
+}
+
+/// Parses `[mission_lock] block_activity_types = 0x90` and `suppress_ambient_events = true`.
+pub fn parse_mission_lock_ini(ini_text: &str) -> MissionLockIni {
+    let mut out = MissionLockIni::default();
+    let mut in_section = false;
+    for raw_line in ini_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case("mission_lock");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), strip_inline_comment(v).trim());
+        if k.eq_ignore_ascii_case("block_activity_types") {
+            let parsed = match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse::<u32>().ok(),
+            };
+            if let Some(m) = parsed {
+                out.block_activity_types = m & ACTIVITY_TYPE_TOGGLEABLE_MASK;
+            }
+        } else if k.eq_ignore_ascii_case("suppress_ambient_events")
+            && let Some(b) = parse_bool(v)
+        {
+            out.suppress_ambient_events = b;
+        }
+    }
+    out
+}
+
+/// Live [`MissionLockConfig`]: defaults plus `mp.ini` `[mission_lock]` overrides.
+fn live_lock_config() -> MissionLockConfig {
+    let hmod = DLL_HMODULE.load(Ordering::Acquire);
+    let ini = MpPaths::resolve_from_hmodule(hmod)
+        .and_then(|p| std::fs::read_to_string(&p.ini_path).ok())
+        .map(|t| parse_mission_lock_ini(&t))
+        .unwrap_or_default();
+    MissionLockConfig {
+        blocked_activity_type_mask: ini.block_activity_types,
+        suppress_ambient_events: ini.suppress_ambient_events,
+        ..MissionLockConfig::default()
     }
 }
 
@@ -921,6 +993,18 @@ mod tests {
         // Double leave after cancelled enter is safe.
         m.on_session_end("extra leave");
         assert_eq!(m.phase(), LockPhase::Idle);
+    }
+
+    #[test]
+    fn mission_lock_ini_defaults_to_no_activity_blocking() {
+        assert_eq!(parse_mission_lock_ini(""), MissionLockIni::default());
+        assert_eq!(MissionLockIni::default().block_activity_types, 0);
+        let ini = "[mission_lock]\nblock_activity_types = 0x90 ; types 4 and 7\nsuppress_ambient_events = false\n";
+        let got = parse_mission_lock_ini(ini);
+        assert_eq!(got.block_activity_types, 0x90);
+        assert!(!got.suppress_ambient_events);
+        assert_eq!(parse_mission_lock_ini("[mission_lock]\nblock_activity_types = 3\n").block_activity_types, 0);
+        assert_eq!(parse_mission_lock_ini("[other]\nblock_activity_types = 0x90\n").block_activity_types, 0);
     }
 
     #[test]
