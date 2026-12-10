@@ -239,7 +239,7 @@ fn winhttp_worker(
         WinHttpWebSocketShutdown,
     };
 
-    let ua = wide_nul("GotTwoApples/1.0");
+    let ua = wide_nul(concat!("GotTwoApples/", env!("CARGO_PKG_VERSION")));
     let host_w = wide_nul(&target.host);
     let method_w = wide_nul("GET");
     let path_w = wide_nul(&target.path);

@@ -2107,6 +2107,9 @@ fn derive_modern_palette(cfg: &super::config::MenyooConfig) -> ModernPalette {
     }
 }
 
+/// Version badge shown in the top-right corner of the menu header (e.g. `V1.1.0`).
+pub const TRAINER_VERSION_TAG: &str = concat!("V", env!("CARGO_PKG_VERSION"));
+
 /// Square raster dimension (`18x18`, `15px` optical glyph + `1.5px` AA margin) for Modern UI mini-icons.
 const ICON_SZ: usize = 18;
 
@@ -3028,6 +3031,18 @@ impl MenyooRenderer {
                 cfg.titletext,
                 None,
             );
+            let (vw, _) = self.text.measure(TRAINER_VERSION_TAG, MenuFont::Caps, 13, true);
+            self.text.draw(
+                &mut self.canvas,
+                TRAINER_VERSION_TAG,
+                menu_x + menu_w - 10 - vw,
+                shop_y + 8,
+                MenuFont::Caps,
+                13,
+                true,
+                Rgba::new(245, 246, 248, 245),
+                Some((Rgba::new(0, 0, 0, 210), 1)),
+            );
             shop_y
         } else {
             // Exact `Menu.cpp` line 410: clean 384x90 `Gradient_Nav` titlebox flush on `list_y`!
@@ -3080,6 +3095,23 @@ impl MenyooRenderer {
                 true,
                 cfg.titletext,
                 outline,
+            );
+            let (vw, _) = self.text.measure(TRAINER_VERSION_TAG, MenuFont::Caps, 13, true);
+            let ver_outline = if cfg.titletext.r > 200 && cfg.titletext.g > 200 && cfg.titletext.b > 200 {
+                Some((Rgba::new(0, 0, 0, 200), 1))
+            } else {
+                None
+            };
+            self.text.draw(
+                &mut self.canvas,
+                TRAINER_VERSION_TAG,
+                menu_x + menu_w - 10 - vw,
+                hy + 8,
+                MenuFont::Caps,
+                13,
+                true,
+                cfg.titletext,
+                ver_outline,
             );
             hy
         };
@@ -3623,7 +3655,8 @@ impl MenyooRenderer {
             tw = nw;
             th = nh;
         }
-        let (_, eh) = self.text.measure(&eyebrow, MenuFont::Caps, 13, true);
+        let (ew, eh) = self.text.measure(&eyebrow, MenuFont::Caps, 13, true);
+        let (vw, _) = self.text.measure(TRAINER_VERSION_TAG, MenuFont::Caps, 13, true);
         let head_inner_top = header_y + accent_h;
         let head_inner_h = banner_h - accent_h;
         let block_h = eh + 2 + th;
@@ -3640,6 +3673,20 @@ impl MenyooRenderer {
             pal.accent_text,
             None,
         );
+        let ver_x = menu_x + menu_w - inset - vw;
+        if ver_x >= menu_x + inset + ew + 8 {
+            self.text.draw(
+                &mut self.canvas,
+                TRAINER_VERSION_TAG,
+                ver_x,
+                ey,
+                MenuFont::Caps,
+                13,
+                true,
+                pal.row_muted,
+                None,
+            );
+        }
         self.text.draw(
             &mut self.canvas,
             &title,
@@ -7883,5 +7930,40 @@ mod tests {
         renderer.draw_traffic_debug_hud_for_snapshot(&state, &fol, 168);
         assert!(renderer.canvas.dirty_rect.is_some());
         assert!(renderer.canvas.pixels.iter().filter(|&&p| p != 0).count() > 200);
+    }
+
+    #[test]
+    fn header_version_tag_renders_in_top_right_of_modern_and_classic() {
+        assert_eq!(TRAINER_VERSION_TAG, concat!("V", env!("CARGO_PKG_VERSION")));
+        assert!(TRAINER_VERSION_TAG.starts_with("V1.1.0"));
+
+        for modern in [true, false] {
+            let mut renderer = MenyooRenderer::new();
+            let mut state = MenyooState::new();
+            state.cfg.modern_ui = modern;
+            state.is_open = true;
+            renderer.set_output_size(1920, 1080);
+            renderer.render(&mut state);
+            assert!(renderer.canvas.dirty_rect.is_some());
+            // Verify top-right header area has rendered pixels (version badge sits inside right 110px of menu header).
+            let bounds = compute_menu_panel_bounds(modern, state.cfg.menu_pos_x, state.cfg.menu_pos_y, false, MENU_MAXOP);
+            let rx0 = (bounds.x + bounds.w - 110).max(0) as usize;
+            let rx1 = (bounds.x + bounds.w).min(1920) as usize;
+            let ry0 = bounds.y.max(0) as usize;
+            let ry1 = (bounds.y + 42).min(1080) as usize;
+            let mut bright = 0usize;
+            for y in ry0..ry1 {
+                for x in rx0..rx1 {
+                    let px = renderer.canvas.pixels[y * 1920 + x];
+                    let r = (px >> 16) & 0xFF;
+                    let g = (px >> 8) & 0xFF;
+                    let b = px & 0xFF;
+                    if r > 80 || g > 80 || b > 80 {
+                        bright += 1;
+                    }
+                }
+            }
+            assert!(bright >= 25, "expected version badge pixels in top-right header (modern={modern}), got {bright}");
+        }
     }
 }
