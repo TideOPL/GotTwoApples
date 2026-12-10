@@ -12,6 +12,7 @@ pub mod players;
 pub mod presence;
 pub mod vehicles;
 pub mod world;
+pub mod world_env;
 
 use std::time::Instant;
 
@@ -121,6 +122,7 @@ pub fn modules() -> Vec<Box<dyn SyncModule>> {
         Box::new(vehicles::VehiclesModule::new(None)),
         Box::new(players::PlayerSyncModule::new(None)),
         Box::new(mission_lock::MissionLockModule::new(None)),
+        Box::new(world_env::WorldEnvModule::new(None)),
     ]
 }
 

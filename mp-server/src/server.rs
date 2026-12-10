@@ -10,10 +10,10 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use gottwoapples_mp_proto::{
-    Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, Header, Hello, InfoRequest,
-    InfoResponse, MAX_REASON_BYTES, MP_VERSION, PROTO_VERSION, Packet, PacketType, Payload, Ping,
-    PlayerState, PlayerStateMsg, Pong, Refuse, RefuseReason, ReliableChannel, ReliableEventsMsg,
-    VehicleState, Welcome, seq_newer, version_mismatch_message,
+    Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, EventPayload, Header, Hello,
+    InfoRequest, InfoResponse, MAX_REASON_BYTES, MP_VERSION, PROTO_VERSION, Packet, PacketType,
+    Payload, Ping, PlayerState, PlayerStateMsg, Pong, Refuse, RefuseReason, ReliableChannel,
+    ReliableEventsMsg, VehicleState, Welcome, WorldState, seq_newer, version_mismatch_message,
 };
 
 use crate::config::{Config, sanitize_player_name, truncate_utf8};
@@ -88,6 +88,8 @@ pub struct Server {
     refused_at: HashMap<SocketAddr, Instant>,
     ws_port: Option<u16>,
     tunnel_url: Option<String>,
+    /// Last reliable `World` event received from the session host, sent to late joiners.
+    last_world: Option<(u16, WorldState)>,
 }
 
 impl Server {
@@ -109,6 +111,7 @@ impl Server {
             refused_at: HashMap::new(),
             ws_port: None,
             tunnel_url: None,
+            last_world: None,
         }
     }
 
@@ -144,6 +147,25 @@ impl Server {
             .min_by_key(|c| c.joined)
             .map(|c| c.name.clone())
             .unwrap_or_default()
+    }
+
+    /// Connected player ID of the effective session host, if currently connected.
+    pub fn host_player_id(&self) -> Option<u16> {
+        if let Some(ref configured) = self.cfg.host_name {
+            let trimmed = configured.trim();
+            if !trimmed.is_empty() {
+                let target = truncate_utf8(trimmed, gottwoapples_mp_proto::MAX_NAME_BYTES);
+                return self
+                    .clients
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&target))
+                    .map(|c| c.id);
+            }
+        }
+        self.clients
+            .iter()
+            .min_by_key(|c| c.joined)
+            .map(|c| c.id)
     }
 
     /// Whether this server is configured/running in Cloudflare Tunnel mode.
@@ -492,13 +514,28 @@ impl Server {
             out.extend(self.flush_reliable_for(i, now));
         }
 
-        // Inform the newly joined client of players already in the session.
+        // Inform the newly joined client of players already in the session, followed by the
+        // host's cached world time/weather state (after existing players so the newcomer's roster
+        // already resolves the host's player_id when the World event arrives).
+        let mut flush_new = false;
         if !existing_players.is_empty() {
             for (pid, pname) in existing_players {
                 self.clients[new_idx]
                     .reliable
                     .enqueue(0, encode_player_joined(pid, &pname));
             }
+            flush_new = true;
+        }
+        if let Some((host_id, world)) = self.last_world
+            && host_id != id
+            && self.host_player_id() == Some(host_id)
+        {
+            self.clients[new_idx]
+                .reliable
+                .enqueue(host_id, EventPayload::World(world));
+            flush_new = true;
+        }
+        if flush_new {
             out.extend(self.flush_reliable_for(new_idx, now));
         }
 
@@ -777,6 +814,13 @@ impl Server {
         let mut out = Vec::new();
 
         if !delivered.is_empty() {
+            if self.host_player_id() == Some(sender_id) {
+                for ev in &delivered {
+                    if let EventPayload::World(world) = ev.payload {
+                        self.last_world = Some((sender_id, world));
+                    }
+                }
+            }
             for i in 0..self.clients.len() {
                 if self.clients[i].id == sender_id {
                     continue;
@@ -904,6 +948,9 @@ impl Server {
     /// any traffic entities owned by that player.
     fn remove_client(&mut self, idx: usize, reason: ByeReason, now: Instant) -> Vec<Datagram> {
         let leaving = self.clients.remove(idx);
+        if self.last_world.is_some_and(|(sid, _)| sid == leaving.id) {
+            self.last_world = None;
+        }
         let now_ms = self.server_time_ms_u64(now);
 
         self.cfg.logger.info(format!(
@@ -1106,6 +1153,7 @@ impl Server {
         }
         self.clients.clear();
         self.registry.clear();
+        self.last_world = None;
         out
     }
 }
@@ -1299,5 +1347,134 @@ mod tests {
         assert_eq!(to_b.len(), 1);
         assert_eq!(to_b[0].sender_id, a_id);
         assert_eq!(decode_session_event(&to_b[0]), None);
+    }
+
+    #[test]
+    fn world_event_relays_to_others_and_caches_host_state_for_late_joiners() {
+        use gottwoapples_mp_proto::{ReliableEvent, wflag};
+
+        let t0 = Instant::now();
+        let mut cfg = Config::default();
+        cfg.host_name = Some("Host".into());
+        let mut srv = Server::new(cfg, t0);
+
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Guest1"), t0 + Duration::from_millis(5));
+        let host_id = srv.clients[0].id;
+        let guest1_id = srv.clients[1].id;
+
+        let host_world = WorldState {
+            hour: 21,
+            minute: 35,
+            weather: 44,
+            flags: wflag::APPLY_TIME | wflag::APPLY_WEATHER,
+        };
+        let host_pkt = Packet::new(
+            2,
+            0,
+            0,
+            100,
+            Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![ReliableEvent {
+                    event_seq: 0,
+                    sender_id: host_id,
+                    payload: EventPayload::World(host_world),
+                }],
+            }),
+        )
+        .encode()
+        .unwrap();
+
+        let out = srv.on_datagram(addr(1), &host_pkt, t0 + Duration::from_millis(10));
+        let relayed_to_g1: Vec<_> = decode_for(&out, addr(2))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(relayed_to_g1.len(), 1);
+        assert_eq!(relayed_to_g1[0].sender_id, host_id);
+        assert_eq!(relayed_to_g1[0].payload, EventPayload::World(host_world));
+
+        // Non-host sending a World event must not overwrite the cached host World state.
+        let spoof_world = WorldState {
+            hour: 3,
+            minute: 10,
+            weather: 148,
+            flags: wflag::APPLY_TIME | wflag::APPLY_WEATHER,
+        };
+        let guest_pkt = Packet::new(
+            2,
+            0,
+            0,
+            120,
+            Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![ReliableEvent {
+                    event_seq: 0,
+                    sender_id: guest1_id,
+                    payload: EventPayload::World(spoof_world),
+                }],
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &guest_pkt, t0 + Duration::from_millis(15));
+
+        // Late joiner Guest2 receives existing PlayerJoined events followed by the cached host World.
+        let out_g2 =
+            srv.on_datagram(addr(3), &hello_bytes(3, "Guest2"), t0 + Duration::from_millis(20));
+        let g2_events: Vec<_> = decode_for(&out_g2, addr(3))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let world_idx = g2_events
+            .iter()
+            .position(|ev| ev.payload == EventPayload::World(host_world))
+            .expect("late joiner must receive cached host World event");
+        assert_eq!(g2_events[world_idx].sender_id, host_id);
+        let host_join_idx = g2_events
+            .iter()
+            .position(|ev| {
+                decode_session_event(ev)
+                    == Some(SessionEvent::PlayerJoined {
+                        player_id: host_id,
+                        name: "Host".into(),
+                    })
+            })
+            .expect("late joiner must receive Host PlayerJoined");
+        assert!(
+            host_join_idx < world_idx,
+            "Host PlayerJoined must precede cached World event"
+        );
+
+        // If host leaves, cached World state is cleared so subsequent joiners don't receive stale state.
+        let bye_pkt = Packet::new(
+            3,
+            0,
+            0,
+            150,
+            Payload::Bye(Bye { reason: ByeReason::Leaving, session_token: 0 }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &bye_pkt, t0 + Duration::from_millis(30));
+
+        let out_g3 =
+            srv.on_datagram(addr(4), &hello_bytes(4, "Guest3"), t0 + Duration::from_millis(40));
+        let g3_has_world = decode_for(&out_g3, addr(4))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::World(_)));
+        assert!(!g3_has_world, "stale host World must not be sent after host leaves");
     }
 }

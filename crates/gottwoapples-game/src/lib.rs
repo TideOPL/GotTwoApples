@@ -21,6 +21,7 @@
 
 pub mod budget;
 pub mod entity;
+pub mod env;
 pub mod mem;
 pub mod missions;
 pub mod ped;
