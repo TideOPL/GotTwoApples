@@ -1,0 +1,9 @@
+[package]
+name = "gottwoapples-mp-proto"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Wire protocol v3 shared by GotTwoApples MP (game DLL, server, and list service)."
+
+[dependencies]

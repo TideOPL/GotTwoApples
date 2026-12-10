@@ -1,0 +1,1038 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+
+fn roundtrip(payload: Payload) -> Vec<u8> {
+    let pkt = Packet::new(0x1234, 0x5678, 0xA5A5_5A5A, 987_654, payload);
+    let raw = pkt.encode().unwrap_or_else(|e| panic!("encode failed: {e}"));
+    assert!(raw.len() <= MAX_PACKET_SIZE, "packet {} bytes > {MAX_PACKET_SIZE}", raw.len());
+    assert_eq!(peek_version(&raw), Some(PROTO_VERSION));
+    let decoded = Packet::decode(&raw).unwrap_or_else(|e| panic!("decode failed: {e}"));
+    assert_eq!(decoded, pkt);
+    raw
+}
+
+fn sample_player(with_aim: bool) -> PlayerState {
+    PlayerState {
+        pos: [1234.5, -567.25, 42.125],
+        vel: [4.5, -1.25, 0.5],
+        heading_deg: 215.5,
+        move_blend_ratio: 2.75,
+        model_hash: 0xDEAD_BEEF_1234_5678,
+        weapon_hash: 0x1B06_D571,
+        flags: pflag::ON_FOOT | pflag::AIMING | pflag::SPRINTING,
+        vehicle_net_id: 0,
+        seat: 0,
+        state_id: PlayerDiscreteState::Aiming,
+        aim_target: with_aim.then_some([1250.0, -540.0, 44.0]),
+    }
+}
+
+fn sample_radio() -> VehicleRadio {
+    VehicleRadio {
+        flags: RADIO_ENABLED | RADIO_HAS_TRACK,
+        station_hash: 0x5A11_0001,
+        track_list_hash: 0x1C00_1234,
+        track_sound_hash: 0x0F00_5678,
+        track_time_ms: 84_250,
+        sent_server_ms: 1_234_567,
+    }
+}
+
+fn sample_car_state() -> CompactCarState {
+    CompactCarState {
+        pos: [120.5, -340.25, 18.75],
+        rot: quat_from_heading(135.0),
+        vel: [22.5, -10.25, 0.5],
+        steer: -0.5,
+        flags: tflag::HAS_DRIVER | tflag::LIGHTS_OR_RAGDOLL | tflag::LAW,
+        health: 220,
+    }
+    .quantized()
+}
+
+fn sample_ped_state() -> CompactPedState {
+    CompactPedState {
+        pos: [-42.25, 88.5, 12.0],
+        vel: [1.5, 0.25, 0.0],
+        heading_deg: 90.0,
+        flags: tflag::LAW,
+        health: 255,
+    }
+    .quantized()
+}
+
+#[test]
+fn header_layout_and_version_mismatch() {
+    let pkt = Packet::new(0x0102, 0x0304, 0x0506_0708, 0x090A_0B0C, Payload::AckOnly);
+    let raw = pkt.encode().unwrap();
+    assert_eq!(raw.len(), HEADER_SIZE);
+    assert_eq!(&raw[0..4], &MAGIC);
+    assert_eq!(raw[4], PROTO_VERSION);
+    assert_eq!(raw[5], PacketType::AckOnly as u8);
+    assert_eq!(&raw[6..8], &0x0102u16.to_le_bytes());
+    assert_eq!(&raw[8..10], &0x0304u16.to_le_bytes());
+    assert_eq!(&raw[10..14], &0x0506_0708u32.to_le_bytes());
+    assert_eq!(&raw[14..18], &0x090A_0B0Cu32.to_le_bytes());
+    assert_eq!(Packet::decode(&raw).unwrap(), pkt);
+
+    // G2MP newer version -> VersionMismatch with readable message
+    let mut newer = raw.clone();
+    newer[4] = 4;
+    let err = Packet::decode(&newer).unwrap_err();
+    assert_eq!(err, DecodeError::VersionMismatch { found: 4, expected: PROTO_VERSION });
+    let msg = err.to_string();
+    assert!(msg.contains("v4") && msg.contains("v3"), "unexpected message: {msg}");
+
+    // G2MP older version
+    let mut older = raw.clone();
+    older[4] = 2;
+    let err = Packet::decode(&older).unwrap_err();
+    assert_eq!(err, DecodeError::VersionMismatch { found: 2, expected: PROTO_VERSION });
+    assert!(err.to_string().contains("v2"));
+
+    // Legacy v2 MYCP packet -> VersionMismatch(2)
+    let legacy = [b'M', b'Y', b'C', b'P', 2, 1, 0, 0];
+    assert_eq!(peek_version(&legacy), Some(2));
+    assert_eq!(
+        Packet::decode(&legacy).unwrap_err(),
+        DecodeError::VersionMismatch { found: 2, expected: PROTO_VERSION }
+    );
+
+    // Non-matching magic -> NotOurs
+    assert_eq!(Packet::decode(b"XXXX\x03\x01").unwrap_err(), DecodeError::NotOurs);
+    assert_eq!(Packet::decode(b"G2M").unwrap_err(), DecodeError::NotOurs);
+}
+
+#[test]
+fn seq_wrapping_comparisons() {
+    assert!(seq_newer(1, 0));
+    assert!(seq_newer(0, 65535));
+    assert!(seq_newer(10, 65530));
+    assert!(!seq_newer(65535, 0));
+    assert!(!seq_newer(42, 42));
+    assert!(seq_older(65535, 0));
+    assert!(!seq_older(0, 65535));
+}
+
+#[test]
+fn connection_and_browser_messages_roundtrip() {
+    roundtrip(Payload::Hello(Hello {
+        nonce: 0xCAFE_BABE,
+        mp_version: MP_VERSION.into(),
+        player_name: "Alice".into(),
+        caps: caps::ALL_V3,
+    }));
+
+    roundtrip(Payload::Welcome(Welcome {
+        nonce: 0xCAFE_BABE,
+        session_token: 0x1122_3344,
+        player_id: 7,
+        server_name: "Vice City Free Roam".into(),
+        host_player_name: "HostBob".into(),
+        max_players: 32,
+        player_tick_hz: DEFAULT_PLAYER_TICK_HZ,
+        vehicle_tick_hz: DEFAULT_VEHICLE_TICK_HZ,
+        traffic_tick_hz: DEFAULT_TRAFFIC_TICK_HZ,
+        server_time_ms: 42_000,
+        caps: caps::ALL_V3,
+    }));
+
+    for reason in [
+        RefuseReason::Unknown,
+        RefuseReason::ServerFull,
+        RefuseReason::Banned,
+        RefuseReason::VersionMismatch,
+        RefuseReason::NameTaken,
+        RefuseReason::InvalidName,
+        RefuseReason::Kicked,
+        RefuseReason::ServerStopping,
+        RefuseReason::TimedOut,
+        RefuseReason::PasswordInvalid,
+    ] {
+        let r = Refuse { reason, message: String::new() };
+        assert!(!r.display_message().is_empty());
+        roundtrip(Payload::Refuse(r));
+        let custom = Refuse { reason, message: "custom reason".into() };
+        assert_eq!(custom.display_message(), "custom reason");
+        roundtrip(Payload::Refuse(custom));
+    }
+
+    roundtrip(Payload::Ping(Ping { client_time_ms: 1000, nonce: 0xABCD }));
+    let pong = Pong {
+        client_time_ms: 1000,
+        server_rx_ms: 5030,
+        server_tx_ms: 5034,
+        nonce: 0xABCD,
+    };
+    roundtrip(Payload::Pong(pong));
+    // Client sent at 1000, received at 1064 (server spent 4 ms, 30 ms each way, clock +4000 ms).
+    let sample = pong.compute_sample(1064);
+    assert_eq!(sample.rtt_ms, 60);
+    assert_eq!(sample.clock_offset_ms, 4000);
+
+    // Wrapping u32 timestamp test across 0xFFFF_FFFF -> 0
+    let wrap_pong = Pong {
+        client_time_ms: u32::MAX - 10,
+        server_rx_ms: 1020,
+        server_tx_ms: 1022,
+        nonce: 9,
+    };
+    let wrap_sample = wrap_pong.compute_sample(31); // 42 ms elapsed on client, 2 ms on server -> 40 ms RTT
+    assert_eq!(wrap_sample.rtt_ms, 40);
+
+    for reason in [
+        ByeReason::Leaving,
+        ByeReason::Timeout,
+        ByeReason::Kicked,
+        ByeReason::ServerShutdown,
+        ByeReason::Error,
+    ] {
+        roundtrip(Payload::Bye(Bye { reason, session_token: 0x9988_7766 }));
+    }
+
+    roundtrip(Payload::InfoRequest(InfoRequest { nonce: 0x0123_4567_89AB_CDEF }));
+    for (public, uses_tunnel) in [(false, false), (true, false), (false, true), (true, true)] {
+        roundtrip(Payload::InfoResponse(InfoResponse {
+            nonce: 0x0123_4567_89AB_CDEF,
+            server_name: "Leonida Drift".into(),
+            host_name: "Tide".into(),
+            players: 5,
+            max_players: 16,
+            mp_version: MP_VERSION.into(),
+            public,
+            uses_tunnel,
+        }));
+    }
+
+    roundtrip(Payload::AckOnly);
+}
+
+#[test]
+fn player_state_all_discrete_states_roundtrip() {
+    roundtrip(Payload::PlayerState(PlayerStateMsg {
+        player_id: 3,
+        state: sample_player(false),
+    }));
+    roundtrip(Payload::PlayerState(PlayerStateMsg {
+        player_id: 4,
+        state: sample_player(true),
+    }));
+
+    for id in 0..=20u16 {
+        let discrete = PlayerDiscreteState::from_u16(id).expect("valid discrete state");
+        let mut st = sample_player(false);
+        st.state_id = discrete;
+        if discrete == PlayerDiscreteState::InVehicle {
+            st.flags = pflag::IN_VEHICLE;
+            st.vehicle_net_id = 42;
+            st.seat = 1;
+        }
+        roundtrip(Payload::PlayerState(PlayerStateMsg { player_id: 1, state: st }));
+    }
+    assert_eq!(PlayerDiscreteState::from_u16(21), None);
+}
+
+#[test]
+fn vehicle_state_all_classes_controls_and_radio_roundtrip() {
+    let base = VehicleState {
+        net_id: 101,
+        owner_id: 2,
+        model: 0x7777_8888_9999_AAAA,
+        class: VehicleClass::Wheeled,
+        pos: [500.0, -1200.0, 25.0],
+        rot: quat_from_heading(45.0),
+        lin_vel: [35.0, 12.0, -0.5],
+        ang_vel: [0.1, -0.2, 0.3],
+        flags: vflag::ENGINE_ON | vflag::LIGHTS | vflag::HIGH_BEAMS | vflag::SIREN | vflag::HORN,
+        siren_state: 3,
+        health: 850,
+        controls: VehicleControls::None,
+        radio: None,
+    };
+
+    // Wheeled & Bike with DriverInputs (and with radio)
+    for class in [VehicleClass::Wheeled, VehicleClass::Bike] {
+        let mut v = base;
+        v.class = class;
+        v.controls = VehicleControls::Driver(DriverInputs {
+            steer: -0.75,
+            throttle: 0.9,
+            brake: 0.1,
+            handbrake: true,
+        });
+        v.radio = Some(sample_radio());
+        roundtrip(Payload::VehicleState(v));
+
+        // Without controls or radio (parked)
+        v.controls = VehicleControls::None;
+        v.radio = None;
+        roundtrip(Payload::VehicleState(v));
+    }
+
+    // Plane & Heli with AircraftControls (all landing gear states)
+    for class in [VehicleClass::Plane, VehicleClass::Heli] {
+        for gear in [
+            LandingGearState::Deployed,
+            LandingGearState::Retracting,
+            LandingGearState::Retracted,
+            LandingGearState::Deploying,
+            LandingGearState::Broken,
+        ] {
+            let mut v = base;
+            v.class = class;
+            v.controls = VehicleControls::Aircraft(AircraftControls {
+                pitch: 0.25,
+                roll: -0.4,
+                yaw: 0.15,
+                throttle: 1.0,
+                landing_gear: gear,
+            });
+            v.radio = Some(sample_radio());
+            roundtrip(Payload::VehicleState(v));
+        }
+    }
+
+    // Boat & Other without controls
+    for class in [VehicleClass::Boat, VehicleClass::Other] {
+        let mut v = base;
+        v.class = class;
+        v.controls = VehicleControls::None;
+        roundtrip(Payload::VehicleState(v));
+
+        // Mismatched controls must be rejected on encode
+        v.controls = VehicleControls::Driver(DriverInputs::default());
+        assert!(Packet::new(1, 0, 0, 0, Payload::VehicleState(v)).encode().is_err());
+
+        v.controls = VehicleControls::Aircraft(AircraftControls::default());
+        assert!(Packet::new(1, 0, 0, 0, Payload::VehicleState(v)).encode().is_err());
+    }
+
+    // Cross-class mismatches (Aircraft on Wheeled, Driver on Plane) rejected
+    let mut bad = base;
+    bad.class = VehicleClass::Wheeled;
+    bad.controls = VehicleControls::Aircraft(AircraftControls::default());
+    assert!(Packet::new(1, 0, 0, 0, Payload::VehicleState(bad)).encode().is_err());
+
+    bad.class = VehicleClass::Plane;
+    bad.controls = VehicleControls::Driver(DriverInputs::default());
+    assert!(Packet::new(1, 0, 0, 0, Payload::VehicleState(bad)).encode().is_err());
+
+    // Verify ported v2 radio timing constants
+    assert_eq!(RADIO_HEARTBEAT_ON_MS, 2500.0);
+    assert_eq!(RADIO_HEARTBEAT_OFF_MS, 5000.0);
+    assert_eq!(RADIO_TIME_JUMP_MS, 1500);
+    assert!(sample_radio().enabled());
+    assert!(sample_radio().has_track());
+}
+
+#[test]
+fn all_reliable_event_types_roundtrip() {
+    let all_payloads = vec![
+        EventPayload::Jump { pos: [1.0, 2.0, 3.0], heading_deg: 90.0 },
+        EventPayload::Climb { pos: [4.0, 5.0, 6.0], heading_deg: 180.0 },
+        EventPayload::Vault { pos: [7.0, 8.0, 9.0], heading_deg: 270.0 },
+        EventPayload::EnterVehicle { vehicle_net_id: 55, seat: 0 },
+        EventPayload::ExitVehicle { vehicle_net_id: 55, seat: 1 },
+        EventPayload::Ragdoll { pos: [10.0, 20.0, 30.0], vel: [-2.0, 3.0, 4.0], duration_ms: 1500 },
+        EventPayload::Melee {
+            target_net_id: 99,
+            pos: [11.0, 22.0, 33.0],
+            heading_deg: 12.5,
+            move_id: 4,
+        },
+        EventPayload::Emote {
+            dict_hash: 0x1111_2222,
+            clip_hash: 0x3333_4444,
+            flags: anim::LOOP | anim::UPPER_BODY,
+        },
+        EventPayload::Death { pos: [100.0, -50.0, 5.0], killer_id: 2, weapon_hash: 0x9999_0001 },
+        EventPayload::Respawn { pos: [0.0, 0.0, 10.0], heading_deg: 0.0 },
+        EventPayload::WeaponFire(vec![
+            WeaponFireEntry {
+                weapon_hash: 0x1B06_D571,
+                origin: [1.0, 2.0, 3.0],
+                target: [50.0, 60.0, 4.0],
+                time_offset_ms: 0,
+            },
+            WeaponFireEntry {
+                weapon_hash: 0x1B06_D571,
+                origin: [1.2, 2.1, 3.0],
+                target: [51.0, 59.5, 4.2],
+                time_offset_ms: 90,
+            },
+        ]),
+        EventPayload::Chat { text: "Meet at Ocean Beach!".into() },
+        EventPayload::World(WorldState {
+            hour: 22,
+            minute: 45,
+            weather: 7,
+            flags: wflag::APPLY_TIME | wflag::APPLY_WEATHER,
+        }),
+    ];
+
+    for (i, payload) in all_payloads.into_iter().enumerate() {
+        let ev = ReliableEvent { event_seq: i as u16, sender_id: 7, payload };
+        let raw = roundtrip(Payload::ReliableEvents(ReliableEventsMsg { events: vec![ev.clone()] }));
+        assert_eq!(raw.len(), HEADER_SIZE + 1 + ev.wire_size());
+    }
+}
+
+#[test]
+fn traffic_registry_messages_roundtrip() {
+    roundtrip(Payload::EntityAdmitRequest(EntityAdmitRequest {
+        local_token: 42,
+        model: 0xAAAA_BBBB_CCCC_DDDD,
+        state: CompactEntityState::Vehicle(sample_car_state()),
+    }));
+    roundtrip(Payload::EntityAdmitRequest(EntityAdmitRequest {
+        local_token: 43,
+        model: 0x1111_2222_3333_4444,
+        state: CompactEntityState::Ped(sample_ped_state()),
+    }));
+
+    roundtrip(Payload::EntityAdmitted(EntityAdmitted {
+        local_token: 42,
+        net_id: 1001,
+        owner_id: 3,
+        kind: EntityKind::Vehicle,
+        model: 0xAAAA_BBBB_CCCC_DDDD,
+        generation: 15,
+    }));
+
+    roundtrip(Payload::EntityState(EntityStateMsg {
+        entries: vec![
+            EntityStateEntry {
+                net_id: 1001,
+                state: CompactEntityState::Vehicle(sample_car_state()),
+            },
+            EntityStateEntry {
+                net_id: 1002,
+                state: CompactEntityState::Ped(sample_ped_state()),
+            },
+        ],
+    }));
+
+    roundtrip(Payload::EntityOwnerChange(EntityOwnerChange {
+        net_id: 1001,
+        new_owner_id: 5,
+        generation: 16,
+    }));
+
+    for reason in [
+        DespawnReason::OutOfRange,
+        DespawnReason::Destroyed,
+        DespawnReason::OwnerLeft,
+        DespawnReason::CapEvicted,
+        DespawnReason::PromotedToVehicle,
+        DespawnReason::ServerRemoved,
+    ] {
+        roundtrip(Payload::EntityDespawn(EntityDespawn {
+            net_id: 1001,
+            reason,
+            generation: 17,
+        }));
+    }
+
+    // Multi-part EntityListDigest splitting and roundtrip
+    let all_ids: Vec<u32> = (1..=600).collect();
+    let parts = EntityListDigest::split(99, &all_ids);
+    assert_eq!(parts.len(), 3);
+    let mut reconstructed = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        assert_eq!(part.part, idx as u8);
+        assert_eq!(part.parts, 3);
+        let raw = roundtrip(Payload::EntityListDigest(part.clone()));
+        assert!(raw.len() <= MAX_PACKET_SIZE);
+        reconstructed.extend_from_slice(&part.net_ids);
+    }
+    assert_eq!(reconstructed, all_ids);
+
+    // EntityStateMsg splitting for large sets
+    let many_entries: Vec<EntityStateEntry> = (1..=100)
+        .map(|id| EntityStateEntry {
+            net_id: id,
+            state: if id % 2 == 0 {
+                CompactEntityState::Vehicle(sample_car_state())
+            } else {
+                CompactEntityState::Ped(sample_ped_state())
+            },
+        })
+        .collect();
+    let batches = EntityStateMsg::split(&many_entries);
+    assert!(batches.len() >= 3);
+    let mut total = 0;
+    for batch in batches {
+        total += batch.entries.len();
+        let raw = roundtrip(Payload::EntityState(batch));
+        assert!(raw.len() <= MAX_PACKET_SIZE);
+    }
+    assert_eq!(total, 100);
+}
+
+#[test]
+fn max_packet_sizes_never_exceed_1200_bytes() {
+    // Worst-case Welcome
+    let raw = roundtrip(Payload::Welcome(Welcome {
+        nonce: u32::MAX,
+        session_token: u32::MAX,
+        player_id: u16::MAX,
+        server_name: "S".repeat(MAX_SERVER_NAME_BYTES),
+        host_player_name: "H".repeat(MAX_NAME_BYTES),
+        max_players: 255,
+        player_tick_hz: 60,
+        vehicle_tick_hz: 60,
+        traffic_tick_hz: 30,
+        server_time_ms: u32::MAX,
+        caps: u32::MAX,
+    }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case Refuse
+    let raw = roundtrip(Payload::Refuse(Refuse {
+        reason: RefuseReason::Banned,
+        message: "X".repeat(MAX_REASON_BYTES),
+    }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case InfoResponse
+    let raw = roundtrip(Payload::InfoResponse(InfoResponse {
+        nonce: u64::MAX,
+        server_name: "S".repeat(MAX_SERVER_NAME_BYTES),
+        host_name: "H".repeat(MAX_NAME_BYTES),
+        players: 255,
+        max_players: 255,
+        mp_version: "V".repeat(MAX_VERSION_BYTES),
+        public: true,
+        uses_tunnel: true,
+    }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case VehicleState (Aircraft + Radio)
+    let raw = roundtrip(Payload::VehicleState(VehicleState {
+        net_id: u32::MAX,
+        owner_id: u16::MAX,
+        model: u64::MAX,
+        class: VehicleClass::Plane,
+        pos: [99_999.0, -99_999.0, 5000.0],
+        rot: [0.0, 0.0, 0.0, 1.0],
+        lin_vel: [300.0, -300.0, 50.0],
+        ang_vel: [5.0, -5.0, 5.0],
+        flags: vflag::ENGINE_ON | vflag::LIGHTS | vflag::SIREN | vflag::HORN,
+        siren_state: MAX_SIREN_STATE,
+        health: 1000,
+        controls: VehicleControls::Aircraft(AircraftControls {
+            pitch: 1.0,
+            roll: -1.0,
+            yaw: 0.5,
+            throttle: 1.0,
+            landing_gear: LandingGearState::Retracted,
+        }),
+        radio: Some(sample_radio()),
+    }));
+    assert_eq!(raw.len(), HEADER_SIZE + VehicleState::MAX_SIZE);
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case WeaponFire batch (16 shots)
+    let shots = vec![
+        WeaponFireEntry {
+            weapon_hash: 0xDEAD_BEEF,
+            origin: [1.0, 2.0, 3.0],
+            target: [4.0, 5.0, 6.0],
+            time_offset_ms: 10,
+        };
+        MAX_WEAPON_FIRE_BATCH
+    ];
+    let raw = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+        events: vec![ReliableEvent {
+            event_seq: 0,
+            sender_id: 1,
+            payload: EventPayload::WeaponFire(shots),
+        }],
+    }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case Chat event
+    let raw = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+        events: vec![ReliableEvent {
+            event_seq: 1,
+            sender_id: 1,
+            payload: EventPayload::Chat { text: "C".repeat(MAX_CHAT_BYTES) },
+        }],
+    }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case EntityStateMsg (40 cars)
+    let max_cars: Vec<EntityStateEntry> = (1..=MAX_ENTITY_STATES_PER_PACKET as u32)
+        .map(|net_id| EntityStateEntry {
+            net_id,
+            state: CompactEntityState::Vehicle(sample_car_state()),
+        })
+        .collect();
+    let raw = roundtrip(Payload::EntityState(EntityStateMsg { entries: max_cars }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case EntityListDigest (256 ids)
+    let max_ids: Vec<u32> = (1..=MAX_DIGEST_IDS_PER_PACKET as u32).collect();
+    let raw = roundtrip(Payload::EntityListDigest(EntityListDigest {
+        generation: u32::MAX,
+        part: 0,
+        parts: 1,
+        net_ids: max_ids,
+    }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+}
+
+#[test]
+fn traffic_quantization_precision_bounds() {
+    // 1. Position precision: 1/64 m -> <= 0.0078125 m error over full ±100_000 m range
+    let test_positions = [
+        [0.0, 0.0, 0.0],
+        [123.456, -789.012, 34.567],
+        [99_999.9, -99_999.9, 12_345.678],
+        [-0.004, 0.008, -0.015],
+    ];
+    for p in test_positions {
+        let q = wire::quantize_pos_i24(p);
+        let back = wire::dequantize_pos_i24(q);
+        for i in 0..3 {
+            let err = (p[i] - back[i]).abs();
+            assert!(err <= 0.008, "pos axis {i} error {err} > 0.008 m for {}", p[i]);
+        }
+    }
+
+    // 2. Quaternion precision: smallest-three 15-bit -> <= 0.009 deg angular error (analytical worst case ~0.0086 deg)
+    let mut max_angle_err = 0.0f32;
+    for ax in [-1.0f32, -0.3, 0.0, 0.4, 1.0] {
+        for ay in [-1.0f32, -0.5, 0.2, 0.9] {
+            for az in [-1.0f32, 0.0, 0.7, 1.0] {
+                for aw in [-1.0f32, -0.25, 0.0, 0.6, 1.0] {
+                    if ax == 0.0 && ay == 0.0 && az == 0.0 && aw == 0.0 {
+                        continue;
+                    }
+                    let q = normalize_quat([ax, ay, az, aw]);
+                    let packed = wire::quantize_quat_48(q);
+                    let back = wire::dequantize_quat_48(packed);
+                    let angle_err = quat_angle_deg(q, back);
+                    max_angle_err = max_angle_err.max(angle_err);
+                    assert!(
+                        angle_err <= 0.009,
+                        "quat angle err {angle_err} deg > 0.009 for {q:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(max_angle_err > 0.0);
+
+    // 3. Velocity precision: cm/s -> <= 0.005 m/s over ±327.67 m/s
+    for v in [-327.67f32, -123.456, -0.004, 0.0, 15.789, 250.333, 327.67] {
+        let back = wire::dequantize_vel_i16(wire::quantize_vel_i16(v));
+        let err = (v - back).abs();
+        assert!(err <= 0.0051, "vel err {err} > 0.005 m/s for {v}");
+    }
+
+    // 4. Heading precision: 360/65536 deg -> <= 0.0028 deg (including negative and >360 wrap)
+    for deg in [-720.0f32, -180.0, -0.01, 0.0, 45.123, 179.999, 359.999, 725.5] {
+        let back = wire::dequantize_heading_u16(wire::quantize_heading_u16(deg));
+        let err = heading_diff_deg(deg, back).abs();
+        assert!(err <= 0.0028, "heading err {err} > 0.0028 deg for {deg}");
+    }
+
+    // 5. Steering precision: 1/127 -> <= 0.004
+    for s in [-1.0f32, -0.666, -0.123, 0.0, 0.333, 0.999, 1.0] {
+        let back = wire::dequantize_unit_i8(wire::quantize_unit_i8(s));
+        let err = (s - back).abs();
+        assert!(err <= 0.004, "steer err {err} > 0.004 for {s}");
+    }
+
+    // 6. Health precision: 1/255 -> <= 0.002
+    for h in [0.0f32, 0.123, 0.5, 0.876, 1.0] {
+        let back = wire::dequantize_health_u8(wire::quantize_health_u8(h));
+        let err = (h - back).abs();
+        assert!(err <= 0.002, "health err {err} > 0.002 for {h}");
+    }
+}
+
+#[test]
+fn reliable_channel_loss_resend_dedupe_and_reordering() {
+    let mut tx = ReliableChannel::new();
+    let mut rx = ReliableChannel::new();
+
+    // Enqueue 3 events from sender 1 and send them as separate packets so we can simulate
+    // loss, duplication, and reordering independently.
+    tx.enqueue(1, EventPayload::Jump { pos: [1.0, 0.0, 0.0], heading_deg: 0.0 });
+    let mut p0 = tx.poll_send(0);
+    assert_eq!(p0.len(), 1);
+    let pkt0 = p0.pop().unwrap();
+
+    tx.enqueue(1, EventPayload::Climb { pos: [2.0, 0.0, 0.0], heading_deg: 90.0 });
+    let mut p1 = tx.poll_send(10);
+    assert_eq!(p1.len(), 1);
+    let pkt1 = p1.pop().unwrap();
+
+    tx.enqueue(1, EventPayload::Vault { pos: [3.0, 0.0, 0.0], heading_deg: 180.0 });
+    let mut p2 = tx.poll_send(20);
+    assert_eq!(p2.len(), 1);
+    let pkt2 = p2.pop().unwrap();
+
+    assert_eq!(tx.pending_count(), 3);
+
+    // Helper to extract events from a ReliableEvents packet
+    let unwrap_events = |p: &Packet| match &p.payload {
+        Payload::ReliableEvents(m) => m.events.clone(),
+        other => panic!("expected ReliableEvents, got {other:?}"),
+    };
+
+    // Simulate LOSS of pkt0, REORDERING (pkt2 arrives before pkt1), and DUPLICATION (pkt2 arrives twice).
+    let d1 = rx.on_receive(&pkt2.header, &unwrap_events(&pkt2), 40);
+    assert!(d1.is_empty(), "event 2 must wait for missing 0 and 1");
+
+    // Duplicate of pkt2
+    let d_dup = rx.on_receive(&pkt2.header, &unwrap_events(&pkt2), 45);
+    assert!(d_dup.is_empty());
+
+    // pkt1 arrives out-of-order (still waiting for pkt0)
+    let d2 = rx.on_receive(&pkt1.header, &unwrap_events(&pkt1), 50);
+    assert!(d2.is_empty(), "events 1 and 2 must wait for missing 0");
+
+    // rx sends an ack packet back to tx -> tx sees pkt1 and pkt2 acked, only event 0 remains pending!
+    let ack_pkt = rx.poll_ack_packet(55).expect("rx should have dirty ack");
+    assert_eq!(ack_pkt.header.packet_type, PacketType::AckOnly);
+    tx.process_header(&ack_pkt.header, 80);
+    assert_eq!(tx.pending_count(), 1, "events 1 and 2 should be retired, event 0 still unacked");
+    assert!(tx.srtt_ms().is_some(), "RTT sample should have been recorded from ack");
+
+    // Before RTO expires, tx does not resend event 0.
+    let rto = tx.rto_ms();
+    assert!(tx.poll_send(rto.saturating_sub(1)).is_empty());
+
+    // Once RTO expires, tx resends ONLY event 0!
+    let resent = tx.poll_send(rto);
+    assert_eq!(resent.len(), 1);
+    let resent_events = unwrap_events(&resent[0]);
+    assert_eq!(resent_events.len(), 1);
+    assert_eq!(resent_events[0].event_seq, 0);
+
+    // Now rx receives the resent pkt0 -> all 3 events flush in strict order 0, 1, 2!
+    let delivered = rx.on_receive(&resent[0].header, &resent_events, rto + 30);
+    assert_eq!(delivered.len(), 3);
+    assert_eq!(delivered[0].event_seq, 0);
+    assert_eq!(delivered[1].event_seq, 1);
+    assert_eq!(delivered[2].event_seq, 2);
+    assert!(matches!(delivered[0].payload, EventPayload::Jump { .. }));
+    assert!(matches!(delivered[1].payload, EventPayload::Climb { .. }));
+    assert!(matches!(delivered[2].payload, EventPayload::Vault { .. }));
+
+    // A late duplicate of pkt0 must be dropped cleanly.
+    let late_dup = rx.on_receive(&pkt0.header, &unwrap_events(&pkt0), rto + 40);
+    assert!(late_dup.is_empty(), "duplicate event 0 must not be delivered twice");
+
+    // Final ack drains tx send queue completely.
+    let final_ack = rx.poll_ack_packet(rto + 40).unwrap();
+    tx.process_header(&final_ack.header, rto + 60);
+    assert_eq!(tx.pending_count(), 0);
+}
+
+#[test]
+fn reliable_channel_multi_sender_independence_and_batch_splitting() {
+    let mut tx = ReliableChannel::new();
+    let mut rx = ReliableChannel::new();
+
+    // Sender 10 has a lost event 0, then event 1 arrives; Sender 20 sends event 0.
+    // Sender 20 must be delivered immediately without being blocked by Sender 10.
+    let s10_e1 = ReliableEvent {
+        event_seq: 1,
+        sender_id: 10,
+        payload: EventPayload::Chat { text: "s10 second".into() },
+    };
+    let s20_e0 = ReliableEvent {
+        event_seq: 0,
+        sender_id: 20,
+        payload: EventPayload::Chat { text: "s20 first".into() },
+    };
+    let hdr = Header::new(PacketType::ReliableEvents, 1, 0, 0, 100);
+    let delivered = rx.on_receive(&hdr, &[s10_e1, s20_e0], 100);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].sender_id, 20);
+    assert_eq!(delivered[0].event_seq, 0);
+
+    // Now enqueue 20 max-size chat events (20 * ~206 bytes > 4000 bytes) and ensure poll_send
+    // splits them into packets each <= MAX_PACKET_SIZE.
+    for i in 0..20 {
+        tx.enqueue(5, EventPayload::Chat { text: format!("{i:03}_") + &"A".repeat(190) });
+    }
+    let pkts = tx.poll_send(1000);
+    assert!(pkts.len() >= 4);
+    let mut total_events = 0;
+    for pkt in pkts {
+        let raw = pkt.encode().expect("split packet must fit MAX_PACKET_SIZE");
+        assert!(raw.len() <= MAX_PACKET_SIZE);
+        let decoded = Packet::decode(&raw).unwrap();
+        if let Payload::ReliableEvents(m) = decoded.payload {
+            total_events += m.events.len();
+        }
+    }
+    assert_eq!(total_events, 20);
+}
+
+#[test]
+fn reliable_channel_rtt_adaptation_and_wraparound() {
+    let mut fast = ReliableChannel::new();
+    let mut slow = ReliableChannel::new();
+
+    // Fast link: 20 ms RTT samples -> RTO should tighten toward MIN_RTO_MS
+    for i in 0..10u64 {
+        fast.enqueue(1, EventPayload::EnterVehicle { vehicle_net_id: i as u32 + 1, seat: 0 });
+        let pkts = fast.poll_send(i * 100);
+        let ack_hdr = Header::new(PacketType::AckOnly, (i + 1) as u16, pkts[0].header.seq, 0, 0);
+        fast.process_header(&ack_hdr, i * 100 + 20);
+    }
+    assert!(fast.rto_ms() <= 80, "fast link RTO should adapt down, got {}", fast.rto_ms());
+
+    // Slow link: 400 ms RTT samples -> RTO should grow well above initial 200 ms
+    for i in 0..10u64 {
+        slow.enqueue(1, EventPayload::EnterVehicle { vehicle_net_id: i as u32 + 1, seat: 0 });
+        let pkts = slow.poll_send(i * 1000);
+        let ack_hdr = Header::new(PacketType::AckOnly, (i + 1) as u16, pkts[0].header.seq, 0, 0);
+        slow.process_header(&ack_hdr, i * 1000 + 400);
+    }
+    assert!(slow.rto_ms() >= 400, "slow link RTO should adapt up, got {}", slow.rto_ms());
+
+    // Ack bitfield helper across u16 wraparound
+    assert!(is_seq_acked(65535, 1, 0b10)); // ack=1, diff=2 -> bit 1
+    assert!(is_seq_acked(0, 1, 0b01)); // ack=1, diff=1 -> bit 0
+    assert!(!is_seq_acked(65535, 1, 0b01));
+    assert!(is_seq_acked(1, 1, 0));
+}
+
+#[test]
+fn shared_math_snap_threshold_and_projective_velocity_blending() {
+    // Speed-scaled snap threshold: max(6.0, speed * 0.3)
+    assert_eq!(snap_threshold(0.0), 6.0);
+    assert_eq!(snap_threshold(10.0), 6.0);
+    assert_eq!(snap_threshold(20.0), 6.0);
+    assert!((snap_threshold(30.0) - 9.0).abs() < 1e-5);
+    assert!((snap_threshold(100.0) - 30.0).abs() < 1e-5);
+    assert!((snap_threshold(250.0) - 75.0).abs() < 1e-5);
+    assert_eq!(snap_threshold(-50.0), 6.0);
+    assert_eq!(snap_threshold(f32::NAN), 6.0);
+    assert_eq!(snap_threshold(f32::INFINITY), 6.0);
+    assert!((snap_threshold_from_vel([30.0, 40.0, 0.0]) - 15.0).abs() < 1e-5);
+
+    // Projective velocity blending
+    let p0 = [0.0, 0.0, 0.0];
+    let v0 = [10.0, 0.0, 0.0];
+    let p1 = [2.0, 4.0, 0.0];
+    let v1 = [20.0, 10.0, 0.0];
+    let duration = 0.25;
+
+    // At t = 0: matches (p0, v0) exactly (C0/C1 continuity, zero pop)
+    let start = projective_velocity_blend(p0, v0, p1, v1, 0.0, duration);
+    assert_eq!(start.pos, p0);
+    assert_eq!(start.vel, v0);
+
+    // At t = duration: arrives exactly at p1 + v1 * duration with velocity v1
+    let end = projective_velocity_blend(p0, v0, p1, v1, duration, duration);
+    assert!((end.pos[0] - (p1[0] + v1[0] * duration)).abs() < 1e-5);
+    assert!((end.pos[1] - (p1[1] + v1[1] * duration)).abs() < 1e-5);
+    assert!((end.vel[0] - v1[0]).abs() < 1e-5);
+    assert!((end.vel[1] - v1[1]).abs() < 1e-5);
+
+    // Past duration (t = 0.5): continues dead-reckoning cleanly on (p1, v1)
+    let after = projective_velocity_blend(p0, v0, p1, v1, 0.5, duration);
+    assert!((after.pos[0] - (p1[0] + v1[0] * 0.5)).abs() < 1e-5);
+    assert!((after.pos[1] - (p1[1] + v1[1] * 0.5)).abs() < 1e-5);
+    assert_eq!(after.vel, v1);
+
+    // Midpoint (t = duration / 2): strictly between old and new projections
+    let mid = projective_velocity_blend(p0, v0, p1, v1, duration * 0.5, duration);
+    assert!((mid.vel[0] - 15.0).abs() < 1e-5);
+    assert!((mid.vel[1] - 5.0).abs() < 1e-5);
+    assert!(mid.pos[0] > 0.0 && mid.pos[0] < end.pos[0]);
+
+    // Identity when old == new
+    let ident = projective_velocity_blend(p1, v1, p1, v1, 0.1, duration);
+    assert!((ident.pos[0] - (p1[0] + v1[0] * 0.1)).abs() < 1e-5);
+    assert!((ident.pos[1] - (p1[1] + v1[1] * 0.1)).abs() < 1e-5);
+
+    // Degenerate zero blend duration snaps immediately to new trajectory
+    let snap = projective_velocity_blend(p0, v0, p1, v1, 0.1, 0.0);
+    assert!((snap.pos[0] - (p1[0] + v1[0] * 0.1)).abs() < 1e-5);
+    assert_eq!(snap.vel, v1);
+
+    // With acceleration
+    let acc = projective_velocity_blend_accel(p0, v0, p1, v1, [0.0, 0.0, -9.8], duration, duration);
+    let expected_z = p1[2] + v1[2] * duration + 0.5 * (-9.8) * duration * duration;
+    assert!((acc.pos[2] - expected_z).abs() < 1e-5);
+    assert!((acc.vel[2] - (-9.8 * duration)).abs() < 1e-5);
+}
+
+#[test]
+fn malformed_truncated_and_oversize_inputs_return_errors() {
+    // Oversize packet (> 1200 bytes)
+    let mut big = vec![0u8; MAX_PACKET_SIZE + 1];
+    big[0..4].copy_from_slice(&MAGIC);
+    big[4] = PROTO_VERSION;
+    big[5] = PacketType::AckOnly as u8;
+    assert_eq!(
+        Packet::decode(&big).unwrap_err(),
+        DecodeError::Oversize { len: MAX_PACKET_SIZE + 1, max: MAX_PACKET_SIZE }
+    );
+
+    // Truncated header
+    let mut trunc_hdr = vec![0u8; HEADER_SIZE - 1];
+    trunc_hdr[0..4].copy_from_slice(&MAGIC);
+    trunc_hdr[4] = PROTO_VERSION;
+    trunc_hdr[5] = PacketType::AckOnly as u8;
+    assert_eq!(Packet::decode(&trunc_hdr).unwrap_err(), DecodeError::Truncated);
+
+    // Unknown packet type
+    let mut bad_type = vec![0u8; HEADER_SIZE];
+    bad_type[0..4].copy_from_slice(&MAGIC);
+    bad_type[4] = PROTO_VERSION;
+    bad_type[5] = 250;
+    assert_eq!(Packet::decode(&bad_type).unwrap_err(), DecodeError::UnknownPacketType(250));
+
+    // Trailing garbage after valid packet
+    let mut trailing = Packet::new(1, 0, 0, 0, Payload::AckOnly).encode().unwrap();
+    trailing.push(0xFF);
+    assert!(matches!(Packet::decode(&trailing), Err(DecodeError::Malformed(_))));
+
+    // Truncation of every single byte prefix of a complex valid packet must error, never panic
+    let sample_pkts = [
+        Packet::new(
+            1,
+            0,
+            0,
+            0,
+            Payload::Hello(Hello {
+                nonce: 1,
+                mp_version: "1.0.0".into(),
+                player_name: "Bob".into(),
+                caps: caps::ALL_V3,
+            }),
+        )
+        .encode()
+        .unwrap(),
+        Packet::new(
+            2,
+            1,
+            0,
+            10,
+            Payload::PlayerState(PlayerStateMsg { player_id: 1, state: sample_player(true) }),
+        )
+        .encode()
+        .unwrap(),
+        Packet::new(
+            3,
+            2,
+            1,
+            20,
+            Payload::VehicleState(VehicleState {
+                class: VehicleClass::Plane,
+                controls: VehicleControls::Aircraft(AircraftControls::default()),
+                radio: Some(sample_radio()),
+                ..VehicleState::default()
+            }),
+        )
+        .encode()
+        .unwrap(),
+        Packet::new(
+            4,
+            3,
+            2,
+            30,
+            Payload::EntityState(EntityStateMsg {
+                entries: vec![
+                    EntityStateEntry {
+                        net_id: 1,
+                        state: CompactEntityState::Vehicle(sample_car_state()),
+                    },
+                    EntityStateEntry {
+                        net_id: 2,
+                        state: CompactEntityState::Ped(sample_ped_state()),
+                    },
+                ],
+            }),
+        )
+        .encode()
+        .unwrap(),
+    ];
+
+    for raw in &sample_pkts {
+        for cut in 0..raw.len() {
+            assert!(
+                Packet::decode(&raw[..cut]).is_err(),
+                "truncated prefix of len {cut}/{} unexpectedly decoded",
+                raw.len()
+            );
+        }
+    }
+
+    // Non-finite float injected into PlayerState pos.x
+    let mut nan_pkt = sample_pkts[1].clone();
+    nan_pkt[HEADER_SIZE + 2..HEADER_SIZE + 6].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(matches!(Packet::decode(&nan_pkt), Err(DecodeError::Malformed(_))));
+
+    // Out-of-bounds position injected into PlayerState pos.x
+    let mut oob_pkt = sample_pkts[1].clone();
+    oob_pkt[HEADER_SIZE + 2..HEADER_SIZE + 6].copy_from_slice(&(MAX_COORD * 2.0).to_le_bytes());
+    assert!(matches!(Packet::decode(&oob_pkt), Err(DecodeError::Malformed(_))));
+
+    // Invalid UTF-8 in Hello name
+    let mut bad_utf8 = sample_pkts[0].clone();
+    let len = bad_utf8.len();
+    bad_utf8[len - 5] = 0xFF; // last char of player_name before caps u32
+    assert!(matches!(Packet::decode(&bad_utf8), Err(DecodeError::Malformed(_))));
+
+    // Controls flag forced on Boat in VehicleState must fail decode
+    let mut boat_raw = Packet::new(
+        1,
+        0,
+        0,
+        0,
+        Payload::VehicleState(VehicleState { class: VehicleClass::Boat, ..VehicleState::default() }),
+    )
+    .encode()
+    .unwrap();
+    // flags u16 sits at HEADER_SIZE + 4 + 2 + 8 + 1 + 12 + 16 + 12 + 12 = HEADER_SIZE + 67
+    let flags_off = HEADER_SIZE + 67;
+    let flags = u16::from_le_bytes([boat_raw[flags_off], boat_raw[flags_off + 1]]) | (1 << 14);
+    boat_raw[flags_off..flags_off + 2].copy_from_slice(&flags.to_le_bytes());
+    assert!(matches!(Packet::decode(&boat_raw), Err(DecodeError::Malformed(_))));
+}
+
+#[test]
+fn randomized_bytes_never_panic() {
+    // Deterministic XorShift64 PRNG (zero external dependencies)
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let mut buf = Vec::with_capacity(1400);
+    for case in 0..10_000u32 {
+        let len = match case % 5 {
+            0 => (next_u64() % 32) as usize,
+            1 => (next_u64() % 180) as usize,
+            2 => (next_u64() % 1200) as usize,
+            3 => 1200 + (next_u64() % 100) as usize,
+            _ => HEADER_SIZE + (next_u64() % 256) as usize,
+        };
+        buf.clear();
+        for _ in 0..len {
+            buf.push((next_u64() & 0xFF) as u8);
+        }
+        // Bias 80% of inputs to carry a valid G2MP v3 header and valid packet type
+        // so the fuzz test deeply exercises every payload parser!
+        if case % 5 != 0 && buf.len() >= HEADER_SIZE {
+            buf[0..4].copy_from_slice(&MAGIC);
+            buf[4] = PROTO_VERSION;
+            buf[5] = ((case % 18) + 1) as u8;
+        }
+        let _ = Packet::decode(&buf);
+    }
+}
