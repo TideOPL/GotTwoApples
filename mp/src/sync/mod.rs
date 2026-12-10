@@ -7,7 +7,9 @@
 //! to `&GameThread`, `&RvaTable`, and `&OutboundSender`, each timed under its own `sync_<name>`
 //! profiler section.
 
+pub mod players;
 pub mod presence;
+pub mod vehicles;
 pub mod world;
 
 use std::time::Instant;
@@ -113,7 +115,11 @@ pub trait SyncModule: Send {
 ///
 /// Plug player, vehicle, radio, and mission-lock sync modules in here.
 pub fn modules() -> Vec<Box<dyn SyncModule>> {
-    vec![Box::new(PresenceModule::new(None))]
+    vec![
+        Box::new(PresenceModule::new(None)),
+        Box::new(vehicles::VehiclesModule::new(None)),
+        Box::new(players::PlayerSyncModule::new(None)),
+    ]
 }
 
 /// Owns all registered [`SyncModule`]s and dispatches lifecycle, message, roster, and budgeted

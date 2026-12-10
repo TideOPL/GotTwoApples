@@ -1,0 +1,1976 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Built-in `players` sync module:
+//! - Sends the local player's [`PlayerState`] at 30 Hz on change (and >= 5 Hz when idle),
+//!   populating `vehicle_net_id` / `seat` from `world.local_vehicle` (or sending on-foot-less
+//!   "in vehicle, unknown" flags when seated locally before the vehicle module assigns an id).
+//! - Receives remote [`PlayerState`] packets per peer into a bounded, `seq`/`timestamp_ms`-ordered
+//!   [`PlayerTrack`], dropping duplicates and out-of-order packets.
+//! - Spawns at most one remote ped copy per player asynchronously across frames via
+//!   `gottwoapples_game::ped`, registers it in `world.player_copies`, respawns it if it dies or
+//!   vanishes, and despawns it on leave, 8-second timeout, or session end.
+//! - Drives each remote copy within `FrameBudget` (friends always prioritized closest-first) using
+//!   ~100 ms Hermite interpolation (`apply_copy_movement` + `apply_discrete_state`), or seats /
+//!   hides the copy according to the vehicle seat decision table.
+//! - Maintains one plain entity blip per remote player copy (automatically exempt from
+//!   `MissionLock` via `world.is_copy(target_entity)`), removed cleanly on despawn.
+//! - Emits 5-second `sync_players` counters to `profile.log` and event log lines for spawns,
+//!   despawns, and teleports with reasons.
+
+pub mod blips;
+pub mod seat;
+pub mod track;
+
+use std::collections::HashMap;
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
+
+use gottwoapples_game::entity::{GameThread, read_position_in_slab, read_position_veh};
+use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
+use gottwoapples_game::ped::{
+    CopyHandle, CopySpawnOptions, DiscreteApplyOptions, LocalPlayerReader, ModelRequestBook,
+    PedContext, PedOrderBudget, PedOrderTier, RemotePedTarget, SpawnError, WalkHold,
+    apply_copy_movement, apply_discrete_state, despawn_player_copy, dist_3d,
+    reap_model_requests, release_all_model_requests, rvas as ped_rvas, spawn_player_copy,
+};
+use gottwoapples_game::pools::WorldPools;
+use gottwoapples_game::rva::RvaTable;
+use gottwoapples_mp_proto::{
+    DEFAULT_PLAYER_TICK_HZ, PlayerDiscreteState, PlayerState, pflag,
+};
+
+use crate::logger::{LogHandle, format_local_hms};
+use crate::net::InboundMsg;
+use crate::session::{RosterChange, RosterPlayer};
+use crate::sync::players::blips::{PlayerBlipManager, PlayerBlipTarget};
+use crate::sync::players::seat::{
+    SEAT_RETRY_INTERVAL, SeatDecision, SeatInput, decide_vehicle_seat, detach_ped_from_vehicle,
+    hide_ped_copy, is_vehicle_live, park_hidden_ped_near, unhide_ped_copy,
+    warp_ped_into_vehicle_seat,
+};
+use crate::sync::players::track::{
+    PlayerTrack, PushOutcome, SampledPlayerState, SendCadence, build_outbound_player_state,
+};
+use crate::sync::world::{PlayerCopy, with_world};
+use crate::sync::{SessionStartInfo, SyncModule, TickCtx};
+
+/// Timeout without incoming `PlayerState` packets before despawning a remote player's copy.
+pub const REMOTE_PLAYER_TIMEOUT: Duration = Duration::from_secs(8);
+/// Time to wait for a remote player's exact ped model to stream before allowing fallback model.
+pub const MODEL_FALLBACK_AFTER: Duration = Duration::from_secs(5);
+/// Backoff after a hard spawn failure (`CreateFailed` / `ModelInvalid`) before retrying.
+pub const SPAWN_FAILURE_BACKOFF: Duration = Duration::from_millis(500);
+/// Interval between 5-second `sync_players` counter flushes to `profile.log`.
+pub const DIAG_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Per-5-second diagnostic counters for `sync_players`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerSyncDiag {
+    pub states_in: u64,
+    pub states_out: u64,
+    pub dropped_old: u64,
+    pub teleports: u64,
+    pub spawns: u64,
+    pub despawns: u64,
+}
+
+impl PlayerSyncDiag {
+    /// Formats a single S5-style `profile.log` line for `sync_players`.
+    pub fn format_profile_line(&self, ts_hms: &str, active_peers: usize, live_copies: usize) -> String {
+        format!(
+            "{ts_hms} | sync_players(5s): states_in {}, states_out {}, dropped_old {}, teleports {}, spawns {}, despawns {}, peers {}, live_copies {}\r\n",
+            self.states_in,
+            self.states_out,
+            self.dropped_old,
+            self.teleports,
+            self.spawns,
+            self.despawns,
+            active_peers,
+            live_copies,
+        )
+    }
+}
+
+enum CopySlot {
+    PendingSpawn {
+        first_requested_at: Instant,
+        last_failure_at: Option<Instant>,
+        last_failure_logged: Option<SpawnError>,
+        reason: &'static str,
+    },
+    Live(CopyHandle),
+}
+
+struct RemotePlayer {
+    player_id: u16,
+    name: String,
+    track: PlayerTrack,
+    last_sampled: Option<SampledPlayerState>,
+    prev_target: Option<RemotePedTarget>,
+    copy: CopySlot,
+    hidden_for_vehicle: bool,
+    last_seat_try: Option<Instant>,
+    last_seat_target: Option<(u64, u8)>,
+    was_remote_dead: bool,
+}
+
+impl RemotePlayer {
+    fn new(player_id: u16, name: String, now: Instant) -> Self {
+        Self {
+            player_id,
+            name,
+            track: PlayerTrack::new(),
+            last_sampled: None,
+            prev_target: None,
+            copy: CopySlot::PendingSpawn {
+                first_requested_at: now,
+                last_failure_at: None,
+                last_failure_logged: None,
+                reason: "first state",
+            },
+            hidden_for_vehicle: false,
+            last_seat_try: None,
+            last_seat_target: None,
+            was_remote_dead: false,
+        }
+    }
+
+    #[inline]
+    fn live_entity(&self) -> u64 {
+        match &self.copy {
+            CopySlot::Live(h) if h.is_valid() => h.entity,
+            _ => 0,
+        }
+    }
+}
+
+struct PendingDespawn {
+    player_id: u16,
+    name: String,
+    copy: Option<CopyHandle>,
+    reason: &'static str,
+}
+
+/// Built-in `players` [`SyncModule`] bridging `mp-net` and `gottwoapples_game::ped`.
+pub struct PlayerSyncModule {
+    logger: Option<LogHandle>,
+    session_active: bool,
+    local_player_id: u16,
+    session_epoch: Instant,
+    last_tick_now: Option<Instant>,
+    frame: u64,
+
+    // Local player reading & send cadence
+    local_reader: LocalPlayerReader,
+    local_model_hash: u64,
+    local_pos: [f32; 3],
+    send_cadence: SendCadence,
+
+    // Remote players, async model book, per-frame order budget, pools, and blips
+    remotes: HashMap<u16, RemotePlayer>,
+    roster_names: HashMap<u16, String>,
+    pending_despawns: Vec<PendingDespawn>,
+    models: ModelRequestBook,
+    order_budget: PedOrderBudget,
+    pools: WorldPools,
+    blips: PlayerBlipManager,
+
+    // Game-thread context cached on first live tick so `on_session_end` can despawn cleanly.
+    game_thread_id: Option<ThreadId>,
+    cached_title_base: u64,
+    cached_rvas: Option<RvaTable>,
+
+    // Per-5-second diagnostics
+    diag: PlayerSyncDiag,
+    last_flushed_diag: PlayerSyncDiag,
+    diag_window_start: Option<Instant>,
+}
+
+impl PlayerSyncModule {
+    pub fn new(logger: Option<LogHandle>) -> Self {
+        Self {
+            logger,
+            session_active: false,
+            local_player_id: 0,
+            session_epoch: Instant::now(),
+            last_tick_now: None,
+            frame: 0,
+            local_reader: LocalPlayerReader::new(),
+            local_model_hash: 0,
+            local_pos: [0.0; 3],
+            send_cadence: SendCadence::new(DEFAULT_PLAYER_TICK_HZ),
+            remotes: HashMap::new(),
+            roster_names: HashMap::new(),
+            pending_despawns: Vec::new(),
+            models: ModelRequestBook::default(),
+            order_budget: PedOrderBudget::default(),
+            pools: WorldPools::new(),
+            blips: PlayerBlipManager::new(),
+            game_thread_id: None,
+            cached_title_base: 0,
+            cached_rvas: None,
+            diag: PlayerSyncDiag::default(),
+            last_flushed_diag: PlayerSyncDiag::default(),
+            diag_window_start: None,
+        }
+    }
+
+    /// Number of currently tracked remote players.
+    #[inline]
+    pub fn remote_player_count(&self) -> usize {
+        self.remotes.len()
+    }
+
+    /// Number of remote players currently holding a live spawned copy handle.
+    pub fn live_copy_count(&self) -> usize {
+        self.remotes
+            .values()
+            .filter(|r| matches!(r.copy, CopySlot::Live(ref h) if h.is_valid()))
+            .count()
+    }
+
+    /// Returns the newest accepted raw [`PlayerState`] for `player_id`, if any.
+    pub fn remote_latest_state(&self, player_id: u16) -> Option<PlayerState> {
+        self.remotes
+            .get(&player_id)
+            .and_then(|r| r.track.latest().copied())
+    }
+
+    /// Returns the most recently sampled interpolated target for `player_id` (updated in `on_tick`).
+    pub fn remote_sampled_target(&self, player_id: u16) -> Option<SampledPlayerState> {
+        self.remotes.get(&player_id).and_then(|r| r.last_sampled)
+    }
+
+    /// Current active 5-second window counters.
+    #[inline]
+    pub const fn diag(&self) -> PlayerSyncDiag {
+        self.diag
+    }
+
+    /// Counters from the most recently flushed 5-second profiler window.
+    #[inline]
+    pub const fn last_flushed_diag(&self) -> PlayerSyncDiag {
+        self.last_flushed_diag
+    }
+
+    #[inline]
+    fn current_rx_time(&self) -> Instant {
+        let wall = Instant::now();
+        self.last_tick_now.map_or(wall, |t| t.max(wall))
+    }
+
+    #[inline]
+    fn local_ms_of(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.session_epoch)
+            .as_secs_f64()
+            * 1000.0
+    }
+
+    fn log_info(&self, ctx_logger: Option<&LogHandle>, msg: impl Into<String>) {
+        if let Some(log) = ctx_logger.or(self.logger.as_ref()) {
+            log.info(msg);
+        }
+    }
+
+    fn player_display_name(&self, player_id: u16) -> String {
+        self.roster_names
+            .get(&player_id)
+            .cloned()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("Player #{player_id}"))
+    }
+
+    fn remove_remote_player(&mut self, player_id: u16, reason: &'static str, ctx_logger: Option<&LogHandle>) {
+        with_world(|w| {
+            w.player_copies.remove(&player_id);
+        });
+        let Some(remote) = self.remotes.remove(&player_id) else {
+            return;
+        };
+        let entity = remote.live_entity();
+        let copy = match remote.copy {
+            CopySlot::Live(h) => Some(h),
+            CopySlot::PendingSpawn { .. } => None,
+        };
+        self.diag.despawns = self.diag.despawns.saturating_add(1);
+        self.log_info(
+            ctx_logger,
+            format!(
+                "[players] despawned copy {entity:#x} for '{}' (#{player_id}) ({reason})",
+                remote.name
+            ),
+        );
+        self.pending_despawns.push(PendingDespawn {
+            player_id,
+            name: remote.name,
+            copy,
+            reason,
+        });
+    }
+
+    fn drain_pending_despawns(
+        &mut self,
+        gt: &GameThread,
+        base: u64,
+        rvas: &RvaTable,
+        ctx_logger: Option<&LogHandle>,
+    ) {
+        if self.pending_despawns.is_empty() {
+            return;
+        }
+        let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
+        let veh_slab = self.pools.vehicles.as_ref().map(|v| &v.slab);
+        let ped_ctx = PedContext::new(base, rvas, ped_slab, veh_slab);
+        let items = std::mem::take(&mut self.pending_despawns);
+        for mut item in items {
+            self.blips.remove_for_player(
+                gt,
+                base,
+                rvas,
+                item.player_id,
+                item.reason,
+                ctx_logger.or(self.logger.as_ref()),
+            );
+            if let Some(ref mut handle) = item.copy {
+                let outcome = despawn_player_copy(gt, &ped_ctx, handle);
+                self.log_info(
+                    ctx_logger,
+                    format!(
+                        "[players] finished ped despawn for '{}' (#{}): {outcome:?} ({})",
+                        item.name, item.player_id, item.reason
+                    ),
+                );
+            }
+        }
+    }
+
+    fn flush_diag_if_due(&mut self, now: Instant, ctx_logger: Option<&LogHandle>) {
+        let start = *self.diag_window_start.get_or_insert(now);
+        if now.saturating_duration_since(start) < DIAG_FLUSH_INTERVAL {
+            return;
+        }
+        let line = self.diag.format_profile_line(
+            &format_local_hms(),
+            self.remotes.len(),
+            self.live_copy_count(),
+        );
+        if let Some(log) = ctx_logger.or(self.logger.as_ref()) {
+            log.profile(line);
+        }
+        self.last_flushed_diag = self.diag;
+        self.diag = PlayerSyncDiag::default();
+        self.diag_window_start = Some(now);
+    }
+}
+
+impl SyncModule for PlayerSyncModule {
+    fn name(&self) -> &'static str {
+        "players"
+    }
+
+    fn attach_logger(&mut self, logger: LogHandle) {
+        self.logger = Some(logger);
+    }
+
+    fn on_session_start(&mut self, info: &SessionStartInfo) {
+        let now = Instant::now();
+        self.session_active = true;
+        self.local_player_id = info.local_player_id;
+        self.session_epoch = now;
+        self.last_tick_now = Some(now);
+        self.frame = 0;
+        self.local_reader.invalidate();
+        self.send_cadence.reset(info.player_tick_hz);
+        self.remotes.clear();
+        self.roster_names.clear();
+        self.pending_despawns.clear();
+        self.diag = PlayerSyncDiag::default();
+        self.last_flushed_diag = PlayerSyncDiag::default();
+        self.diag_window_start = Some(now);
+        with_world(|w| w.player_copies.clear());
+        self.log_info(
+            None,
+            format!(
+                "[players] session started (local_id={}, tick_hz={})",
+                info.local_player_id, info.player_tick_hz
+            ),
+        );
+    }
+
+    fn on_session_end(&mut self, reason: &str) {
+        if !self.session_active && self.remotes.is_empty() && self.pending_despawns.is_empty() {
+            with_world(|w| w.player_copies.clear());
+            return;
+        }
+        self.session_active = false;
+        self.local_reader.invalidate();
+
+        let ids: Vec<u16> = self.remotes.keys().copied().collect();
+        for id in ids {
+            self.remove_remote_player(id, "session ended", None);
+        }
+        with_world(|w| w.player_copies.clear());
+
+        // If we are on the same game thread that ran `on_tick`, tear down live engine entities,
+        // blips, and streaming requests immediately so nothing lingers in single-player.
+        let on_game_thread = self.game_thread_id == Some(std::thread::current().id())
+            && self.cached_title_base != 0;
+        if on_game_thread
+            && let Some(rvas) = self.cached_rvas.clone()
+        {
+            let base = self.cached_title_base;
+            // SAFETY: `self.game_thread_id` was recorded inside `on_tick` with `game: Some(&GameThread)`
+            // and matches the current thread (`SessionDriver` is single-owner on `MainTick`).
+            let gt = unsafe { GameThread::assert_current_thread() };
+            self.pools.refresh_frame(base, &rvas);
+            self.drain_pending_despawns(&gt, base, &rvas, None);
+            self.blips
+                .clear_all(&gt, base, &rvas, reason, self.logger.as_ref());
+            let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
+            let veh_slab = self.pools.vehicles.as_ref().map(|v| &v.slab);
+            let ped_ctx = PedContext::new(base, &rvas, ped_slab, veh_slab);
+            let _ = release_all_model_requests(&gt, &ped_ctx, &mut self.models);
+        } else {
+            self.pending_despawns.clear();
+            self.blips.clear_headless();
+        }
+
+        self.roster_names.clear();
+        self.local_player_id = 0;
+        self.last_tick_now = None;
+        self.log_info(None, format!("[players] session ended: {reason}"));
+    }
+
+    fn on_roster_change(&mut self, change: &RosterChange, roster: &[RosterPlayer]) {
+        for p in roster {
+            if p.id != 0 {
+                self.roster_names.insert(p.id, p.name.clone());
+                if let Some(remote) = self.remotes.get_mut(&p.id)
+                    && !p.name.is_empty()
+                {
+                    remote.name = p.name.clone();
+                }
+            }
+        }
+        match change {
+            RosterChange::Joined { player_id, name } => {
+                if *player_id != 0 {
+                    self.roster_names.insert(*player_id, name.clone());
+                    if let Some(remote) = self.remotes.get_mut(player_id)
+                        && !name.is_empty()
+                    {
+                        remote.name = name.clone();
+                    }
+                }
+            }
+            RosterChange::Left {
+                player_id, reason, ..
+            } => {
+                self.roster_names.remove(player_id);
+                let label = match reason {
+                    gottwoapples_mp_proto::ByeReason::Timeout => "roster timeout",
+                    gottwoapples_mp_proto::ByeReason::Kicked => "player kicked",
+                    _ => "player left",
+                };
+                self.remove_remote_player(*player_id, label, None);
+            }
+            RosterChange::Synced => {}
+        }
+    }
+
+    fn on_message(&mut self, msg: &InboundMsg) {
+        let InboundMsg::PlayerState {
+            seq,
+            timestamp_ms,
+            msg,
+        } = msg
+        else {
+            return;
+        };
+        if !self.session_active
+            || msg.player_id == 0
+            || msg.player_id == self.local_player_id
+            || !msg.state.is_valid()
+        {
+            return;
+        }
+
+        let rx_at = self.current_rx_time();
+        let local_now_ms = self.local_ms_of(rx_at);
+        let player_id = msg.player_id;
+        let is_new = !self.remotes.contains_key(&player_id);
+        let display_name = if is_new {
+            Some(self.player_display_name(player_id))
+        } else {
+            None
+        };
+
+        let remote = self.remotes.entry(player_id).or_insert_with(|| {
+            RemotePlayer::new(
+                player_id,
+                display_name.unwrap_or_else(|| format!("Player #{player_id}")),
+                rx_at,
+            )
+        });
+
+        match remote
+            .track
+            .push(*seq, *timestamp_ms, msg.state, local_now_ms, rx_at)
+        {
+            PushOutcome::Added | PushOutcome::Jumped => {
+                self.diag.states_in = self.diag.states_in.saturating_add(1);
+                if is_new {
+                    with_world(|w| {
+                        w.player_copies
+                            .entry(player_id)
+                            .or_insert(PlayerCopy { entity: 0 });
+                    });
+                }
+            }
+            PushOutcome::DroppedOld => {
+                self.diag.dropped_old = self.diag.dropped_old.saturating_add(1);
+                if is_new {
+                    self.remotes.remove(&player_id);
+                }
+            }
+        }
+    }
+
+    fn on_tick(&mut self, ctx: &mut TickCtx<'_>) {
+        if !self.session_active {
+            return;
+        }
+        self.frame = self.frame.saturating_add(1);
+        self.last_tick_now = Some(ctx.now);
+        let local_now_ms = self.local_ms_of(ctx.now);
+
+        // Cache game-thread identity + RVAs once so `on_session_end` can safely tear down.
+        if ctx.game.is_some() && ctx.title_base != 0 {
+            self.game_thread_id = Some(std::thread::current().id());
+            if self.cached_title_base != ctx.title_base || self.cached_rvas.is_none() {
+                self.cached_title_base = ctx.title_base;
+                self.cached_rvas = Some(ctx.rvas.clone());
+            }
+            self.pools.refresh_frame(ctx.title_base, ctx.rvas);
+        }
+
+        // 1. Drain any pending despawns first (WorkPriority::Despawn = 0).
+        if let Some(gt) = ctx.game
+            && ctx.title_base != 0
+        {
+            self.drain_pending_despawns(gt, ctx.title_base, ctx.rvas, ctx.logger);
+        } else {
+            self.pending_despawns.clear();
+        }
+
+        // 2. Read and send local player state at 30 Hz on change (>= 5 Hz idle).
+        if let Some(gt) = ctx.game
+            && ctx.title_base != 0
+        {
+            let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
+            let veh_slab = self.pools.vehicles.as_ref().map(|v| &v.slab);
+            let ped_ctx = PedContext::new(ctx.title_base, ctx.rvas, ped_slab, veh_slab);
+            if let Some(local) = self.local_reader.read(gt, &ped_ctx) {
+                self.local_pos = local.pos;
+                if local.model_hash != 0 {
+                    self.local_model_hash = local.model_hash;
+                }
+                let world_local_veh = with_world(|w| w.local_vehicle);
+                let out_state = build_outbound_player_state(&local, world_local_veh);
+                if self.send_cadence.should_send(ctx.now, &out_state) {
+                    let _ = ctx.outbound.send_player_state(out_state);
+                    self.send_cadence.mark_sent(ctx.now, out_state);
+                    self.diag.states_out = self.diag.states_out.saturating_add(1);
+                }
+            }
+        }
+
+        // 3. Expire timed-out remote players (8 s without states).
+        let timed_out_ids: Vec<u16> = self
+            .remotes
+            .iter()
+            .filter_map(|(&id, r)| {
+                let last_rx = r.track.last_rx_at()?;
+                (ctx.now.saturating_duration_since(last_rx) >= REMOTE_PLAYER_TIMEOUT)
+                    .then_some(id)
+            })
+            .collect();
+        for id in timed_out_ids {
+            self.remove_remote_player(id, "timeout (8s without states)", ctx.logger);
+        }
+        if let Some(gt) = ctx.game
+            && ctx.title_base != 0
+        {
+            self.drain_pending_despawns(gt, ctx.title_base, ctx.rvas, ctx.logger);
+        } else {
+            self.pending_despawns.clear();
+        }
+
+        // 4. Reap async ped model streaming requests once per frame.
+        if let Some(gt) = ctx.game
+            && ctx.title_base != 0
+        {
+            let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
+            let veh_slab = self.pools.vehicles.as_ref().map(|v| &v.slab);
+            let ped_ctx = PedContext::new(ctx.title_base, ctx.rvas, ped_slab, veh_slab);
+            let _ = reap_model_requests(gt, &ped_ctx, &mut self.models, local_now_ms);
+        }
+
+        // 5. Sort friends closest-first (friends always served first, deterministic tie-break).
+        let local_pos = self.local_pos;
+        let mut order: Vec<(u16, f32)> = self
+            .remotes
+            .iter()
+            .map(|(&id, r)| {
+                let d = r
+                    .track
+                    .latest()
+                    .map_or(f32::MAX, |s| dist_3d(local_pos, s.pos));
+                (id, d)
+            })
+            .collect();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        self.order_budget.begin_frame(self.frame);
+        let mut spawned_this_frame = false;
+
+        // 6. Advance each remote player's track, copy lifecycle, vehicle seat, and on-foot motion.
+        for (player_id, _) in order {
+            if ctx.budget.overrun() {
+                ctx.budget.record_deferred();
+                break;
+            }
+
+            let sampled = {
+                let Some(remote) = self.remotes.get_mut(&player_id) else {
+                    continue;
+                };
+                let Some(s) = remote.track.sample(local_now_ms) else {
+                    continue;
+                };
+                remote.last_sampled = Some(s);
+                s
+            };
+
+            let Some(gt) = ctx.game else {
+                continue;
+            };
+            if ctx.title_base == 0 {
+                continue;
+            }
+
+            let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
+            let veh_slab = self.pools.vehicles.as_ref().map(|v| &v.slab);
+            let ped_ctx = PedContext::new(ctx.title_base, ctx.rvas, ped_slab, veh_slab);
+
+            let remote_is_dead = sampled.state.has_flag(pflag::DEAD)
+                || sampled.state.state_id == PlayerDiscreteState::Dead;
+
+            // 6a. Check if existing live copy vanished, died locally, or needs respawn on revive.
+            let respawn_reason: Option<&'static str> = {
+                let remote = self.remotes.get(&player_id).unwrap();
+                match &remote.copy {
+                    CopySlot::Live(copy) => {
+                        if !copy.is_live(ped_slab) {
+                            Some("copy vanished from ped pool")
+                        } else if remote.was_remote_dead && !remote_is_dead {
+                            Some("remote player revived")
+                        } else if !remote_is_dead
+                            && is_copy_ped_dead(
+                                gt,
+                                ctx.title_base,
+                                ctx.rvas,
+                                copy.entity,
+                                copy.entity_id,
+                            )
+                        {
+                            Some("copy died locally")
+                        } else {
+                            None
+                        }
+                    }
+                    CopySlot::PendingSpawn { .. } => None,
+                }
+            };
+
+            if let Some(reason) = respawn_reason {
+                let (old_entity, name, old_copy) = {
+                    let remote = self.remotes.get_mut(&player_id).unwrap();
+                    let old_entity = remote.live_entity();
+                    let old_slot = std::mem::replace(
+                        &mut remote.copy,
+                        CopySlot::PendingSpawn {
+                            first_requested_at: ctx.now,
+                            last_failure_at: None,
+                            last_failure_logged: None,
+                            reason,
+                        },
+                    );
+                    remote.prev_target = None;
+                    remote.hidden_for_vehicle = false;
+                    remote.last_seat_try = None;
+                    remote.last_seat_target = None;
+                    let old_copy = match old_slot {
+                        CopySlot::Live(h) => Some(h),
+                        CopySlot::PendingSpawn { .. } => None,
+                    };
+                    (old_entity, remote.name.clone(), old_copy)
+                };
+                self.blips.remove_for_player(
+                    gt,
+                    ctx.title_base,
+                    ctx.rvas,
+                    player_id,
+                    reason,
+                    ctx.logger.or(self.logger.as_ref()),
+                );
+                if let Some(mut old_h) = old_copy {
+                    let _ = despawn_player_copy(gt, &ped_ctx, &mut old_h);
+                }
+                with_world(|w| {
+                    w.player_copies.insert(player_id, PlayerCopy { entity: 0 });
+                });
+                self.diag.despawns = self.diag.despawns.saturating_add(1);
+                self.log_info(
+                    ctx.logger,
+                    format!(
+                        "[players] despawned copy {old_entity:#x} for '{name}' (#{player_id}) ({reason}); scheduling respawn"
+                    ),
+                );
+            }
+
+            // 6b. Async across-frames spawn (at most 1 spawn per frame per S5 budget).
+            let needs_spawn = matches!(
+                self.remotes.get(&player_id).map(|r| &r.copy),
+                Some(CopySlot::PendingSpawn { .. })
+            );
+            if needs_spawn {
+                if spawned_this_frame {
+                    continue;
+                }
+                let (allow_fallback, retry_ok, spawn_reason, name) = {
+                    let remote = self.remotes.get(&player_id).unwrap();
+                    let CopySlot::PendingSpawn {
+                        first_requested_at,
+                        last_failure_at,
+                        reason,
+                        ..
+                    } = remote.copy
+                    else {
+                        continue;
+                    };
+                    let allow_fb =
+                        ctx.now.saturating_duration_since(first_requested_at) >= MODEL_FALLBACK_AFTER;
+                    let retry_ok = last_failure_at.is_none_or(|t| {
+                        ctx.now.saturating_duration_since(t) >= SPAWN_FAILURE_BACKOFF
+                    });
+                    (allow_fb, retry_ok, reason, remote.name.clone())
+                };
+                if !retry_ok {
+                    continue;
+                }
+
+                let fallback_hash = if self.local_model_hash != 0 {
+                    self.local_model_hash
+                } else {
+                    ctx.rvas.protag_model_hash_0
+                };
+                let req_model = if sampled.state.model_hash != 0 {
+                    sampled.state.model_hash
+                } else {
+                    fallback_hash
+                };
+                let spawn_opts = CopySpawnOptions {
+                    tier: PedOrderTier::Friend,
+                    fallback_model_hash: fallback_hash,
+                    allow_fallback_while_loading: allow_fallback,
+                    ..CopySpawnOptions::default()
+                };
+
+                match spawn_player_copy(
+                    gt,
+                    &ped_ctx,
+                    &mut self.models,
+                    req_model,
+                    sampled.state.pos,
+                    sampled.state.heading_deg,
+                    spawn_opts,
+                    local_now_ms,
+                ) {
+                    Ok(handle) => {
+                        let entity = handle.entity;
+                        let actual_model = handle.model_hash;
+                        spawned_this_frame = true;
+                        let remote = self.remotes.get_mut(&player_id).unwrap();
+                        remote.copy = CopySlot::Live(handle);
+                        remote.prev_target = None;
+                        remote.hidden_for_vehicle = false;
+                        remote.last_seat_try = None;
+                        remote.last_seat_target = None;
+                        with_world(|w| {
+                            w.player_copies.insert(player_id, PlayerCopy { entity });
+                        });
+                        self.diag.spawns = self.diag.spawns.saturating_add(1);
+                        self.log_info(
+                            ctx.logger,
+                            format!(
+                                "[players] spawned copy {entity:#x} for '{name}' (#{player_id}) model={actual_model:#x} ({spawn_reason})"
+                            ),
+                        );
+                    }
+                    Err(SpawnError::ModelLoading(_) | SpawnError::ModelQueueFull(_)) => {
+                        // Async model streaming in progress; retry next frame without stalling.
+                        continue;
+                    }
+                    Err(err) => {
+                        let should_log = {
+                            let remote = self.remotes.get_mut(&player_id).unwrap();
+                            if let CopySlot::PendingSpawn {
+                                ref mut last_failure_at,
+                                ref mut last_failure_logged,
+                                ..
+                            } = remote.copy
+                            {
+                                *last_failure_at = Some(ctx.now);
+                                let changed = *last_failure_logged != Some(err);
+                                *last_failure_logged = Some(err);
+                                changed
+                            } else {
+                                false
+                            }
+                        };
+                        if should_log {
+                            self.log_info(
+                                ctx.logger,
+                                format!(
+                                    "[players] spawn deferred for '{name}' (#{player_id}) model={req_model:#x}: {err:?}"
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // 6c. Drive the live copy: vehicle seat decision table + discrete edges + on-foot motion.
+            let target = sampled.to_remote_target();
+            let remote_in_vehicle = !target.on_foot();
+            let (resolved_veh, local_veh) = with_world(|w| {
+                let veh = (target.vehicle_net_id != 0)
+                    .then(|| w.vehicle_entity(target.vehicle_net_id))
+                    .flatten();
+                (veh, w.local_vehicle)
+            });
+            let veh_live = resolved_veh.is_some_and(|v| is_vehicle_live(veh_slab, v));
+            let local_same_seat = target.vehicle_net_id != 0
+                && local_veh == Some((target.vehicle_net_id, target.seat));
+
+            let mut teleport_log: Option<String> = None;
+            let mut seat_log: Option<String> = None;
+
+            if let Some(remote) = self.remotes.get_mut(&player_id)
+                && let CopySlot::Live(ref mut copy) = remote.copy
+            {
+                let desired_seat_target = resolved_veh.filter(|_| remote_in_vehicle && veh_live).map(|v| (v, target.seat));
+                if desired_seat_target != remote.last_seat_target {
+                    remote.last_seat_try = None;
+                    remote.last_seat_target = desired_seat_target;
+                }
+                let seat_retry_due = remote
+                    .last_seat_try
+                    .is_none_or(|t| ctx.now.saturating_duration_since(t) >= SEAT_RETRY_INTERVAL);
+
+                let seat_decision = decide_vehicle_seat(&SeatInput {
+                    remote_in_vehicle,
+                    vehicle_net_id: target.vehicle_net_id,
+                    seat: target.seat,
+                    resolved_vehicle_entity: resolved_veh,
+                    vehicle_is_live: veh_live,
+                    currently_seated_veh: copy.active_vehicle_ptr,
+                    currently_seated_seat: copy.active_seat,
+                    currently_hidden: remote.hidden_for_vehicle,
+                    local_occupies_same_seat: local_same_seat,
+                    seat_retry_due,
+                    target_pos: target.pos,
+                });
+
+                match seat_decision {
+                    SeatDecision::OnFoot => {}
+                    SeatDecision::DetachToOnFoot { unhide } => {
+                        detach_ped_from_vehicle(gt, &ped_ctx, copy.entity);
+                        if unhide {
+                            unhide_ped_copy(gt, &ped_ctx, copy.entity);
+                            remote.hidden_for_vehicle = false;
+                        }
+                        copy.active_vehicle_ptr = 0;
+                        copy.active_seat = None;
+                        copy.walk_hold = WalkHold::Normal;
+                        copy.walker.reset_handback();
+                        remote.last_seat_try = None;
+                        seat_log = Some(format!(
+                            "[players] detached copy {:#x} for '{}' (#{player_id}) back to on-foot",
+                            copy.entity, remote.name
+                        ));
+                    }
+                    SeatDecision::UnhideToOnFoot => {
+                        unhide_ped_copy(gt, &ped_ctx, copy.entity);
+                        remote.hidden_for_vehicle = false;
+                        copy.walk_hold = WalkHold::Normal;
+                        copy.walker.reset_handback();
+                        remote.last_seat_try = None;
+                    }
+                    SeatDecision::WarpIntoSeat {
+                        veh_entity,
+                        seat,
+                        unhide_first,
+                    } => {
+                        if unhide_first {
+                            unhide_ped_copy(gt, &ped_ctx, copy.entity);
+                            remote.hidden_for_vehicle = false;
+                        }
+                        remote.last_seat_try = Some(ctx.now);
+                        if warp_ped_into_vehicle_seat(gt, &ped_ctx, copy.entity, veh_entity, seat) {
+                            copy.active_vehicle_ptr = veh_entity;
+                            copy.active_seat = Some(seat);
+                            copy.walk_hold = WalkHold::InVehicle;
+                            copy.walker.forget();
+                            seat_log = Some(format!(
+                                "[players] seated copy {:#x} for '{}' (#{player_id}) in veh {veh_entity:#x} (net_id={}, seat={seat})",
+                                copy.entity, remote.name, target.vehicle_net_id
+                            ));
+                        } else {
+                            // Warp failed: keep hidden near vehicle until next retry.
+                            if !remote.hidden_for_vehicle {
+                                hide_ped_copy(gt, &ped_ctx, copy.entity);
+                                remote.hidden_for_vehicle = true;
+                            }
+                            copy.walk_hold = WalkHold::InVehicle;
+                            copy.walker.forget();
+                        }
+                    }
+                    SeatDecision::KeepInSeat { .. } => {
+                        copy.walk_hold = WalkHold::InVehicle;
+                        copy.walker.forget();
+                    }
+                    SeatDecision::DetachAndHide { pos } => {
+                        detach_ped_from_vehicle(gt, &ped_ctx, copy.entity);
+                        copy.active_vehicle_ptr = 0;
+                        copy.active_seat = None;
+                        if !remote.hidden_for_vehicle {
+                            hide_ped_copy(gt, &ped_ctx, copy.entity);
+                            remote.hidden_for_vehicle = true;
+                        }
+                        copy.walk_hold = WalkHold::InVehicle;
+                        copy.walker.forget();
+                        let here = read_copy_pos(ped_slab, copy.entity, ctx.rvas);
+                        park_hidden_ped_near(gt, &ped_ctx, copy.entity, here, pos);
+                    }
+                    SeatDecision::HideNearPosition {
+                        pos,
+                        apply_hide_flags,
+                    } => {
+                        if apply_hide_flags {
+                            hide_ped_copy(gt, &ped_ctx, copy.entity);
+                            remote.hidden_for_vehicle = true;
+                        }
+                        copy.walk_hold = WalkHold::InVehicle;
+                        copy.walker.forget();
+                        let here = read_copy_pos(ped_slab, copy.entity, ctx.rvas);
+                        park_hidden_ped_near(gt, &ped_ctx, copy.entity, here, pos);
+                    }
+                }
+
+                // Discrete edges (jump/climb/vault/ragdoll/aim/stance/death); seat handled above.
+                let prev = remote.prev_target.unwrap_or_default();
+                let disc_opts = DiscreteApplyOptions {
+                    sync_vehicle_seat: false,
+                    enable_unverified_natives: false,
+                    ..DiscreteApplyOptions::default()
+                };
+                let _disc_out = apply_discrete_state(gt, &ped_ctx, copy, &prev, &target, disc_opts);
+
+                // On-foot locomotion movement within dedicated friend order budget.
+                if seat_decision.run_on_foot_movement() && !remote_is_dead {
+                    let mv = apply_copy_movement(
+                        gt,
+                        &ped_ctx,
+                        copy,
+                        &target,
+                        &mut self.order_budget,
+                        ctx.dt_secs,
+                    );
+                    if let Some(reason) = mv.snapped {
+                        self.diag.teleports = self.diag.teleports.saturating_add(1);
+                        teleport_log = Some(format!(
+                            "[players] teleported copy {:#x} for '{}' (#{player_id}) err={:.2}m thresh={:.2}m ({reason:?})",
+                            copy.entity, remote.name, mv.err_m, mv.snap_threshold_m
+                        ));
+                    }
+                }
+
+                remote.prev_target = Some(target);
+                remote.was_remote_dead = remote_is_dead;
+            }
+
+            if let Some(msg) = seat_log {
+                self.log_info(ctx.logger, msg);
+            }
+            if let Some(msg) = teleport_log {
+                self.log_info(ctx.logger, msg);
+            }
+        }
+
+        // 7. Reconcile one entity blip per remote player copy (auto-exempt from mission lock).
+        if let Some(gt) = ctx.game
+            && ctx.title_base != 0
+            && !ctx.budget.overrun()
+        {
+            let targets: Vec<PlayerBlipTarget<'_>> = self
+                .remotes
+                .values()
+                .map(|r| PlayerBlipTarget {
+                    player_id: r.player_id,
+                    name: r.name.as_str(),
+                    live_ped: r.live_entity(),
+                })
+                .collect();
+            self.blips.step(
+                gt,
+                ctx.title_base,
+                ctx.rvas,
+                self.frame,
+                &targets,
+                ctx.logger.or(self.logger.as_ref()),
+            );
+        }
+
+        // 8. Emit 5-second `sync_players` counters into `profile.log`.
+        self.flush_diag_if_due(ctx.now, ctx.logger);
+    }
+}
+
+/// Reads a live copy ped's world position via Tier 1 `PoolSlab` (or Tier 2 VEH fallback).
+#[inline]
+fn read_copy_pos(
+    ped_slab: Option<&gottwoapples_game::mem::PoolSlab>,
+    ped: u64,
+    rvas: &RvaTable,
+) -> Option<[f32; 3]> {
+    match ped_slab {
+        Some(slab) => read_position_in_slab(slab, ped as usize, rvas)
+            .or_else(|| read_position_veh(ped as usize, rvas)),
+        None => read_position_veh(ped as usize, rvas),
+    }
+}
+
+/// Checks whether a live copy ped died locally using `fn_is_ped_dead(u32 ent_id) -> u8`
+/// (never passing raw `CPed*` pointer!), falling back to `CHealthComponent` (`cur <= 0 && max > 0`).
+fn is_copy_ped_dead(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    ent_id: u32,
+) -> bool {
+    if base == 0 {
+        return false;
+    }
+    if rvas.fn_is_ped_dead != 0 && ent_id != 0 {
+        // SAFETY: verified 1-arg `is_ped_dead(u32 ent_id) -> u8` on main thread (`src/hook.rs:43065`).
+        let f: extern "system" fn(u32) -> u8 =
+            unsafe { core::mem::transmute((base + rvas.fn_is_ped_dead) as usize) };
+        return f(ent_id) != 0;
+    }
+    let r_hc = ped_rvas::resolve_rva(
+        rvas,
+        "get_ped_health_comp",
+        ped_rvas::RVA_GET_PED_HEALTH_COMP,
+    );
+    if r_hc == 0
+        || (ped as usize) < USER_MIN_ADDR
+        || rvas.health_comp_cur_off == 0
+        || rvas.health_comp_max_off == 0
+    {
+        return false;
+    }
+    // SAFETY: verified 2-arg `get_ped_health_comp(CPed*, u8 create=0) -> CHealthComponent*`.
+    let get_hc: extern "system" fn(u64, u8) -> u64 =
+        unsafe { core::mem::transmute((base + r_hc) as usize) };
+    let hc = get_hc(ped, 0);
+    if (hc as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    let Some(cur) = veh_read::<f32>((hc + rvas.health_comp_cur_off) as usize) else {
+        return false;
+    };
+    let Some(max) = veh_read::<f32>((hc + rvas.health_comp_max_off) as usize) else {
+        return false;
+    };
+    cur.is_finite() && max.is_finite() && max > 0.0 && cur <= 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Headless unit tests + in-process `mp-server` end-to-end test
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::SessionDriver;
+    use crate::net::{NetClient, NetConfig, NetQueues};
+    use crate::session::{SessionSnapshot, SessionState, parse_join_target};
+    use crate::sync::players::blips::{
+        BLIP_RETRY_COOLDOWN_TICKS, BlipAction, BlipCaps, PlayerBlipBook, peer_color_hash,
+    };
+    use crate::sync::players::track::{
+        IDLE_SEND_INTERVAL, MIN_INTERP_DELAY_MS, PlayerTrack, PushOutcome, SendCadence,
+        build_outbound_player_state,
+    };
+    use crate::sync::world::{self, VehicleCopy};
+    use crate::sync::{SyncRegistry, modules};
+    use gottwoapples_game::budget::FrameBudget;
+    use gottwoapples_game::ped::{LocalPedState, PedDiscreteState};
+    use gottwoapples_mp_proto::{ByeReason, PlayerStateMsg};
+    use gottwoapples_mp_server::{Config as ServerConfig, start as start_server};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use tempfile::tempdir;
+
+    static E2E_PORT_OFFSET: AtomicU16 = AtomicU16::new(10);
+
+    fn alloc_e2e_port() -> u16 {
+        let Ok(base_s) = std::env::var("HANGAR_PORT_BASE") else {
+            return 0;
+        };
+        let Ok(base) = base_s.parse::<u16>() else {
+            return 0;
+        };
+        let count = std::env::var("HANGAR_PORT_COUNT")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(20);
+        let offset = E2E_PORT_OFFSET.fetch_add(1, Ordering::Relaxed) % count;
+        base + offset
+    }
+
+    fn test_start_info(local_id: u16) -> SessionStartInfo {
+        SessionStartInfo {
+            local_player_id: local_id,
+            local_player_name: format!("Player{local_id}"),
+            server_name: "Test Lobby".into(),
+            host_name: "Host".into(),
+            max_players: 8,
+            player_tick_hz: 30,
+            vehicle_tick_hz: 30,
+            traffic_tick_hz: 20,
+            negotiated_caps: gottwoapples_mp_proto::caps::ALL_V3,
+            is_hosting: local_id == 1,
+        }
+    }
+
+    fn make_on_foot_state(pos: [f32; 3], vel: [f32; 3], heading_deg: f32) -> PlayerState {
+        PlayerState {
+            pos,
+            vel,
+            heading_deg,
+            move_blend_ratio: 1.5,
+            model_hash: 0x6b13_b6b4_3f95_9856,
+            weapon_hash: 0,
+            flags: pflag::ON_FOOT,
+            vehicle_net_id: 0,
+            seat: 0,
+            state_id: PlayerDiscreteState::Run,
+            aim_target: None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Send-rate logic (30 Hz on change, >= 5 Hz idle) & vehicle flag mapping
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn send_cadence_enforces_30hz_on_change_and_5hz_when_idle() {
+        let mut cadence = SendCadence::new(30);
+        let t0 = Instant::now();
+        let s0 = make_on_foot_state([10.0, 20.0, 5.0], [0.0; 3], 90.0);
+
+        // First sample always sends immediately.
+        assert!(cadence.should_send(t0, &s0));
+        cadence.mark_sent(t0, s0);
+
+        // Unchanged state at 34 ms (30 Hz period) does NOT send when idle.
+        assert!(!cadence.should_send(t0 + Duration::from_millis(34), &s0));
+        assert!(!cadence.should_send(t0 + Duration::from_millis(199), &s0));
+
+        // Unchanged state at 200 ms (5 Hz heartbeat) DOES send.
+        assert!(cadence.should_send(t0 + IDLE_SEND_INTERVAL, &s0));
+
+        // Changed state before 33.3 ms is rate-limited (no 120 Hz flooding).
+        let s_moved = make_on_foot_state([10.5, 20.0, 5.0], [3.0, 0.0, 0.0], 90.0);
+        assert!(!cadence.should_send(t0 + Duration::from_millis(16), &s_moved));
+
+        // Changed state at >= 34 ms sends immediately at 30 Hz.
+        assert!(cadence.should_send(t0 + Duration::from_millis(34), &s_moved));
+        cadence.mark_sent(t0 + Duration::from_millis(34), s_moved);
+
+        // Flag / discrete state change also triggers at 30 Hz.
+        let mut s_jump = s_moved;
+        s_jump.state_id = PlayerDiscreteState::Jumping;
+        s_jump.flags |= pflag::IN_AIR;
+        assert!(cadence.should_send(t0 + Duration::from_millis(68), &s_jump));
+    }
+
+    #[test]
+    fn outbound_player_state_populates_vehicle_net_id_and_unknown_vehicle_fallback() {
+        let mut local = LocalPedState {
+            pos: [100.0, 200.0, 10.0],
+            heading_deg: 45.0,
+            vel: [12.0, 0.0, 0.0],
+            move_blend_ratio: 0.0,
+            on_foot: true,
+            vehicle_ptr: 0,
+            seat: 0,
+            flags: pflag::ON_FOOT,
+            state_id: PedDiscreteState::Idle,
+            model_hash: 0xABCD,
+            ..LocalPedState::default()
+        };
+
+        // 1. On foot: ON_FOOT set, IN_VEHICLE clear, net_id=0, seat=0.
+        let p_foot = build_outbound_player_state(&local, None);
+        assert!(p_foot.has_flag(pflag::ON_FOOT));
+        assert!(!p_foot.in_vehicle());
+        assert_eq!(p_foot.vehicle_net_id, 0);
+        assert_eq!(p_foot.seat, 0);
+
+        // 2. Seated in a vehicle whose vehicle_net_id has been assigned by vehicles.rs.
+        local.on_foot = false;
+        local.vehicle_ptr = 0x2000_9000;
+        local.seat = 2;
+        let p_known = build_outbound_player_state(&local, Some((77, 1)));
+        assert!(!p_known.has_flag(pflag::ON_FOOT));
+        assert!(p_known.in_vehicle());
+        assert_eq!(p_known.vehicle_net_id, 77);
+        assert_eq!(p_known.seat, 1);
+        assert_eq!(p_known.state_id, PlayerDiscreteState::InVehicle);
+        assert!(p_known.is_valid());
+
+        // 3. Seated in a vehicle BEFORE vehicles.rs assigns a net id -> on-foot-less "in vehicle, unknown".
+        let p_unknown = build_outbound_player_state(&local, None);
+        assert!(!p_unknown.has_flag(pflag::ON_FOOT));
+        assert!(p_unknown.in_vehicle());
+        assert_eq!(p_unknown.vehicle_net_id, 0);
+        assert_eq!(p_unknown.seat, 2);
+        assert_eq!(p_unknown.state_id, PlayerDiscreteState::InVehicle);
+        assert!(p_unknown.is_valid());
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Seq / timestamp ordering, drop-old, and ~100 ms Hermite interpolation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn track_orders_by_seq_and_timestamp_drops_old_and_interpolates_100ms_behind() {
+        let mut track = PlayerTrack::new();
+        let t0 = Instant::now();
+
+        // Push 5 states at 30 Hz (0, 33, 66, 100, 133 ms) moving +X at 10 m/s.
+        let times = [0u32, 33, 66, 100, 133];
+        for (idx, &ts) in times.iter().enumerate() {
+            let x = (ts as f32) * 0.01; // 10 m/s
+            let st = make_on_foot_state([x, 0.0, 5.0], [10.0, 0.0, 0.0], 270.0);
+            let res = track.push(
+                (idx as u16) + 10,
+                1000 + ts,
+                st,
+                f64::from(ts),
+                t0 + Duration::from_millis(u64::from(ts)),
+            );
+            assert_eq!(res, PushOutcome::Added);
+        }
+
+        // Duplicate seq dropped.
+        let dup = make_on_foot_state([99.0, 0.0, 5.0], [0.0; 3], 0.0);
+        assert_eq!(
+            track.push(14, 1133, dup, 133.0, t0 + Duration::from_millis(133)),
+            PushOutcome::DroppedOld
+        );
+
+        // Out-of-order older seq dropped.
+        assert_eq!(
+            track.push(12, 1150, dup, 150.0, t0 + Duration::from_millis(150)),
+            PushOutcome::DroppedOld
+        );
+
+        // Newer seq with backward timestamp dropped.
+        assert_eq!(
+            track.push(15, 1100, dup, 150.0, t0 + Duration::from_millis(150)),
+            PushOutcome::DroppedOld
+        );
+        assert_eq!(track.last_seq(), Some(14));
+
+        // Sample at local_now = 150 ms -> ~100 ms behind = sender time ~1050 ms -> x ≈ 0.50 m.
+        assert!((track.delay_ms() - MIN_INTERP_DELAY_MS).abs() < 1e-3);
+        let s = track.sample(150.0).expect("sampled");
+        assert!(s.snapped, "first sample should mark snapped");
+        assert!(!s.extrapolating);
+        assert!((s.state.pos[0] - 0.50).abs() < 0.05, "pos={:?}", s.state.pos);
+        assert!((s.state.vel[0] - 10.0).abs() < 0.2, "vel={:?}", s.state.vel);
+
+        // Second sample advances smoothly without snapping.
+        let s2 = track.sample(166.0).expect("sampled2");
+        assert!(!s2.snapped);
+        assert!(s2.state.pos[0] > s.state.pos[0]);
+
+        // Wrapping u16 sequence number (65535 -> 0 -> 1) accepted cleanly.
+        let mut wrap_track = PlayerTrack::new();
+        let st_a = make_on_foot_state([0.0, 0.0, 0.0], [0.0; 3], 0.0);
+        assert_eq!(wrap_track.push(65535, 100, st_a, 0.0, t0), PushOutcome::Added);
+        assert_eq!(wrap_track.push(0, 133, st_a, 33.0, t0), PushOutcome::Added);
+        assert_eq!(wrap_track.push(65535, 150, st_a, 50.0, t0), PushOutcome::DroppedOld);
+        assert_eq!(wrap_track.push(1, 166, st_a, 66.0, t0), PushOutcome::Added);
+
+        // Huge teleport resets history and signals Jumped + snapped on next sample.
+        let far = make_on_foot_state([500.0, 500.0, 20.0], [0.0; 3], 0.0);
+        assert_eq!(
+            track.push(16, 1166, far, 166.0, t0 + Duration::from_millis(166)),
+            PushOutcome::Jumped
+        );
+        let jumped = track.sample(200.0).expect("jumped sample");
+        assert!(jumped.snapped);
+        assert_eq!(jumped.state.pos, [500.0, 500.0, 20.0]);
+
+        // Bounded extrapolation (> 250 ms past newest state holds with zero velocity) + jump edge capture.
+        let mut jump_track = PlayerTrack::new();
+        let run_st = make_on_foot_state([0.0, 0.0, 0.0], [4.0, 0.0, 0.0], 270.0);
+        let mut jump_st = make_on_foot_state([0.4, 0.0, 0.0], [4.0, 0.0, 2.0], 270.0);
+        jump_st.state_id = PlayerDiscreteState::Jumping;
+        jump_st.flags |= pflag::IN_AIR;
+        assert_eq!(jump_track.push(1, 100, run_st, 0.0, t0), PushOutcome::Added);
+        assert_eq!(jump_track.push(2, 200, jump_st, 100.0, t0), PushOutcome::Added);
+        let at_jump = jump_track.sample(200.0).expect("at jump");
+        assert!(at_jump.takeoff.is_some(), "takeoff event should be captured");
+        let held = jump_track.sample(800.0).expect("extrapolated past cap");
+        assert!(held.extrapolating);
+        assert_eq!(held.state.vel, [0.0, 0.0, 0.0]);
+        assert!((held.state.pos[0] - (0.4 + 4.0 * 0.25)).abs() < 1e-3);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Copy lifecycle: spawn once, timeout despawn (8s), leave despawn, session end
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn copy_lifecycle_spawn_once_timeout_leave_and_session_end_clears_world() {
+        world::clear();
+        let dir = tempdir().expect("tempdir");
+        let log_path = dir.path().join("mp.log");
+        let prof_path = dir.path().join("profile.log");
+        let log = LogHandle::start(log_path.clone(), prof_path.clone());
+
+        let mut module = PlayerSyncModule::new(Some(log.clone()));
+        module.on_session_start(&test_start_info(1));
+
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let rvas = RvaTable::default();
+        let snap = SessionSnapshot::default();
+        let t0 = Instant::now();
+
+        // Receive multiple states for player 2 -> registers ONCE in world.player_copies.
+        for seq in 1..=5u16 {
+            module.on_message(&InboundMsg::PlayerState {
+                seq,
+                timestamp_ms: u32::from(seq) * 33,
+                msg: PlayerStateMsg {
+                    player_id: 2,
+                    state: make_on_foot_state([seq as f32, 0.0, 10.0], [1.0, 0.0, 0.0], 0.0),
+                },
+            });
+        }
+        // Own local_player_id (1) must be ignored.
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 33,
+            msg: PlayerStateMsg {
+                player_id: 1,
+                state: make_on_foot_state([0.0; 3], [0.0; 3], 0.0),
+            },
+        });
+        assert_eq!(module.remote_player_count(), 1);
+        with_world(|w| {
+            assert_eq!(w.player_copies.len(), 1);
+            assert!(w.player_copies.contains_key(&2));
+        });
+
+        // Player 3 joins & sends state, then leaves via RosterChange::Left -> despawned immediately.
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 50,
+            msg: PlayerStateMsg {
+                player_id: 3,
+                state: make_on_foot_state([20.0, 0.0, 10.0], [0.0; 3], 0.0),
+            },
+        });
+        assert_eq!(module.remote_player_count(), 2);
+        module.on_roster_change(
+            &RosterChange::Left {
+                player_id: 3,
+                name: "Alex".into(),
+                reason: ByeReason::Leaving,
+            },
+            &[],
+        );
+        assert_eq!(module.remote_player_count(), 1);
+        with_world(|w| {
+            assert!(!w.player_copies.contains_key(&3));
+            assert!(w.player_copies.contains_key(&2));
+        });
+
+        // Tick at +4 s: player 2 is still alive (< 8 s timeout).
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &snap,
+            now: t0 + Duration::from_secs(4),
+            dt_secs: 0.016,
+            logger: Some(&log),
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_player_count(), 1);
+        assert!(module.remote_sampled_target(2).is_some());
+
+        // Tick at +9 s: player 2 times out (>= 8 s without states) and profiler flushes 5 s line.
+        let mut budget2 = FrameBudget::start_frame();
+        let mut ctx2 = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget2,
+            outbound: &outbound,
+            session: &snap,
+            now: t0 + Duration::from_secs(9),
+            dt_secs: 0.016,
+            logger: Some(&log),
+        };
+        module.on_tick(&mut ctx2);
+        assert_eq!(module.remote_player_count(), 0);
+        with_world(|w| assert!(w.player_copies.is_empty()));
+
+        // Player 4 arrives, then session ends -> clears world.player_copies cleanly.
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 100,
+            msg: PlayerStateMsg {
+                player_id: 4,
+                state: make_on_foot_state([50.0, 50.0, 10.0], [0.0; 3], 180.0),
+            },
+        });
+        assert_eq!(module.remote_player_count(), 1);
+        with_world(|w| assert!(w.player_copies.contains_key(&4)));
+
+        module.on_session_end("Disconnected");
+        assert_eq!(module.remote_player_count(), 0);
+        with_world(|w| assert!(w.player_copies.is_empty()));
+
+        log.shutdown();
+        let main_log = std::fs::read_to_string(&log_path).expect("read mp.log");
+        assert!(main_log.contains("player left"), "{main_log}");
+        assert!(main_log.contains("timeout (8s without states)"), "{main_log}");
+        assert!(main_log.contains("session ended"), "{main_log}");
+
+        let prof_log = std::fs::read_to_string(&prof_path).expect("read profile.log");
+        assert!(prof_log.contains("sync_players(5s):"), "{prof_log}");
+        assert!(prof_log.contains("states_in 6"), "{prof_log}");
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Seat / vehicle decision table
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn seat_vehicle_decision_table_covers_all_transitions() {
+        let pos = [10.0, 20.0, 5.0];
+        let base = SeatInput {
+            remote_in_vehicle: false,
+            vehicle_net_id: 0,
+            seat: 0,
+            resolved_vehicle_entity: None,
+            vehicle_is_live: false,
+            currently_seated_veh: 0,
+            currently_seated_seat: None,
+            currently_hidden: false,
+            local_occupies_same_seat: false,
+            seat_retry_due: true,
+            target_pos: pos,
+        };
+
+        // 1. Plain on foot.
+        assert_eq!(decide_vehicle_seat(&base), SeatDecision::OnFoot);
+        assert!(decide_vehicle_seat(&base).run_on_foot_movement());
+
+        // 2. Remote enters vehicle whose copy IS spawned -> WarpIntoSeat immediately.
+        let enter_live = SeatInput {
+            remote_in_vehicle: true,
+            vehicle_net_id: 42,
+            seat: 0,
+            resolved_vehicle_entity: Some(0x2000_5000),
+            vehicle_is_live: true,
+            ..base
+        };
+        assert_eq!(
+            decide_vehicle_seat(&enter_live),
+            SeatDecision::WarpIntoSeat {
+                veh_entity: 0x2000_5000,
+                seat: 0,
+                unhide_first: false,
+            }
+        );
+
+        // 3. Already seated in same (veh, seat) -> KeepInSeat (skip on-foot walk).
+        let keep = SeatInput {
+            currently_seated_veh: 0x2000_5000,
+            currently_seated_seat: Some(0),
+            ..enter_live
+        };
+        assert_eq!(
+            decide_vehicle_seat(&keep),
+            SeatDecision::KeepInSeat {
+                veh_entity: 0x2000_5000,
+                seat: 0,
+            }
+        );
+        assert!(!decide_vehicle_seat(&keep).run_on_foot_movement());
+
+        // 4. Switches seat inside same vehicle -> WarpIntoSeat to new seat.
+        let switch_seat = SeatInput { seat: 1, ..keep };
+        assert_eq!(
+            decide_vehicle_seat(&switch_seat),
+            SeatDecision::WarpIntoSeat {
+                veh_entity: 0x2000_5000,
+                seat: 1,
+                unhide_first: false,
+            }
+        );
+
+        // 5. Remote enters vehicle whose copy is NOT spawned yet -> HideNearPosition.
+        let wait_car = SeatInput {
+            remote_in_vehicle: true,
+            vehicle_net_id: 99,
+            seat: 0,
+            resolved_vehicle_entity: None,
+            vehicle_is_live: false,
+            ..base
+        };
+        assert_eq!(
+            decide_vehicle_seat(&wait_car),
+            SeatDecision::HideNearPosition {
+                pos,
+                apply_hide_flags: true,
+            }
+        );
+
+        // 6. Vehicle copy spawns while ped was hidden -> WarpIntoSeat with unhide_first = true.
+        let car_arrived = SeatInput {
+            resolved_vehicle_entity: Some(0x2000_6000),
+            vehicle_is_live: true,
+            currently_hidden: true,
+            ..wait_car
+        };
+        assert_eq!(
+            decide_vehicle_seat(&car_arrived),
+            SeatDecision::WarpIntoSeat {
+                veh_entity: 0x2000_6000,
+                seat: 0,
+                unhide_first: true,
+            }
+        );
+
+        // 6b. Failed warp cooling down while hidden must NOT flicker visible every frame.
+        let cooling_hidden = SeatInput {
+            seat_retry_due: false,
+            ..car_arrived
+        };
+        assert_eq!(
+            decide_vehicle_seat(&cooling_hidden),
+            SeatDecision::HideNearPosition {
+                pos,
+                apply_hide_flags: false,
+            }
+        );
+
+        // 7. Vehicle copy despawns while ped was seated -> DetachAndHide.
+        let car_gone = SeatInput {
+            resolved_vehicle_entity: None,
+            vehicle_is_live: false,
+            ..keep
+        };
+        assert_eq!(
+            decide_vehicle_seat(&car_gone),
+            SeatDecision::DetachAndHide { pos }
+        );
+
+        // 8. Remote exits vehicle from seated -> DetachToOnFoot.
+        let exit_car = SeatInput {
+            remote_in_vehicle: false,
+            currently_seated_veh: 0x2000_5000,
+            currently_seated_seat: Some(0),
+            ..base
+        };
+        assert_eq!(
+            decide_vehicle_seat(&exit_car),
+            SeatDecision::DetachToOnFoot { unhide: false }
+        );
+        assert!(decide_vehicle_seat(&exit_car).run_on_foot_movement());
+
+        // 9. Remote exits vehicle while hidden waiting for car -> UnhideToOnFoot.
+        let exit_hidden = SeatInput {
+            remote_in_vehicle: false,
+            currently_hidden: true,
+            ..base
+        };
+        assert_eq!(
+            decide_vehicle_seat(&exit_hidden),
+            SeatDecision::UnhideToOnFoot
+        );
+
+        // 10. Local player occupies same (net_id, seat) -> hide instead of ejecting local player.
+        let conflict = SeatInput {
+            local_occupies_same_seat: true,
+            ..enter_live
+        };
+        assert_eq!(
+            decide_vehicle_seat(&conflict),
+            SeatDecision::HideNearPosition {
+                pos,
+                apply_hide_flags: true,
+            }
+        );
+
+        // Sanity check world.vehicle_entity integration with VehicleCopy.
+        world::clear();
+        with_world(|w| {
+            w.vehicle_copies.insert(
+                42,
+                VehicleCopy {
+                    entity: 0x2000_5000,
+                    owner_id: 2,
+                    model: 0x1234,
+                },
+            );
+            assert_eq!(w.vehicle_entity(42), Some(0x2000_5000));
+            assert_eq!(w.vehicle_entity(99), None);
+        });
+        world::clear();
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Blip state machine (entity blip attach, rename, replace, despawn, vanish)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn blip_book_manages_entity_blip_lifecycle_and_colors() {
+        let mut book = PlayerBlipBook::new();
+        let caps = BlipCaps {
+            can_entity: true,
+            can_text: true,
+            can_color: true,
+        };
+
+        // Distinct colours for players 1..=6.
+        let c1 = peer_color_hash(1);
+        let c2 = peer_color_hash(2);
+        assert_ne!(c1, 0);
+        assert_ne!(c1, c2);
+
+        // Pending ped (0) -> no blip created yet.
+        let ops = book.plan(
+            caps,
+            1,
+            &[PlayerBlipTarget {
+                player_id: 2,
+                name: "Lucia",
+                live_ped: 0,
+            }],
+        );
+        assert!(ops.is_empty());
+
+        // Ped spawns -> CreateEntity blip.
+        let ops = book.plan(
+            caps,
+            2,
+            &[PlayerBlipTarget {
+                player_id: 2,
+                name: "Lucia",
+                live_ped: 0x2000_1111,
+            }],
+        );
+        assert_eq!(
+            ops,
+            vec![BlipAction::CreateEntity {
+                player_id: 2,
+                ped: 0x2000_1111,
+                name: "Lucia".into(),
+            }]
+        );
+        book.note_created(2, 0x2000_1111, "Lucia");
+        assert_eq!(book.active_count(), 1);
+        assert_eq!(book.attached_ped(2), Some(0x2000_1111));
+
+        // Rename updates label in-place without recreating blip.
+        let ops = book.plan(
+            caps,
+            3,
+            &[PlayerBlipTarget {
+                player_id: 2,
+                name: "Lucia (2)",
+                live_ped: 0x2000_1111,
+            }],
+        );
+        assert_eq!(
+            ops,
+            vec![BlipAction::SetName {
+                player_id: 2,
+                name: "Lucia (2)".into(),
+            }]
+        );
+        book.note_named(2, "Lucia (2)");
+
+        // Ped respawned with new entity pointer -> Remove + CreateEntity.
+        let ops = book.plan(
+            caps,
+            4,
+            &[PlayerBlipTarget {
+                player_id: 2,
+                name: "Lucia (2)",
+                live_ped: 0x2000_2222,
+            }],
+        );
+        assert_eq!(
+            ops,
+            vec![
+                BlipAction::Remove {
+                    player_id: 2,
+                    reason: "copy ped replaced",
+                },
+                BlipAction::CreateEntity {
+                    player_id: 2,
+                    ped: 0x2000_2222,
+                    name: "Lucia (2)".into(),
+                },
+            ]
+        );
+        book.note_created(2, 0x2000_2222, "Lucia (2)");
+
+        // Vanished blip is recreated on next tick; failed creation respects cooldown.
+        book.note_vanished(2, 10);
+        let ops = book.plan(
+            caps,
+            11,
+            &[PlayerBlipTarget {
+                player_id: 2,
+                name: "Lucia (2)",
+                live_ped: 0x2000_2222,
+            }],
+        );
+        assert_eq!(ops.len(), 1);
+        book.note_create_failed(2, 0x2000_2222, 11);
+        assert!(
+            book.plan(
+                caps,
+                11 + BLIP_RETRY_COOLDOWN_TICKS - 1,
+                &[PlayerBlipTarget {
+                    player_id: 2,
+                    name: "Lucia (2)",
+                    live_ped: 0x2000_2222,
+                }],
+            )
+            .is_empty()
+        );
+
+        // Player leaves -> Remove blip.
+        book.note_created(2, 0x2000_3333, "Lucia (2)");
+        let ops = book.plan(caps, 100, &[]);
+        assert_eq!(
+            ops,
+            vec![BlipAction::Remove {
+                player_id: 2,
+                reason: "player removed",
+            }]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. E2E test through in-process `mp-server`: two headless clients
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn e2e_in_process_server_player_sync_module_tracks_remote_player() {
+        world::clear();
+        // Verify default `modules()` registers `players`.
+        assert!(modules().iter().any(|m| m.name() == "players"));
+
+        let port = alloc_e2e_port();
+        let server = start_server(ServerConfig {
+            name: "PlayerSync E2E".into(),
+            host_name: Some("Alice".into()),
+            port,
+            max_players: 8,
+            ping_interval: Duration::from_millis(80),
+            roster_interval: Duration::from_millis(120),
+            ..ServerConfig::default()
+        })
+        .expect("start in-process mp-server");
+
+        let addr = format!("127.0.0.1:{}", server.port());
+        let cfg = NetConfig {
+            ping_interval: Duration::from_millis(80),
+            ..NetConfig::default()
+        };
+
+        // Shared probe inside a wrapper SyncModule so Bob's real `PlayerSyncModule` can be inspected.
+        struct InspectablePlayers {
+            inner: PlayerSyncModule,
+            last_target: Arc<std::sync::Mutex<Option<SampledPlayerState>>>,
+            remote_count: Arc<std::sync::Mutex<usize>>,
+        }
+        impl SyncModule for InspectablePlayers {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+            fn on_session_start(&mut self, info: &SessionStartInfo) {
+                self.inner.on_session_start(info);
+            }
+            fn on_session_end(&mut self, reason: &str) {
+                self.inner.on_session_end(reason);
+                *self.remote_count.lock().unwrap() = self.inner.remote_player_count();
+            }
+            fn on_message(&mut self, msg: &InboundMsg) {
+                self.inner.on_message(msg);
+            }
+            fn on_roster_change(&mut self, change: &RosterChange, roster: &[RosterPlayer]) {
+                self.inner.on_roster_change(change, roster);
+            }
+            fn on_tick(&mut self, ctx: &mut TickCtx<'_>) {
+                self.inner.on_tick(ctx);
+                *self.remote_count.lock().unwrap() = self.inner.remote_player_count();
+                // Capture first remote player's sampled track target.
+                if let Some((&id, _)) = self.inner.remotes.iter().next() {
+                    *self.last_target.lock().unwrap() = self.inner.remote_sampled_target(id);
+                }
+            }
+        }
+
+        let target = parse_join_target(&addr).expect("parse addr");
+        let alice_net = NetClient::connect(target.clone(), "Alice".into(), cfg.clone(), None, None)
+            .expect("alice connect");
+        let bob_net =
+            NetClient::connect(target, "Bob".into(), cfg, None, None).expect("bob connect");
+
+        let mut alice_driver = SessionDriver::new(SyncRegistry::with_defaults(None), None);
+        alice_driver.attach_direct(Arc::clone(alice_net.queues()), &addr, "Alice", true);
+
+        let bob_last_target = Arc::new(std::sync::Mutex::new(None));
+        let bob_remote_count = Arc::new(std::sync::Mutex::new(0));
+        let bob_reg = SyncRegistry::new(
+            vec![Box::new(InspectablePlayers {
+                inner: PlayerSyncModule::new(None),
+                last_target: Arc::clone(&bob_last_target),
+                remote_count: Arc::clone(&bob_remote_count),
+            })],
+            None,
+        );
+        let mut bob_driver = SessionDriver::new(bob_reg, None);
+        bob_driver.attach_direct(Arc::clone(bob_net.queues()), &addr, "Bob", false);
+
+        let rvas = RvaTable::default();
+
+        // Wait for both clients to connect and see each other in the roster.
+        let connect_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < connect_deadline {
+            let now = Instant::now();
+            let mut b1 = FrameBudget::start_frame();
+            alice_driver.tick(None, 0, &rvas, &mut b1, None, now);
+            let mut b2 = FrameBudget::start_frame();
+            bob_driver.tick(None, 0, &rvas, &mut b2, None, now);
+            if alice_driver.session().is_connected()
+                && bob_driver.session().is_connected()
+                && bob_driver.session().roster.len() == 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(alice_driver.session().state, SessionState::Connected);
+        assert_eq!(bob_driver.session().state, SessionState::Connected);
+
+        // Alice sends a stream of PlayerStates along +X at 30 Hz.
+        let alice_out = alice_driver.outbound().unwrap().clone();
+        for step in 0..6u32 {
+            let x = 200.0 + (step as f32) * 0.4;
+            let st = make_on_foot_state([x, -150.0, 14.0], [12.0, 0.0, 0.0], 270.0);
+            assert!(alice_out.send_player_state(st));
+            let now = Instant::now();
+            let mut b1 = FrameBudget::start_frame();
+            alice_driver.tick(None, 0, &rvas, &mut b1, None, now);
+            let mut b2 = FrameBudget::start_frame();
+            bob_driver.tick(None, 0, &rvas, &mut b2, None, now);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+
+        // Wait briefly for Bob's PlayerSyncModule to receive and sample Alice's track.
+        let track_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < track_deadline {
+            let now = Instant::now();
+            let mut b1 = FrameBudget::start_frame();
+            alice_driver.tick(None, 0, &rvas, &mut b1, None, now);
+            let mut b2 = FrameBudget::start_frame();
+            bob_driver.tick(None, 0, &rvas, &mut b2, None, now);
+            if let Some(sampled) = *bob_last_target.lock().unwrap()
+                && sampled.state.pos[0] >= 200.0
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let sampled = bob_last_target
+            .lock()
+            .unwrap()
+            .expect("Bob's PlayerSyncModule must see Alice's sampled target track");
+        let alice_id = alice_driver.session().local_player_id;
+        assert_eq!(*bob_remote_count.lock().unwrap(), 1);
+        with_world(|w| assert!(w.player_copies.contains_key(&alice_id)));
+        assert!(
+            (200.0..=206.0).contains(&sampled.state.pos[0]),
+            "unexpected sampled pos: {:?}",
+            sampled.state.pos
+        );
+        assert!((sampled.state.pos[1] - (-150.0)).abs() < 0.1);
+        assert!((sampled.state.pos[2] - 14.0).abs() < 0.1);
+
+        // Alice leaves cleanly -> Bob's PlayerSyncModule drops her track and clears world.player_copies.
+        alice_net.leave();
+        // Detach only after Bob observes PlayerLeft so we specifically test Bob's leave despawn path.
+        let leave_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < leave_deadline {
+            let mut b2 = FrameBudget::start_frame();
+            bob_driver.tick(None, 0, &rvas, &mut b2, None, Instant::now());
+            if *bob_remote_count.lock().unwrap() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*bob_remote_count.lock().unwrap(), 0);
+        with_world(|w| assert!(w.player_copies.is_empty()));
+
+        alice_driver.detach_direct("Left");
+        bob_net.leave();
+        bob_driver.detach_direct("Left");
+        server.stop().expect("stop server cleanly");
+    }
+}
