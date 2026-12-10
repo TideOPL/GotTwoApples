@@ -129,6 +129,10 @@ pub struct MpConfig {
     pub profile: bool,
     /// Force Empty World (no ambient traffic or pedestrians) while in an MP session (default `true`).
     pub empty_world: bool,
+    /// Show other players' names above their heads (default `true`).
+    pub nameplates: bool,
+    /// Show other players on the map and radar at any distance (default `true`).
+    pub player_blips: bool,
     /// List hosted session in public server browser.
     pub public: bool,
     /// Route hosted session through Cloudflare Tunnel to hide host IP (default `true`).
@@ -150,6 +154,8 @@ impl Default for MpConfig {
             show_hud: true,
             profile: false,
             empty_world: true,
+            nameplates: true,
+            player_blips: true,
             public: false,
             use_tunnel: true,
             server_port: DEFAULT_PORT,
@@ -206,6 +212,16 @@ impl MpConfig {
                         cfg.empty_world = b;
                     }
                 }
+                "nameplates" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.nameplates = b;
+                    }
+                }
+                "player_blips" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.player_blips = b;
+                    }
+                }
                 "public" | "public_server" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.public = b;
@@ -254,6 +270,8 @@ impl MpConfig {
         out.push_str(&format!("show_hud = {}\r\n", self.show_hud));
         out.push_str(&format!("profile = {}\r\n", self.profile));
         out.push_str(&format!("empty_world = {}\r\n", self.empty_world));
+        out.push_str(&format!("nameplates = {}\r\n", self.nameplates));
+        out.push_str(&format!("player_blips = {}\r\n", self.player_blips));
         out.push_str(&format!("last_server = {}\r\n", self.last_server));
         out.push_str("\r\n[server]\r\n");
         out.push_str(&format!("public = {}\r\n", self.public));
@@ -263,16 +281,23 @@ impl MpConfig {
         out
     }
 
+    /// Pushes the live (game-thread) toggles: Empty World, nameplates, player blips.
+    pub fn apply_live_toggles(&self) {
+        set_live_empty_world(self.empty_world);
+        crate::sync::markers::set_nameplates_enabled(self.nameplates);
+        crate::sync::markers::set_player_blips_enabled(self.player_blips);
+    }
+
     /// Loads `mp.ini` from `path`, creating it with defaults if missing.
     /// Returns `(config, created_default)`.
     pub fn load_or_create(path: &Path) -> (Self, bool) {
         if let Ok(text) = std::fs::read_to_string(path) {
             let cfg = Self::parse_ini(&text);
-            set_live_empty_world(cfg.empty_world);
+            cfg.apply_live_toggles();
             return (cfg, false);
         }
         let cfg = Self::default();
-        set_live_empty_world(cfg.empty_world);
+        cfg.apply_live_toggles();
         let _ = cfg.save(path);
         (cfg, true)
     }
@@ -304,11 +329,36 @@ pub fn sanitize_player_name(raw: &str) -> String {
 
 /// Sanitizes a saved server link/address (single line, no control chars, max 128 chars).
 pub fn sanitize_server_address(raw: &str) -> String {
-    raw.trim()
+    let clean: String = raw
+        .trim()
         .chars()
         .filter(|c| !c.is_control())
         .take(128)
-        .collect()
+        .collect();
+    normalize_tunnel_link(&clean).unwrap_or(clean)
+}
+
+/// Repairs a mistyped Cloudflare quick-tunnel link into `https://<name>.trycloudflare.com`:
+/// missing scheme, missing/garbled `.com` (`name.trycloudflare`, `name.trycloudflare.co`),
+/// a stray `:port` or path. Returns `None` for anything that isn't a trycloudflare link.
+pub fn normalize_tunnel_link(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if !lower.contains("trycloudflare") {
+        return None;
+    }
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("wss://"))
+        .or_else(|| lower.strip_prefix("ws://"))
+        .unwrap_or(&lower);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    let name = host.split(".trycloudflare").next().unwrap_or("").trim_matches('.');
+    let valid = !name.is_empty()
+        && !name.contains('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    valid.then(|| format!("https://{name}.trycloudflare.com"))
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -391,6 +441,23 @@ pub fn vk_display_name(vk: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mistyped_tunnel_links_are_repaired() {
+        let want = "https://luxury-addressing-eventually-animation.trycloudflare.com";
+        for raw in [
+            "luxury-addressing-eventually-animation.trycloudflare:27460",
+            "luxury-addressing-eventually-animation.trycloudflare",
+            "luxury-addressing-eventually-animation.trycloudflare.co",
+            "https://luxury-addressing-eventually-animation.trycloudflare.com/",
+            "  Luxury-Addressing-Eventually-Animation.trycloudflare.com  ",
+            "http://luxury-addressing-eventually-animation.trycloudflare.com:443/x",
+        ] {
+            assert_eq!(super::sanitize_server_address(raw), want, "{raw}");
+        }
+        assert_eq!(super::sanitize_server_address("203.0.113.5:27460"), "203.0.113.5:27460");
+        assert_eq!(super::normalize_tunnel_link("trycloudflare.com"), None);
+    }
+
     use super::*;
     use tempfile::tempdir;
 
@@ -417,6 +484,8 @@ mod tests {
             show_hud: false,
             profile: true,
             empty_world: false,
+            nameplates: false,
+            player_blips: false,
             public: true,
             use_tunnel: true,
             server_port: 27477,
@@ -429,6 +498,7 @@ mod tests {
         assert!(!created_again);
         assert_eq!(reloaded, edited);
         assert!(!reloaded.empty_world);
+        assert!(!reloaded.nameplates && !reloaded.player_blips);
         assert!(!live_empty_world());
         set_live_empty_world(true);
     }

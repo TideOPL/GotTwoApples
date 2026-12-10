@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gottwoapples_game::budget::FrameBudget;
 use gottwoapples_game::entity::GameThread;
@@ -23,6 +23,8 @@ use crate::sync::{SessionStartInfo, SyncRegistry, TickCtx};
 
 const MAX_EVENTS_PER_TICK: usize = 128;
 const MAX_STATES_PER_TICK: usize = 128;
+/// Duration a disconnect reason (e.g. kicked by host) remains visible on the corner HUD.
+pub const DISCONNECT_NOTICE_DURATION: Duration = Duration::from_secs(6);
 
 /// Connection descriptor published from the UI thread when starting Host or Join.
 #[derive(Clone)]
@@ -161,6 +163,7 @@ pub struct SessionDriver {
     state_scratch: Vec<InboundMsg>,
     last_tick_at: Option<Instant>,
     last_published: UiSessionSnapshot,
+    disconnect_notice: Option<(String, Instant)>,
     logger: Option<LogHandle>,
 }
 
@@ -176,6 +179,7 @@ impl SessionDriver {
             state_scratch: Vec::with_capacity(MAX_STATES_PER_TICK),
             last_tick_at: None,
             last_published: UiSessionSnapshot::default(),
+            disconnect_notice: None,
             logger,
         }
     }
@@ -214,6 +218,7 @@ impl SessionDriver {
         let target = target_display.into();
         let name = player_name.into();
         self.session.start_connecting(target, name, is_hosting);
+        self.disconnect_notice = None;
         self.outbound = Some(queues.outbound_sender());
         self.queues = Some(queues);
     }
@@ -224,6 +229,7 @@ impl SessionDriver {
             self.registry.on_session_end(reason);
         }
         self.session.leave();
+        self.disconnect_notice = None;
         self.queues = None;
         self.outbound = None;
     }
@@ -246,6 +252,7 @@ impl SessionDriver {
             self.registry.on_session_end("Left session");
         }
 
+        self.disconnect_notice = None;
         match conn {
             Some(c) => {
                 if let Some(prof) = profiler {
@@ -320,6 +327,7 @@ impl SessionDriver {
             match ev {
                 NetEvent::Connected(welcome) => {
                     if self.session.on_connected(&welcome) {
+                        self.disconnect_notice = None;
                         let start_info = SessionStartInfo::from_welcome(
                             &welcome,
                             self.session.local_player_name.clone(),
@@ -339,6 +347,10 @@ impl SessionDriver {
                 NetEvent::Disconnected(reason) => {
                     if self.session.on_disconnected(reason.clone()) {
                         self.registry.on_session_end(&reason);
+                        if !reason.is_empty() {
+                            self.disconnect_notice =
+                                Some((reason, now + DISCONNECT_NOTICE_DURATION));
+                        }
                         if let Some(prof) = profiler {
                             prof.set_scene_meta("idle", 0);
                         }
@@ -434,9 +446,18 @@ impl SessionDriver {
 
     /// Publishes an updated [`UiSessionSnapshot`] to `bridge` only if anything changed.
     pub fn publish_if_changed(&mut self, bridge: &SharedSessionBridge, now: Instant) {
+        if let Some((_, expires_at)) = &self.disconnect_notice
+            && now >= *expires_at
+        {
+            self.disconnect_notice = None;
+        }
+        let hud_notice = self
+            .registry
+            .active_hud_notice(now)
+            .or_else(|| self.disconnect_notice.as_ref().map(|(text, _)| text.clone()));
         let current = UiSessionSnapshot {
             session: self.session.snapshot(),
-            hud_notice: self.registry.active_hud_notice(now),
+            hud_notice,
         };
         if current != self.last_published {
             self.last_published = current.clone();

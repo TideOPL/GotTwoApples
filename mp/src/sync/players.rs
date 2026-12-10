@@ -11,12 +11,11 @@
 //! - Drives each remote copy within `FrameBudget` (friends always prioritized closest-first) using
 //!   ~100 ms Hermite interpolation (`apply_copy_movement` + `apply_discrete_state`), or seats /
 //!   hides the copy according to the vehicle seat decision table.
-//! - Maintains one plain entity blip per remote player copy (automatically exempt from
-//!   `MissionLock` via `world.is_copy(target_entity)`), removed cleanly on despawn.
+//! - Publishes each remote player's latest position/posture and copy handle through [`crate::sync::world::SyncWorld`]
+//!   so `markers` can maintain map-wide player blips and simple nameplates.
 //! - Emits 5-second `sync_players` counters to `profile.log` and event log lines for spawns,
 //!   despawns, and teleports with reasons.
 
-pub mod blips;
 pub mod seat;
 pub mod track;
 
@@ -41,7 +40,6 @@ use gottwoapples_mp_proto::{
 use crate::logger::{LogHandle, format_local_hms};
 use crate::net::InboundMsg;
 use crate::session::{RosterChange, RosterPlayer};
-use crate::sync::players::blips::{PlayerBlipManager, PlayerBlipTarget};
 use crate::sync::players::seat::{
     SEAT_EXIT_GRACE, SEAT_LOST_GRACE, SEAT_RETRY_INTERVAL, SeatDecision, SeatInput,
     decide_vehicle_seat, detach_ped_from_vehicle, hide_ped_copy, is_vehicle_live,
@@ -50,7 +48,7 @@ use crate::sync::players::seat::{
 use crate::sync::players::track::{
     PlayerTrack, PushOutcome, SampledPlayerState, SendCadence, build_outbound_player_state,
 };
-use crate::sync::world::{PlayerCopy, with_world};
+use crate::sync::world::{PlayerCopy, RemotePlayerPos, with_world};
 use crate::sync::{SessionStartInfo, SyncModule, TickCtx};
 
 /// Timeout without incoming `PlayerState` packets before despawning a remote player's copy.
@@ -139,7 +137,6 @@ enum CopySlot {
 }
 
 struct RemotePlayer {
-    player_id: u16,
     name: String,
     track: PlayerTrack,
     last_sampled: Option<SampledPlayerState>,
@@ -162,9 +159,8 @@ struct RemotePlayer {
 }
 
 impl RemotePlayer {
-    fn new(player_id: u16, name: String, now: Instant) -> Self {
+    fn new(name: String, now: Instant) -> Self {
         Self {
-            player_id,
             name,
             track: PlayerTrack::new(),
             last_sampled: None,
@@ -219,14 +215,13 @@ pub struct PlayerSyncModule {
     send_cadence: SendCadence,
     last_local_jump_flags: Option<LocalJumpFlagsSnapshot>,
 
-    // Remote players, async model book, per-frame order budget, pools, and blips
+    // Remote players, async model book, per-frame order budget, and pools
     remotes: HashMap<u16, RemotePlayer>,
     roster_names: HashMap<u16, String>,
     pending_despawns: Vec<PendingDespawn>,
     models: ModelRequestBook,
     order_budget: PedOrderBudget,
     pools: WorldPools,
-    blips: PlayerBlipManager,
 
     // Game-thread context cached on first live tick so `on_session_end` can despawn cleanly.
     game_thread_id: Option<ThreadId>,
@@ -259,7 +254,6 @@ impl PlayerSyncModule {
             models: ModelRequestBook::default(),
             order_budget: PedOrderBudget::default(),
             pools: WorldPools::new(),
-            blips: PlayerBlipManager::new(),
             game_thread_id: None,
             cached_title_base: 0,
             cached_rvas: None,
@@ -337,6 +331,7 @@ impl PlayerSyncModule {
     fn remove_remote_player(&mut self, player_id: u16, reason: &'static str, ctx_logger: Option<&LogHandle>) {
         with_world(|w| {
             w.player_copies.remove(&player_id);
+            w.player_positions.remove(&player_id);
         });
         let Some(remote) = self.remotes.remove(&player_id) else {
             return;
@@ -377,14 +372,6 @@ impl PlayerSyncModule {
         let ped_ctx = PedContext::new(base, rvas, ped_slab, veh_slab);
         let items = std::mem::take(&mut self.pending_despawns);
         for mut item in items {
-            self.blips.remove_for_player(
-                gt,
-                base,
-                rvas,
-                item.player_id,
-                item.reason,
-                ctx_logger.or(self.logger.as_ref()),
-            );
             if let Some(ref mut handle) = item.copy {
                 let outcome = despawn_player_copy(gt, &ped_ctx, handle);
                 self.log_info(
@@ -475,7 +462,10 @@ impl SyncModule for PlayerSyncModule {
         self.diag = PlayerSyncDiag::default();
         self.last_flushed_diag = PlayerSyncDiag::default();
         self.diag_window_start = Some(now);
-        with_world(|w| w.player_copies.clear());
+        with_world(|w| {
+            w.player_copies.clear();
+            w.player_positions.clear();
+        });
         self.log_info(
             None,
             format!(
@@ -487,7 +477,10 @@ impl SyncModule for PlayerSyncModule {
 
     fn on_session_end(&mut self, reason: &str) {
         if !self.session_active && self.remotes.is_empty() && self.pending_despawns.is_empty() {
-            with_world(|w| w.player_copies.clear());
+            with_world(|w| {
+                w.player_copies.clear();
+                w.player_positions.clear();
+            });
             return;
         }
         self.session_active = false;
@@ -497,10 +490,13 @@ impl SyncModule for PlayerSyncModule {
         for id in ids {
             self.remove_remote_player(id, "session ended", None);
         }
-        with_world(|w| w.player_copies.clear());
+        with_world(|w| {
+            w.player_copies.clear();
+            w.player_positions.clear();
+        });
 
-        // If we are on the same game thread that ran `on_tick`, tear down live engine entities,
-        // blips, and streaming requests immediately so nothing lingers in single-player.
+        // If we are on the same game thread that ran `on_tick`, tear down live engine entities
+        // and streaming requests immediately so nothing lingers in single-player.
         let on_game_thread = self.game_thread_id == Some(std::thread::current().id())
             && self.cached_title_base != 0;
         if on_game_thread
@@ -512,15 +508,12 @@ impl SyncModule for PlayerSyncModule {
             let gt = unsafe { GameThread::assert_current_thread() };
             self.pools.refresh_frame(base, &rvas);
             self.drain_pending_despawns(&gt, base, &rvas, None);
-            self.blips
-                .clear_all(&gt, base, &rvas, reason, self.logger.as_ref());
             let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
             let veh_slab = self.pools.vehicles.as_ref().map(|v| &v.slab);
             let ped_ctx = PedContext::new(base, &rvas, ped_slab, veh_slab);
             let _ = release_all_model_requests(&gt, &ped_ctx, &mut self.models);
         } else {
             self.pending_despawns.clear();
-            self.blips.clear_headless();
         }
 
         self.roster_names.clear();
@@ -596,7 +589,6 @@ impl SyncModule for PlayerSyncModule {
 
         let remote = self.remotes.entry(player_id).or_insert_with(|| {
             RemotePlayer::new(
-                player_id,
                 display_name.unwrap_or_else(|| format!("Player #{player_id}")),
                 rx_at,
             )
@@ -608,13 +600,15 @@ impl SyncModule for PlayerSyncModule {
         {
             PushOutcome::Added | PushOutcome::Jumped => {
                 self.diag.states_in = self.diag.states_in.saturating_add(1);
-                if is_new {
-                    with_world(|w| {
+                let marker_pos = remote_pos_from_state(&msg.state);
+                with_world(|w| {
+                    if is_new {
                         w.player_copies
                             .entry(player_id)
                             .or_insert(PlayerCopy { entity: 0 });
-                    });
-                }
+                    }
+                    w.player_positions.insert(player_id, marker_pos);
+                });
             }
             PushOutcome::DroppedOld => {
                 self.diag.dropped_old = self.diag.dropped_old.saturating_add(1);
@@ -765,6 +759,10 @@ impl SyncModule for PlayerSyncModule {
                 remote.last_sampled = Some(s);
                 s
             };
+            with_world(|w| {
+                w.player_positions
+                    .insert(player_id, remote_pos_from_state(&sampled.state));
+            });
 
             let Some(gt) = ctx.game else {
                 continue;
@@ -833,14 +831,6 @@ impl SyncModule for PlayerSyncModule {
                     };
                     (old_entity, remote.name.clone(), old_copy)
                 };
-                self.blips.remove_for_player(
-                    gt,
-                    ctx.title_base,
-                    ctx.rvas,
-                    player_id,
-                    reason,
-                    ctx.logger.or(self.logger.as_ref()),
-                );
                 if let Some(mut old_h) = old_copy {
                     let _ = despawn_player_copy(gt, &ped_ctx, &mut old_h);
                 }
@@ -1241,32 +1231,21 @@ impl SyncModule for PlayerSyncModule {
             }
         }
 
-        // 7. Reconcile one entity blip per remote player copy (auto-exempt from mission lock).
-        if let Some(gt) = ctx.game
-            && ctx.title_base != 0
-            && !ctx.budget.overrun()
-        {
-            let targets: Vec<PlayerBlipTarget<'_>> = self
-                .remotes
-                .values()
-                .map(|r| PlayerBlipTarget {
-                    player_id: r.player_id,
-                    name: r.name.as_str(),
-                    live_ped: r.live_entity(),
-                })
-                .collect();
-            self.blips.step(
-                gt,
-                ctx.title_base,
-                ctx.rvas,
-                self.frame,
-                &targets,
-                ctx.logger.or(self.logger.as_ref()),
-            );
-        }
-
-        // 8. Emit 5-second `sync_players` counters into `profile.log`.
+        // 7. Emit 5-second `sync_players` counters into `profile.log`.
         self.flush_diag_if_due(ctx.now, ctx.logger);
+    }
+}
+
+#[inline]
+fn remote_pos_from_state(state: &PlayerState) -> RemotePlayerPos {
+    RemotePlayerPos {
+        pos: state.pos,
+        in_vehicle: state.has_flag(pflag::IN_VEHICLE)
+            || state.state_id == PlayerDiscreteState::InVehicle
+            || state.vehicle_net_id != 0,
+        crouched: state.has_flag(pflag::CROUCHING)
+            || state.state_id == PlayerDiscreteState::Crouch,
+        dead: state.has_flag(pflag::DEAD) || state.state_id == PlayerDiscreteState::Dead,
     }
 }
 
@@ -1340,9 +1319,6 @@ mod tests {
     use crate::driver::SessionDriver;
     use crate::net::{NetClient, NetConfig, NetQueues};
     use crate::session::{SessionSnapshot, SessionState, parse_join_target};
-    use crate::sync::players::blips::{
-        BLIP_RETRY_COOLDOWN_TICKS, BlipAction, BlipCaps, PlayerBlipBook, peer_color_hash,
-    };
     use crate::sync::players::track::{
         IDLE_SEND_INTERVAL, MIN_INTERP_DELAY_MS, PlayerTrack, PushOutcome, SendCadence,
         build_outbound_player_state,
@@ -1998,142 +1974,6 @@ mod tests {
             assert_eq!(w.vehicle_entity(99), None);
         });
         world::clear();
-    }
-
-    // -----------------------------------------------------------------------
-    // 5. Blip state machine (entity blip attach, rename, replace, despawn, vanish)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn blip_book_manages_entity_blip_lifecycle_and_colors() {
-        let mut book = PlayerBlipBook::new();
-        let caps = BlipCaps {
-            can_entity: true,
-            can_text: true,
-            can_color: true,
-        };
-
-        // Distinct colours for players 1..=6.
-        let c1 = peer_color_hash(1);
-        let c2 = peer_color_hash(2);
-        assert_ne!(c1, 0);
-        assert_ne!(c1, c2);
-
-        // Pending ped (0) -> no blip created yet.
-        let ops = book.plan(
-            caps,
-            1,
-            &[PlayerBlipTarget {
-                player_id: 2,
-                name: "Lucia",
-                live_ped: 0,
-            }],
-        );
-        assert!(ops.is_empty());
-
-        // Ped spawns -> CreateEntity blip.
-        let ops = book.plan(
-            caps,
-            2,
-            &[PlayerBlipTarget {
-                player_id: 2,
-                name: "Lucia",
-                live_ped: 0x2000_1111,
-            }],
-        );
-        assert_eq!(
-            ops,
-            vec![BlipAction::CreateEntity {
-                player_id: 2,
-                ped: 0x2000_1111,
-                name: "Lucia".into(),
-            }]
-        );
-        book.note_created(2, 0x2000_1111, "Lucia");
-        assert_eq!(book.active_count(), 1);
-        assert_eq!(book.attached_ped(2), Some(0x2000_1111));
-
-        // Rename updates label in-place without recreating blip.
-        let ops = book.plan(
-            caps,
-            3,
-            &[PlayerBlipTarget {
-                player_id: 2,
-                name: "Lucia (2)",
-                live_ped: 0x2000_1111,
-            }],
-        );
-        assert_eq!(
-            ops,
-            vec![BlipAction::SetName {
-                player_id: 2,
-                name: "Lucia (2)".into(),
-            }]
-        );
-        book.note_named(2, "Lucia (2)");
-
-        // Ped respawned with new entity pointer -> Remove + CreateEntity.
-        let ops = book.plan(
-            caps,
-            4,
-            &[PlayerBlipTarget {
-                player_id: 2,
-                name: "Lucia (2)",
-                live_ped: 0x2000_2222,
-            }],
-        );
-        assert_eq!(
-            ops,
-            vec![
-                BlipAction::Remove {
-                    player_id: 2,
-                    reason: "copy ped replaced",
-                },
-                BlipAction::CreateEntity {
-                    player_id: 2,
-                    ped: 0x2000_2222,
-                    name: "Lucia (2)".into(),
-                },
-            ]
-        );
-        book.note_created(2, 0x2000_2222, "Lucia (2)");
-
-        // Vanished blip is recreated on next tick; failed creation respects cooldown.
-        book.note_vanished(2, 10);
-        let ops = book.plan(
-            caps,
-            11,
-            &[PlayerBlipTarget {
-                player_id: 2,
-                name: "Lucia (2)",
-                live_ped: 0x2000_2222,
-            }],
-        );
-        assert_eq!(ops.len(), 1);
-        book.note_create_failed(2, 0x2000_2222, 11);
-        assert!(
-            book.plan(
-                caps,
-                11 + BLIP_RETRY_COOLDOWN_TICKS - 1,
-                &[PlayerBlipTarget {
-                    player_id: 2,
-                    name: "Lucia (2)",
-                    live_ped: 0x2000_2222,
-                }],
-            )
-            .is_empty()
-        );
-
-        // Player leaves -> Remove blip.
-        book.note_created(2, 0x2000_3333, "Lucia (2)");
-        let ops = book.plan(caps, 100, &[]);
-        assert_eq!(
-            ops,
-            vec![BlipAction::Remove {
-                player_id: 2,
-                reason: "player removed",
-            }]
-        );
     }
 
     // -----------------------------------------------------------------------

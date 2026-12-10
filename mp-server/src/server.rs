@@ -1255,6 +1255,44 @@ mod tests {
     }
 
     #[test]
+    fn kick_sends_bye_kicked_clears_roster_and_allows_rejoin() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Guest"), t0 + Duration::from_millis(5));
+        let guest_id = srv.clients[1].id;
+        assert_eq!(srv.roster().len(), 2);
+
+        let reason = "You were kicked by the host.";
+        let out = srv.kick(guest_id, Some(reason), t0 + Duration::from_millis(50));
+        assert_eq!(srv.clients.len(), 1);
+        assert!(srv.roster().iter().all(|e| e.player_id != guest_id));
+
+        let guest_pkts = decode_for(&out, addr(2));
+        assert!(guest_pkts.iter().any(|p| matches!(
+            &p.payload,
+            Payload::Refuse(Refuse { reason: RefuseReason::Kicked, message }) if message == reason
+        )));
+        assert!(guest_pkts.iter().any(|p| matches!(
+            &p.payload,
+            Payload::Bye(Bye { reason: ByeReason::Kicked, .. })
+        )));
+
+        // Kicked player is not banned and can rejoin cleanly with a new HELLO.
+        let rejoin_out =
+            srv.on_datagram(addr(2), &hello_bytes(3, "Guest"), t0 + Duration::from_millis(200));
+        let rejoined_welcome = decode_for(&rejoin_out, addr(2))
+            .into_iter()
+            .find_map(|p| match p.payload {
+                Payload::Welcome(w) => Some(w),
+                _ => None,
+            })
+            .expect("kicked player must be allowed to rejoin");
+        assert_eq!(srv.clients.len(), 2);
+        assert!(srv.roster().iter().any(|e| e.player_id == rejoined_welcome.player_id && e.name == "Guest"));
+    }
+
+    #[test]
     fn distance_culling_seam_filters_out_of_range_when_enabled() {
         let t0 = Instant::now();
         let mut cfg = Config::default();

@@ -16,7 +16,7 @@ use crate::config::{
     MpConfig, sanitize_player_name, sanitize_server_address, set_live_empty_world,
 };
 use crate::host::HostStatusSnapshot;
-use crate::session::{SessionSnapshot, SessionState, parse_join_target};
+use crate::session::{RosterPlayer, SessionSnapshot, SessionState, parse_join_target};
 
 /// Confirm dialog ID shown when turning `Public` on while `Cloudflare Tunnel` is off.
 pub const CONFIRM_PUBLIC_NO_TUNNEL_ID: &str = "confirm_public_no_tunnel";
@@ -24,6 +24,9 @@ pub const CONFIRM_PUBLIC_NO_TUNNEL_ID: &str = "confirm_public_no_tunnel";
 /// Exact privacy warning text required when turning Public on without Cloudflare Tunnel.
 pub const PUBLIC_NO_TUNNEL_MESSAGE: &str =
     "Your IP address will be visible to everyone in the server browser. Turn on Cloudflare Tunnel to hide it.";
+
+/// Disconnect reason sent to a player kicked by the host and shown on their Join page / HUD notice.
+pub const KICKED_BY_HOST_REASON: &str = "You were kicked by the host.";
 
 const MAX_PLAYERS_CHOICES: &[u8] = &[2, 4, 8, 12, 16, 32];
 
@@ -55,6 +58,10 @@ pub enum MenuSessionAction {
     CopyHostLink(String),
     Join(String),
     Leave,
+    KickPlayer {
+        player_id: u16,
+        player_name: String,
+    },
 }
 
 /// Side effects requested by [`MpMenuController`] after processing input events.
@@ -85,11 +92,12 @@ pub struct MpMenuController {
     host: HostStatusSnapshot,
     hud_notice: Option<String>,
     host_copy_feedback: Option<String>,
+    selected_player_id: Option<u16>,
 }
 
 impl MpMenuController {
     pub fn new(config: MpConfig, about: AboutSnapshot) -> Self {
-        set_live_empty_world(config.empty_world);
+        config.apply_live_toggles();
         let host = HostStatusSnapshot::idle(config.use_tunnel);
         let mut ui = UiState::new();
         ui.menu = build_mp_menu(&config, false, &about, &host);
@@ -104,6 +112,7 @@ impl MpMenuController {
             host,
             hud_notice: None,
             host_copy_feedback: None,
+            selected_player_id: None,
         };
         ctrl.refresh_hud();
         ctrl
@@ -169,6 +178,12 @@ impl MpMenuController {
 
         let prev_connected = self.session.is_connected();
         let prev_state = self.session.state.clone();
+        let players_changed = prev_connected != session.is_connected()
+            || self.session.is_hosting != session.is_hosting
+            || self.session.local_player_id != session.local_player_id
+            || self.session.host_name != session.host_name
+            || self.session.rtt_ms != session.rtt_ms
+            || self.session.roster != session.roster;
         self.session = session.clone();
         if host_changed {
             self.host_copy_feedback = None;
@@ -178,7 +193,11 @@ impl MpMenuController {
 
         let now_connected = self.session.is_connected();
         if prev_connected != now_connected {
-            self.sync_root_leave_item(now_connected);
+            self.sync_root_session_items(now_connected);
+        }
+
+        if players_changed {
+            self.sync_players_page();
         }
 
         if host_changed {
@@ -306,6 +325,9 @@ impl MpMenuController {
             );
             let hud = Hud::new(top_left, Self::version_badge());
             self.ui.set_hud(hud);
+        } else if let Some(notice) = self.hud_notice.as_deref().filter(|s| !s.is_empty()) {
+            let hud = Hud::new(notice, Self::version_badge());
+            self.ui.set_hud(hud);
         } else if self.preview_hud {
             let hud = Hud::new(
                 Self::format_preview_top_left(&self.config.player_name),
@@ -334,6 +356,28 @@ impl MpMenuController {
                     self.sync_about_labels();
                 } else if page_id == "host" {
                     self.sync_host_page();
+                } else if page_id == "players" {
+                    self.selected_player_id = None;
+                } else if page_id == "player_action" {
+                    let target_id = self
+                        .ui
+                        .menu
+                        .page("players")
+                        .and_then(MenuPage::selected_item)
+                        .and_then(|item| parse_player_item_id(&item.id));
+                    if let Some(pid) = target_id
+                        && self.can_kick_player(pid)
+                    {
+                        self.selected_player_id = Some(pid);
+                        self.sync_player_action_page();
+                    } else {
+                        self.selected_player_id = None;
+                        self.ui.with_menu_mut(|m| {
+                            if m.current_page_id() == "player_action" {
+                                m.pop_page();
+                            }
+                        });
+                    }
                 }
             }
             UiAction::Triggered(id) => match id.as_str() {
@@ -377,6 +421,24 @@ impl MpMenuController {
                 }
                 "leave" => {
                     fx.session_action = Some(MenuSessionAction::Leave);
+                }
+                "player_kick" => {
+                    if let Some(target_id) = self.selected_player_id
+                        && self.can_kick_player(target_id)
+                        && let Some(player) =
+                            self.session.roster.iter().find(|p| p.id == target_id)
+                    {
+                        fx.session_action = Some(MenuSessionAction::KickPlayer {
+                            player_id: target_id,
+                            player_name: player.name.clone(),
+                        });
+                        self.selected_player_id = None;
+                        self.ui.with_menu_mut(|m| {
+                            if m.current_page_id() == "player_action" {
+                                m.pop_page();
+                            }
+                        });
+                    }
                 }
                 _ => {}
             },
@@ -460,6 +522,16 @@ impl MpMenuController {
                     fx.save_config = true;
                     fx.empty_world_changed = Some(value);
                 }
+                "settings_nameplates" => {
+                    self.config.nameplates = value;
+                    crate::sync::markers::set_nameplates_enabled(value);
+                    fx.save_config = true;
+                }
+                "settings_player_blips" => {
+                    self.config.player_blips = value;
+                    crate::sync::markers::set_player_blips_enabled(value);
+                    fx.save_config = true;
+                }
                 _ => {}
             },
             UiAction::ChoiceChanged { id, index, .. } => {
@@ -488,26 +560,167 @@ impl MpMenuController {
         }
     }
 
-    fn sync_root_leave_item(&mut self, connected: bool) {
+    fn can_kick_player(&self, player_id: u16) -> bool {
+        self.session.is_connected()
+            && self.session.is_hosting
+            && player_id != 0
+            && player_id != self.session.local_player_id
+            && self.session.roster.iter().any(|p| p.id == player_id)
+    }
+
+    fn sync_root_session_items(&mut self, connected: bool) {
+        if !connected {
+            self.selected_player_id = None;
+        }
         self.ui.with_menu_mut(|m| {
             if let Some(root) = m.page_mut("root") {
+                let prev_selected_id = root.selected_item().map(|i| i.id.clone());
+                let has_players = root.items.iter().any(|i| i.id == "players");
                 let has_leave = root.items.iter().any(|i| i.id == "leave");
-                if connected && !has_leave {
-                    root.items.push(MenuItem::action("leave", "Leave"));
-                } else if !connected && has_leave {
-                    root.items.retain(|i| i.id != "leave");
-                    if root.selected >= root.items.len()
-                        || !root
+
+                if connected {
+                    if !has_players {
+                        let insert_at = root
                             .items
-                            .get(root.selected)
-                            .is_some_and(MenuItem::is_selectable)
-                    {
-                        root.select_first_selectable();
+                            .iter()
+                            .position(|i| i.id == "settings")
+                            .unwrap_or(root.items.len());
+                        root.items.insert(
+                            insert_at,
+                            MenuItem::submenu("players", "Players", "players"),
+                        );
                     }
+                    if !has_leave {
+                        root.items.push(MenuItem::action("leave", "Leave"));
+                    }
+                } else {
+                    if has_players || has_leave {
+                        root.items.retain(|i| i.id != "players" && i.id != "leave");
+                    }
+                }
+
+                if let Some(prev_id) = prev_selected_id
+                    && let Some(idx) = root
+                        .items
+                        .iter()
+                        .position(|i| i.id == prev_id && i.is_selectable())
+                {
+                    root.selected = idx;
+                } else if root.selected >= root.items.len()
+                    || !root
+                        .items
+                        .get(root.selected)
+                        .is_some_and(MenuItem::is_selectable)
+                {
+                    root.select_first_selectable();
                 }
                 root.sync_scroll();
             }
+
+            if !connected {
+                while m.page_stack.len() > 1
+                    && matches!(m.current_page_id(), "players" | "player_action")
+                {
+                    m.pop_page();
+                }
+            }
         });
+    }
+
+    fn sync_players_page(&mut self) {
+        let items: Vec<MenuItem> = if !self.session.is_connected() || self.session.roster.is_empty()
+        {
+            vec![MenuItem::label("players_empty", "No players in session", "")]
+        } else {
+            let can_kick = self.session.is_hosting;
+            self.session
+                .roster
+                .iter()
+                .map(|p| {
+                    let is_self = p.id == self.session.local_player_id;
+                    let is_host = is_host_player(&self.session, p);
+                    let base_label = format_player_name_tags(p, is_self, is_host);
+                    let ping = format_player_ping(&self.session, p);
+                    let id = player_item_id(p.id);
+                    if can_kick {
+                        let label = match ping {
+                            Some(ms) => format!("{base_label} \u{00B7} {ms}"),
+                            None => base_label,
+                        };
+                        if !is_self {
+                            MenuItem::submenu(id, label, "player_action")
+                        } else {
+                            MenuItem::label(id, label, "")
+                        }
+                    } else {
+                        MenuItem::label(id, base_label, ping.unwrap_or_default())
+                    }
+                })
+                .collect()
+        };
+
+        self.ui.with_menu_mut(|m| {
+            if let Some(page) = m.page_mut("players") {
+                let prev_selected_id = page.selected_item().map(|i| i.id.clone());
+                page.items = items;
+                if let Some(prev_id) = prev_selected_id
+                    && let Some(idx) = page
+                        .items
+                        .iter()
+                        .position(|i| i.id == prev_id && i.is_selectable())
+                {
+                    page.selected = idx;
+                } else {
+                    page.select_first_selectable();
+                }
+                page.sync_scroll();
+            }
+        });
+
+        self.sync_player_action_page();
+    }
+
+    fn sync_player_action_page(&mut self) {
+        let target = self.selected_player_id.and_then(|pid| {
+            if self.can_kick_player(pid) {
+                self.session.roster.iter().find(|p| p.id == pid).cloned()
+            } else {
+                None
+            }
+        });
+
+        match target {
+            Some(player) => {
+                let title = player.name.clone();
+                let mut items = Vec::with_capacity(2);
+                if let Some(ping) = format_player_ping(&self.session, &player) {
+                    items.push(MenuItem::label("player_action_ping", "Ping", ping));
+                }
+                items.push(MenuItem::action("player_kick", "Kick"));
+                self.ui.with_menu_mut(|m| {
+                    if let Some(page) = m.page_mut("player_action") {
+                        page.title = title;
+                        page.items = items;
+                        page.select_first_selectable();
+                        page.sync_scroll();
+                    }
+                });
+            }
+            None => {
+                self.selected_player_id = None;
+                self.ui.with_menu_mut(|m| {
+                    if m.current_page_id() == "player_action" {
+                        m.pop_page();
+                    }
+                    if let Some(page) = m.page_mut("player_action") {
+                        page.title = "Player".into();
+                        page.items =
+                            vec![MenuItem::label("player_action_empty", "No player selected", "")];
+                        page.select_first_selectable();
+                    }
+                });
+            }
+        }
     }
 
     fn sync_host_page(&mut self) {
@@ -611,6 +824,42 @@ impl MpMenuController {
     }
 }
 
+fn player_item_id(player_id: u16) -> String {
+    format!("player_{player_id}")
+}
+
+fn parse_player_item_id(item_id: &str) -> Option<u16> {
+    item_id.strip_prefix("player_")?.parse::<u16>().ok()
+}
+
+fn is_host_player(session: &SessionSnapshot, player: &RosterPlayer) -> bool {
+    if session.is_hosting {
+        player.id == session.local_player_id
+    } else {
+        !session.host_name.is_empty() && player.name.eq_ignore_ascii_case(&session.host_name)
+    }
+}
+
+fn format_player_ping(session: &SessionSnapshot, player: &RosterPlayer) -> Option<String> {
+    if player.id == session.local_player_id
+        && let Some(rtt) = session.rtt_ms
+    {
+        return Some(format!("{rtt} ms"));
+    }
+    (player.ping_ms > 0).then(|| format!("{} ms", player.ping_ms))
+}
+
+fn format_player_name_tags(player: &RosterPlayer, is_self: bool, is_host: bool) -> String {
+    let mut s = player.name.clone();
+    if is_self {
+        s.push_str(" (you)");
+    }
+    if is_host {
+        s.push_str(" (host)");
+    }
+    s
+}
+
 fn max_players_choice_index(max_players: u8) -> usize {
     MAX_PLAYERS_CHOICES
         .iter()
@@ -672,6 +921,21 @@ fn build_mp_menu(
     )
     .with_wide(true);
 
+    let players = MenuPage::new(
+        "players",
+        "Players",
+        vec![MenuItem::label("players_empty", "No players in session", "")],
+    )
+    .with_max_visible_rows(12)
+    .with_wide(true);
+
+    let player_action = MenuPage::new(
+        "player_action",
+        "Player",
+        vec![MenuItem::label("player_action_empty", "No player selected", "")],
+    )
+    .with_wide(true);
+
     let max_player_labels: Vec<String> = MAX_PLAYERS_CHOICES.iter().map(u8::to_string).collect();
     let settings = MenuPage::new(
         "settings",
@@ -691,6 +955,8 @@ fn build_mp_menu(
                 "Empty World (no traffic / NPCs)",
                 config.empty_world,
             ),
+            MenuItem::toggle("settings_nameplates", "Nameplates", config.nameplates),
+            MenuItem::toggle("settings_player_blips", "Player Blips", config.player_blips),
             MenuItem::choice(
                 "settings_max_players",
                 "Max Players",
@@ -728,7 +994,16 @@ fn build_mp_menu(
     )
     .with_wide(true);
 
-    Menu::new(vec![root, browser, host, join, settings, about_page])
+    Menu::new(vec![
+        root,
+        browser,
+        host,
+        join,
+        players,
+        player_action,
+        settings,
+        about_page,
+    ])
 }
 
 #[cfg(test)]
@@ -865,7 +1140,16 @@ mod tests {
 
         // Open menu -> trigger Leave -> emits MenuSessionAction::Leave.
         ctrl.handle_event(InputEvent::ToggleOpen);
-        ctrl.ui.menu.page_mut("root").unwrap().selected = 5;
+        let leave_idx = ctrl
+            .ui
+            .menu
+            .page("root")
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id == "leave")
+            .expect("leave item on root page while connected");
+        ctrl.ui.menu.page_mut("root").unwrap().selected = leave_idx;
         let fx = ctrl.handle_event(InputEvent::Select);
         assert_eq!(fx.session_action, Some(MenuSessionAction::Leave));
 
@@ -1126,5 +1410,284 @@ mod tests {
         assert_eq!(fx_on.empty_world_changed, Some(true));
         assert!(ctrl.config.empty_world);
         assert!(crate::config::live_empty_world());
+    }
+
+    #[test]
+    fn players_page_shows_between_join_and_settings_only_while_connected_and_pops_on_kick() {
+        let mut ctrl = test_controller();
+        let root_ids = |c: &MpMenuController| -> Vec<String> {
+            c.ui.menu
+                .page("root")
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.id.clone())
+                .collect()
+        };
+
+        // Idle -> Players hidden.
+        assert_eq!(
+            root_ids(&ctrl),
+            vec!["server_browser", "host", "join", "settings", "about"]
+        );
+
+        // Connecting -> Players still hidden.
+        let connecting = SessionSnapshot {
+            state: SessionState::Connecting {
+                target: "127.0.0.1:27460".into(),
+            },
+            ..SessionSnapshot::default()
+        };
+        ctrl.sync_session(&connecting, &HostStatusSnapshot::idle(true), None);
+        assert!(!root_ids(&ctrl).iter().any(|id| id == "players"));
+
+        // Connected -> Players visible strictly between Join and Settings.
+        let connected = SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: 2,
+            local_player_name: "Alex".into(),
+            server_name: "Tide's game".into(),
+            host_name: "Tide".into(),
+            max_players: 8,
+            player_count: 2,
+            rtt_ms: Some(38),
+            clock_offset_ms: 0,
+            is_hosting: false,
+            target_display: "127.0.0.1:27460".into(),
+            roster: vec![
+                RosterPlayer {
+                    id: 1,
+                    name: "Tide".into(),
+                    ping_ms: 12,
+                },
+                RosterPlayer {
+                    id: 2,
+                    name: "Alex".into(),
+                    ping_ms: 38,
+                },
+            ],
+        };
+        ctrl.sync_session(&connected, &HostStatusSnapshot::idle(true), None);
+        assert_eq!(
+            root_ids(&ctrl),
+            vec![
+                "server_browser",
+                "host",
+                "join",
+                "players",
+                "settings",
+                "about",
+                "leave"
+            ]
+        );
+
+        // Navigate into Players page, then simulate getting kicked by the host.
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        assert!(ctrl.ui.menu.push_page("players"));
+        assert_eq!(ctrl.ui.menu.current_page_id(), "players");
+
+        let kicked = SessionSnapshot {
+            state: SessionState::Disconnected {
+                reason: KICKED_BY_HOST_REASON.into(),
+            },
+            ..SessionSnapshot::default()
+        };
+        ctrl.sync_session(
+            &kicked,
+            &HostStatusSnapshot::idle(true),
+            Some(KICKED_BY_HOST_REASON),
+        );
+
+        // Players and Leave removed; menu popped out of Players back to root.
+        assert_eq!(
+            root_ids(&ctrl),
+            vec!["server_browser", "host", "join", "settings", "about"]
+        );
+        assert_eq!(ctrl.ui.menu.current_page_id(), "root");
+
+        // Join status and HUD notice both show the exact kick reason.
+        let join_status = ctrl
+            .ui
+            .menu
+            .page("join")
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.id == "join_status")
+            .and_then(MenuItem::right_text);
+        assert_eq!(join_status.as_deref(), Some(KICKED_BY_HOST_REASON));
+        assert_eq!(ctrl.ui.hud.top_left, KICKED_BY_HOST_REASON);
+
+        // Closing menu while HUD notice is still active keeps the kick notice visible on HUD.
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        assert!(ctrl.ui.is_visible());
+        assert_eq!(ctrl.ui.hud.top_left, KICKED_BY_HOST_REASON);
+
+        // Once the HUD notice expires, HUD clears cleanly back to invisible (0 quads).
+        ctrl.sync_session(&kicked, &HostStatusSnapshot::idle(true), None);
+        assert!(!ctrl.ui.is_visible());
+    }
+
+    #[test]
+    fn players_page_host_can_kick_others_not_self_and_non_host_is_read_only() {
+        // 1. Host view: self marked (you) (host) & non-selectable, others offer Kick.
+        let mut host_ctrl = test_controller();
+        let host_snap = HostStatusSnapshot {
+            active: true,
+            use_tunnel: false,
+            port: 27460,
+            status_line: "Hosting on 127.0.0.1:27460".into(),
+            note_line: DIRECT_HOST_NOTE.into(),
+            share_link: Some("127.0.0.1:27460".into()),
+        };
+        let mut host_session = SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: 1,
+            local_player_name: "Tide".into(),
+            server_name: "Tide's game".into(),
+            host_name: "Tide".into(),
+            max_players: 8,
+            player_count: 3,
+            rtt_ms: Some(1),
+            clock_offset_ms: 0,
+            is_hosting: true,
+            target_display: "127.0.0.1:27460".into(),
+            roster: vec![
+                RosterPlayer {
+                    id: 1,
+                    name: "Tide".into(),
+                    ping_ms: 1,
+                },
+                RosterPlayer {
+                    id: 2,
+                    name: "Alex".into(),
+                    ping_ms: 46,
+                },
+                RosterPlayer {
+                    id: 3,
+                    name: "Bob".into(),
+                    ping_ms: 0,
+                },
+            ],
+        };
+        host_ctrl.sync_session(&host_session, &host_snap, None);
+
+        // Open menu and navigate to Players via root submenu.
+        host_ctrl.handle_event(InputEvent::ToggleOpen);
+        host_ctrl.handle_event(InputEvent::Down); // host
+        host_ctrl.handle_event(InputEvent::Down); // join
+        host_ctrl.handle_event(InputEvent::Down); // players
+        host_ctrl.handle_event(InputEvent::Select);
+        assert_eq!(host_ctrl.ui.menu.current_page_id(), "players");
+
+        let players_page = host_ctrl.ui.menu.page("players").unwrap();
+        assert_eq!(players_page.items.len(), 3);
+        assert_eq!(players_page.items[0].label, "Tide (you) (host) · 1 ms");
+        assert!(
+            !players_page.items[0].is_selectable(),
+            "host must not be able to select/kick themselves"
+        );
+        assert_eq!(players_page.items[1].label, "Alex · 46 ms");
+        assert!(players_page.items[1].is_selectable());
+        assert_eq!(players_page.items[2].label, "Bob");
+        assert!(players_page.items[2].is_selectable());
+        // Initial cursor skips non-selectable self and lands on Alex (index 1).
+        assert_eq!(players_page.selected, 1);
+
+        // Move to Bob (index 2) and ensure a ping-only roster refresh preserves selection on Bob.
+        host_ctrl.handle_event(InputEvent::Down);
+        assert_eq!(host_ctrl.ui.menu.page("players").unwrap().selected, 2);
+        host_session.roster[2].ping_ms = 64;
+        host_ctrl.sync_session(&host_session, &host_snap, None);
+        assert_eq!(host_ctrl.ui.menu.page("players").unwrap().selected, 2);
+        assert_eq!(
+            host_ctrl.ui.menu.page("players").unwrap().items[2].label,
+            "Bob · 64 ms"
+        );
+
+        // Identical snapshot does not rebuild UI or bump generation.
+        let gen_before = host_ctrl.ui.generation();
+        host_ctrl.sync_session(&host_session, &host_snap, None);
+        assert_eq!(host_ctrl.ui.generation(), gen_before);
+
+        // Select Bob -> opens player_action page titled "Bob" offering "Kick".
+        host_ctrl.handle_event(InputEvent::Select);
+        assert_eq!(host_ctrl.ui.menu.current_page_id(), "player_action");
+        let action_page = host_ctrl.ui.menu.page("player_action").unwrap();
+        assert_eq!(action_page.title, "Bob");
+        assert_eq!(action_page.selected_item().unwrap().id, "player_kick");
+        assert_eq!(action_page.selected_item().unwrap().label, "Kick");
+
+        // Trigger Kick -> emits KickPlayer(3, "Bob") and returns to Players page.
+        let fx_kick = host_ctrl.handle_event(InputEvent::Select);
+        assert_eq!(
+            fx_kick.session_action,
+            Some(MenuSessionAction::KickPlayer {
+                player_id: 3,
+                player_name: "Bob".into(),
+            })
+        );
+        assert_eq!(host_ctrl.ui.menu.current_page_id(), "players");
+
+        // Solo host (only self in roster) cannot open player_action or kick self.
+        host_session.roster.retain(|p| p.id == 1);
+        host_session.player_count = 1;
+        host_ctrl.sync_session(&host_session, &host_snap, None);
+        let fx_self = host_ctrl.handle_event(InputEvent::Select);
+        assert_eq!(fx_self.session_action, None);
+        assert_eq!(host_ctrl.ui.menu.current_page_id(), "players");
+
+        // 2. Non-host view: read-only list with (host), (you), and ping; Select does nothing.
+        let mut guest_ctrl = test_controller();
+        let guest_session = SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: 2,
+            local_player_name: "Alex".into(),
+            server_name: "Tide's game".into(),
+            host_name: "Tide".into(),
+            max_players: 8,
+            player_count: 3,
+            rtt_ms: Some(42),
+            clock_offset_ms: 0,
+            is_hosting: false,
+            target_display: "127.0.0.1:27460".into(),
+            roster: vec![
+                RosterPlayer {
+                    id: 1,
+                    name: "Tide".into(),
+                    ping_ms: 12,
+                },
+                RosterPlayer {
+                    id: 2,
+                    name: "Alex".into(),
+                    ping_ms: 42,
+                },
+                RosterPlayer {
+                    id: 3,
+                    name: "Bob".into(),
+                    ping_ms: 0,
+                },
+            ],
+        };
+        guest_ctrl.sync_session(&guest_session, &HostStatusSnapshot::idle(false), None);
+        guest_ctrl.handle_event(InputEvent::ToggleOpen);
+        assert!(guest_ctrl.ui.menu.push_page("players"));
+
+        let gpage = guest_ctrl.ui.menu.page("players").unwrap();
+        assert_eq!(gpage.items.len(), 3);
+        assert_eq!(gpage.items[0].label, "Tide (host)");
+        assert_eq!(gpage.items[0].right_text().as_deref(), Some("12 ms"));
+        assert_eq!(gpage.items[1].label, "Alex (you)");
+        assert_eq!(gpage.items[1].right_text().as_deref(), Some("42 ms"));
+        assert_eq!(gpage.items[2].label, "Bob");
+        assert_eq!(gpage.items[2].right_text(), None);
+        assert!(
+            gpage.items.iter().all(|i| !i.is_selectable()),
+            "non-host Players page must be strictly read-only"
+        );
+
+        let fx_guest = guest_ctrl.handle_event(InputEvent::Select);
+        assert_eq!(fx_guest.session_action, None);
+        assert_eq!(guest_ctrl.ui.menu.current_page_id(), "players");
     }
 }

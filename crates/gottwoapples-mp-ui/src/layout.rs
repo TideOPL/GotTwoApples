@@ -475,28 +475,48 @@ fn layout_confirm_dialog(
     rect
 }
 
-struct QuadBuilder<'a> {
+pub(crate) struct QuadBuilder<'a> {
     atlas: &'a FontAtlas,
     quads: Vec<QuadInstance>,
+    limit: usize,
 }
 
 impl<'a> QuadBuilder<'a> {
-    fn new(atlas: &'a FontAtlas) -> Self {
+    pub(crate) fn new(atlas: &'a FontAtlas) -> Self {
+        Self::with_limit(atlas, MAX_QUADS)
+    }
+
+    pub(crate) fn with_limit(atlas: &'a FontAtlas, limit: usize) -> Self {
+        let cap = limit.min(MAX_QUADS);
         Self {
             atlas,
-            quads: Vec::with_capacity(64),
+            quads: Vec::with_capacity(cap.min(64)),
+            limit: cap,
         }
     }
 
-    fn push_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
-        if self.quads.len() >= MAX_QUADS || w <= 0.0 || h <= 0.0 || color.a == 0 {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.quads.len()
+    }
+
+    pub(crate) fn push_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
+        if self.quads.len() >= self.limit || w <= 0.0 || h <= 0.0 || color.a == 0 {
             return;
         }
         self.quads
             .push(QuadInstance::rect(x, y, w, h, self.atlas.white_uv(), color));
     }
 
-    fn push_text(&mut self, x: f32, y: f32, font_px: f32, text: &str, color: Rgba, shadow: bool) {
+    pub(crate) fn push_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        font_px: f32,
+        text: &str,
+        color: Rgba,
+        shadow: bool,
+    ) {
         if text.is_empty() || color.a == 0 {
             return;
         }
@@ -507,7 +527,7 @@ impl<'a> QuadBuilder<'a> {
         let mut pen_x = x;
         let mut prev: Option<char> = None;
         for ch in text.chars() {
-            if self.quads.len() >= MAX_QUADS {
+            if self.quads.len() >= self.limit {
                 break;
             }
             if let Some(p) = prev {
@@ -530,7 +550,7 @@ impl<'a> QuadBuilder<'a> {
         }
     }
 
-    fn finish(self) -> Vec<QuadInstance> {
+    pub(crate) fn finish(self) -> Vec<QuadInstance> {
         self.quads
     }
 }

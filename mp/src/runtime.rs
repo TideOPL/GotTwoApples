@@ -643,6 +643,21 @@ fn run_ui_input_loop(
                         }
                     }
                 }
+                MenuSessionAction::KickPlayer {
+                    player_id,
+                    player_name,
+                } => {
+                    let local_id = bridge.read_ui_snapshot().session.local_player_id;
+                    if host_mgr.is_hosting() && player_id != 0 && player_id != local_id {
+                        host_mgr.kick_player(
+                            player_id,
+                            Some(crate::menu::KICKED_BY_HOST_REASON.to_owned()),
+                        );
+                        logger.important(format!(
+                            "Host kicked player '{player_name}' (id={player_id})"
+                        ));
+                    }
+                }
             }
         }
 

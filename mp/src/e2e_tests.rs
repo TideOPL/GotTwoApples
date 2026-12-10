@@ -627,3 +627,190 @@ fn module_initiated_leave_disconnects_session_and_finishes_net_thread() {
     }
     assert!(alice.net.as_ref().unwrap().is_finished(), "mp-net thread should have exited");
 }
+
+#[test]
+fn host_kicks_guest_end_to_end_shows_reason_removes_from_roster_and_allows_rejoin() {
+    use crate::config::MpConfig;
+    use crate::driver::SharedSessionBridge;
+    use crate::host::HostStatusSnapshot;
+    use crate::menu::{
+        AboutSnapshot, KICKED_BY_HOST_REASON, MenuSessionAction, MpMenuController,
+    };
+    use gottwoapples_mp_ui::{InputEvent, MenuItem};
+
+    let port = alloc_test_port();
+    let server = start_server(ServerConfig {
+        name: "Kick Lab".into(),
+        host_name: Some("Alice".into()),
+        port,
+        max_players: 8,
+        ping_interval: Duration::from_millis(80),
+        roster_interval: Duration::from_millis(120),
+        ..ServerConfig::default()
+    })
+    .expect("start in-process mp-server");
+
+    let addr = format!("127.0.0.1:{}", server.port());
+    let fast_cfg = NetConfig {
+        ping_interval: Duration::from_millis(80),
+        ..NetConfig::default()
+    };
+
+    let mut alice = HeadlessClient::connect(&addr, "Alice", fast_cfg.clone(), true, None);
+    let mut bob = HeadlessClient::connect(&addr, "Bob", fast_cfg.clone(), false, None);
+    let bob_bridge = SharedSessionBridge::new();
+
+    // Wait until both clients are connected and see each other in the roster.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        alice.tick(None);
+        bob.tick(None);
+        bob.driver.publish_if_changed(&bob_bridge, Instant::now());
+        if alice.driver.session().is_connected()
+            && bob.driver.session().is_connected()
+            && alice.driver.session().roster.len() == 2
+            && bob.driver.session().roster.len() == 2
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(alice.driver.session().roster.len(), 2);
+    assert_eq!(bob.driver.session().roster.len(), 2);
+    let bob_id = bob.driver.session().local_player_id;
+
+    // Host opens Players page and kicks Bob through MpMenuController.
+    let mut alice_cfg = MpConfig::default();
+    alice_cfg.player_name = "Alice".into();
+    let mut alice_menu = MpMenuController::new(alice_cfg, AboutSnapshot::default());
+    let host_status = HostStatusSnapshot {
+        active: true,
+        use_tunnel: false,
+        port: server.port(),
+        status_line: format!("Hosting on {addr}"),
+        note_line: String::new(),
+        share_link: Some(addr.clone()),
+    };
+    alice_menu.sync_session(&alice.driver.session().snapshot(), &host_status, None);
+    alice_menu.handle_event(InputEvent::ToggleOpen);
+    assert!(alice_menu.ui.menu.push_page("players"));
+    alice_menu.handle_event(InputEvent::Select); // enters player_action for Bob (cursor skips self)
+    assert_eq!(alice_menu.ui.menu.current_page_id(), "player_action");
+    let fx = alice_menu.handle_event(InputEvent::Select); // triggers Kick
+    assert_eq!(
+        fx.session_action,
+        Some(MenuSessionAction::KickPlayer {
+            player_id: bob_id,
+            player_name: "Bob".into(),
+        })
+    );
+
+    // Execute the kick on the in-process server (same path as runtime.rs).
+    server.kick(bob_id, Some(KICKED_BY_HOST_REASON.to_owned()));
+
+    // Wait for Bob's mp-net to exit cleanly, Bob's session to disconnect with the exact reason,
+    // and Alice's roster to drop Bob.
+    let mut bob_cfg = MpConfig::default();
+    bob_cfg.player_name = "Bob".into();
+    let mut bob_menu = MpMenuController::new(bob_cfg, AboutSnapshot::default());
+    let init_bob_ui = bob_bridge.read_ui_snapshot();
+    bob_menu.sync_session(
+        &init_bob_ui.session,
+        &HostStatusSnapshot::idle(false),
+        init_bob_ui.hud_notice.as_deref(),
+    );
+
+    let kick_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < kick_deadline {
+        let now = Instant::now();
+        alice.tick(None);
+        bob.tick(None);
+        bob.driver.publish_if_changed(&bob_bridge, now);
+        let bob_done = matches!(
+            bob.driver.session().state,
+            SessionState::Disconnected { .. }
+        ) && bob.net.as_ref().unwrap().is_finished();
+        let alice_done = alice.driver.session().roster.len() == 1;
+        if bob_done && alice_done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        bob.net.as_ref().unwrap().is_finished(),
+        "kicked client's mp-net worker thread must exit cleanly"
+    );
+    assert_eq!(
+        bob.driver.session().state,
+        SessionState::Disconnected {
+            reason: KICKED_BY_HOST_REASON.into()
+        }
+    );
+
+    // Bob's UI snapshot carries the disconnect notice; menu shows it on Join page & HUD and hides Players.
+    let bob_ui = bob_bridge.read_ui_snapshot();
+    assert_eq!(bob_ui.hud_notice.as_deref(), Some(KICKED_BY_HOST_REASON));
+    bob_menu.sync_session(
+        &bob_ui.session,
+        &HostStatusSnapshot::idle(false),
+        bob_ui.hud_notice.as_deref(),
+    );
+    let join_status = bob_menu
+        .ui
+        .menu
+        .page("join")
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.id == "join_status")
+        .and_then(MenuItem::right_text);
+    assert_eq!(join_status.as_deref(), Some(KICKED_BY_HOST_REASON));
+    assert_eq!(bob_menu.ui.hud.top_left, KICKED_BY_HOST_REASON);
+    assert!(
+        !bob_menu
+            .ui
+            .menu
+            .page("root")
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.id == "players")
+    );
+
+    // Alice sees Bob removed from roster + "Bob was kicked" presence notice + Players page updated.
+    assert_eq!(alice.driver.session().roster.len(), 1);
+    assert_eq!(
+        alice
+            .driver
+            .registry()
+            .active_hud_notice(Instant::now())
+            .as_deref(),
+        Some("Bob was kicked")
+    );
+    alice_menu.sync_session(&alice.driver.session().snapshot(), &host_status, None);
+    assert_eq!(alice_menu.ui.menu.page("players").unwrap().items.len(), 1);
+
+    // Kicked player can rejoin cleanly later (no ban list).
+    drop(bob);
+    let mut bob_rejoin = HeadlessClient::connect(&addr, "Bob", fast_cfg, false, None);
+    let rejoin_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < rejoin_deadline {
+        alice.tick(None);
+        bob_rejoin.tick(None);
+        if bob_rejoin.driver.session().is_connected()
+            && bob_rejoin.driver.session().roster.len() == 2
+            && alice.driver.session().roster.len() == 2
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(bob_rejoin.driver.session().state, SessionState::Connected);
+    assert_eq!(bob_rejoin.driver.session().roster.len(), 2);
+    assert_eq!(alice.driver.session().roster.len(), 2);
+
+    bob_rejoin.leave();
+    alice.leave();
+    server.stop().expect("stop server cleanly");
+}

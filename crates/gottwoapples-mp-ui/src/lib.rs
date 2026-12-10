@@ -13,6 +13,7 @@ pub mod font;
 pub mod input;
 pub mod layout;
 pub mod model;
+pub mod nameplates;
 pub mod quad;
 pub mod renderer;
 
@@ -25,6 +26,12 @@ pub use layout::{LayoutOutput, Rect, build_layout, resolution_scale};
 pub use model::{
     ConfirmDialog, Hud, Menu, MenuItem, MenuItemKind, MenuPage, ServerEntry, TextInputField,
     UiAction, UiState,
+};
+pub use nameplates::{
+    COLOR_NAMEPLATE, MAX_NAMEPLATE_LABEL_CHARS, MAX_NAMEPLATE_QUADS, MAX_NAMEPLATES,
+    NAMEPLATE_FONT_BASE_PX, NAMEPLATE_STALE_MS, NameplateEntry, active_nameplate_count,
+    build_nameplate_quads, clear_nameplates, last_viewport_size, publish_nameplates,
+    truncate_nameplate_label, truncate_nameplate_label_to,
 };
 pub use quad::{
     ATLAS_BYTE_SIZE, ATLAS_HEIGHT, ATLAS_WIDTH, FLAG_TEXT_SHADOW, INSTANCE_RING_BYTES,
@@ -581,6 +588,18 @@ mod tests {
         state.clear_hud();
         renderer.sync_state(&state);
         assert_eq!(renderer.quad_count(), 0);
+        assert!(!renderer.wants_draw_flag().load(Ordering::Acquire));
+
+        // Publishing nameplates flips `wants_draw` even when HUD/menu are hidden, and clearing
+        // restores the 0.000 ms zero-work idle bypass immediately.
+        publish_nameplates(&[NameplateEntry {
+            label: "Alex".into(),
+            x_by_aspect: 0.0,
+            ndc_y: 0.0,
+            dist_m: 15.0,
+        }]);
+        assert!(renderer.wants_draw_flag().load(Ordering::Acquire));
+        clear_nameplates();
         assert!(!renderer.wants_draw_flag().load(Ordering::Acquire));
     }
 }

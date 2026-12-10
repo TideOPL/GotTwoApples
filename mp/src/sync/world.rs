@@ -11,7 +11,7 @@
 //! everything, for the registry's own session teardown). Tests keep a per-thread table so
 //! parallel test threads don't share state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A remote vehicle's copy in our game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,16 @@ pub struct PlayerCopy {
     pub entity: u64,
 }
 
+/// Latest known world position and posture of a remote player, published by the
+/// player module for `markers` (far-player coords blips and nameplate anchors).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemotePlayerPos {
+    pub pos: [f32; 3],
+    pub in_vehicle: bool,
+    pub crouched: bool,
+    pub dead: bool,
+}
+
 /// Shared lookup tables, written by the module that owns each kind of copy.
 #[derive(Debug, Default)]
 pub struct SyncWorld {
@@ -38,6 +48,12 @@ pub struct SyncWorld {
     pub vehicle_copies: HashMap<u32, VehicleCopy>,
     /// Remote player ped copies by player id. Written by the player module only.
     pub player_copies: HashMap<u16, PlayerCopy>,
+    /// Latest known world position & posture per remote player id. Written by the player module only.
+    pub player_positions: HashMap<u16, RemotePlayerPos>,
+    /// Live `CBlip` handles owned by the `markers` module (both entity-attached and far-player
+    /// coords blips). Written by the markers module; read by `mission_lock` so our player blips
+    /// are never hidden.
+    pub marker_blips: HashSet<u32>,
     /// The `vehicle_net_id` the vehicle module assigned to the vehicle the LOCAL player is in,
     /// with our seat (`0` = driver). `None` on foot. Written by the vehicle module only; the
     /// player module copies it into the outgoing `PlayerState`.
@@ -70,6 +86,11 @@ impl SyncWorld {
         entity != 0
             && (self.vehicle_copies.values().any(|c| c.entity == entity)
                 || self.player_copies.values().any(|c| c.entity == entity))
+    }
+
+    /// True when `handle` is one of our MP player marker blips (entity-attached or coords).
+    pub fn is_marker_blip(&self, handle: u32) -> bool {
+        handle != 0 && self.marker_blips.contains(&handle)
     }
 }
 
@@ -112,14 +133,33 @@ mod tests {
         with_world(|w| {
             w.vehicle_copies.insert(7, VehicleCopy { entity: 0, owner_id: 2, model: 1 });
             w.player_copies.insert(2, PlayerCopy { entity: 0xABC });
+            w.player_positions.insert(
+                2,
+                RemotePlayerPos {
+                    pos: [10.0, 20.0, 30.0],
+                    in_vehicle: false,
+                    crouched: false,
+                    dead: false,
+                },
+            );
+            w.marker_blips.insert(0x0105);
         });
         with_world(|w| {
             assert_eq!(w.vehicle_entity(7), None, "pending spawn is not an entity yet");
             assert_eq!(w.player_entity(2), Some(0xABC));
             assert!(w.is_copy(0xABC));
             assert!(!w.is_copy(0));
+            assert!(w.is_marker_blip(0x0105));
+            assert!(!w.is_marker_blip(0));
+            assert!(!w.is_marker_blip(0x0205));
+            assert_eq!(w.player_positions.get(&2).map(|p| p.pos), Some([10.0, 20.0, 30.0]));
         });
         clear();
-        with_world(|w| assert!(w.player_copies.is_empty() && w.local_vehicle.is_none()));
+        with_world(|w| {
+            assert!(w.player_copies.is_empty());
+            assert!(w.player_positions.is_empty());
+            assert!(w.marker_blips.is_empty());
+            assert!(w.local_vehicle.is_none());
+        });
     }
 }

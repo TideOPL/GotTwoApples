@@ -24,6 +24,7 @@
 //!     `FreeLibrary`'s mods, and on process exit the game process's memory dies with it), logs one
 //!     diagnostic line and skips game-thread restore rather than touching RAGE state off-thread.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::thread::ThreadId;
@@ -175,6 +176,23 @@ fn is_blip_on_remote_copy<B: MissionBackend>(
     entity != 0 && world::with_world(|w| w.is_copy(entity))
 }
 
+/// Returns `true` when `handle` is exempt from mission-lock hiding: either explicitly registered
+/// in [`crate::sync::world::SyncWorld::marker_blips`] (covers both entity and far-player coords
+/// blips) or attached to any remote player/vehicle copy entity.
+fn is_blip_exempt<B: MissionBackend>(
+    backend: &B,
+    gt: &GameThread,
+    slab: Option<PoolSlab>,
+    has_copies: bool,
+    marker_blips: &HashSet<u32>,
+    handle: u32,
+) -> bool {
+    if handle != 0 && marker_blips.contains(&handle) {
+        return true;
+    }
+    is_blip_on_remote_copy(backend, gt, slab, has_copies, handle)
+}
+
 /// Production [`LockEngine`] backed by [`MissionLock<LiveGameBackend>`].
 pub struct LiveLockEngine {
     lock: Option<SendMissionLock<LiveGameBackend>>,
@@ -259,8 +277,12 @@ impl LockEngine for LiveLockEngine {
         };
 
         let autosave_before = lock.0.backend().read_autosave_blocked();
-        let has_copies =
-            world::with_world(|w| !w.player_copies.is_empty() || !w.vehicle_copies.is_empty());
+        let (has_copies, marker_blips) = world::with_world(|w| {
+            (
+                !w.player_copies.is_empty() || !w.vehicle_copies.is_empty(),
+                w.marker_blips.clone(),
+            )
+        });
         let slab = if has_copies {
             resolver.revalidate_blip_slab()
         } else {
@@ -268,7 +290,7 @@ impl LockEngine for LiveLockEngine {
         };
 
         lock.0.enter_with_exempt(gt, now, |handle| {
-            is_blip_on_remote_copy(resolver, gt, slab, has_copies, handle)
+            is_blip_exempt(resolver, gt, slab, has_copies, &marker_blips, handle)
         });
 
         let saved_activity_bits = lock.0.saved_activity_type_bits();
@@ -293,15 +315,19 @@ impl LockEngine for LiveLockEngine {
         else {
             return Vec::new();
         };
-        let has_copies =
-            world::with_world(|w| !w.player_copies.is_empty() || !w.vehicle_copies.is_empty());
+        let (has_copies, marker_blips) = world::with_world(|w| {
+            (
+                !w.player_copies.is_empty() || !w.vehicle_copies.is_empty(),
+                w.marker_blips.clone(),
+            )
+        });
         let slab = if has_copies {
             resolver.revalidate_blip_slab()
         } else {
             None
         };
         lock.0.dump_blips_with_exempt(gt, |handle| {
-            is_blip_on_remote_copy(resolver, gt, slab, has_copies, handle)
+            is_blip_exempt(resolver, gt, slab, has_copies, &marker_blips, handle)
         })
     }
 
@@ -310,15 +336,19 @@ impl LockEngine for LiveLockEngine {
         else {
             return;
         };
-        let has_copies =
-            world::with_world(|w| !w.player_copies.is_empty() || !w.vehicle_copies.is_empty());
+        let (has_copies, marker_blips) = world::with_world(|w| {
+            (
+                !w.player_copies.is_empty() || !w.vehicle_copies.is_empty(),
+                w.marker_blips.clone(),
+            )
+        });
         let slab = if has_copies {
             resolver.revalidate_blip_slab()
         } else {
             None
         };
         lock.0.tick_with_exempt(gt, now, budget, |handle| {
-            is_blip_on_remote_copy(resolver, gt, slab, has_copies, handle)
+            is_blip_exempt(resolver, gt, slab, has_copies, &marker_blips, handle)
         });
     }
 
@@ -1496,6 +1526,36 @@ mod tests {
             &gt,
             Some(slab),
             false,
+            friend_handle
+        ));
+
+        // Coords / marker blips registered in `world.marker_blips` are exempt even when
+        // `has_copies == false` and no blip pool slab is available.
+        let coords_blip_handle = encode_blip_handle(3, 11);
+        let mut marker_blips = HashSet::new();
+        marker_blips.insert(coords_blip_handle);
+        assert!(is_blip_exempt(
+            &backend,
+            &gt,
+            None,
+            false,
+            &marker_blips,
+            coords_blip_handle
+        ));
+        assert!(!is_blip_exempt(
+            &backend,
+            &gt,
+            None,
+            false,
+            &marker_blips,
+            mission_handle
+        ));
+        assert!(is_blip_exempt(
+            &backend,
+            &gt,
+            Some(slab),
+            true,
+            &marker_blips,
             friend_handle
         ));
 

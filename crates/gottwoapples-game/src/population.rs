@@ -44,6 +44,7 @@ pub const DEFAULT_SLOTS_PER_POOL_PER_TICK: usize = 48;
 pub const DEFAULT_MAX_DESTROYS_PER_TICK: usize = 8;
 
 /// `POPTYPE_TOOL` internal population type value (never treated as ambient traffic).
+#[allow(dead_code)]
 const POPTYPE_TOOL: u8 = 8;
 
 /// Highest ambient population type (`POPTYPE_RANDOM_WANDER = 5`); `6+` are permanent,
@@ -164,6 +165,9 @@ pub struct ClearConfig {
     pub slots_per_pool_per_tick: usize,
     /// Maximum entities queued for destruction per frame (default `8`).
     pub max_destroys_per_tick: usize,
+    /// Minimum time an entity must have been seen before it may be deleted
+    /// (default [`NEW_ENTITY_GRACE`], 5 s).
+    pub new_entity_grace: std::time::Duration,
 }
 
 impl Default for ClearConfig {
@@ -171,6 +175,7 @@ impl Default for ClearConfig {
         Self {
             slots_per_pool_per_tick: DEFAULT_SLOTS_PER_POOL_PER_TICK,
             max_destroys_per_tick: DEFAULT_MAX_DESTROYS_PER_TICK,
+            new_entity_grace: NEW_ENTITY_GRACE,
         }
     }
 }
@@ -386,6 +391,43 @@ pub struct AmbientClearer {
     exclude_scratch: Vec<u64>,
     occupant_scratch: Vec<u64>,
     cand_scratch: Vec<AmbientCandidate>,
+    /// When each candidate `(entity, slot flags)` was first seen; see [`NEW_ENTITY_GRACE`].
+    first_seen: AgeTracker,
+}
+
+/// Entities newer than this are never deleted: a car or ped another menu (or a script) just
+/// spawned next to the player must survive long enough for its creator to finish with it.
+/// Deleting a freshly spawned menu car crashed one such menu (it kept using the freed car).
+pub const NEW_ENTITY_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// First-seen times of clear candidates, keyed by entity pointer + pool slot flags (the flags
+/// carry the slot generation, so a new entity reusing the same address starts a new age).
+#[derive(Debug, Default)]
+pub struct AgeTracker {
+    seen: std::collections::HashMap<(u64, u32), (std::time::Instant, std::time::Instant)>,
+    steps: u32,
+}
+
+impl AgeTracker {
+    /// Records `key` as seen at `now`; returns `true` once it has been known for `grace`.
+    pub fn old_enough(&mut self, key: (u64, u32), now: std::time::Instant, grace: std::time::Duration) -> bool {
+        let e = self.seen.entry(key).or_insert((now, now));
+        e.1 = now;
+        now.saturating_duration_since(e.0) >= grace
+    }
+
+    /// Drops entries not seen for 30 s (cheap; runs every 256 steps).
+    pub fn prune(&mut self, now: std::time::Instant) {
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps % 256 != 0 && self.seen.len() < 4096 {
+            return;
+        }
+        self.seen.retain(|_, (_, last)| now.saturating_duration_since(*last) < std::time::Duration::from_secs(30));
+    }
+
+    pub fn clear(&mut self) {
+        self.seen.clear();
+    }
 }
 
 impl Default for AmbientClearer {
@@ -409,6 +451,7 @@ impl AmbientClearer {
             exclude_scratch: Vec::with_capacity(64),
             occupant_scratch: Vec::with_capacity(32),
             cand_scratch: Vec::with_capacity(16),
+            first_seen: AgeTracker::default(),
         }
     }
 
@@ -418,6 +461,7 @@ impl AmbientClearer {
         self.ped_slab = None;
         self.last_veh_slab_discovery = None;
         self.last_ped_slab_discovery = None;
+        self.first_seen.clear();
         self.veh_cursor = 0;
         self.ped_cursor = 0;
     }
@@ -657,6 +701,9 @@ impl AmbientClearer {
         let max_destroys = self.config.max_destroys_per_tick;
         let slots_budget = self.config.slots_per_pool_per_tick;
         let mut destroyed_total = 0usize;
+        let now = std::time::Instant::now();
+        let grace = self.config.new_entity_grace;
+        self.first_seen.prune(now);
 
         // 5. Incremental vehicle pool scan & destroy (ambient occupants first, then vehicle).
         if let Some(veh_slab) = self.veh_slab
@@ -685,6 +732,12 @@ impl AmbientClearer {
                     break;
                 }
                 let cand = self.cand_scratch[ci];
+                if !self
+                    .first_seen
+                    .old_enough((cand.entity, cand.flags), now, grace)
+                {
+                    continue;
+                }
 
                 // Inspect occupants if `get_veh_seat_mgr` is available.
                 self.occupant_scratch.clear();
@@ -806,6 +859,12 @@ impl AmbientClearer {
                     break;
                 }
                 let cand = self.cand_scratch[ci];
+                if !self
+                    .first_seen
+                    .old_enough((cand.entity, cand.flags), now, grace)
+                {
+                    continue;
+                }
                 if is_ped_a_player(gt, base, rvas, Some(&ped_slab), cand.entity) {
                     continue;
                 }
@@ -1230,6 +1289,7 @@ mod tests {
         ]);
 
         let mut clearer = AmbientClearer::new(ClearConfig {
+            new_entity_grace: std::time::Duration::ZERO,
             slots_per_pool_per_tick: 32,
             max_destroys_per_tick: 16,
         });
@@ -1299,6 +1359,7 @@ mod tests {
         ]);
 
         let mut clearer = AmbientClearer::new(ClearConfig {
+            new_entity_grace: std::time::Duration::ZERO,
             slots_per_pool_per_tick: 8,
             max_destroys_per_tick: 8,
         });
@@ -1317,6 +1378,18 @@ mod tests {
         let destroyed = DESTROYED_LOG.lock().unwrap().clone();
         assert_eq!(destroyed, vec![safe_ped]);
         assert!(!destroyed.contains(&unsafe_ped));
+    }
+
+    #[test]
+    fn new_entities_get_a_grace_period_and_reused_slots_start_over() {
+        use std::time::{Duration, Instant};
+        let mut t = super::AgeTracker::default();
+        let t0 = Instant::now();
+        let g = super::NEW_ENTITY_GRACE;
+        assert!(!t.old_enough((0x1000, 7), t0, g), "brand new");
+        assert!(!t.old_enough((0x1000, 7), t0 + g - Duration::from_millis(1), g));
+        assert!(t.old_enough((0x1000, 7), t0 + g, g), "after grace");
+        assert!(!t.old_enough((0x1000, 8), t0 + g, g), "same address, new generation");
     }
 
     #[test]

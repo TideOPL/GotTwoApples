@@ -204,7 +204,7 @@ float4 PSMain(VSOut i) : SV_Target {
 
 #[cfg(windows)]
 mod d3d12_impl {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use windows::Win32::Foundation::RECT;
@@ -225,6 +225,11 @@ mod d3d12_impl {
     use crate::font::FontAtlas;
     use crate::layout::build_layout;
     use crate::model::UiState;
+    use crate::nameplates::{
+        MAX_NAMEPLATE_QUADS, NameplateEntry, RendererWake, active_nameplate_count,
+        build_nameplate_quads, record_viewport_size, register_renderer_wake,
+        try_read_nameplates_into,
+    };
     use crate::quad::{
         INSTANCE_RING_BYTES, INSTANCE_RING_SLOTS, MAX_QUADS, QuadInstance,
     };
@@ -270,6 +275,8 @@ mod d3d12_impl {
         built_gen: u64,
         built_size: (u32, u32),
         quads: Vec<QuadInstance>,
+        cached_np_entries: Vec<NameplateEntry>,
+        cached_np_gen: u64,
         sdr_white_scale: f32,
         shadow_alpha: f32,
     }
@@ -306,7 +313,7 @@ mod d3d12_impl {
     pub struct OverlayRenderer {
         atlas: FontAtlas,
         quad_count: AtomicU32,
-        wants_draw: AtomicBool,
+        wake: Arc<RendererWake>,
         cpu: Mutex<CpuOverlayState>,
         gpu: Mutex<Option<GpuState>>,
     }
@@ -327,16 +334,24 @@ mod d3d12_impl {
 
         /// Creates a renderer with an explicit [`FontAtlas`] (e.g. [`FontAtlas::builtin`]).
         pub fn with_atlas(atlas: FontAtlas) -> Self {
+            let has_np = active_nameplate_count() > 0;
+            let wake = Arc::new(RendererWake {
+                wants_draw: AtomicBool::new(has_np),
+                has_ui_quads: AtomicBool::new(false),
+            });
+            register_renderer_wake(&wake);
             Self {
                 atlas,
                 quad_count: AtomicU32::new(0),
-                wants_draw: AtomicBool::new(false),
+                wake,
                 cpu: Mutex::new(CpuOverlayState {
                     snapshot: UiState::new(),
                     model_gen: 0,
                     built_gen: 0,
                     built_size: (0, 0),
                     quads: Vec::new(),
+                    cached_np_entries: Vec::new(),
+                    cached_np_gen: 0,
                     sdr_white_scale: DEFAULT_SDR_WHITE_SCALE,
                     shadow_alpha: DEFAULT_SHADOW_ALPHA,
                 }),
@@ -359,7 +374,7 @@ mod d3d12_impl {
         /// Lock-free flag suitable for HookHub's `PresentCallbacks::wants_draw`.
         #[inline]
         pub fn wants_draw_flag(&self) -> &AtomicBool {
-            &self.wants_draw
+            &self.wake.wants_draw
         }
 
         /// Configures the HDR SDR-white multiplier (default `2.5` ≈ 200 nits).
@@ -381,15 +396,19 @@ mod d3d12_impl {
         /// `Present` does strictly zero work (0.000 ms).
         pub fn sync_state(&self, state: &UiState) {
             let mut cpu = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+            let has_np = active_nameplate_count() > 0;
             if !state.is_visible() {
                 cpu.model_gen = state.generation();
                 cpu.built_gen = state.generation();
                 cpu.quads.clear();
                 self.quad_count.store(0, Ordering::Release);
-                self.wants_draw.store(false, Ordering::Release);
+                self.wake.has_ui_quads.store(false, Ordering::Release);
+                self.wake.wants_draw.store(has_np, Ordering::Release);
                 return;
             }
             if cpu.model_gen == state.generation() && !cpu.quads.is_empty() {
+                self.wake.has_ui_quads.store(true, Ordering::Release);
+                self.wake.wants_draw.store(true, Ordering::Release);
                 return;
             }
             cpu.snapshot = state.clone();
@@ -405,7 +424,8 @@ mod d3d12_impl {
             cpu.built_size = (w, h);
             let n = cpu.quads.len().min(MAX_QUADS) as u32;
             self.quad_count.store(n, Ordering::Release);
-            self.wants_draw.store(n > 0, Ordering::Release);
+            self.wake.has_ui_quads.store(n > 0, Ordering::Release);
+            self.wake.wants_draw.store(n > 0 || has_np, Ordering::Release);
         }
 
         /// Call from HookHub's `on_resize` callback so the next visible frame re-layouts cleanly
@@ -434,38 +454,76 @@ mod d3d12_impl {
             format: DXGI_FORMAT,
         ) -> windows::core::Result<bool> {
             // Fast lock-free zero-work check when nothing is shown.
-            if self.quad_count.load(Ordering::Acquire) == 0 || width == 0 || height == 0 {
+            if !self.wake.wants_draw.load(Ordering::Acquire) || width == 0 || height == 0 {
                 return Ok(false);
             }
+            record_viewport_size(width, height);
 
             let (built_gen, built_size, quad_len, sdr_white_scale, shadow_alpha, quads_upload) = {
                 let mut cpu = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
-                if !cpu.snapshot.is_visible() {
+
+                // Non-blocking read of floating player nameplates (reuses last frame if contended).
+                if let Some(np_gen) = try_read_nameplates_into(&mut cpu.cached_np_entries) {
+                    cpu.cached_np_gen = np_gen;
+                }
+                let np_quads = if cpu.cached_np_entries.is_empty() {
+                    Vec::new()
+                } else {
+                    build_nameplate_quads(
+                        &cpu.cached_np_entries,
+                        &self.atlas,
+                        width,
+                        height,
+                        MAX_NAMEPLATE_QUADS,
+                    )
+                };
+
+                let ui_visible = cpu.snapshot.is_visible();
+                if !ui_visible {
                     cpu.quads.clear();
                     self.quad_count.store(0, Ordering::Release);
-                    self.wants_draw.store(false, Ordering::Release);
-                    return Ok(false);
-                }
-                if cpu.built_gen != cpu.model_gen || cpu.built_size != (width, height) {
+                    self.wake.has_ui_quads.store(false, Ordering::Release);
+                } else if cpu.built_gen != cpu.model_gen || cpu.built_size != (width, height) {
                     let layout = build_layout(&cpu.snapshot, &self.atlas, width, height);
                     cpu.quads = layout.quads;
                     cpu.built_gen = cpu.model_gen;
                     cpu.built_size = (width, height);
                     let n = cpu.quads.len().min(MAX_QUADS) as u32;
                     self.quad_count.store(n, Ordering::Release);
-                    self.wants_draw.store(n > 0, Ordering::Release);
+                    self.wake.has_ui_quads.store(n > 0, Ordering::Release);
                 }
-                let n = cpu.quads.len().min(MAX_QUADS);
-                if n == 0 {
+
+                let total = (np_quads.len() + cpu.quads.len()).min(MAX_QUADS);
+                if total == 0 {
+                    if !ui_visible && active_nameplate_count() == 0 {
+                        self.wake.wants_draw.store(false, Ordering::Release);
+                    }
                     return Ok(false);
                 }
+
+                // Draw world nameplates first so corner HUD and MP menu render on top.
+                let mut combined = Vec::with_capacity(total);
+                combined.extend(np_quads.into_iter().take(total));
+                let rem = MAX_QUADS.saturating_sub(combined.len());
+                combined.extend(cpu.quads.iter().copied().take(rem));
+
+                // Mix nameplate generation into the ring-slot key only when nameplates are active
+                // so static HUD-only frames preserve their 0-byte upload cache.
+                let effective_gen = if cpu.cached_np_gen == 0 {
+                    cpu.built_gen
+                } else {
+                    cpu.built_gen
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ cpu.cached_np_gen.rotate_left(17)
+                        | (1u64 << 63)
+                };
                 (
-                    cpu.built_gen,
-                    cpu.built_size,
-                    n,
+                    effective_gen,
+                    (width, height),
+                    combined.len(),
                     cpu.sdr_white_scale,
                     cpu.shadow_alpha,
-                    cpu.quads[..n].to_vec(),
+                    combined,
                 )
             };
 
@@ -593,7 +651,7 @@ mod d3d12_impl {
             height: u32,
             format: DXGI_FORMAT,
         ) -> windows::core::Result<bool> {
-            if self.quad_count.load(Ordering::Acquire) == 0 || width == 0 || height == 0 {
+            if !self.wake.wants_draw.load(Ordering::Acquire) || width == 0 || height == 0 {
                 return Ok(false);
             }
             let mut device_opt: Option<ID3D12Device> = None;

@@ -189,6 +189,16 @@ impl HostManager {
         self.lan_display.clear();
     }
 
+    /// Kicks a connected player from the in-process server by `player_id` with an optional reason.
+    /// Returns `false` when no in-process server is active.
+    pub fn kick_player(&self, player_id: u16, reason: Option<String>) -> bool {
+        let Some(handle) = &self.handle else {
+            return false;
+        };
+        handle.kick(player_id, reason);
+        true
+    }
+
     /// Queries the current Host page status snapshot without blocking.
     pub fn status_snapshot(&self, configured_use_tunnel: bool) -> HostStatusSnapshot {
         let Some(handle) = &self.handle else {
