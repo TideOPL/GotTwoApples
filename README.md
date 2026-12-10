@@ -1,4 +1,4 @@
-# GotTwoApples
+# GotTwoApples `v1.1.0`
 
 An open-source DirectX 12 trainer menu and experimental free-roam co-op mod for the Xbox Series game build `1.0.2.1` running on PC under **LarpCity** (`larp.exe`).
 
@@ -41,7 +41,7 @@ Available under **Testing > Online (P2P Co-Op)**. One player hosts a server (eit
 
 ## Installation (Share Zip)
 
-1. Download or build `GotTwoApples-<date>.zip` and extract it anywhere (your LarpCity folder is convenient).
+1. Download `GotTwoApples-1.1.0.zip` from [Releases](https://github.com/TideOPL/GotTwoApples/releases/latest) (or build `GotTwoApples-<date>.zip`) and extract it anywhere (your LarpCity folder is convenient).
 2. Close the game and `gottwoapples-server.exe` if running.
 3. Double-click **`Install GotTwoApples.cmd`**:
    - Locates your `<LarpCity folder>\bin\larp.exe` (or prompts you to pick it).

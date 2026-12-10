@@ -1,5 +1,5 @@
-GotTwoApples for LarpCity (GTA 6 on PC through larp)
-====================================================
+GotTwoApples v1.1.0 for LarpCity (GTA 6 on PC through larp)
+===========================================================
 
 Install
   1. Unzip this anywhere (your LarpCity folder is the easiest place).
