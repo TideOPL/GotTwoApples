@@ -46,6 +46,16 @@ pub const DEFAULT_MAX_DESTROYS_PER_TICK: usize = 8;
 /// `POPTYPE_TOOL` internal population type value (never treated as ambient traffic).
 const POPTYPE_TOOL: u8 = 8;
 
+/// Highest ambient population type (`POPTYPE_RANDOM_WANDER = 5`); `6+` are permanent,
+/// mission, tool and engine-internal entities that Empty World must never delete.
+const POPTYPE_MAX_AMBIENT: u8 = 5;
+
+/// `true` for population types Empty World may delete (ambient traffic and pedestrians only).
+#[inline]
+pub const fn is_ambient_pop_type(pop_type: u8) -> bool {
+    pop_type >= 1 && pop_type <= POPTYPE_MAX_AMBIENT
+}
+
 /// `veh_delete_record` flags offset (`+0x6A0`) and removing mask (`0xA`).
 const VEH_REC_FLAGS_OFF: u64 = 0x6A0;
 const VEH_REC_REMOVING_MASK: u32 = 0xA;
@@ -324,10 +334,14 @@ pub fn scan_ambient_candidates(
             continue;
         }
 
-        // Skip engine tool entities (`POPTYPE_TOOL = 8`).
-        if let Some(pop_word) = slab.read_field_in_entity::<u32>(ent_usize, off_pop)
-            && (((pop_word >> 18) & 0xF) as u8) == POPTYPE_TOOL
-        {
+        // Only clear ambient population (`1..=5`: random permanent/parked/patrol/scenario/
+        // wander). Never touch `PERMANENT` (6), `MISSION` (7), `TOOL` (8) or anything unknown or
+        // unreadable: story and script-owned peds/vehicles live there, and deleting them breaks
+        // the game's own scripts (weapon wheel, phone and radio stopped opening).
+        let Some(pop_word) = slab.read_field_in_entity::<u32>(ent_usize, off_pop) else {
+            continue;
+        };
+        if !is_ambient_pop_type(((pop_word >> 18) & 0xF) as u8) {
             continue;
         }
 
@@ -1303,6 +1317,16 @@ mod tests {
         let destroyed = DESTROYED_LOG.lock().unwrap().clone();
         assert_eq!(destroyed, vec![safe_ped]);
         assert!(!destroyed.contains(&unsafe_ped));
+    }
+
+    #[test]
+    fn only_ambient_pop_types_are_clearable() {
+        for t in 1u8..=5 {
+            assert!(super::is_ambient_pop_type(t), "ambient type {t}");
+        }
+        for t in [0u8, 6, 7, 8, 9, 10, 15] {
+            assert!(!super::is_ambient_pop_type(t), "protected type {t}");
+        }
     }
 
     #[test]
