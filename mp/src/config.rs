@@ -9,8 +9,8 @@ use gottwoapples_mp_server::{DEFAULT_MAX_PLAYERS, DEFAULT_PORT, config::MAX_PLAY
 
 /// Default menu toggle virtual-key code: `VK_F11` (`0x7A`), free in LarpCity v1.2.4 and Trainer.
 pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
-/// Default chat key: `T`.
-pub const DEFAULT_CHAT_KEY_VK: u32 = 0x54;
+/// Default chat key: `]` (`VK_OEM_6`; T opens the phone).
+pub const DEFAULT_CHAT_KEY_VK: u32 = 0xDD;
 /// Default player display name.
 pub const DEFAULT_PLAYER_NAME: &str = "Player";
 
@@ -131,7 +131,7 @@ pub struct MpConfig {
     pub profile: bool,
     /// Force Empty World (no ambient traffic or pedestrians) while in an MP session (default `true`).
     pub empty_world: bool,
-    /// Key that opens the chat box while in a session (default `T`).
+    /// Key that opens the chat box while in a session (default `]`).
     pub chat_key: u32,
     /// Show other players' names above their heads (default `true`).
     pub nameplates: bool,
@@ -280,7 +280,11 @@ impl MpConfig {
         out.push_str(&format!("show_hud = {}\r\n", self.show_hud));
         out.push_str(&format!("profile = {}\r\n", self.profile));
         out.push_str(&format!("empty_world = {}\r\n", self.empty_world));
-        out.push_str(&format!("chat_key = {}\r\n", vk_display_name(self.chat_key)));
+        out.push_str(&format!(
+            "chat_key = 0x{:02X} ; {}\r\n",
+            self.chat_key,
+            vk_display_name(self.chat_key)
+        ));
         out.push_str(&format!("nameplates = {}\r\n", self.nameplates));
         out.push_str(&format!("player_blips = {}\r\n", self.player_blips));
         out.push_str(&format!("last_server = {}\r\n", self.last_server));
@@ -446,7 +450,31 @@ pub fn vk_display_name(vk: u32) -> String {
     if (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk) {
         return char::from(vk as u8).to_string();
     }
+    if (0x60..=0x69).contains(&vk) {
+        return format!("Num{}", vk - 0x60);
+    }
     match vk {
+        0x09 => "Tab".into(),
+        0x13 => "Pause".into(),
+        0x20 => "Space".into(),
+        0x2C => "PrintScreen".into(),
+        0x6A => "Num*".into(),
+        0x6B => "Num+".into(),
+        0x6D => "Num-".into(),
+        0x6E => "Num.".into(),
+        0x6F => "Num/".into(),
+        0x91 => "ScrollLock".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
         0x2D => "Insert".into(),
         0x2E => "Delete".into(),
         0x24 => "Home".into(),

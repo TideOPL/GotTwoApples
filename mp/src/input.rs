@@ -50,6 +50,8 @@ static CLOSE_LATCH_VK: AtomicU32 = AtomicU32::new(0);
 /// Post-close controller release latch (450 ms max, cleared early on button release) so closing
 /// the MP menu with `B`/Circle or `RB + D-pad Right` on VODKA never leaks into the game.
 static PAD_CLOSE_LATCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Chat key kept away from the game while in a session (`0` = none).
+static CHAT_BLOCK_VK: AtomicU32 = AtomicU32::new(0);
 const PAD_CLOSE_LATCH_MAX_MS: u64 = 450;
 static CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -71,6 +73,10 @@ pub fn arm_close_latch(vk: u32) {
 }
 
 unsafe extern "system" fn mp_hub_blocks_vk(vk: u32, _user_data: usize) -> u8 {
+    let chat = CHAT_BLOCK_VK.load(Ordering::Relaxed);
+    if chat != 0 && vk == chat {
+        return 1;
+    }
     let until = CLOSE_LATCH_UNTIL_MS.load(Ordering::Acquire);
     if until == 0 {
         return 0;
@@ -145,6 +151,101 @@ pub fn register_with_hookhub(
     let token = hub.register_input_filter_with_callbacks(&MP_INPUT_STATE, cbs)?;
     let _ = hub.install_host_input_iat_hooks();
     Ok(token)
+}
+
+/// Applies a changed menu key / controller combo live (the game stops seeing the new menu
+/// key and sees the old one again).
+pub fn set_open_bindings(menu_key_vk: u32, pad_combo: PadCombo) {
+    MP_INPUT_STATE
+        .block_open_vk
+        .store(menu_key_vk, Ordering::Release);
+    MP_INPUT_STATE
+        .block_pad_toggle_chord
+        .store(u32::from(pad_combo.xinput_mask()), Ordering::Release);
+}
+
+/// Keeps `vk` (the chat key) from reaching the game; `0` lets every key through again.
+pub fn set_chat_key_block(vk: u32) {
+    CHAT_BLOCK_VK.store(vk, Ordering::Relaxed);
+}
+
+/// Keys that can't be bound: menu navigation (Enter, Esc, Backspace, arrows, numpad nav),
+/// modifiers, Caps Lock and the Windows / menu keys.
+pub fn is_bindable_vk(vk: u32) -> bool {
+    (0x08..=0xFE).contains(&vk)
+        && !matches!(
+            vk,
+            0x08 | 0x0D
+                | 0x10..=0x12
+                | 0x14
+                | 0x1B
+                | 0x25..=0x28
+                | 0x5B..=0x5D
+                | 0x60
+                | 0x62
+                | 0x64
+                | 0x65
+                | 0x66
+                | 0x68
+                | 0xA0..=0xA5
+        )
+}
+
+/// Result of waiting for a key to bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindPress {
+    Key(u32),
+    Cancel,
+}
+
+/// Waits for the next newly pressed key (keys already held when it starts are ignored).
+pub struct KeyCapture {
+    prev: [bool; 256],
+    seeded: bool,
+}
+
+impl Default for KeyCapture {
+    fn default() -> Self {
+        Self {
+            prev: [false; 256],
+            seeded: false,
+        }
+    }
+}
+
+impl KeyCapture {
+    pub fn reset(&mut self) {
+        self.seeded = false;
+    }
+
+    /// Esc / Backspace cancel; any bindable key is returned; other keys are ignored.
+    pub fn poll(&mut self) -> Option<BindPress> {
+        if !foreground_is_our_process() {
+            return None;
+        }
+        if !self.seeded {
+            for vk in 0..256usize {
+                self.prev[vk] = key_down(vk as i32);
+            }
+            self.seeded = true;
+            return None;
+        }
+        let mut result = None;
+        for vk in 0x08..=0xFEusize {
+            let down = key_down(vk as i32);
+            let pressed = down && !self.prev[vk];
+            self.prev[vk] = down;
+            if pressed && result.is_none() {
+                if vk == 0x1B || vk == 0x08 {
+                    arm_close_latch(vk as u32);
+                    result = Some(BindPress::Cancel);
+                } else if is_bindable_vk(vk as u32) {
+                    result = Some(BindPress::Key(vk as u32));
+                }
+            }
+        }
+        result
+    }
 }
 
 /// Updates lock-free `HookHub` suppression flags to match current menu state.

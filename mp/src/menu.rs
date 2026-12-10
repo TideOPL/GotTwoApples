@@ -13,7 +13,8 @@ use gottwoapples_mp_ui::{
 };
 
 use crate::config::{
-    MpConfig, sanitize_player_name, sanitize_server_address, set_live_empty_world,
+    MpConfig, PadCombo, sanitize_player_name, sanitize_server_address, set_live_empty_world,
+    vk_display_name,
 };
 use crate::host::HostStatusSnapshot;
 use crate::session::{RosterPlayer, SessionSnapshot, SessionState, parse_join_target};
@@ -81,7 +82,27 @@ pub struct MenuSideEffects {
     pub text_edit_ended: bool,
     /// Session or hosting action requested by the user.
     pub session_action: Option<MenuSessionAction>,
+    /// Menu key, chat key or controller combo changed (apply them to the input hooks).
+    pub keybinds_changed: bool,
 }
+
+/// Which key the Settings page is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindTarget {
+    MenuKey,
+    ChatKey,
+}
+
+/// Controller combos offered in Settings, in display order.
+pub const PAD_COMBO_CHOICES: [(PadCombo, &str); 5] = [
+    (PadCombo::RbDpadRight, "RB + D-pad Right"),
+    (PadCombo::LbDpadRight, "LB + D-pad Right"),
+    (PadCombo::RbDpadLeft, "RB + D-pad Left"),
+    (PadCombo::LbDpadLeft, "LB + D-pad Left"),
+    (PadCombo::None, "Off"),
+];
+
+const PRESS_A_KEY: &str = "Press a key (Esc cancels)";
 
 /// Pure-Rust controller owning `UiState`, `PressTimer`, `MpConfig`, and MP menu/HUD rules.
 pub struct MpMenuController {
@@ -98,6 +119,8 @@ pub struct MpMenuController {
     /// Chat box opened with the chat key: close the menu again once the message is sent or
     /// cancelled.
     quick_chat: bool,
+    /// Waiting for a key press to rebind the menu or chat key.
+    binding: Option<BindTarget>,
 }
 
 impl MpMenuController {
@@ -119,6 +142,7 @@ impl MpMenuController {
             host_copy_feedback: None,
             selected_player_id: None,
             quick_chat: false,
+            binding: None,
         };
         ctrl.refresh_hud();
         ctrl
@@ -299,6 +323,66 @@ impl MpMenuController {
         }
         self.refresh_hud();
         fx
+    }
+
+    /// True while Settings waits for a key press to rebind a key.
+    pub fn is_binding(&self) -> bool {
+        self.binding.is_some()
+    }
+
+    /// True while connected to a session.
+    pub fn session_connected(&self) -> bool {
+        self.session.is_connected()
+    }
+
+    /// Ends a rebind: `Some(vk)` sets the key (swapping with the other key if it already has
+    /// it), `None` cancels.
+    pub fn finish_binding(&mut self, vk: Option<u32>) -> MenuSideEffects {
+        let mut fx = MenuSideEffects::default();
+        let Some(target) = self.binding.take() else {
+            return fx;
+        };
+        if let Some(vk) = vk {
+            let (mine, other) = match target {
+                BindTarget::MenuKey => (self.config.menu_key, self.config.chat_key),
+                BindTarget::ChatKey => (self.config.chat_key, self.config.menu_key),
+            };
+            let other = if other == vk { mine } else { other };
+            match target {
+                BindTarget::MenuKey => {
+                    self.config.menu_key = vk;
+                    self.config.chat_key = other;
+                }
+                BindTarget::ChatKey => {
+                    self.config.chat_key = vk;
+                    self.config.menu_key = other;
+                }
+            }
+            fx.save_config = true;
+            fx.keybinds_changed = true;
+        }
+        self.sync_key_rows();
+        self.refresh_hud();
+        fx
+    }
+
+    fn sync_key_rows(&mut self) {
+        let menu_key = vk_display_name(self.config.menu_key);
+        let chat_key = vk_display_name(self.config.chat_key);
+        self.set_choice_text("settings", "settings_menu_key", &menu_key);
+        self.set_choice_text("settings", "settings_chat_key", &chat_key);
+    }
+
+    fn set_choice_text(&mut self, page_id: &str, item_id: &str, text: &str) {
+        self.ui.with_menu_mut(|m| {
+            if let Some(page) = m.page_mut(page_id)
+                && let Some(item) = page.items.iter_mut().find(|i| i.id == item_id)
+                && let MenuItemKind::Choice { options, selected } = &mut item.kind
+            {
+                *options = vec![text.to_owned()];
+                *selected = 0;
+            }
+        });
     }
 
     /// Opens the menu straight onto the Chat box, ready to type (the chat key). Only while
@@ -601,6 +685,23 @@ impl MpMenuController {
                 }
                 _ => {}
             },
+            UiAction::ChoiceChanged { id, .. } if id == "settings_menu_key" => {
+                self.binding = Some(BindTarget::MenuKey);
+                self.set_choice_text("settings", "settings_menu_key", PRESS_A_KEY);
+            }
+            UiAction::ChoiceChanged { id, .. } if id == "settings_chat_key" => {
+                self.binding = Some(BindTarget::ChatKey);
+                self.set_choice_text("settings", "settings_chat_key", PRESS_A_KEY);
+            }
+            UiAction::ChoiceChanged { id, index, .. } if id == "settings_pad_combo" => {
+                if let Some(&(combo, _)) = PAD_COMBO_CHOICES.get(index)
+                    && self.config.pad_combo != combo
+                {
+                    self.config.pad_combo = combo;
+                    fx.save_config = true;
+                    fx.keybinds_changed = true;
+                }
+            }
             UiAction::ChoiceChanged { id, index, .. } => {
                 if id == "settings_max_players"
                     && let Some(&n) = MAX_PLAYERS_CHOICES.get(index)
@@ -1057,6 +1158,27 @@ fn build_mp_menu(
                 "Host Port",
                 TextInputField::new("27460", 5).with_value(config.server_port.to_string()),
             ),
+            MenuItem::choice(
+                "settings_menu_key",
+                "Menu Key",
+                vec![vk_display_name(config.menu_key)],
+                0,
+            ),
+            MenuItem::choice(
+                "settings_chat_key",
+                "Chat Key",
+                vec![vk_display_name(config.chat_key)],
+                0,
+            ),
+            MenuItem::choice(
+                "settings_pad_combo",
+                "Controller Menu Combo",
+                PAD_COMBO_CHOICES.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                PAD_COMBO_CHOICES
+                    .iter()
+                    .position(|(c, _)| *c == config.pad_combo)
+                    .unwrap_or(0),
+            ),
         ],
     )
     .with_wide(true);
@@ -1113,6 +1235,66 @@ mod tests {
             player_pos: Some([120.5, -340.2, 18.0]),
         };
         MpMenuController::new(cfg, about)
+    }
+
+    #[test]
+    fn keybinds_rebind_swap_cancel_and_controller_combo() {
+        let mut ctrl = test_controller();
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        assert!(ctrl.ui.menu.push_page("settings"));
+        let select_row = |ctrl: &mut MpMenuController, id: &str| {
+            ctrl.ui.with_menu_mut(|m| {
+                let page = m.page_mut("settings").unwrap();
+                page.selected = page.items.iter().position(|i| i.id == id).unwrap();
+            });
+        };
+        let row_text = |ctrl: &MpMenuController, id: &str| {
+            ctrl.ui
+                .menu
+                .page("settings")
+                .unwrap()
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .right_text()
+                .unwrap_or_default()
+        };
+        assert_eq!(row_text(&ctrl, "settings_menu_key"), "F11");
+        assert_eq!(row_text(&ctrl, "settings_chat_key"), "]");
+
+        // Menu key -> F3.
+        select_row(&mut ctrl, "settings_menu_key");
+        ctrl.handle_event(InputEvent::Select);
+        assert!(ctrl.is_binding());
+        assert_eq!(row_text(&ctrl, "settings_menu_key"), PRESS_A_KEY);
+        let fx = ctrl.finish_binding(Some(0x72));
+        assert!(fx.save_config && fx.keybinds_changed);
+        assert!(!ctrl.is_binding());
+        assert_eq!(ctrl.config.menu_key, 0x72);
+        assert_eq!(row_text(&ctrl, "settings_menu_key"), "F3");
+
+        // Chat key -> F3 swaps: chat F3, menu gets the old chat key.
+        select_row(&mut ctrl, "settings_chat_key");
+        ctrl.handle_event(InputEvent::Select);
+        ctrl.finish_binding(Some(0x72));
+        assert_eq!((ctrl.config.chat_key, ctrl.config.menu_key), (0x72, 0xDD));
+
+        // Cancel keeps it.
+        ctrl.handle_event(InputEvent::Select);
+        let fx = ctrl.finish_binding(None);
+        assert!(!fx.save_config);
+        assert_eq!(ctrl.config.chat_key, 0x72);
+        assert_eq!(row_text(&ctrl, "settings_chat_key"), "F3");
+
+        // Controller combo cycles to LB + D-pad Right.
+        select_row(&mut ctrl, "settings_pad_combo");
+        let fx = ctrl.handle_event(InputEvent::Select);
+        assert!(fx.keybinds_changed && fx.save_config);
+        assert_eq!(ctrl.config.pad_combo, PadCombo::LbDpadRight);
+
+        assert!(!crate::input::is_bindable_vk(0x1B) && !crate::input::is_bindable_vk(0x0D));
+        assert!(crate::input::is_bindable_vk(0xDD) && crate::input::is_bindable_vk(0x54));
     }
 
     #[test]

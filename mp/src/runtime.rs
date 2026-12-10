@@ -446,6 +446,7 @@ fn run_ui_input_loop(
     let mut silent_proxy_since: Option<Instant> = None;
     let mut silent_proxy_checked = !matches!(host_mode, Some(PresentHostMode::DeferredToDxgiProxy));
     let mut chat_key_was_down = false;
+    let mut key_capture = input::KeyCapture::default();
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -478,7 +479,7 @@ fn run_ui_input_loop(
         let _ = hub.tick_shared_larp_hold(now_ms);
         poller.ensure_wndproc_subclassed(hub);
 
-        // Chat key (default T): opens the chat box while connected and the menu is closed.
+        // Chat key (default ]): opens the chat box while connected and the menu is closed.
         let chat_key = ctrl.config.chat_key;
         let chat_key_down = chat_key != 0
             && !ctrl.ui.menu.is_open()
@@ -490,7 +491,13 @@ fn run_ui_input_loop(
         chat_key_was_down = chat_key_down;
 
         let typing = ctrl.ui.is_typing_text();
-        let fx = if typing {
+        let fx = if ctrl.is_binding() {
+            match key_capture.poll() {
+                Some(input::BindPress::Key(vk)) => ctrl.finish_binding(Some(vk)),
+                Some(input::BindPress::Cancel) => ctrl.finish_binding(None),
+                None => crate::menu::MenuSideEffects::default(),
+            }
+        } else if typing {
             let mut combined = crate::menu::MenuSideEffects::default();
             for ev in poller.poll_typing_events() {
                 let step_fx = ctrl.handle_event(ev);
@@ -507,6 +514,7 @@ fn run_ui_input_loop(
             combined
         } else {
             poller.clear_typing_state();
+            key_capture.reset();
             let digital = poller.poll_digital(
                 hub,
                 ctrl.config.menu_key,
@@ -532,6 +540,20 @@ fn run_ui_input_loop(
         if fx.menu_closed {
             arm_close_latch(0);
         }
+        if fx.keybinds_changed {
+            input::set_open_bindings(ctrl.config.menu_key, ctrl.config.pad_combo);
+            logger.important(format!(
+                "Keybinds: menu={} chat={} pad={}",
+                crate::config::vk_display_name(ctrl.config.menu_key),
+                crate::config::vk_display_name(ctrl.config.chat_key),
+                ctrl.config.pad_combo.as_ini_str()
+            ));
+        }
+        input::set_chat_key_block(if ctrl.session_connected() {
+            ctrl.config.chat_key
+        } else {
+            0
+        });
         if fx.text_edit_ended {
             poller.clear_typing_state();
         }
@@ -734,7 +756,10 @@ fn run_ui_input_loop(
         }
 
         // Sync HookHub input suppression flags & D3D12 overlay state (no-op if unchanged).
-        sync_suppression_flags(ctrl.ui.menu.is_open(), ctrl.ui.is_typing_text());
+        sync_suppression_flags(
+            ctrl.ui.menu.is_open(),
+            ctrl.ui.is_typing_text() || ctrl.is_binding(),
+        );
         r.sync_state(&ctrl.ui);
 
         // Flush 5-second profiler summary off the game/Present threads.
@@ -752,6 +777,7 @@ fn run_ui_input_loop(
 
     // Clear suppression and overlay on clean shutdown.
     sync_suppression_flags(false, false);
+    input::set_chat_key_block(0);
     let _ = hub.tick_shared_larp_hold(monotonic_ms());
     ctrl.ui.menu.close_menu();
     ctrl.ui.clear_hud();
