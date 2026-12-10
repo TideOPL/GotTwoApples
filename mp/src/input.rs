@@ -1,25 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Keyboard, XInput, and LarpCity shared-page input reader + HookHub input arbitration.
+//! Keyboard, XInput, PlayStation raw HID, Windows GameInput, and LarpCity shared-page input
+//! reader + HookHub input arbitration.
 //!
 //! - Reads unhooked `user32!GetAsyncKeyState` and `XInputGetState` directly via `GetProcAddress`
 //!   so HookHub's own host IAT suppression hooks never blind the MP menu.
+//! - On LarpCity (`LARP_TRAINER=1`), reads the unified GameInput shared page (`0x5A52_4F58_0000`)
+//!   untouched.
+//! - On VODKA (which does not publish `0x5A52_4F58_0000` and reads PlayStation pads via raw
+//!   Windows HID `ReadFile` + `GetOverlappedResultEx` in `gameinput/playstation.rs`), reads live
+//!   DualSense/DualShock 4 buttons from HookHub's PlayStation HID sniffer (or direct read-only
+//!   raw HID fallback), reads Xbox pads via XInput, and falls back to `GameInput.dll` if XInput
+//!   sees nothing.
 //! - Uses `ToUnicodeEx(..., flag = 4)` + Win32 clipboard (`CF_UNICODETEXT`) for `Ctrl+V` paste
 //!   and layout-aware typing in "Join by Link or Address" and "Player Name".
 //! - Publishes lock-free `InputSuppressState` to HookHub (including `LARP_TRAINER=1` pad hold
-//!   `menu_open == 1` with 1500 ms release latch) and blocks nothing except the toggle key/chord
-//!   while closed (plus a short post-close release latch on `Esc`/`Backspace`/`Enter`).
+//!   `menu_open == 1` with 1500 ms release latch, plus a post-close XInput/HID release latch on
+//!   VODKA) and blocks nothing except the toggle key/chord while closed.
+
+mod gameinput;
+mod ps_hid;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gottwoapples_hookhub::{HookHub, InputFilterCallbacks, InputSuppressState, InputToken};
+use gottwoapples_hookhub::input::{
+    ps_hid_last_kind_label, ps_hid_read_buttons, ps_hid_seen_recently,
+};
+use gottwoapples_hookhub::{
+    HID_FLAG_DPAD_HAT, HID_FLAG_PAD_CAPTURE, HookHub, InputFilterCallbacks, InputSuppressState,
+    InputToken, XINPUT_CAPTURE_BUTTONS_MASK,
+};
 use gottwoapples_mp_ui::{InputEvent, InputState};
 
 use crate::config::{
     DEFAULT_MENU_KEY_VK, LARP_BTN_A, LARP_BTN_B, LARP_BTN_DPAD_DOWN, LARP_BTN_DPAD_LEFT,
-    LARP_BTN_DPAD_RIGHT, LARP_BTN_DPAD_UP, PadCombo, XINPUT_BTN_A, XINPUT_BTN_B,
-    XINPUT_BTN_DPAD_DOWN, XINPUT_BTN_DPAD_LEFT, XINPUT_BTN_DPAD_RIGHT, XINPUT_BTN_DPAD_UP,
+    LARP_BTN_DPAD_RIGHT, LARP_BTN_DPAD_UP, LARP_BTN_LB, LARP_BTN_RB, PadCombo, XINPUT_BTN_A,
+    XINPUT_BTN_B, XINPUT_BTN_DPAD_DOWN, XINPUT_BTN_DPAD_LEFT, XINPUT_BTN_DPAD_RIGHT,
+    XINPUT_BTN_DPAD_UP, XINPUT_BTN_LB, XINPUT_BTN_RB,
 };
 
 /// Shared lock-free input suppression state registered with `HookHub`.
@@ -29,6 +47,10 @@ pub static MP_INPUT_STATE: InputSuppressState = InputSuppressState::new(DEFAULT_
 /// prompt never leaks into GTA VI's pause menu on the same frame (S2 §4.2 Layer 2).
 static CLOSE_LATCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static CLOSE_LATCH_VK: AtomicU32 = AtomicU32::new(0);
+/// Post-close controller release latch (450 ms max, cleared early on button release) so closing
+/// the MP menu with `B`/Circle or `RB + D-pad Right` on VODKA never leaks into the game.
+static PAD_CLOSE_LATCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+const PAD_CLOSE_LATCH_MAX_MS: u64 = 450;
 static CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[inline]
@@ -37,10 +59,15 @@ pub fn monotonic_ms() -> u64 {
     epoch.elapsed().as_millis() as u64
 }
 
-/// Arms a brief keyboard release latch (250 ms) for `vk` (or common close keys if `vk == 0`).
+/// Arms a brief keyboard release latch (250 ms) for `vk` (or common close keys + controller
+/// release latch if `vk == 0`).
 pub fn arm_close_latch(vk: u32) {
+    let now = monotonic_ms();
     CLOSE_LATCH_VK.store(vk, Ordering::Relaxed);
-    CLOSE_LATCH_UNTIL_MS.store(monotonic_ms().saturating_add(250), Ordering::Release);
+    CLOSE_LATCH_UNTIL_MS.store(now.saturating_add(250), Ordering::Release);
+    if vk == 0 {
+        PAD_CLOSE_LATCH_UNTIL_MS.store(now.saturating_add(PAD_CLOSE_LATCH_MAX_MS), Ordering::Release);
+    }
 }
 
 unsafe extern "system" fn mp_hub_blocks_vk(vk: u32, _user_data: usize) -> u8 {
@@ -59,6 +86,34 @@ unsafe extern "system" fn mp_hub_blocks_vk(vk: u32, _user_data: usize) -> u8 {
         matches!(vk, 0x1B | 0x08 | 0x0D)
     };
     u8::from(matches)
+}
+
+unsafe extern "system" fn mp_hub_xinput_mask(
+    _user_index: u32,
+    raw_buttons: u16,
+    _user_data: usize,
+) -> u16 {
+    let until = PAD_CLOSE_LATCH_UNTIL_MS.load(Ordering::Acquire);
+    if until == 0 {
+        return 0;
+    }
+    if monotonic_ms() >= until || (raw_buttons & XINPUT_CAPTURE_BUTTONS_MASK) == 0 {
+        PAD_CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Release);
+        return 0;
+    }
+    XINPUT_CAPTURE_BUTTONS_MASK
+}
+
+unsafe extern "system" fn mp_hub_hid_flags(_user_data: usize) -> u32 {
+    let until = PAD_CLOSE_LATCH_UNTIL_MS.load(Ordering::Acquire);
+    if until == 0 {
+        return 0;
+    }
+    if monotonic_ms() >= until {
+        PAD_CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Release);
+        return 0;
+    }
+    HID_FLAG_DPAD_HAT | HID_FLAG_PAD_CAPTURE
 }
 
 /// Pre-resolves genuine unhooked Win32 input entrypoints and registers MP's suppression slot
@@ -83,8 +138,8 @@ pub fn register_with_hookhub(
         blocks_vk: Some(mp_hub_blocks_vk),
         blocks_char: None,
         on_mouse_wheel: None,
-        xinput_mask: None,
-        hid_flags: None,
+        xinput_mask: Some(mp_hub_xinput_mask),
+        hid_flags: Some(mp_hub_hid_flags),
         user_data: 0,
     };
     let token = hub.register_input_filter_with_callbacks(&MP_INPUT_STATE, cbs)?;
@@ -99,6 +154,9 @@ pub fn register_with_hookhub(
 ///   `hold_larp_pad = true` (`0x5A52_4F58_0000` `menu_open == 1` + release latch).
 /// - When `typing_text == true`: additionally blocks full keyboard (`0x08..=0xFE`) + `WM_CHAR`.
 pub fn sync_suppression_flags(menu_open: bool, typing_text: bool) {
+    if menu_open {
+        PAD_CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Release);
+    }
     MP_INPUT_STATE
         .block_menu_nav
         .store(menu_open, Ordering::Release);
@@ -330,13 +388,131 @@ fn typed_char(vk: u32, shift: bool, altgr: bool, caps: bool) -> Option<char> {
 }
 
 // ---------------------------------------------------------------------------
-// Stateful 125 Hz Input Poller (Keyboard + LarpCity Pad Page + XInput)
+// Controller Source Diagnostics & Button Translation
 // ---------------------------------------------------------------------------
 
-/// Polls keyboard and controller inputs on the MP UI thread (125 Hz connected / 1 Hz XInput backoff).
+/// Active controller backend selected for the MP menu during this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerSource {
+    LarpPage,
+    VodkaPsHid(&'static str),
+    DirectPsHid(&'static str),
+    XInput,
+    GameInput,
+}
+
+/// Formats the canonical once-per-session controller source log line.
+pub fn format_controller_source_log(source: Option<ControllerSource>, none_reason: &str) -> String {
+    match source {
+        Some(ControllerSource::LarpPage) => "[input] controller source: larp page".into(),
+        Some(ControllerSource::VodkaPsHid(kind)) => {
+            format!("[input] controller source: vodka hid ({kind})")
+        }
+        Some(ControllerSource::DirectPsHid(kind)) => {
+            format!("[input] controller source: raw hid ({kind})")
+        }
+        Some(ControllerSource::XInput) => "[input] controller source: xinput".into(),
+        Some(ControllerSource::GameInput) => "[input] controller source: gameinput".into(),
+        None => format!("[input] controller source: none ({none_reason})"),
+    }
+}
+
+/// Appends one `INFO` line to `GotTwoApplesMP.log` when loaded as a DLL (no-op in unit tests).
+fn append_session_input_log(line: &str) {
+    let hmod = crate::runtime::DLL_HMODULE.load(Ordering::Acquire);
+    if hmod == 0 {
+        return;
+    }
+    let Some(paths) = crate::paths::MpPaths::resolve_from_hmodule(hmod) else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log_path)
+    {
+        use std::io::Write;
+        let _ = write!(
+            f,
+            "{} | INFO  | {line}\r\n",
+            crate::logger::format_local_hms_ms()
+        );
+    }
+}
+
+static SESSION_SOURCE_LOGGED: AtomicBool = AtomicBool::new(false);
+static SESSION_NONE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Maximum staleness before HookHub's sniffed PlayStation HID snapshot expires.
+const PS_HID_STALE_MS: u64 = 2500;
+/// Grace window of active foreground polling before logging `controller source: none (...)`.
+const NONE_LOG_GRACE: Duration = Duration::from_secs(5);
+
+/// Converts XInput `wButtons` bits into LarpCity / GameInput `GameInputGamepadButtons` bits.
+pub const fn xinput_to_larp_buttons(w_buttons: u16) -> u32 {
+    let mut out = 0u32;
+    if (w_buttons & XINPUT_BTN_DPAD_UP) != 0 {
+        out |= LARP_BTN_DPAD_UP;
+    }
+    if (w_buttons & XINPUT_BTN_DPAD_DOWN) != 0 {
+        out |= LARP_BTN_DPAD_DOWN;
+    }
+    if (w_buttons & XINPUT_BTN_DPAD_LEFT) != 0 {
+        out |= LARP_BTN_DPAD_LEFT;
+    }
+    if (w_buttons & XINPUT_BTN_DPAD_RIGHT) != 0 {
+        out |= LARP_BTN_DPAD_RIGHT;
+    }
+    if (w_buttons & XINPUT_BTN_LB) != 0 {
+        out |= LARP_BTN_LB;
+    }
+    if (w_buttons & XINPUT_BTN_RB) != 0 {
+        out |= LARP_BTN_RB;
+    }
+    if (w_buttons & XINPUT_BTN_A) != 0 {
+        out |= LARP_BTN_A;
+    }
+    if (w_buttons & XINPUT_BTN_B) != 0 {
+        out |= LARP_BTN_B;
+    }
+    out
+}
+
+/// Decodes a unified LarpCity/GameInput button mask into `(open, up, down, left, right, select, back)`.
+pub const fn decode_menu_buttons(
+    btns: u32,
+    pad_combo: PadCombo,
+    menu_open: bool,
+) -> (bool, bool, bool, bool, bool, bool, bool) {
+    let combo_mask = pad_combo.larp_mask();
+    let open = combo_mask != 0 && (btns & combo_mask) == combo_mask;
+    if !menu_open {
+        return (open, false, false, false, false, false, false);
+    }
+    // Don't interpret the toggle chord's D-Pad Right/Left as a navigation press on open/close.
+    let nav_btns = if open { btns & !combo_mask } else { btns };
+    (
+        open,
+        (nav_btns & LARP_BTN_DPAD_UP) != 0,
+        (nav_btns & LARP_BTN_DPAD_DOWN) != 0,
+        (nav_btns & LARP_BTN_DPAD_LEFT) != 0,
+        (nav_btns & LARP_BTN_DPAD_RIGHT) != 0,
+        (nav_btns & LARP_BTN_A) != 0,
+        (nav_btns & LARP_BTN_B) != 0,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Stateful 125 Hz Input Poller (Keyboard + LarpCity Page + VODKA PS HID + XInput + GameInput)
+// ---------------------------------------------------------------------------
+
+/// Polls keyboard and controller inputs on the MP UI thread (125 Hz connected / 1 Hz backoff).
 pub struct InputPoller {
     xinput_connected: [bool; 4],
     last_xinput_probe: Instant,
+    direct_ps_hid: ps_hid::DirectPsHidReader,
+    gameinput: gameinput::GameInputReader,
+    first_pad_poll: Option<Instant>,
     prev_keys: [bool; 256],
     was_typing: bool,
     prev_ctrl_v: bool,
@@ -397,6 +573,9 @@ impl InputPoller {
         Self {
             xinput_connected: [false; 4],
             last_xinput_probe: Instant::now() - Duration::from_secs(2),
+            direct_ps_hid: ps_hid::DirectPsHidReader::new(),
+            gameinput: gameinput::GameInputReader::new(),
+            first_pad_poll: None,
             prev_keys: [false; 256],
             was_typing: false,
             prev_ctrl_v: false,
@@ -597,44 +776,49 @@ impl InputPoller {
         events
     }
 
-    fn poll_controller(
-        &mut self,
-        hub: &HookHub,
-        pad_combo: PadCombo,
-        menu_open: bool,
-    ) -> (bool, bool, bool, bool, bool, bool, bool) {
-        // Primary: LarpCity unified GameInput shared page (`0x5A52_4F58_0000`, covers both
-        // Xbox and DualSense with zero extra XInput/HID syscalls).
-        if let Some(btns) = hub.larp_read_buttons() {
-            let combo_mask = pad_combo.larp_mask();
-            let open = combo_mask != 0 && (btns & combo_mask) == combo_mask;
-            if !menu_open {
-                return (open, false, false, false, false, false, false);
+    fn record_controller_source(&self, source: Option<ControllerSource>) {
+        if let Some(src) = source {
+            if !SESSION_SOURCE_LOGGED.swap(true, Ordering::AcqRel) {
+                append_session_input_log(&format_controller_source_log(Some(src), ""));
             }
-            // Don't interpret the toggle chord's D-Pad Right as a navigation press on open/close.
-            let nav_btns = if open { btns & !combo_mask } else { btns };
-            return (
-                open,
-                (nav_btns & LARP_BTN_DPAD_UP) != 0,
-                (nav_btns & LARP_BTN_DPAD_DOWN) != 0,
-                (nav_btns & LARP_BTN_DPAD_LEFT) != 0,
-                (nav_btns & LARP_BTN_DPAD_RIGHT) != 0,
-                (nav_btns & LARP_BTN_A) != 0,
-                (nav_btns & LARP_BTN_B) != 0,
-            );
+            return;
         }
+        if SESSION_SOURCE_LOGGED.load(Ordering::Acquire)
+            || SESSION_NONE_LOGGED.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if let Some(first) = self.first_pad_poll
+            && first.elapsed() >= NONE_LOG_GRACE
+            && !SESSION_NONE_LOGGED.swap(true, Ordering::AcqRel)
+        {
+            let xinput_state = if resolve_real_xinput_get_state().is_some() {
+                "no connected pad"
+            } else {
+                "dll unavailable"
+            };
+            let gi_state = if self.gameinput.is_available() {
+                "no gamepad reading"
+            } else {
+                "unavailable"
+            };
+            let reason = format!(
+                "no larp/vodka shared page; xinput={xinput_state}, ps_hid=none, gameinput={gi_state}"
+            );
+            append_session_input_log(&format_controller_source_log(None, &reason));
+        }
+    }
 
-        // Fallback: unhooked XInputGetState (125 Hz when connected, 1 Hz probe when disconnected).
-        let Some(xinput_fn) = resolve_real_xinput_get_state() else {
-            return (false, false, false, false, false, false, false);
-        };
+    fn poll_xinput_buttons(&mut self) -> Option<u32> {
+        let xinput_fn = resolve_real_xinput_get_state()?;
         let now = Instant::now();
         let probe_disconnected = now.duration_since(self.last_xinput_probe) >= Duration::from_secs(1);
         if probe_disconnected {
             self.last_xinput_probe = now;
         }
 
-        let mut merged: u16 = 0;
+        let mut any_connected = false;
+        let mut merged_xi: u16 = 0;
         for idx in 0..4usize {
             if !self.xinput_connected[idx] && !probe_disconnected {
                 continue;
@@ -643,30 +827,74 @@ impl InputPoller {
             let res = unsafe { xinput_fn(idx as u32, &mut st) };
             if res == 0 {
                 self.xinput_connected[idx] = true;
-                merged |= st.gamepad.w_buttons;
+                any_connected = true;
+                merged_xi |= st.gamepad.w_buttons;
             } else {
                 self.xinput_connected[idx] = false;
             }
         }
 
-        if merged == 0 {
-            return (false, false, false, false, false, false, false);
+        any_connected.then_some(xinput_to_larp_buttons(merged_xi))
+    }
+
+    fn poll_controller(
+        &mut self,
+        hub: &HookHub,
+        pad_combo: PadCombo,
+        menu_open: bool,
+    ) -> (bool, bool, bool, bool, bool, bool, bool) {
+        if self.first_pad_poll.is_none() {
+            self.first_pad_poll = Some(Instant::now());
         }
-        let combo_mask = pad_combo.xinput_mask();
-        let open = combo_mask != 0 && (merged & combo_mask) == combo_mask;
-        if !menu_open {
-            return (open, false, false, false, false, false, false);
+
+        // 1. Primary: LarpCity unified GameInput shared page (`0x5A52_4F58_0000`, covers both
+        //    Xbox and DualSense with zero extra XInput/HID syscalls). Untouched on LarpCity.
+        if let Some(btns) = hub.larp_read_buttons() {
+            self.direct_ps_hid.close();
+            self.record_controller_source(Some(ControllerSource::LarpPage));
+            return decode_menu_buttons(btns, pad_combo, menu_open);
         }
-        let nav_btns = if open { merged & !combo_mask } else { merged };
-        (
-            open,
-            (nav_btns & XINPUT_BTN_DPAD_UP) != 0,
-            (nav_btns & XINPUT_BTN_DPAD_DOWN) != 0,
-            (nav_btns & XINPUT_BTN_DPAD_LEFT) != 0,
-            (nav_btns & XINPUT_BTN_DPAD_RIGHT) != 0,
-            (nav_btns & XINPUT_BTN_A) != 0,
-            (nav_btns & XINPUT_BTN_B) != 0,
-        )
+
+        // 2. VODKA / standalone: combine HookHub's PlayStation HID sniffer (`vodka.exe`'s
+        //    `gameinput/playstation.rs` ReadFile/GetOverlappedResultEx) with unhooked XInput
+        //    so DualSense/DS4 and Xbox controllers both work (even if a virtual/idle XInput
+        //    device occupies slot 0 while the user plays on a DualSense).
+        let vodka_ps_btns = ps_hid_read_buttons(PS_HID_STALE_MS);
+        if vodka_ps_btns.is_some() {
+            self.direct_ps_hid.close();
+        }
+        let xinput_btns = self.poll_xinput_buttons();
+
+        // 3. Direct read-only raw HID PlayStation fallback (only when HookHub's sniffer has not
+        //    observed host PlayStation HID traffic — e.g. if another DLL installed host IAT hooks).
+        let direct_ps_btns = if vodka_ps_btns.is_none() && !ps_hid_seen_recently(PS_HID_STALE_MS) {
+            self.direct_ps_hid.poll()
+        } else {
+            None
+        };
+
+        if vodka_ps_btns.is_some() || xinput_btns.is_some() || direct_ps_btns.is_some() {
+            let merged =
+                vodka_ps_btns.unwrap_or(0) | xinput_btns.unwrap_or(0) | direct_ps_btns.unwrap_or(0);
+            let source = if vodka_ps_btns.is_some() {
+                ControllerSource::VodkaPsHid(ps_hid_last_kind_label())
+            } else if direct_ps_btns.is_some() {
+                ControllerSource::DirectPsHid(self.direct_ps_hid.kind_label())
+            } else {
+                ControllerSource::XInput
+            };
+            self.record_controller_source(Some(source));
+            return decode_menu_buttons(merged, pad_combo, menu_open);
+        }
+
+        // 4. Windows `GameInput.dll` API fallback (covers Xbox/HID gamepads if XInput is blind).
+        if let Some(gi_btns) = self.gameinput.poll() {
+            self.record_controller_source(Some(ControllerSource::GameInput));
+            return decode_menu_buttons(gi_btns, pad_combo, menu_open);
+        }
+
+        self.record_controller_source(None);
+        (false, false, false, false, false, false, false)
     }
 }
 
@@ -705,6 +933,70 @@ mod tests {
 
         // Reset clean.
         sync_suppression_flags(false, false);
+    }
+
+    #[test]
+    fn xinput_to_larp_and_decode_menu_buttons_match_chords_and_nav() {
+        // RB + D-Pad Right in XInput translates to exact LarpCity mask and triggers open.
+        let larp_chord = xinput_to_larp_buttons(XINPUT_BTN_RB | XINPUT_BTN_DPAD_RIGHT);
+        assert_eq!(larp_chord, LARP_BTN_RB | LARP_BTN_DPAD_RIGHT);
+        assert_eq!(
+            decode_menu_buttons(larp_chord, PadCombo::RbDpadRight, false),
+            (true, false, false, false, false, false, false)
+        );
+        // While open, holding the toggle chord must not also fire D-Pad Right navigation.
+        assert_eq!(
+            decode_menu_buttons(larp_chord, PadCombo::RbDpadRight, true),
+            (true, false, false, false, false, false, false)
+        );
+        // While open, navigation buttons map cleanly.
+        let nav = xinput_to_larp_buttons(XINPUT_BTN_DPAD_DOWN | XINPUT_BTN_A);
+        assert_eq!(
+            decode_menu_buttons(nav, PadCombo::RbDpadRight, true),
+            (false, false, true, false, false, true, false)
+        );
+    }
+
+    #[test]
+    fn post_close_pad_latch_holds_buttons_until_released() {
+        sync_suppression_flags(false, false);
+        arm_close_latch(0);
+        // While B is still held after closing, both XInput and HID latches block it.
+        assert_eq!(
+            unsafe { mp_hub_xinput_mask(0, XINPUT_BTN_B, 0) },
+            XINPUT_CAPTURE_BUTTONS_MASK
+        );
+        assert_eq!(
+            unsafe { mp_hub_hid_flags(0) },
+            HID_FLAG_DPAD_HAT | HID_FLAG_PAD_CAPTURE
+        );
+        // Once all captured buttons are released, latch clears immediately.
+        assert_eq!(unsafe { mp_hub_xinput_mask(0, 0, 0) }, 0);
+        assert_eq!(unsafe { mp_hub_hid_flags(0) }, 0);
+    }
+
+    #[test]
+    fn controller_source_log_lines_match_contract() {
+        assert_eq!(
+            format_controller_source_log(Some(ControllerSource::LarpPage), ""),
+            "[input] controller source: larp page"
+        );
+        assert_eq!(
+            format_controller_source_log(Some(ControllerSource::VodkaPsHid("DualSense")), ""),
+            "[input] controller source: vodka hid (DualSense)"
+        );
+        assert_eq!(
+            format_controller_source_log(Some(ControllerSource::XInput), ""),
+            "[input] controller source: xinput"
+        );
+        assert_eq!(
+            format_controller_source_log(Some(ControllerSource::GameInput), ""),
+            "[input] controller source: gameinput"
+        );
+        assert_eq!(
+            format_controller_source_log(None, "no pad"),
+            "[input] controller source: none (no pad)"
+        );
     }
 }
 

@@ -446,6 +446,25 @@ impl NetClient {
         self.leave_inner(true);
     }
 
+    /// Clean leave that never blocks the caller: signals `Bye(Leaving)` now and lets a short-lived
+    /// reaper thread wait for `mp-net` to exit. Used by the menu thread, which must stay
+    /// responsive even when the old connection is stuck (e.g. still connecting to an address
+    /// that does not answer).
+    pub fn leave_in_background(self) {
+        if self.is_finished() {
+            self.leave();
+            return;
+        }
+        self.leave_requested.store(true, Ordering::Release);
+        let _ = self.queues.outbound_events.try_push(OutboundEvent::Leave);
+        self.queues.wake_net();
+        let spawned = std::thread::Builder::new()
+            .name("mp-net-reaper".into())
+            .spawn(move || self.leave());
+        // If even a thread cannot be spawned, `Drop` of the moved client already signalled stop.
+        drop(spawned);
+    }
+
     /// Non-blocking stop signal safe under `DllMain` loader lock (does not join threads).
     pub fn signal_stop(&self) {
         self.leave_requested.store(true, Ordering::Release);

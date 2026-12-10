@@ -9,7 +9,10 @@
 use std::collections::HashMap;
 
 use crate::entity::{GameThread, Vec4A, read_position_veh};
-use crate::mem::{PoolSlab, USER_MAX_ADDR, USER_MIN_ADDR, veh_read, veh_write};
+use crate::mem::{
+    PoolLoadError, PoolLoadFailureKind, PoolSlab, PoolSlabDiscovery, USER_MAX_ADDR, USER_MIN_ADDR,
+    veh_read, veh_write,
+};
 use crate::pools::FxBuildHasher;
 use crate::rva::RvaTable;
 
@@ -816,6 +819,7 @@ pub struct LiveGameBackend {
     rvas: MissionRvas,
     rva_table: RvaTable,
     blip_slab: Option<PoolSlab>,
+    last_blip_slab_discovery: Option<PoolSlabDiscovery>,
 }
 
 impl LiveGameBackend {
@@ -826,6 +830,7 @@ impl LiveGameBackend {
             rvas: MissionRvas::from_table(rvas),
             rva_table: rvas.clone(),
             blip_slab: None,
+            last_blip_slab_discovery: None,
         }
     }
 
@@ -835,6 +840,13 @@ impl LiveGameBackend {
         self.rvas = MissionRvas::from_table(rvas);
         self.rva_table = rvas.clone();
         self.blip_slab = None;
+        self.last_blip_slab_discovery = None;
+    }
+
+    /// Returns the most recent `g_cblip_pool` slab discovery outcome (for once-per-session logging).
+    #[inline]
+    pub const fn last_blip_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        self.last_blip_slab_discovery
     }
 
     /// Returns the resolved [`MissionRvas`] snapshot.
@@ -1040,22 +1052,54 @@ impl MissionBackend for LiveGameBackend {
     }
 
     fn revalidate_blip_slab(&mut self) -> Option<PoolSlab> {
-        let pool_ptr_addr = self.addr(self.rvas.g_cblip_pool)?;
+        if self.rvas.g_cblip_pool == 0 {
+            self.blip_slab = None;
+            self.last_blip_slab_discovery = Some(PoolSlabDiscovery::MissingRva);
+            return None;
+        }
+        let Some(pool_ptr_addr) = self.addr(self.rvas.g_cblip_pool) else {
+            self.blip_slab = None;
+            self.last_blip_slab_discovery = Some(PoolSlabDiscovery::InvalidBase);
+            return None;
+        };
         if let Some(slab) = self.blip_slab
             && slab.revalidate(pool_ptr_addr, self.rvas.off_pool_storage)
         {
+            self.last_blip_slab_discovery = Some(PoolSlabDiscovery::Loaded(slab));
             return Some(slab);
         }
-        let slab = PoolSlab::load(
+        match PoolSlab::load_diagnosed(
             pool_ptr_addr,
             self.rvas.off_pool_storage,
             self.rvas.off_pool_elem_size,
             self.rvas.off_pool_max_count,
             self.rvas.off_pool_flags,
-        )
-        .filter(|s| s.elem_size >= CBLIP_MIN_ELEM_SIZE)?;
-        self.blip_slab = Some(slab);
-        Some(slab)
+        ) {
+            Ok(slab) if slab.elem_size >= CBLIP_MIN_ELEM_SIZE => {
+                self.blip_slab = Some(slab);
+                self.last_blip_slab_discovery = Some(PoolSlabDiscovery::Loaded(slab));
+                Some(slab)
+            }
+            Ok(slab) => {
+                self.blip_slab = None;
+                self.last_blip_slab_discovery = Some(PoolSlabDiscovery::Failed(PoolLoadError {
+                    kind: PoolLoadFailureKind::InvalidHeaderMetadata,
+                    probe_addr: slab.pool_ptr,
+                    pool_ptr: slab.pool_ptr,
+                    storage: slab.storage,
+                    elem_size: slab.elem_size,
+                    max_count: slab.max_count,
+                    flags_ptr: slab.flags_ptr,
+                    valid_mask: slab.valid_mask,
+                }));
+                None
+            }
+            Err(err) => {
+                self.blip_slab = None;
+                self.last_blip_slab_discovery = Some(PoolSlabDiscovery::Failed(err));
+                None
+            }
+        }
     }
 
     fn read_local_player_ped(&self) -> u64 {

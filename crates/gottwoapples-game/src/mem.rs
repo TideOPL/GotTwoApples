@@ -21,6 +21,7 @@
 //!   game and emulator handlers are unaffected.
 
 use core::ffi::c_void;
+use core::fmt;
 use core::mem::{MaybeUninit, size_of};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -69,6 +70,34 @@ static VEH_STATE: Mutex<VehState> = Mutex::new(VehState {
 static VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
 static VEH_READ_FAULTS: AtomicU64 = AtomicU64::new(0);
 static VEH_WRITE_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of most-recent VEH faulting addresses retained in the lock-free diagnostic ring.
+pub const VEH_FAULT_RING_LEN: usize = 8;
+
+/// High bit set in [`VEH_FAULT_RING`] entries for write faults (clear for read faults).
+/// Canonical x64 user-mode addresses only use bits `0..48`, so bit 63 is always free.
+const VEH_FAULT_WRITE_BIT: u64 = 1u64 << 63;
+
+static VEH_FAULT_RING: [AtomicU64; VEH_FAULT_RING_LEN] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static VEH_FAULT_RING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One faulting memory access recorded inside [`veh_handler`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VehFaultSample {
+    /// Virtual address that caused the exception (`ExceptionInformation[1]`, or `0` if unavailable).
+    pub addr: u64,
+    /// `true` for a write-probe fault, `false` for a read-probe fault.
+    pub is_write: bool,
+}
 
 /// Whether the VEH should catch `STATUS_GUARD_PAGE_VIOLATION` outside the
 /// current thread's stack. Kept `false` by default so emulator dirty-page
@@ -260,11 +289,24 @@ unsafe extern "system" fn veh_handler(ep: *mut EXCEPTION_POINTERS) -> i32 {
     } else {
         VEH_WRITE_FAULTS.fetch_add(1, Ordering::Relaxed);
     }
+    // Lock-free, allocation-free fault-address ring update (atomics only).
+    let fault_addr = if num_params >= 2 {
+        unsafe { (*rec).ExceptionInformation[1] as u64 }
+    } else {
+        0
+    };
+    let encoded = if is_read_probe {
+        fault_addr & !VEH_FAULT_WRITE_BIT
+    } else {
+        (fault_addr & !VEH_FAULT_WRITE_BIT) | VEH_FAULT_WRITE_BIT
+    };
+    let seq = VEH_FAULT_RING_SEQ.fetch_add(1, Ordering::Relaxed);
+    VEH_FAULT_RING[(seq as usize) % VEH_FAULT_RING_LEN].store(encoded, Ordering::Relaxed);
     unsafe { (*ctx).Rip = (&raw const g2a_probe_fault) as u64 };
     EXCEPTION_CONTINUE_EXECUTION
 }
 
-/// RAII handle that keeps the first-chance probe VEH installed.
+/// RAII handle that keeps the probe VEH installed.
 ///
 /// Multiple `VehGuard` instances share a single reference-counted OS VEH
 /// registration so nested or concurrent guards never unregister early or leak
@@ -276,17 +318,23 @@ pub struct VehGuard {
 }
 
 impl VehGuard {
-    /// Installs (or increments the reference count of) the first-chance probe
-    /// VEH. Returns `None` if Windows refuses handler registration or on
-    /// unsupported targets.
+    /// Installs (or increments the reference count of) the probe VEH at the
+    /// tail of the VEH chain (`First = 0`) so any emulator/runtime demand-commit
+    /// or virtual-memory VEH runs first, while genuine unmapped probe faults are
+    /// still caught cleanly before SEH or unhandled exception filters.
+    ///
+    /// Returns `None` if Windows refuses handler registration or on unsupported
+    /// targets.
     pub fn install() -> Option<Self> {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             let mut state = VEH_STATE.lock().unwrap_or_else(|e| e.into_inner());
             if state.refcount == 0 {
                 // SAFETY: `veh_handler` conforms to `PVECTORED_EXCEPTION_HANDLER`
-                // and only touches probe RIPs inside this binary.
-                let h = unsafe { AddVectoredExceptionHandler(1, Some(veh_handler)) };
+                // and only touches probe RIPs inside this binary. Registering
+                // with `First = 0` lets emulator/OS demand-commit VEHs service
+                // lazily-committed guest pages before our fallback handler fires.
+                let h = unsafe { AddVectoredExceptionHandler(0, Some(veh_handler)) };
                 if h.is_null() {
                     return None;
                 }
@@ -354,11 +402,36 @@ pub fn veh_total_faults() -> u64 {
     veh_read_faults().saturating_add(veh_write_faults())
 }
 
-/// Resets the Tier 2 VEH fault counters to zero.
+/// Resets the Tier 2 VEH fault counters and recent-fault address ring to zero.
 #[inline]
 pub fn reset_veh_fault_counters() {
     VEH_READ_FAULTS.store(0, Ordering::Relaxed);
     VEH_WRITE_FAULTS.store(0, Ordering::Relaxed);
+    VEH_FAULT_RING_SEQ.store(0, Ordering::Relaxed);
+    for slot in &VEH_FAULT_RING {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Returns up to [`VEH_FAULT_RING_LEN`] (8) most-recent faulting addresses
+/// recorded by the probe VEH in oldest-to-newest order.
+pub fn recent_veh_faults() -> Vec<VehFaultSample> {
+    let seq = VEH_FAULT_RING_SEQ.load(Ordering::Relaxed);
+    let count = seq.min(VEH_FAULT_RING_LEN as u64) as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let start = seq.saturating_sub(count as u64);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let idx = ((start + i as u64) as usize) % VEH_FAULT_RING_LEN;
+        let encoded = VEH_FAULT_RING[idx].load(Ordering::Relaxed);
+        out.push(VehFaultSample {
+            addr: encoded & !VEH_FAULT_WRITE_BIT,
+            is_write: (encoded & VEH_FAULT_WRITE_BIT) != 0,
+        });
+    }
+    out
 }
 
 /// Configures whether the VEH catches `STATUS_GUARD_PAGE_VIOLATION` faults
@@ -539,12 +612,167 @@ pub fn veh_write_bytes(addr: usize, src: &[u8]) -> bool {
 // Tier 1: PoolSlab & ImageSlab (bounds-checked direct reads/writes)
 // ---------------------------------------------------------------------------
 
-/// Tier 1 validated snapshot of a RAGE entity pool (`vehicle_pool`, `ped_pool`,
-/// or `object_pool`).
+/// Specific stage at which [`PoolSlab::load_diagnosed`] failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolLoadFailureKind {
+    /// Reading the global pool pointer at `base + pool_rva` faulted (or VEH not installed).
+    PoolPtrReadFailed,
+    /// Global pool pointer was null or below [`USER_MIN_ADDR`].
+    PoolPtrNullOrLow,
+    /// Reading a pool header field (`storage`, `elem_size`, `max_count`, `flags_ptr`, `valid_mask`) faulted.
+    HeaderReadFailed(&'static str),
+    /// Pool header fields failed sanity checks (`elem_size`, `max_count`, or canonical address range).
+    InvalidHeaderMetadata,
+    /// Reading `flags_ptr[0]` faulted (flags backing memory is not mapped).
+    FlagsHeadUnreadable,
+}
+
+impl PoolLoadFailureKind {
+    /// Short stable identifier suitable for logs.
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::PoolPtrReadFailed => "pool_ptr_read_failed",
+            Self::PoolPtrNullOrLow => "pool_ptr_null_or_low",
+            Self::HeaderReadFailed(field) => field,
+            Self::InvalidHeaderMetadata => "invalid_header_metadata",
+            Self::FlagsHeadUnreadable => "flags_head_unreadable",
+        }
+    }
+}
+
+/// Diagnostic detail returned when [`PoolSlab::load_diagnosed`] fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolLoadError {
+    pub kind: PoolLoadFailureKind,
+    pub probe_addr: usize,
+    pub pool_ptr: usize,
+    pub storage: usize,
+    pub elem_size: usize,
+    pub max_count: usize,
+    pub flags_ptr: usize,
+    pub valid_mask: u32,
+}
+
+impl fmt::Display for PoolLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            PoolLoadFailureKind::HeaderReadFailed(field) => write!(
+                f,
+                "header_read_failed({field}) addr=0x{:X} pool=0x{:X} storage=0x{:X} elem=0x{:X} max={} flags=0x{:X}",
+                self.probe_addr,
+                self.pool_ptr,
+                self.storage,
+                self.elem_size,
+                self.max_count,
+                self.flags_ptr,
+            ),
+            other => write!(
+                f,
+                "{} addr=0x{:X} pool=0x{:X} storage=0x{:X} elem=0x{:X} max={} flags=0x{:X} mask=0x{:X}",
+                other.as_str(),
+                self.probe_addr,
+                self.pool_ptr,
+                self.storage,
+                self.elem_size,
+                self.max_count,
+                self.flags_ptr,
+                self.valid_mask,
+            ),
+        }
+    }
+}
+
+/// Structured outcome of a single pool slab discovery attempt (for session diagnostics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolSlabDiscovery {
+    /// Required pool RVA was missing or zero in `RvaTable`.
+    MissingRva,
+    /// Title image base was null/low or `base + rva` overflowed.
+    InvalidBase,
+    /// Pool slab loaded (either fully committed Tier 1 or sparse/guarded Tier 2 fallback).
+    Loaded(PoolSlab),
+    /// Pool slab discovery failed at a specific validation/read stage.
+    Failed(PoolLoadError),
+}
+
+impl PoolSlabDiscovery {
+    #[inline]
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Loaded(_))
+    }
+}
+
+impl fmt::Display for PoolSlabDiscovery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingRva => write!(f, "failed (missing_rva)"),
+            Self::InvalidBase => write!(f, "failed (invalid_title_base)"),
+            Self::Loaded(s) => write!(
+                f,
+                "ok (pool=0x{:X}, storage=0x{:X}, elem=0x{:X}, max_count={}, flags=0x{:X}, valid_mask=0x{:X}, storage_committed={}, flags_committed={}, readable_slots={})",
+                s.pool_ptr,
+                s.storage,
+                s.elem_size,
+                s.max_count,
+                s.flags_ptr,
+                s.valid_mask,
+                s.storage_fully_committed,
+                s.flags_fully_committed,
+                s.readable_flags_slots,
+            ),
+            Self::Failed(err) => write!(f, "failed ({err})"),
+        }
+    }
+}
+
+/// Binary-searches committed 4 KiB pages of `flags_ptr` once at slab load time
+/// when `flags_ptr[0]` is readable but `flags_ptr[max_count - 1]` faults.
 ///
-/// Once loaded (and re-validated once per frame via [`PoolSlab::revalidate`]),
-/// all slot liveness checks and in-entity field reads are pure bounds-checked
-/// direct loads (~3–4 ns, zero syscalls, zero exceptions).
+/// Performs at most `ceil(log2(32)) <= 5` probes once per session so steady-state
+/// pool scans never step into uncommitted tail pages.
+fn find_readable_flags_slots(flags_ptr: usize, max_count: usize) -> usize {
+    const PAGE_SIZE: usize = 4096;
+    let Some(flags_bytes) = max_count.checked_mul(4) else {
+        return 1;
+    };
+    let Some(last_byte) = flags_ptr.checked_add(flags_bytes - 1) else {
+        return 1;
+    };
+    let first_page = flags_ptr & !(PAGE_SIZE - 1);
+    let last_page = last_byte & !(PAGE_SIZE - 1);
+    let num_pages = ((last_page - first_page) >> 12) + 1;
+    if num_pages <= 1 {
+        return 1;
+    }
+    let slot0_last_page = ((flags_ptr + 3) & !(PAGE_SIZE - 1) - first_page) >> 12;
+    let mut lo = slot0_last_page.min(num_pages - 1);
+    let mut hi = num_pages - 1;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        let probe = first_page + mid * PAGE_SIZE;
+        if veh_read::<u8>(probe).is_some() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let committed_end = first_page + (lo + 1) * PAGE_SIZE;
+    let readable_bytes = committed_end.saturating_sub(flags_ptr).min(flags_bytes);
+    (readable_bytes / 4).min(max_count).max(1)
+}
+
+/// Tier 1/2 validated snapshot of a RAGE entity pool (`vehicle_pool`, `ped_pool`,
+/// `object_pool`, or `g_cblip_pool`).
+///
+/// When both `storage` and `flags_ptr` are fully committed (head + tail probe
+/// pass), slot liveness checks and in-entity field reads use Tier 1 direct
+/// loads (~2–4 ns, zero syscalls, zero exceptions).
+///
+/// When a pool's virtual reservation has uncommitted tail pages (sparse or
+/// lazily-committed pools), the slab still loads cleanly and transparently
+/// uses Tier 2 [`veh_read`] / [`veh_write`] for the partially-committed region
+/// (still zero syscalls and 100% crash-proof).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolSlab {
     /// Dereferenced pool header pointer (`*[base + pool_rva]`) used for
@@ -561,15 +789,259 @@ pub struct PoolSlab {
     /// Bitmask that must be set in `flags[i]` for a slot to be live (or `0`
     /// meaning any non-zero `flags[i]` is live).
     pub valid_mask: u32,
+    /// `true` when both first and last bytes of `storage` were readable at load
+    /// time (direct Tier 1 loads/stores safe); `false` falls back to Tier 2 VEH.
+    storage_fully_committed: bool,
+    /// `true` when both first and last words of `flags_ptr` were readable at
+    /// load time (direct Tier 1 loads safe); `false` falls back to Tier 2 VEH.
+    flags_fully_committed: bool,
+    /// Number of leading slots whose `flags[slot]` word lies in committed pages.
+    readable_flags_slots: usize,
 }
 
 impl PoolSlab {
     /// Loads and validates pool metadata from `pool_ptr_addr` (`base + pool_rva`)
+    /// using Tier 2 [`veh_read`], returning detailed diagnostics on failure.
+    ///
+    /// Probes the head and tail of `flags_ptr` and `storage` once to decide
+    /// whether Tier 1 direct loads are safe. If tail pages are uncommitted
+    /// (sparse/lazily-committed RAGE pool reservation), the slab still succeeds
+    /// in guarded Tier 2 mode instead of rejecting the entire pool.
+    pub fn load_diagnosed(
+        pool_ptr_addr: usize,
+        off_storage: usize,
+        off_elem: usize,
+        off_max: usize,
+        off_flags: usize,
+    ) -> Result<Self, PoolLoadError> {
+        let make_err = |kind: PoolLoadFailureKind,
+                        probe_addr: usize,
+                        pool_ptr: usize,
+                        storage: usize,
+                        elem_size: usize,
+                        max_count: usize,
+                        flags_ptr: usize,
+                        valid_mask: u32| PoolLoadError {
+            kind,
+            probe_addr,
+            pool_ptr,
+            storage,
+            elem_size,
+            max_count,
+            flags_ptr,
+            valid_mask,
+        };
+
+        let Some(pool) = veh_read::<u64>(pool_ptr_addr).map(|v| v as usize) else {
+            return Err(make_err(
+                PoolLoadFailureKind::PoolPtrReadFailed,
+                pool_ptr_addr,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ));
+        };
+        if pool < USER_MIN_ADDR {
+            return Err(make_err(
+                PoolLoadFailureKind::PoolPtrNullOrLow,
+                pool_ptr_addr,
+                pool,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ));
+        }
+
+        let storage_field_addr = pool.checked_add(off_storage).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("storage"),
+                pool,
+                pool,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        })?;
+        let storage = veh_read::<u64>(storage_field_addr).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("storage"),
+                storage_field_addr,
+                pool,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        })? as usize;
+
+        let elem_field_addr = pool.checked_add(off_elem).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("elem_size"),
+                pool,
+                pool,
+                storage,
+                0,
+                0,
+                0,
+                0,
+            )
+        })?;
+        let elem_size = veh_read::<u32>(elem_field_addr).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("elem_size"),
+                elem_field_addr,
+                pool,
+                storage,
+                0,
+                0,
+                0,
+                0,
+            )
+        })? as usize;
+
+        let max_field_addr = pool.checked_add(off_max).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("max_count"),
+                pool,
+                pool,
+                storage,
+                elem_size,
+                0,
+                0,
+                0,
+            )
+        })?;
+        let max_count = veh_read::<u32>(max_field_addr).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("max_count"),
+                max_field_addr,
+                pool,
+                storage,
+                elem_size,
+                0,
+                0,
+                0,
+            )
+        })? as usize;
+
+        let flags_field_addr = pool.checked_add(off_flags).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("flags_ptr"),
+                pool,
+                pool,
+                storage,
+                elem_size,
+                max_count,
+                0,
+                0,
+            )
+        })?;
+        let flags_ptr = veh_read::<u64>(flags_field_addr).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("flags_ptr"),
+                flags_field_addr,
+                pool,
+                storage,
+                elem_size,
+                max_count,
+                0,
+                0,
+            )
+        })? as usize;
+
+        let mask_field_addr = pool.checked_add(0x30).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("valid_mask"),
+                pool,
+                pool,
+                storage,
+                elem_size,
+                max_count,
+                flags_ptr,
+                0,
+            )
+        })?;
+        let valid_mask = veh_read::<u32>(mask_field_addr).ok_or_else(|| {
+            make_err(
+                PoolLoadFailureKind::HeaderReadFailed("valid_mask"),
+                mask_field_addr,
+                pool,
+                storage,
+                elem_size,
+                max_count,
+                flags_ptr,
+                0,
+            )
+        })?;
+
+        let mut slab =
+            Self::from_raw(pool, storage, elem_size, max_count, flags_ptr, valid_mask).ok_or_else(
+                || {
+                    make_err(
+                        PoolLoadFailureKind::InvalidHeaderMetadata,
+                        pool,
+                        pool,
+                        storage,
+                        elem_size,
+                        max_count,
+                        flags_ptr,
+                        valid_mask,
+                    )
+                },
+            )?;
+
+        // Probe flags_ptr slot 0 first: every initialized pool has page 0 of its
+        // flags array mapped. If this faults, the pool is not live yet.
+        if veh_read::<u32>(flags_ptr).is_none() {
+            return Err(make_err(
+                PoolLoadFailureKind::FlagsHeadUnreadable,
+                flags_ptr,
+                pool,
+                storage,
+                elem_size,
+                max_count,
+                flags_ptr,
+                valid_mask,
+            ));
+        }
+
+        // Probe flags_ptr tail as a fast-path capability check. If the tail page
+        // is uncommitted, binary-search the committed prefix once so scans stay
+        // crash-proof and incur 0 steady-state faults.
+        let flags_bytes = max_count * 4;
+        if max_count == 1 || veh_read::<u32>(flags_ptr + flags_bytes - 4).is_some() {
+            slab.flags_fully_committed = true;
+            slab.readable_flags_slots = max_count;
+        } else {
+            slab.flags_fully_committed = false;
+            slab.readable_flags_slots = find_readable_flags_slots(flags_ptr, max_count);
+        }
+
+        // Probe storage head and tail as a fast-path capability check. If the
+        // tail (or slot 0) is uncommitted/sparse, keep the slab usable via Tier 2
+        // `veh_read` / `veh_write` on live slots instead of rejecting the pool.
+        let storage_bytes = elem_size * max_count;
+        let storage_head_ok = veh_read::<u8>(storage).is_some();
+        let storage_tail_ok = storage_head_ok
+            && (storage_bytes <= 1 || veh_read::<u8>(storage + storage_bytes - 1).is_some());
+        slab.storage_fully_committed = storage_head_ok && storage_tail_ok;
+
+        Ok(slab)
+    }
+
+    /// Loads and validates pool metadata from `pool_ptr_addr` (`base + pool_rva`)
     /// using Tier 2 [`veh_read`].
     ///
-    /// Probes the first and last byte of both `storage` and `flags_ptr` once to
-    /// confirm backing memory is mapped. Call once at init and whenever
-    /// [`PoolSlab::revalidate`] detects a pool pointer change.
+    /// Thin wrapper over [`PoolSlab::load_diagnosed`]. Call once at init and
+    /// whenever [`PoolSlab::revalidate`] detects a pool pointer change.
     pub fn load(
         pool_ptr_addr: usize,
         off_storage: usize,
@@ -577,28 +1049,7 @@ impl PoolSlab {
         off_max: usize,
         off_flags: usize,
     ) -> Option<Self> {
-        let pool = veh_read::<u64>(pool_ptr_addr)? as usize;
-        if pool < USER_MIN_ADDR {
-            return None;
-        }
-        let storage = veh_read::<u64>(pool.checked_add(off_storage)?)? as usize;
-        let elem_size = veh_read::<u32>(pool.checked_add(off_elem)?)? as usize;
-        let max_count = veh_read::<u32>(pool.checked_add(off_max)?)? as usize;
-        let flags_ptr = veh_read::<u64>(pool.checked_add(off_flags)?)? as usize;
-        let valid_mask = veh_read::<u32>(pool.checked_add(0x30)?)?;
-
-        let slab = Self::from_raw(pool, storage, elem_size, max_count, flags_ptr, valid_mask)?;
-
-        // Probe first and last bytes of both slabs once via Tier 2 to confirm
-        // backing memory is mapped and readable.
-        let storage_bytes = elem_size.checked_mul(max_count)?;
-        let flags_bytes = max_count.checked_mul(4)?;
-        veh_read::<u8>(storage)?;
-        veh_read::<u8>(storage.checked_add(storage_bytes - 1)?)?;
-        veh_read::<u32>(flags_ptr)?;
-        veh_read::<u32>(flags_ptr.checked_add(flags_bytes - 4)?)?;
-
-        Some(slab)
+        Self::load_diagnosed(pool_ptr_addr, off_storage, off_elem, off_max, off_flags).ok()
     }
 
     /// Constructs a validated `PoolSlab` directly from raw addresses and bounds.
@@ -634,7 +1085,35 @@ impl PoolSlab {
             max_count,
             flags_ptr,
             valid_mask,
+            storage_fully_committed: true,
+            flags_fully_committed: true,
+            readable_flags_slots: max_count,
         })
+    }
+
+    /// Returns `true` when both `storage` and `flags_ptr` backing ranges were
+    /// confirmed fully committed at load time (Tier 1 direct access).
+    #[inline]
+    pub const fn is_fully_committed(&self) -> bool {
+        self.storage_fully_committed && self.flags_fully_committed
+    }
+
+    /// Returns `true` when the entire `storage` range is committed for direct Tier 1 reads/writes.
+    #[inline]
+    pub const fn is_storage_fully_committed(&self) -> bool {
+        self.storage_fully_committed
+    }
+
+    /// Returns `true` when the entire `flags_ptr` array is committed for direct Tier 1 reads.
+    #[inline]
+    pub const fn is_flags_fully_committed(&self) -> bool {
+        self.flags_fully_committed
+    }
+
+    /// Number of leading slots whose `flags[slot]` word resides in committed memory.
+    #[inline]
+    pub const fn readable_flags_slots(&self) -> usize {
+        self.readable_flags_slots
     }
 
     /// Fast per-frame re-validation: confirms the live pool pointer at
@@ -690,15 +1169,23 @@ impl PoolSlab {
         }
     }
 
-    /// Reads the raw 32-bit flags/generation word for `slot` directly (0 syscalls).
+    /// Reads the raw 32-bit flags/generation word for `slot` (0 syscalls).
+    ///
+    /// Uses direct Tier 1 load when `flags_ptr` was confirmed fully committed,
+    /// or Tier 2 [`veh_read`] within `readable_flags_slots` for sparse pools.
     #[inline]
     pub fn read_slot_flags(&self, slot: usize) -> Option<u32> {
-        if slot >= self.max_count {
+        if slot >= self.readable_flags_slots {
             return None;
         }
-        // SAFETY: `flags_ptr..flags_ptr + max_count * 4` was validated at slab
-        // construction; `slot < max_count`.
-        Some(unsafe { core::ptr::read_volatile((self.flags_ptr + slot * 4) as *const u32) })
+        let addr = self.flags_ptr + slot * 4;
+        if self.flags_fully_committed {
+            // SAFETY: `flags_ptr..flags_ptr + max_count * 4` was validated
+            // fully committed at slab construction; `slot < readable_flags_slots <= max_count`.
+            Some(unsafe { core::ptr::read_volatile(addr as *const u32) })
+        } else {
+            veh_read::<u32>(addr)
+        }
     }
 
     /// O(1), zero-syscall slot index + live/generation check (~4 ns).
@@ -721,11 +1208,12 @@ impl PoolSlab {
         Some((idx as u32, fl))
     }
 
-    /// Bounds-checked direct read of a `Copy` field at `field_off` inside pool
+    /// Bounds-checked read of a `Copy` field at `field_off` inside pool
     /// entity `ent` (~3 ns, zero syscalls).
     ///
     /// Verifies `ent` is an aligned slot inside this slab and that
-    /// `field_off + size_of::<T>() <= elem_size`.
+    /// `field_off + size_of::<T>() <= elem_size`. Falls back to Tier 2
+    /// [`veh_read`] when `storage` is partially committed / sparse.
     #[inline]
     pub fn read_field_in_entity<T: Copy>(&self, ent: usize, field_off: usize) -> Option<T> {
         let len = size_of::<T>();
@@ -736,12 +1224,17 @@ impl PoolSlab {
         if field_off.checked_add(len)? > self.elem_size {
             return None;
         }
-        // SAFETY: `[ent + field_off, ent + field_off + len)` lies strictly
-        // inside this validated pool slot.
-        Some(unsafe { core::ptr::read_unaligned((ent + field_off) as *const T) })
+        let addr = ent + field_off;
+        if self.storage_fully_committed {
+            // SAFETY: `[ent + field_off, ent + field_off + len)` lies strictly
+            // inside this validated fully-committed pool slot.
+            Some(unsafe { core::ptr::read_unaligned(addr as *const T) })
+        } else {
+            veh_read::<T>(addr)
+        }
     }
 
-    /// Bounds-checked direct read of a `Copy` field at `field_off` in `slot`.
+    /// Bounds-checked read of a `Copy` field at `field_off` in `slot`.
     #[inline]
     pub fn read_field_at_slot<T: Copy>(&self, slot: usize, field_off: usize) -> Option<T> {
         let ent = self.entity_ptr(slot)?;
@@ -749,12 +1242,17 @@ impl PoolSlab {
         if len == 0 || field_off.checked_add(len)? > self.elem_size {
             return None;
         }
-        // SAFETY: `[ent + field_off, ent + field_off + len)` lies strictly
-        // inside this validated pool slot.
-        Some(unsafe { core::ptr::read_unaligned((ent + field_off) as *const T) })
+        let addr = ent + field_off;
+        if self.storage_fully_committed {
+            // SAFETY: `[ent + field_off, ent + field_off + len)` lies strictly
+            // inside this validated fully-committed pool slot.
+            Some(unsafe { core::ptr::read_unaligned(addr as *const T) })
+        } else {
+            veh_read::<T>(addr)
+        }
     }
 
-    /// Bounds-checked direct write of a `Copy` field at `field_off` inside pool
+    /// Bounds-checked write of a `Copy` field at `field_off` inside pool
     /// entity `ent` (zero syscalls).
     #[inline]
     pub fn write_field_in_entity<T: Copy>(&self, ent: usize, field_off: usize, value: T) -> bool {
@@ -771,15 +1269,20 @@ impl PoolSlab {
         if end > self.elem_size {
             return false;
         }
-        // SAFETY: `[ent + field_off, ent + end)` lies strictly inside this
-        // validated writable pool slot.
-        unsafe {
-            core::ptr::write_unaligned((ent + field_off) as *mut T, value);
+        let addr = ent + field_off;
+        if self.storage_fully_committed {
+            // SAFETY: `[ent + field_off, ent + end)` lies strictly inside this
+            // validated fully-committed writable pool slot.
+            unsafe {
+                core::ptr::write_unaligned(addr as *mut T, value);
+            }
+            true
+        } else {
+            veh_write::<T>(addr, value)
         }
-        true
     }
 
-    /// Bounds-checked direct write of a `Copy` field at `field_off` in `slot`.
+    /// Bounds-checked write of a `Copy` field at `field_off` in `slot`.
     #[inline]
     pub fn write_field_at_slot<T: Copy>(&self, slot: usize, field_off: usize, value: T) -> bool {
         let Some(ent) = self.entity_ptr(slot) else {
@@ -795,12 +1298,17 @@ impl PoolSlab {
         if end > self.elem_size {
             return false;
         }
-        // SAFETY: `[ent + field_off, ent + end)` lies strictly inside this
-        // validated writable pool slot.
-        unsafe {
-            core::ptr::write_unaligned((ent + field_off) as *mut T, value);
+        let addr = ent + field_off;
+        if self.storage_fully_committed {
+            // SAFETY: `[ent + field_off, ent + end)` lies strictly inside this
+            // validated fully-committed writable pool slot.
+            unsafe {
+                core::ptr::write_unaligned(addr as *mut T, value);
+            }
+            true
+        } else {
+            veh_write::<T>(addr, value)
         }
-        true
     }
 }
 
@@ -1367,5 +1875,193 @@ mod tests {
             veh_ns * 5.0 < rpm_ns,
             "expected veh_read ({veh_ns:.1} ns) to be much faster than ReadProcessMemory ({rpm_ns:.1} ns)"
         );
+    }
+
+    #[test]
+    fn veh_fault_ring_records_reads_writes_and_wraps_at_eight() {
+        let _guard = VehGuard::install().expect("install VEH");
+        reset_veh_fault_counters();
+        assert!(recent_veh_faults().is_empty());
+
+        let base = unsafe {
+            VirtualAlloc(null_mut(), 2 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert!(base >= USER_MIN_ADDR);
+
+        let mut old_prot = 0u32;
+        assert_ne!(
+            unsafe {
+                VirtualProtect((base + 4096) as *const c_void, 4096, PAGE_NOACCESS, &mut old_prot)
+            },
+            0
+        );
+
+        // Trigger 10 faults (alternating reads & writes across distinct offsets) so the 8-slot ring wraps.
+        for i in 0..10usize {
+            let addr = base + 4096 + i * 16;
+            if i % 2 == 0 {
+                assert_eq!(veh_read::<u8>(addr), None);
+            } else {
+                assert!(!veh_write::<u8>(addr, 0x55));
+            }
+        }
+
+        let samples = recent_veh_faults();
+        assert_eq!(samples.len(), VEH_FAULT_RING_LEN);
+        for (slot, sample) in samples.iter().enumerate() {
+            let i = slot + 2; // first two (0, 1) were overwritten when ring wrapped
+            assert_eq!(sample.addr, (base + 4096 + i * 16) as u64);
+            assert_eq!(sample.is_write, i % 2 == 1);
+        }
+
+        reset_veh_fault_counters();
+        assert!(recent_veh_faults().is_empty());
+
+        unsafe {
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn pool_slab_loads_sparse_uncommitted_tail_and_reads_live_slots_safely() {
+        let _guard = VehGuard::install().expect("install VEH");
+        reset_veh_fault_counters();
+
+        // Simulate a 4096-slot RAGE pool whose backing virtual reservations only
+        // have their leading pages committed (tail pages are MEM_RESERVE / PAGE_NOACCESS).
+        const SLOTS: usize = 4096;
+        const ELEM_SIZE: usize = 256; // 4096 * 256 = 1 MiB (256 pages)
+        const VALID_MASK: u32 = 0x8000_0000;
+        const PAGE: usize = 4096;
+
+        let storage_bytes = SLOTS * ELEM_SIZE;
+        let flags_bytes = SLOTS * 4; // 16 KiB (4 pages)
+
+        // Reserve full spans, then commit only the first 2 pages of storage (32 slots)
+        // and the first 1 page of flags (1024 slots).
+        let storage_base = unsafe { VirtualAlloc(null_mut(), storage_bytes, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        let flags_base = unsafe { VirtualAlloc(null_mut(), flags_bytes, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert!(storage_base >= USER_MIN_ADDR);
+        assert!(flags_base >= USER_MIN_ADDR);
+        assert!(!unsafe { VirtualAlloc(storage_base as *mut c_void, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(!unsafe { VirtualAlloc(flags_base as *mut c_void, PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+
+        let mut header = [0u8; 0x40];
+        header[0x00..0x08].copy_from_slice(&(storage_base as u64).to_le_bytes());
+        header[0x08..0x0C].copy_from_slice(&(ELEM_SIZE as u32).to_le_bytes());
+        header[0x0C..0x10].copy_from_slice(&(SLOTS as u32).to_le_bytes());
+        header[0x28..0x30].copy_from_slice(&(flags_base as u64).to_le_bytes());
+        header[0x30..0x34].copy_from_slice(&VALID_MASK.to_le_bytes());
+
+        let pool_ptr_global: u64 = header.as_ptr() as u64;
+        let pool_ptr_addr = (&raw const pool_ptr_global) as usize;
+
+        let slab = PoolSlab::load_diagnosed(pool_ptr_addr, 0x00, 0x08, 0x0C, 0x28)
+            .expect("sparse pool slab must load instead of failing on uncommitted tail");
+        assert!(!slab.is_storage_fully_committed());
+        assert!(!slab.is_flags_fully_committed());
+        assert!(!slab.is_fully_committed());
+        assert_eq!(slab.max_count, SLOTS);
+        assert_eq!(slab.readable_flags_slots(), 1024);
+
+        // Populate slot 5 inside the committed prefix.
+        let gen3 = 3u32 << GEN_SHIFT;
+        unsafe { ((flags_base + 5 * 4) as *mut u32).write(VALID_MASK | gen3) };
+        let ent5 = slab.entity_ptr(5).unwrap();
+        assert!(slab.write_field_in_entity::<u64>(ent5, 0x40, 0xDEAD_BEEF_1234_5678));
+
+        // Reset counters after one-time load probes; steady-state scans & reads must incur 0 faults!
+        reset_veh_fault_counters();
+        assert_eq!(slab.slot_if_live(ent5, Some(gen3)), Some((5, VALID_MASK | gen3)));
+        assert_eq!(slab.read_field_in_entity::<u64>(ent5, 0x40), Some(0xDEAD_BEEF_1234_5678));
+        assert_eq!(slab.read_field_at_slot::<u64>(5, 0x40), Some(0xDEAD_BEEF_1234_5678));
+
+        // Full walk across all 4096 slots must incur 0 faults because uncommitted tail slots are capped.
+        let mut live_seen = 0usize;
+        for s in 0..slab.max_count {
+            if let Some(fl) = slab.read_slot_flags(s)
+                && slab.is_flags_live(fl)
+            {
+                live_seen += 1;
+            }
+        }
+        assert_eq!(live_seen, 1);
+        assert_eq!(veh_total_faults(), 0, "steady-state walk on sparse pool must not fault");
+
+        // Accessing an uncommitted storage slot directly via guarded read/write fails safely without crashing.
+        assert_eq!(slab.read_field_at_slot::<u64>(100, 0), None);
+        assert!(!slab.write_field_at_slot::<u64>(100, 0, 1));
+        assert_eq!(veh_read_faults(), 1);
+        assert_eq!(veh_write_faults(), 1);
+
+        unsafe {
+            VirtualFree(storage_base as *mut c_void, 0, MEM_RELEASE);
+            VirtualFree(flags_base as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn veh_tail_order_allows_earlier_demand_commit_veh_to_service_fault() {
+        use core::sync::atomic::AtomicUsize;
+
+        static DEMAND_PAGE: AtomicUsize = AtomicUsize::new(0);
+        static DEMAND_COMMITS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn mock_emulator_demand_commit_veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
+            if ep.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let rec = unsafe { (*ep).ExceptionRecord };
+            if rec.is_null() || unsafe { (*rec).ExceptionCode } != EXCEPTION_ACCESS_VIOLATION {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let target = DEMAND_PAGE.load(Ordering::Acquire);
+            if target == 0 || unsafe { (*rec).NumberParameters } < 2 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let fault_addr = unsafe { (*rec).ExceptionInformation[1] };
+            if fault_addr >= target && fault_addr < target + 4096 {
+                let p = unsafe { VirtualAlloc(target as *mut c_void, 4096, MEM_COMMIT, PAGE_READWRITE) };
+                if !p.is_null() {
+                    DEMAND_COMMITS.fetch_add(1, Ordering::Relaxed);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+
+        // Reserve one uncommitted page to be demand-committed by the mock emulator VEH,
+        // and one permanently PAGE_NOACCESS page to confirm our VehGuard still catches real faults.
+        let demand_page = unsafe { VirtualAlloc(null_mut(), 4096, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        let bad_page = unsafe { VirtualAlloc(null_mut(), 4096, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert!(demand_page >= USER_MIN_ADDR);
+        assert!(bad_page >= USER_MIN_ADDR);
+
+        DEMAND_PAGE.store(demand_page, Ordering::Release);
+        DEMAND_COMMITS.store(0, Ordering::Release);
+
+        // Install mock emulator VEH BEFORE VehGuard (matching LarpCity/VODKA startup order).
+        let emu_veh = unsafe { AddVectoredExceptionHandler(1, Some(mock_emulator_demand_commit_veh)) };
+        assert!(!emu_veh.is_null());
+
+        let guard = VehGuard::install().expect("install VehGuard after emulator VEH");
+        reset_veh_fault_counters();
+
+        // Reading the demand-committed page must invoke the emulator VEH first and succeed with 0 faults!
+        assert_eq!(veh_read::<u64>(demand_page), Some(0));
+        assert_eq!(DEMAND_COMMITS.load(Ordering::Relaxed), 1);
+        assert_eq!(veh_total_faults(), 0);
+
+        // Reading a genuinely unmapped page still falls through to our VehGuard and returns None safely.
+        assert_eq!(veh_read::<u64>(bad_page), None);
+        assert_eq!(veh_read_faults(), 1);
+
+        drop(guard);
+        DEMAND_PAGE.store(0, Ordering::Release);
+        unsafe {
+            RemoveVectoredExceptionHandler(emu_veh);
+            VirtualFree(demand_page as *mut c_void, 0, MEM_RELEASE);
+            VirtualFree(bad_page as *mut c_void, 0, MEM_RELEASE);
+        }
     }
 }

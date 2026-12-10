@@ -27,7 +27,7 @@
 
 use crate::budget::FrameBudget;
 use crate::entity::{GameThread, read_position_in_slab, read_position_veh, unpack_sector_pos};
-use crate::mem::{PoolSlab, USER_MAX_ADDR, USER_MIN_ADDR, veh_read, veh_write};
+use crate::mem::{PoolSlab, PoolSlabDiscovery, USER_MAX_ADDR, USER_MIN_ADDR, veh_read, veh_write};
 use crate::ped::{is_ped_delete_record_safe, ped_id_names_slot, rvas as ped_rvas};
 use crate::pools::SlotBitset;
 use crate::rva::RvaTable;
@@ -165,18 +165,78 @@ impl Default for ClearConfig {
     }
 }
 
+/// Reason an [`AmbientClearer::step`] invocation returned early before scanning pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClearEarlyReturn {
+    InvalidBase,
+    InvalidRadius,
+    BudgetOverrun,
+    MissingDestroyEntityRva,
+    BothPoolSlabsUnavailable,
+    MissingLocalPedRva,
+    LocalPedReadFailed,
+    LocalPedNullOrLow,
+    LocalPedPosUnreadable,
+}
+
+impl ClearEarlyReturn {
+    /// Short stable name suitable for diagnostics logs.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidBase => "invalid_title_base",
+            Self::InvalidRadius => "invalid_radius",
+            Self::BudgetOverrun => "budget_overrun",
+            Self::MissingDestroyEntityRva => "missing_destroy_entity_rva",
+            Self::BothPoolSlabsUnavailable => "both_pool_slabs_unavailable",
+            Self::MissingLocalPedRva => "missing_local_ped_rva",
+            Self::LocalPedReadFailed => "local_ped_read_failed",
+            Self::LocalPedNullOrLow => "local_ped_null_or_low",
+            Self::LocalPedPosUnreadable => "local_ped_pos_unreadable",
+        }
+    }
+
+    /// Unique bit index for zero-allocation once-per-reason session logging.
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        match self {
+            Self::InvalidBase => 1 << 0,
+            Self::InvalidRadius => 1 << 1,
+            Self::BudgetOverrun => 1 << 2,
+            Self::MissingDestroyEntityRva => 1 << 3,
+            Self::BothPoolSlabsUnavailable => 1 << 4,
+            Self::MissingLocalPedRva => 1 << 5,
+            Self::LocalPedReadFailed => 1 << 6,
+            Self::LocalPedNullOrLow => 1 << 7,
+            Self::LocalPedPosUnreadable => 1 << 8,
+        }
+    }
+}
+
 /// Summary of one incremental [`AmbientClearer::step`] invocation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClearStepReport {
     pub peds_removed: u32,
     pub vehicles_removed: u32,
     pub slots_scanned: u32,
+    /// Set when `step()` returned early before scanning pools.
+    pub early_return: Option<ClearEarlyReturn>,
 }
 
 impl ClearStepReport {
     #[inline]
     pub const fn total_removed(self) -> u32 {
         self.peds_removed + self.vehicles_removed
+    }
+
+    #[inline]
+    pub const fn early(reason: ClearEarlyReturn) -> Self {
+        Self {
+            peds_removed: 0,
+            vehicles_removed: 0,
+            slots_scanned: 0,
+            early_return: Some(reason),
+        }
     }
 }
 
@@ -303,6 +363,8 @@ pub struct AmbientClearer {
     config: ClearConfig,
     veh_slab: Option<PoolSlab>,
     ped_slab: Option<PoolSlab>,
+    last_veh_slab_discovery: Option<PoolSlabDiscovery>,
+    last_ped_slab_discovery: Option<PoolSlabDiscovery>,
     veh_cursor: usize,
     ped_cursor: usize,
     veh_excluded_bits: SlotBitset,
@@ -324,6 +386,8 @@ impl AmbientClearer {
             config,
             veh_slab: None,
             ped_slab: None,
+            last_veh_slab_discovery: None,
+            last_ped_slab_discovery: None,
             veh_cursor: 0,
             ped_cursor: 0,
             veh_excluded_bits: SlotBitset::default(),
@@ -338,8 +402,22 @@ impl AmbientClearer {
     pub fn reset(&mut self) {
         self.veh_slab = None;
         self.ped_slab = None;
+        self.last_veh_slab_discovery = None;
+        self.last_ped_slab_discovery = None;
         self.veh_cursor = 0;
         self.ped_cursor = 0;
+    }
+
+    /// Returns the most recent `vehicle_pool` slab discovery outcome, if attempted.
+    #[inline]
+    pub const fn last_veh_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        self.last_veh_slab_discovery
+    }
+
+    /// Returns the most recent `ped_pool` slab discovery outcome, if attempted.
+    #[inline]
+    pub const fn last_ped_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        self.last_ped_slab_discovery
     }
 
     #[inline]
@@ -354,6 +432,7 @@ impl AmbientClearer {
 
     fn refresh_slab(
         slot: &mut Option<PoolSlab>,
+        last_diag: &mut Option<PoolSlabDiscovery>,
         cursor: &mut usize,
         bits: &mut SlotBitset,
         base: u64,
@@ -363,28 +442,32 @@ impl AmbientClearer {
         let Some(pool_ptr_addr) = resolve_addr(base, pool_rva) else {
             *slot = None;
             *cursor = 0;
+            *last_diag = Some(PoolSlabDiscovery::InvalidBase);
             return;
         };
-        if let Some(existing) = slot
+        if let Some(existing) = *slot
             && existing.revalidate(pool_ptr_addr, rvas.pool_storage as usize)
         {
+            *last_diag = Some(PoolSlabDiscovery::Loaded(existing));
             return;
         }
-        match PoolSlab::load(
+        match PoolSlab::load_diagnosed(
             pool_ptr_addr,
             rvas.pool_storage as usize,
             rvas.pool_elem_size as usize,
             rvas.pool_max_count as usize,
             rvas.pool_flags as usize,
         ) {
-            Some(new_slab) => {
+            Ok(new_slab) => {
                 *cursor = 0;
                 bits.resize_and_clear(new_slab.max_count);
                 *slot = Some(new_slab);
+                *last_diag = Some(PoolSlabDiscovery::Loaded(new_slab));
             }
-            None => {
+            Err(err) => {
                 *slot = None;
                 *cursor = 0;
+                *last_diag = Some(PoolSlabDiscovery::Failed(err));
             }
         }
     }
@@ -409,24 +492,27 @@ impl AmbientClearer {
         exclude: &[u64],
         budget: &mut FrameBudget,
     ) -> ClearStepReport {
-        if base < USER_MIN_ADDR as u64
-            || !radius_m.is_finite()
-            || radius_m <= 0.0
-            || budget.overrun()
-        {
-            return ClearStepReport::default();
+        if base < USER_MIN_ADDR as u64 {
+            return ClearStepReport::early(ClearEarlyReturn::InvalidBase);
+        }
+        if !radius_m.is_finite() || radius_m <= 0.0 {
+            return ClearStepReport::early(ClearEarlyReturn::InvalidRadius);
+        }
+        if budget.overrun() {
+            return ClearStepReport::early(ClearEarlyReturn::BudgetOverrun);
         }
         let Some(fn_destroy_rva) = lookup_rva(rvas, "destroy_entity", rvas.fn_destroy_entity) else {
-            return ClearStepReport::default();
+            return ClearStepReport::early(ClearEarlyReturn::MissingDestroyEntityRva);
         };
         let Some(fn_destroy_addr) = resolve_addr(base, fn_destroy_rva) else {
-            return ClearStepReport::default();
+            return ClearStepReport::early(ClearEarlyReturn::MissingDestroyEntityRva);
         };
 
         // 1. Re-validate or lazily load vehicle & ped pool slabs (~12 ns steady-state).
         if let Some(veh_rva) = lookup_rva(rvas, "vehicle_pool", rvas.vehicle_pool) {
             Self::refresh_slab(
                 &mut self.veh_slab,
+                &mut self.last_veh_slab_discovery,
                 &mut self.veh_cursor,
                 &mut self.veh_excluded_bits,
                 base,
@@ -436,10 +522,12 @@ impl AmbientClearer {
         } else {
             self.veh_slab = None;
             self.veh_cursor = 0;
+            self.last_veh_slab_discovery = Some(PoolSlabDiscovery::MissingRva);
         }
         if let Some(ped_rva) = lookup_rva(rvas, "ped_pool", rvas.ped_pool) {
             Self::refresh_slab(
                 &mut self.ped_slab,
+                &mut self.last_ped_slab_discovery,
                 &mut self.ped_cursor,
                 &mut self.ped_excluded_bits,
                 base,
@@ -449,25 +537,26 @@ impl AmbientClearer {
         } else {
             self.ped_slab = None;
             self.ped_cursor = 0;
+            self.last_ped_slab_discovery = Some(PoolSlabDiscovery::MissingRva);
         }
 
         if self.veh_slab.is_none() && self.ped_slab.is_none() {
-            return ClearStepReport::default();
+            return ClearStepReport::early(ClearEarlyReturn::BothPoolSlabsUnavailable);
         }
 
         // 2. Locate local player ped & world position (never clear without a valid local ped).
         let Some(local_ped_rva) = lookup_rva(rvas, "local_player_ped", rvas.local_player_ped)
         else {
-            return ClearStepReport::default();
+            return ClearStepReport::early(ClearEarlyReturn::MissingLocalPedRva);
         };
         let Some(local_ped_addr) = resolve_addr(base, local_ped_rva) else {
-            return ClearStepReport::default();
+            return ClearStepReport::early(ClearEarlyReturn::MissingLocalPedRva);
         };
         let Some(local_ped) = veh_read::<u64>(local_ped_addr) else {
-            return ClearStepReport::default();
+            return ClearStepReport::early(ClearEarlyReturn::LocalPedReadFailed);
         };
         if (local_ped as usize) < USER_MIN_ADDR {
-            return ClearStepReport::default();
+            return ClearStepReport::early(ClearEarlyReturn::LocalPedNullOrLow);
         }
         let center = match self.ped_slab {
             Some(slab) => read_position_in_slab(&slab, local_ped as usize, rvas)
@@ -475,7 +564,7 @@ impl AmbientClearer {
             None => read_position_veh(local_ped as usize, rvas),
         };
         let Some(center) = center else {
-            return ClearStepReport::default();
+            return ClearStepReport::early(ClearEarlyReturn::LocalPedPosUnreadable);
         };
 
         // 3. Locate local player's current vehicle (if any).

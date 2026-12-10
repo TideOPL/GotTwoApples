@@ -4,14 +4,14 @@
 //!
 //! When disabled, every recording entry point exits after a single relaxed `AtomicBool` load.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gottwoapples_game::budget::{
     DEFAULT_RING_CAPACITY, MpSection, Percentiles, SectionTimers, TimingRing, is_mp_caused_hitch,
 };
-use gottwoapples_game::mem::veh_total_faults;
+use gottwoapples_game::mem::{VehFaultSample, recent_veh_faults, veh_total_faults};
 
 use crate::logger::{LogHandle, format_local_hms};
 use crate::net::{NetQueues, NetStatsSnapshot};
@@ -19,6 +19,46 @@ use crate::net::{NetQueues, NetStatsSnapshot};
 /// Interval between `profile.log` summary blocks (5 seconds per S5 §5.3).
 pub const PROFILE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const HITCH_THRESHOLD_MS: f64 = 50.0;
+/// Fallback title image span (256 MiB) used to classify faulting addresses as
+/// relative RVAs (`+0x...`) when an explicit PE `SizeOfImage` has not been set.
+/// Covers `game_scarlett_master.exe` (~176 MiB) without colliding with heap/pool arenas.
+pub const DEFAULT_TITLE_IMAGE_SIZE: u64 = 0x1000_0000;
+
+/// Process-wide last observed title image base (updated from game-thread sync ticks)
+/// used as a fallback when an [`MpProfiler`] instance has not been given an explicit base.
+static GLOBAL_TITLE_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes the live title image base for profiler fault-address RVA formatting.
+#[inline]
+pub fn publish_title_base(base: u64) {
+    if base != 0 {
+        GLOBAL_TITLE_BASE.store(base, Ordering::Relaxed);
+    }
+}
+
+/// Formats a single [`VehFaultSample`] for `profile.log`, printing `+0xRVA`
+/// relative to `title_base` when inside `[title_base, title_base + image_size)`
+/// and absolute `0xADDR` otherwise.
+pub fn format_veh_fault_sample(
+    sample: VehFaultSample,
+    title_base: u64,
+    image_size: u64,
+) -> String {
+    let rw = if sample.is_write { 'W' } else { 'R' };
+    let span = if image_size != 0 {
+        image_size
+    } else {
+        DEFAULT_TITLE_IMAGE_SIZE
+    };
+    if title_base != 0
+        && sample.addr >= title_base
+        && sample.addr < title_base.saturating_add(span)
+    {
+        format!("{rw}+0x{:X}", sample.addr - title_base)
+    } else {
+        format!("{rw}0x{:X}", sample.addr)
+    }
+}
 
 struct ProfilerInner {
     sections: SectionTimers,
@@ -143,6 +183,9 @@ pub struct ProfileSummary {
     pub net_window: NetWindowSummary,
     pub reads: u64,
     pub veh_faults: u64,
+    pub recent_veh_faults: Vec<VehFaultSample>,
+    pub title_base: u64,
+    pub title_image_size: u64,
     pub mem_syscalls: u64,
     pub natives: u64,
     pub spawns: u64,
@@ -216,11 +259,30 @@ impl ProfileSummary {
             out.push_str("\r\n");
         }
 
+        let vf_addrs = if self.veh_faults > 0 && !self.recent_veh_faults.is_empty() {
+            let mut s = String::from(" [");
+            for (i, sample) in self.recent_veh_faults.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&format_veh_fault_sample(
+                    *sample,
+                    self.title_base,
+                    self.title_image_size,
+                ));
+            }
+            s.push(']');
+            s
+        } else {
+            String::new()
+        };
+
         out.push_str(&format!(
-            "  | counts(5s): reads {reads}, veh_faults {vf}, mem_syscalls {msys}, natives {nat}, spawns {sp}, despawns {dsp}, deferred {def}, log_drops {ld}\r\n\
+            "  | counts(5s): reads {reads}, veh_faults {vf}{vf_addrs}, mem_syscalls {msys}, natives {nat}, spawns {sp}, despawns {dsp}, deferred {def}, log_drops {ld}\r\n\
              \x20 | scene: role={role} peers={peers} cars=0 peds=0\r\n",
             reads = self.reads,
             vf = self.veh_faults,
+            vf_addrs = vf_addrs,
             msys = self.mem_syscalls,
             nat = self.natives,
             sp = self.spawns,
@@ -237,6 +299,8 @@ impl ProfileSummary {
 /// Thread-safe profiler shared between `main_tick`, `Present`, `mp-net`, and the UI thread.
 pub struct MpProfiler {
     enabled: AtomicBool,
+    title_base: AtomicU64,
+    title_image_size: AtomicU64,
     inner: Mutex<ProfilerInner>,
 }
 
@@ -244,8 +308,27 @@ impl MpProfiler {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
+            title_base: AtomicU64::new(0),
+            title_image_size: AtomicU64::new(0),
             inner: Mutex::new(ProfilerInner::new(Instant::now())),
         }
+    }
+
+    /// Records the live title image base address so `profile.log` prints
+    /// faulting addresses inside the game executable as `+0xRVA`.
+    #[inline]
+    pub fn set_title_base(&self, base: u64) {
+        if base != 0 {
+            self.title_base.store(base, Ordering::Relaxed);
+        }
+    }
+
+    /// Records an explicit title image `[base, base + size)` range for RVA
+    /// formatting of faulting addresses.
+    #[inline]
+    pub fn set_title_image_range(&self, base: u64, size: u64) {
+        self.title_base.store(base, Ordering::Relaxed);
+        self.title_image_size.store(size, Ordering::Relaxed);
     }
 
     #[inline]
@@ -499,6 +582,16 @@ impl MpProfiler {
         };
         let vf_now = veh_total_faults();
         let vf_delta = vf_now.saturating_sub(g.last_veh_faults);
+        let recent_faults = if vf_delta > 0 {
+            recent_veh_faults()
+        } else {
+            Vec::new()
+        };
+        let title_base = match self.title_base.load(Ordering::Relaxed) {
+            0 => GLOBAL_TITLE_BASE.load(Ordering::Relaxed),
+            b => b,
+        };
+        let title_image_size = self.title_image_size.load(Ordering::Relaxed);
         let drops_delta = log_drops_now.saturating_sub(g.last_log_drops);
 
         let net_snap = g.net_queues.as_ref().map(|q| q.stats_snapshot());
@@ -539,6 +632,9 @@ impl MpProfiler {
             net_window,
             reads: g.reads,
             veh_faults: vf_delta,
+            recent_veh_faults: recent_faults,
+            title_base,
+            title_image_size,
             mem_syscalls: 0,
             natives: 0,
             spawns: 0,
@@ -622,5 +718,82 @@ mod tests {
         assert!(text.contains("out_st=3(max 3)"), "{text}");
         assert!(text.contains("sync_presence 0.04/0.08"), "{text}");
         assert!(text.contains("scene: role=host peers=2"), "{text}");
+        assert!(text.contains("veh_faults 0, mem_syscalls 0"), "{text}");
+    }
+
+    #[test]
+    fn profiler_prints_recent_veh_faults_relative_to_title_base_and_absolute() {
+        use gottwoapples_game::mem::{
+            VehGuard, reset_veh_fault_counters, veh_read,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+
+        // Pure formatting checks: inside title image -> +0xRVA, outside -> 0xADDR.
+        let base = 0x7FFC_F065_0000u64;
+        assert_eq!(
+            format_veh_fault_sample(
+                VehFaultSample {
+                    addr: base + 0x07C0_E9D8,
+                    is_write: false,
+                },
+                base,
+                0,
+            ),
+            "R+0x7C0E9D8"
+        );
+        assert_eq!(
+            format_veh_fault_sample(
+                VehFaultSample {
+                    addr: base + 0x1234,
+                    is_write: true,
+                },
+                base,
+                0x0B06_D000,
+            ),
+            "W+0x1234"
+        );
+        assert_eq!(
+            format_veh_fault_sample(
+                VehFaultSample {
+                    addr: 0x2_5720_9FFF,
+                    is_write: false,
+                },
+                base,
+                0,
+            ),
+            "R0x257209FFF"
+        );
+
+        // End-to-end flush with a real VEH fault inside an unmapped page.
+        let _veh = VehGuard::install().expect("install VEH");
+        reset_veh_fault_counters();
+
+        let dir = tempdir().expect("tempdir");
+        let log = LogHandle::start(dir.path().join("mp.log"), dir.path().join("profile.log"));
+        let prof = MpProfiler::new(true);
+
+        let noaccess = unsafe {
+            VirtualAlloc(core::ptr::null_mut(), 4096, MEM_RESERVE, PAGE_NOACCESS)
+        } as usize;
+        assert!(noaccess != 0);
+        // Treat `noaccess - 0x2000` as title_base so the fault formats as R+0x2000.
+        prof.set_title_image_range((noaccess - 0x2000) as u64, 0x1_0000);
+        assert_eq!(veh_read::<u8>(noaccess), None);
+
+        let t0 = Instant::now();
+        prof.maybe_flush(t0 + Duration::from_secs(6), &log);
+        log.shutdown();
+
+        unsafe {
+            VirtualFree(noaccess as *mut core::ffi::c_void, 0, MEM_RELEASE);
+        }
+
+        let text = std::fs::read_to_string(dir.path().join("profile.log")).expect("profile.log");
+        assert!(
+            text.contains("veh_faults 1 [R+0x2000], mem_syscalls 0"),
+            "expected faulting address relative to title_base in profile.log:\n{text}"
+        );
     }
 }

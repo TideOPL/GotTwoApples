@@ -9,8 +9,9 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
@@ -682,6 +683,11 @@ pub static ORIG_XINPUT_1_3: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_XINPUT_1_3_EX: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_HIDP_GET_USAGE_VALUE: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_HIDP_GET_USAGES: AtomicUsize = AtomicUsize::new(0);
+pub static ORIG_HIDD_GET_ATTRIBUTES: AtomicUsize = AtomicUsize::new(0);
+pub static ORIG_READ_FILE: AtomicUsize = AtomicUsize::new(0);
+pub static ORIG_GET_OVERLAPPED_RESULT: AtomicUsize = AtomicUsize::new(0);
+pub static ORIG_GET_OVERLAPPED_RESULT_EX: AtomicUsize = AtomicUsize::new(0);
+pub static ORIG_CLOSE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
 type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
 type GetKeyStateFn = unsafe extern "system" fn(i32) -> i16;
@@ -709,6 +715,637 @@ type HidPGetUsagesFn = unsafe extern "system" fn(
     *mut u8,
     u32,
 ) -> i32;
+type HidDGetAttributesFn =
+    unsafe extern "system" fn(*mut c_void, *mut HiddAttributes) -> u8;
+type ReadFileFn =
+    unsafe extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32;
+type GetOverlappedResultFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32;
+type GetOverlappedResultExFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32, u32, i32) -> i32;
+type CloseHandleFn = unsafe extern "system" fn(*mut c_void) -> i32;
+type GetFileTypeFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+/// Win32 `HIDD_ATTRIBUTES` layout (`Size = 12`, `VendorID`, `ProductID`, `VersionNumber`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HiddAttributes {
+    pub size: u32,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub version_number: u16,
+}
+
+/// Sony USB vendor ID (`0x054C`) used by DualShock 4, DualSense, and Sony Wireless Adapter.
+pub const SONY_VENDOR_ID: u16 = 0x054C;
+
+/// Recognized Sony PlayStation HID controller families (matching VODKA's `gameinput/playstation.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SonyPadKind {
+    DualShock4 = 1,
+    DualSense = 2,
+}
+
+/// Classifies a `(vendor_id, product_id)` pair into a supported Sony PlayStation pad family.
+pub const fn classify_sony_pad(vendor_id: u16, product_id: u16) -> Option<SonyPadKind> {
+    if vendor_id != SONY_VENDOR_ID {
+        return None;
+    }
+    match product_id {
+        0x05C4 | 0x09CC | 0x0BA0 => Some(SonyPadKind::DualShock4),
+        0x0CE6 | 0x0DF2 => Some(SonyPadKind::DualSense),
+        _ => None,
+    }
+}
+
+/// Returns the byte offset of the 3-byte Sony button block (`[dpad+face, shoulders+menu, ps+touchpad]`)
+/// inside a raw HID input report, matching VODKA's `gameinput/playstation.rs`.
+pub fn ps_report_button_offset(
+    kind: SonyPadKind,
+    is_bluetooth: bool,
+    report: &[u8],
+) -> Option<usize> {
+    let report_id = *report.first()?;
+    let off = match (kind, report_id) {
+        (SonyPadKind::DualSense, 0x31) => 9,
+        (SonyPadKind::DualSense, 0x01) => {
+            if is_bluetooth {
+                5
+            } else {
+                8
+            }
+        }
+        (SonyPadKind::DualShock4, 0x11) => 7,
+        (SonyPadKind::DualShock4, 0x01) => 5,
+        _ => return None,
+    };
+    (report.len() >= off + 3).then_some(off)
+}
+
+/// Decodes a 3-byte Sony PlayStation button slice into LarpCity / GameInput `GameInputGamepadButtons` bits.
+pub fn decode_ps_buttons_to_larp(btn_bytes: &[u8]) -> u32 {
+    if btn_bytes.len() < 2 {
+        return 0;
+    }
+    let b0 = btn_bytes[0];
+    let b1 = btn_bytes[1];
+    let mut out = 0u32;
+
+    // D-Pad hat switch in low nibble of b0 (0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW, >=8=Neutral).
+    match b0 & 0x0F {
+        0 => out |= 0x0040,          // Up
+        1 => out |= 0x0040 | 0x0200, // Up + Right
+        2 => out |= 0x0200,          // Right
+        3 => out |= 0x0080 | 0x0200, // Down + Right
+        4 => out |= 0x0080,          // Down
+        5 => out |= 0x0080 | 0x0100, // Down + Left
+        6 => out |= 0x0100,          // Left
+        7 => out |= 0x0040 | 0x0100, // Up + Left
+        _ => {}
+    }
+
+    // Face buttons in high nibble of b0.
+    if (b0 & 0x10) != 0 {
+        out |= 0x0010; // Square -> X
+    }
+    if (b0 & 0x20) != 0 {
+        out |= 0x0004; // Cross -> A
+    }
+    if (b0 & 0x40) != 0 {
+        out |= 0x0008; // Circle -> B
+    }
+    if (b0 & 0x80) != 0 {
+        out |= 0x0020; // Triangle -> Y
+    }
+
+    // Shoulders / Menu / View / Stick clicks in b1.
+    if (b1 & 0x01) != 0 {
+        out |= 0x0400; // L1 -> LB
+    }
+    if (b1 & 0x02) != 0 {
+        out |= 0x0800; // R1 -> RB
+    }
+    if (b1 & 0x10) != 0 {
+        out |= 0x0002; // Create/Share -> View
+    }
+    if (b1 & 0x20) != 0 {
+        out |= 0x0001; // Options -> Menu
+    }
+    if (b1 & 0x40) != 0 {
+        out |= 0x1000; // L3
+    }
+    if (b1 & 0x80) != 0 {
+        out |= 0x2000; // R3
+    }
+    out
+}
+
+/// Decodes a 3-byte Sony PlayStation button slice into XInput `wButtons` bits for HookHub mask queries.
+pub fn decode_ps_buttons_to_xinput(btn_bytes: &[u8]) -> u16 {
+    if btn_bytes.len() < 2 {
+        return 0;
+    }
+    let b0 = btn_bytes[0];
+    let b1 = btn_bytes[1];
+    let mut out = 0u16;
+    match b0 & 0x0F {
+        0 => out |= 0x0001,          // Up
+        1 => out |= 0x0001 | 0x0008, // Up + Right
+        2 => out |= 0x0008,          // Right
+        3 => out |= 0x0002 | 0x0008, // Down + Right
+        4 => out |= 0x0002,          // Down
+        5 => out |= 0x0002 | 0x0004, // Down + Left
+        6 => out |= 0x0004,          // Left
+        7 => out |= 0x0001 | 0x0004, // Up + Left
+        _ => {}
+    }
+    if (b0 & 0x10) != 0 {
+        out |= 0x4000; // Square -> X
+    }
+    if (b0 & 0x20) != 0 {
+        out |= 0x1000; // Cross -> A
+    }
+    if (b0 & 0x40) != 0 {
+        out |= 0x2000; // Circle -> B
+    }
+    if (b0 & 0x80) != 0 {
+        out |= 0x8000; // Triangle -> Y
+    }
+    if (b1 & 0x01) != 0 {
+        out |= 0x0100; // L1 -> LB
+    }
+    if (b1 & 0x02) != 0 {
+        out |= 0x0200; // R1 -> RB
+    }
+    if (b1 & 0x10) != 0 {
+        out |= 0x0020; // Share -> Back
+    }
+    if (b1 & 0x20) != 0 {
+        out |= 0x0010; // Options -> Start
+    }
+    if (b1 & 0x40) != 0 {
+        out |= 0x0040; // L3
+    }
+    if (b1 & 0x80) != 0 {
+        out |= 0x0080; // R3
+    }
+    out
+}
+
+fn dpad_bits_to_hat(dpad: u16) -> u8 {
+    let up = (dpad & 0x0001) != 0;
+    let down = (dpad & 0x0002) != 0;
+    let left = (dpad & 0x0004) != 0;
+    let right = (dpad & 0x0008) != 0;
+    match (up, down, left, right) {
+        (true, false, false, false) => 0,
+        (true, false, false, true) => 1,
+        (false, false, false, true) => 2,
+        (false, true, false, true) => 3,
+        (false, true, false, false) => 4,
+        (false, true, true, false) => 5,
+        (false, false, true, false) => 6,
+        (true, false, true, false) => 7,
+        _ => 8,
+    }
+}
+
+/// Clears suppressed buttons in-place on a 3-byte Sony PlayStation HID button block using
+/// HookHub's combined XInput mask and HID suppression flags.
+pub fn apply_ps_button_suppression(btn_bytes: &mut [u8], xinput_mask: u16, hid_flags: u32) {
+    if btn_bytes.len() < 3 {
+        return;
+    }
+    let mut mask = xinput_mask;
+    if (hid_flags & HID_FLAG_DPAD_HAT) != 0 {
+        mask |= XINPUT_DPAD_MASK;
+    }
+    if (hid_flags & HID_FLAG_PAD_CAPTURE) != 0 {
+        mask |= XINPUT_CAPTURE_BUTTONS_MASK;
+    }
+    if (hid_flags & HID_FLAG_SHOULDERS) != 0 {
+        mask |= 0x0300; // LB | RB
+    }
+    if (hid_flags & HID_FLAG_CROUCH) != 0 {
+        mask |= 0x2000; // Circle / B
+    }
+    if (hid_flags & HID_FLAG_MENU_ACTIONS) != 0 {
+        mask |= 0x1000 | 0x4000 | 0x8000; // A | X | Y
+    }
+    if mask == 0 {
+        return;
+    }
+
+    let raw_xi = decode_ps_buttons_to_xinput(btn_bytes);
+    let kept_dpad = (raw_xi & XINPUT_DPAD_MASK) & !(mask & XINPUT_DPAD_MASK);
+    let mut b0 = (btn_bytes[0] & 0xF0) | dpad_bits_to_hat(kept_dpad);
+    if (mask & 0x4000) != 0 {
+        b0 &= !0x10; // Square
+    }
+    if (mask & 0x1000) != 0 {
+        b0 &= !0x20; // Cross
+    }
+    if (mask & 0x2000) != 0 {
+        b0 &= !0x40; // Circle
+    }
+    if (mask & 0x8000) != 0 {
+        b0 &= !0x80; // Triangle
+    }
+    btn_bytes[0] = b0;
+
+    let mut b1 = btn_bytes[1];
+    if (mask & 0x0100) != 0 {
+        b1 &= !0x01; // L1
+    }
+    if (mask & 0x0200) != 0 {
+        b1 &= !0x02; // R1
+    }
+    if (mask & 0x0020) != 0 {
+        b1 &= !0x10; // Share/Create
+    }
+    if (mask & 0x0010) != 0 {
+        b1 &= !0x20; // Options
+    }
+    if (mask & 0x0040) != 0 {
+        b1 &= !0x40; // L3
+    }
+    if (mask & 0x0080) != 0 {
+        b1 &= !0x80; // R3
+    }
+    btn_bytes[1] = b1;
+
+    if (hid_flags & HID_FLAG_PAD_CAPTURE) != 0 || (mask & XINPUT_CAPTURE_BUTTONS_MASK) == XINPUT_CAPTURE_BUTTONS_MASK {
+        btn_bytes[2] &= !0x02; // Touchpad click
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lock-Free Sony PlayStation HID Handle & Report Sniffer (VODKA gameinput/playstation.rs)
+// ---------------------------------------------------------------------------
+
+const MAX_PS_TRACKED_HANDLES: usize = 16;
+const MAX_PS_PENDING_READS: usize = 16;
+const MAX_NON_PS_CACHE: usize = 32;
+
+static PS_HANDLE_KEYS: [AtomicUsize; MAX_PS_TRACKED_HANDLES] =
+    [const { AtomicUsize::new(0) }; MAX_PS_TRACKED_HANDLES];
+static PS_HANDLE_KINDS: [AtomicU32; MAX_PS_TRACKED_HANDLES] =
+    [const { AtomicU32::new(0) }; MAX_PS_TRACKED_HANDLES];
+static PS_TRACKED_COUNT: AtomicU32 = AtomicU32::new(0);
+
+static NON_PS_HANDLE_CACHE: [AtomicUsize; MAX_NON_PS_CACHE] =
+    [const { AtomicUsize::new(0) }; MAX_NON_PS_CACHE];
+static NON_PS_CACHE_NEXT: AtomicU32 = AtomicU32::new(0);
+static NON_PS_CACHE_USED: AtomicU32 = AtomicU32::new(0);
+
+struct PendingPsRead {
+    handle: AtomicUsize,
+    overlapped: AtomicUsize,
+    buf_ptr: AtomicUsize,
+    buf_len: AtomicU32,
+    /// Low byte = `SonyPadKind as u8`, bit 8 = `is_bluetooth`.
+    meta: AtomicU32,
+}
+
+impl PendingPsRead {
+    const fn empty() -> Self {
+        Self {
+            handle: AtomicUsize::new(0),
+            overlapped: AtomicUsize::new(0),
+            buf_ptr: AtomicUsize::new(0),
+            buf_len: AtomicU32::new(0),
+            meta: AtomicU32::new(0),
+        }
+    }
+}
+
+static PS_PENDING_READS: [PendingPsRead; MAX_PS_PENDING_READS] =
+    [const { PendingPsRead::empty() }; MAX_PS_PENDING_READS];
+static PS_PENDING_COUNT: AtomicU32 = AtomicU32::new(0);
+
+static PS_HID_LAST_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static PS_HID_LAST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+static PS_HID_LAST_KIND: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn ps_hid_now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn ps_track_handle(handle: usize, kind: SonyPadKind) {
+    if handle == 0 || handle == usize::MAX {
+        return;
+    }
+    let kind_u32 = kind as u32;
+    // Update existing entry if already tracked.
+    for i in 0..MAX_PS_TRACKED_HANDLES {
+        if PS_HANDLE_KEYS[i].load(Ordering::Acquire) == handle {
+            PS_HANDLE_KINDS[i].store(kind_u32, Ordering::Release);
+            return;
+        }
+    }
+    // Insert into first free slot.
+    for i in 0..MAX_PS_TRACKED_HANDLES {
+        if PS_HANDLE_KEYS[i]
+            .compare_exchange(0, handle, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            PS_HANDLE_KINDS[i].store(kind_u32, Ordering::Release);
+            PS_TRACKED_COUNT.fetch_add(1, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn ps_lookup_handle(handle: usize) -> Option<SonyPadKind> {
+    if handle == 0 || PS_TRACKED_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for i in 0..MAX_PS_TRACKED_HANDLES {
+        if PS_HANDLE_KEYS[i].load(Ordering::Acquire) == handle {
+            return match PS_HANDLE_KINDS[i].load(Ordering::Acquire) {
+                1 => Some(SonyPadKind::DualShock4),
+                2 => Some(SonyPadKind::DualSense),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn ps_is_cached_non_ps(handle: usize) -> bool {
+    if NON_PS_CACHE_USED.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    for slot in &NON_PS_HANDLE_CACHE {
+        if slot.load(Ordering::Acquire) == handle {
+            return true;
+        }
+    }
+    false
+}
+
+fn ps_cache_non_ps(handle: usize) {
+    if handle == 0 || handle == usize::MAX {
+        return;
+    }
+    let idx = (NON_PS_CACHE_NEXT.fetch_add(1, Ordering::Relaxed) as usize) % MAX_NON_PS_CACHE;
+    NON_PS_HANDLE_CACHE[idx].store(handle, Ordering::Release);
+    NON_PS_CACHE_USED.store(1, Ordering::Release);
+}
+
+fn ps_untrack_handle(handle: usize) {
+    if handle == 0 || handle == usize::MAX {
+        return;
+    }
+    if PS_TRACKED_COUNT.load(Ordering::Acquire) != 0 {
+        for i in 0..MAX_PS_TRACKED_HANDLES {
+            if PS_HANDLE_KEYS[i]
+                .compare_exchange(handle, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                PS_HANDLE_KINDS[i].store(0, Ordering::Release);
+                PS_TRACKED_COUNT.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+    if PS_PENDING_COUNT.load(Ordering::Acquire) != 0 {
+        for slot in &PS_PENDING_READS {
+            if slot.handle.load(Ordering::Acquire) == handle {
+                slot.overlapped.store(0, Ordering::Release);
+                slot.buf_ptr.store(0, Ordering::Release);
+                slot.buf_len.store(0, Ordering::Release);
+                slot.meta.store(0, Ordering::Release);
+                if slot
+                    .handle
+                    .compare_exchange(handle, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    PS_PENDING_COUNT.fetch_sub(1, Ordering::Release);
+                }
+            }
+        }
+    }
+    if NON_PS_CACHE_USED.load(Ordering::Acquire) != 0 {
+        for slot in &NON_PS_HANDLE_CACHE {
+            let _ = slot.compare_exchange(handle, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+fn ps_record_pending_read(
+    handle: usize,
+    overlapped: usize,
+    buf_ptr: usize,
+    buf_len: u32,
+    kind: SonyPadKind,
+    is_bt: bool,
+) {
+    let meta = (kind as u32) | if is_bt { 0x100 } else { 0 };
+    // Reuse existing slot for the same `(handle, overlapped)` pair.
+    for slot in &PS_PENDING_READS {
+        if slot.handle.load(Ordering::Acquire) == handle
+            && slot.overlapped.load(Ordering::Acquire) == overlapped
+        {
+            slot.buf_ptr.store(buf_ptr, Ordering::Relaxed);
+            slot.buf_len.store(buf_len, Ordering::Relaxed);
+            slot.meta.store(meta, Ordering::Release);
+            return;
+        }
+    }
+    for slot in &PS_PENDING_READS {
+        if slot
+            .handle
+            .compare_exchange(0, handle, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            slot.buf_ptr.store(buf_ptr, Ordering::Relaxed);
+            slot.buf_len.store(buf_len, Ordering::Relaxed);
+            slot.meta.store(meta, Ordering::Relaxed);
+            slot.overlapped.store(overlapped, Ordering::Release);
+            PS_PENDING_COUNT.fetch_add(1, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn ps_take_pending_read(handle: usize, overlapped: usize) -> Option<(usize, usize, SonyPadKind, bool)> {
+    if PS_PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for slot in &PS_PENDING_READS {
+        if slot.handle.load(Ordering::Acquire) == handle
+            && slot.overlapped.load(Ordering::Acquire) == overlapped
+        {
+            let buf_ptr = slot.buf_ptr.load(Ordering::Acquire);
+            let buf_len = slot.buf_len.load(Ordering::Acquire) as usize;
+            let meta = slot.meta.load(Ordering::Acquire);
+            slot.overlapped.store(0, Ordering::Release);
+            slot.buf_ptr.store(0, Ordering::Release);
+            slot.buf_len.store(0, Ordering::Release);
+            slot.meta.store(0, Ordering::Release);
+            if slot
+                .handle
+                .compare_exchange(handle, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                PS_PENDING_COUNT.fetch_sub(1, Ordering::Release);
+            }
+            let kind = match meta & 0xFF {
+                1 => SonyPadKind::DualShock4,
+                2 => SonyPadKind::DualSense,
+                _ => return None,
+            };
+            let is_bt = (meta & 0x100) != 0;
+            return Some((buf_ptr, buf_len, kind, is_bt));
+        }
+    }
+    None
+}
+
+fn resolve_real_get_file_type() -> Option<GetFileTypeFn> {
+    static FN: OnceLock<Option<GetFileTypeFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"GetFileType\0".as_ptr()).map(|f| std::mem::transmute(f))
+    })
+}
+
+fn resolve_real_hidd_get_attributes() -> Option<HidDGetAttributesFn> {
+    let orig = ORIG_HIDD_GET_ATTRIBUTES.load(Ordering::Acquire);
+    if orig != 0 {
+        return Some(unsafe { std::mem::transmute(orig) });
+    }
+    static FN: OnceLock<Option<HidDGetAttributesFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"hid.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"HidD_GetAttributes\0".as_ptr()).map(|f| std::mem::transmute(f))
+    })
+}
+
+fn lazy_probe_ps_handle(handle: *mut c_void) -> Option<SonyPadKind> {
+    let key = handle as usize;
+    if let Some(kind) = ps_lookup_handle(key) {
+        return Some(kind);
+    }
+    if ps_is_cached_non_ps(key) {
+        return None;
+    }
+    // Skip ordinary disk files (`FILE_TYPE_DISK == 1`) with zero HID IOCTLs.
+    if let Some(get_ft) = resolve_real_get_file_type()
+        && unsafe { get_ft(handle) } == 1
+    {
+        ps_cache_non_ps(key);
+        return None;
+    }
+    let Some(get_attrs) = resolve_real_hidd_get_attributes() else {
+        ps_cache_non_ps(key);
+        return None;
+    };
+    let mut attrs = HiddAttributes {
+        size: std::mem::size_of::<HiddAttributes>() as u32,
+        ..Default::default()
+    };
+    if unsafe { get_attrs(handle, &mut attrs) } != 0
+        && let Some(kind) = classify_sony_pad(attrs.vendor_id, attrs.product_id)
+    {
+        ps_track_handle(key, kind);
+        return Some(kind);
+    }
+    ps_cache_non_ps(key);
+    None
+}
+
+/// Sniffs raw PlayStation HID buttons into the lock-free HookHub snapshot and, when LarpCity's
+/// `0x5A52_4F58_0000` shared page is NOT attached (e.g. VODKA), suppresses menu/chord buttons
+/// in-place on `report` before the host game processes them.
+pub fn filter_and_sniff_ps_report(
+    hub: Option<&HookHub>,
+    kind: SonyPadKind,
+    is_bt: bool,
+    report: &mut [u8],
+) -> Option<u32> {
+    let off = ps_report_button_offset(kind, is_bt, report)?;
+    let raw_larp = decode_ps_buttons_to_larp(&report[off..off + 3]);
+    let raw_xinput = decode_ps_buttons_to_xinput(&report[off..off + 3]);
+
+    PS_HID_LAST_BUTTONS.store(raw_larp, Ordering::Release);
+    PS_HID_LAST_KIND.store(kind as u32, Ordering::Release);
+    PS_HID_LAST_SEEN_MS.store(ps_hid_now_ms(), Ordering::Release);
+
+    if let Some(h) = hub
+        && !h.larp_hold_attached()
+    {
+        let xi_mask = h.xinput_suppressed_mask(0, raw_xinput);
+        let hid_flags = h.hid_suppress_flags();
+        if xi_mask != 0 || hid_flags != 0 {
+            apply_ps_button_suppression(&mut report[off..off + 3], xi_mask, hid_flags);
+        }
+    }
+    Some(raw_larp)
+}
+
+/// Reads the live raw PlayStation HID button bitmask (in LarpCity/GameInput button layout)
+/// sniffed from the host's PlayStation HID reader (`vodka.exe`'s `playstation.rs`), if a report
+/// arrived within `max_age_ms`.
+pub fn ps_hid_read_buttons(max_age_ms: u64) -> Option<u32> {
+    let seen = PS_HID_LAST_SEEN_MS.load(Ordering::Acquire);
+    if seen == 0 {
+        return None;
+    }
+    if ps_hid_now_ms().saturating_sub(seen) > max_age_ms {
+        return None;
+    }
+    Some(PS_HID_LAST_BUTTONS.load(Ordering::Acquire))
+}
+
+/// Returns `true` if the host's PlayStation HID reader delivered a report within `max_age_ms`.
+pub fn ps_hid_seen_recently(max_age_ms: u64) -> bool {
+    let seen = PS_HID_LAST_SEEN_MS.load(Ordering::Acquire);
+    seen != 0 && ps_hid_now_ms().saturating_sub(seen) <= max_age_ms
+}
+
+/// Returns a short diagnostic label for the last sniffed PlayStation controller family.
+pub fn ps_hid_last_kind_label() -> &'static str {
+    match PS_HID_LAST_KIND.load(Ordering::Acquire) {
+        1 => "DualShock 4",
+        2 => "DualSense",
+        _ => "PlayStation HID",
+    }
+}
+
+/// Resets the PlayStation HID sniffer / handle tracking state (intended for unit tests).
+pub fn ps_hid_reset_for_tests() {
+    for i in 0..MAX_PS_TRACKED_HANDLES {
+        PS_HANDLE_KEYS[i].store(0, Ordering::Release);
+        PS_HANDLE_KINDS[i].store(0, Ordering::Release);
+    }
+    PS_TRACKED_COUNT.store(0, Ordering::Release);
+    for slot in &NON_PS_HANDLE_CACHE {
+        slot.store(0, Ordering::Release);
+    }
+    NON_PS_CACHE_NEXT.store(0, Ordering::Release);
+    NON_PS_CACHE_USED.store(0, Ordering::Release);
+    for slot in &PS_PENDING_READS {
+        slot.handle.store(0, Ordering::Release);
+        slot.overlapped.store(0, Ordering::Release);
+        slot.buf_ptr.store(0, Ordering::Release);
+        slot.buf_len.store(0, Ordering::Release);
+        slot.meta.store(0, Ordering::Release);
+    }
+    PS_PENDING_COUNT.store(0, Ordering::Release);
+    PS_HID_LAST_BUTTONS.store(0, Ordering::Release);
+    PS_HID_LAST_SEEN_MS.store(0, Ordering::Release);
+    PS_HID_LAST_KIND.store(0, Ordering::Release);
+}
 
 #[repr(C)]
 pub struct RawInputHeader {
@@ -764,6 +1401,11 @@ pub enum IatHookTarget {
     XInput13Ex,
     HidPGetUsageValue,
     HidPGetUsages,
+    HidDGetAttributes,
+    ReadFile,
+    GetOverlappedResult,
+    GetOverlappedResultEx,
+    CloseHandle,
 }
 
 impl IatHookTarget {
@@ -824,6 +1466,31 @@ impl IatHookTarget {
                 hook_hidp_get_usages as *const () as usize,
                 "hid.dll!HidP_GetUsages",
             ),
+            Self::HidDGetAttributes => (
+                &ORIG_HIDD_GET_ATTRIBUTES,
+                hook_hidd_get_attributes as *const () as usize,
+                "hid.dll!HidD_GetAttributes",
+            ),
+            Self::ReadFile => (
+                &ORIG_READ_FILE,
+                hook_read_file as *const () as usize,
+                "kernel32.dll!ReadFile",
+            ),
+            Self::GetOverlappedResult => (
+                &ORIG_GET_OVERLAPPED_RESULT,
+                hook_get_overlapped_result as *const () as usize,
+                "kernel32.dll!GetOverlappedResult",
+            ),
+            Self::GetOverlappedResultEx => (
+                &ORIG_GET_OVERLAPPED_RESULT_EX,
+                hook_get_overlapped_result_ex as *const () as usize,
+                "kernel32.dll!GetOverlappedResultEx",
+            ),
+            Self::CloseHandle => (
+                &ORIG_CLOSE_HANDLE,
+                hook_close_handle as *const () as usize,
+                "kernel32.dll!CloseHandle",
+            ),
         }
     }
 }
@@ -843,6 +1510,14 @@ pub fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget
         "hid.dll" => match fn_name {
             "HidP_GetUsageValue" => Some(IatHookTarget::HidPGetUsageValue),
             "HidP_GetUsages" => Some(IatHookTarget::HidPGetUsages),
+            "HidD_GetAttributes" => Some(IatHookTarget::HidDGetAttributes),
+            _ => None,
+        },
+        "kernel32.dll" => match fn_name {
+            "ReadFile" => Some(IatHookTarget::ReadFile),
+            "GetOverlappedResult" => Some(IatHookTarget::GetOverlappedResult),
+            "GetOverlappedResultEx" => Some(IatHookTarget::GetOverlappedResultEx),
+            "CloseHandle" => Some(IatHookTarget::CloseHandle),
             _ => None,
         },
         _ => None,
@@ -923,6 +1598,28 @@ fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHoo
             }
             if resolve_export(b"hid.dll\0", b"HidP_GetUsages\0".as_ptr()) == iat_addr {
                 return Some(IatHookTarget::HidPGetUsages);
+            }
+            if resolve_export(b"hid.dll\0", b"HidD_GetAttributes\0".as_ptr()) == iat_addr {
+                return Some(IatHookTarget::HidDGetAttributes);
+            }
+            None
+        }
+        "kernel32.dll" => {
+            for (name, target) in [
+                (b"ReadFile\0".as_slice(), IatHookTarget::ReadFile),
+                (
+                    b"GetOverlappedResult\0".as_slice(),
+                    IatHookTarget::GetOverlappedResult,
+                ),
+                (
+                    b"GetOverlappedResultEx\0".as_slice(),
+                    IatHookTarget::GetOverlappedResultEx,
+                ),
+                (b"CloseHandle\0".as_slice(), IatHookTarget::CloseHandle),
+            ] {
+                if resolve_export(b"kernel32.dll\0", name.as_ptr()) == iat_addr {
+                    return Some(target);
+                }
             }
             None
         }
@@ -1188,6 +1885,170 @@ pub unsafe extern "system" fn hook_hidp_get_usages(
     status
 }
 
+pub unsafe extern "system" fn hook_hidd_get_attributes(
+    hid_device_object: *mut c_void,
+    attributes: *mut HiddAttributes,
+) -> u8 {
+    let orig_ptr = ORIG_HIDD_GET_ATTRIBUTES.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: HidDGetAttributesFn = unsafe { std::mem::transmute(orig_ptr) };
+    let ok = unsafe { orig(hid_device_object, attributes) };
+    if ok != 0 && !hid_device_object.is_null() && !attributes.is_null() {
+        let a = unsafe { &*attributes };
+        if let Some(kind) = classify_sony_pad(a.vendor_id, a.product_id) {
+            ps_track_handle(hid_device_object as usize, kind);
+        }
+    }
+    ok
+}
+
+pub unsafe extern "system" fn hook_read_file(
+    h_file: *mut c_void,
+    lp_buffer: *mut u8,
+    n_number_of_bytes_to_read: u32,
+    lp_number_of_bytes_read: *mut u32,
+    lp_overlapped: *mut c_void,
+) -> i32 {
+    let orig_ptr = ORIG_READ_FILE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: ReadFileFn = unsafe { std::mem::transmute(orig_ptr) };
+
+    let mut tracked_kind = ps_lookup_handle(h_file as usize);
+    if tracked_kind.is_none()
+        && !h_file.is_null()
+        && !lp_buffer.is_null()
+        && !lp_overlapped.is_null()
+        && (10..=128).contains(&n_number_of_bytes_to_read)
+    {
+        tracked_kind = lazy_probe_ps_handle(h_file);
+    }
+
+    if let Some(kind) = tracked_kind
+        && !lp_buffer.is_null()
+        && !lp_overlapped.is_null()
+        && (10..=128).contains(&n_number_of_bytes_to_read)
+    {
+        let is_bt = n_number_of_bytes_to_read > 64;
+        ps_record_pending_read(
+            h_file as usize,
+            lp_overlapped as usize,
+            lp_buffer as usize,
+            n_number_of_bytes_to_read,
+            kind,
+            is_bt,
+        );
+    }
+
+    let ok = unsafe {
+        orig(
+            h_file,
+            lp_buffer,
+            n_number_of_bytes_to_read,
+            lp_number_of_bytes_read,
+            lp_overlapped,
+        )
+    };
+
+    // Handle synchronous (non-overlapped) Sony HID reads directly; overlapped reads are handled
+    // when `GetOverlappedResult` / `GetOverlappedResultEx` returns `TRUE`.
+    if ok != 0
+        && lp_overlapped.is_null()
+        && !lp_buffer.is_null()
+        && !lp_number_of_bytes_read.is_null()
+        && let Some(kind) = tracked_kind
+    {
+        let n = unsafe { *lp_number_of_bytes_read as usize }.min(n_number_of_bytes_to_read as usize);
+        let slice = unsafe { std::slice::from_raw_parts_mut(lp_buffer, n) };
+        let hub = HookHub::attach_or_create().ok();
+        let _ = filter_and_sniff_ps_report(hub, kind, n_number_of_bytes_to_read > 64, slice);
+    }
+
+    ok
+}
+
+#[inline]
+unsafe fn finish_ps_overlapped_read(
+    h_file: *mut c_void,
+    lp_overlapped: *mut c_void,
+    lp_transferred: *mut u32,
+) {
+    if h_file.is_null() || lp_overlapped.is_null() || lp_transferred.is_null() {
+        return;
+    }
+    if let Some((buf_ptr, buf_len, kind, is_bt)) =
+        ps_take_pending_read(h_file as usize, lp_overlapped as usize)
+        && buf_ptr != 0
+    {
+        let n = unsafe { *lp_transferred as usize }.min(buf_len);
+        if n > 0 {
+            let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr as *mut u8, n) };
+            let hub = HookHub::attach_or_create().ok();
+            let _ = filter_and_sniff_ps_report(hub, kind, is_bt, slice);
+        }
+    }
+}
+
+pub unsafe extern "system" fn hook_get_overlapped_result(
+    h_file: *mut c_void,
+    lp_overlapped: *mut c_void,
+    lp_number_of_bytes_transferred: *mut u32,
+    b_wait: i32,
+) -> i32 {
+    let orig_ptr = ORIG_GET_OVERLAPPED_RESULT.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetOverlappedResultFn = unsafe { std::mem::transmute(orig_ptr) };
+    let ok = unsafe { orig(h_file, lp_overlapped, lp_number_of_bytes_transferred, b_wait) };
+    if ok != 0 {
+        unsafe { finish_ps_overlapped_read(h_file, lp_overlapped, lp_number_of_bytes_transferred) };
+    }
+    ok
+}
+
+pub unsafe extern "system" fn hook_get_overlapped_result_ex(
+    h_file: *mut c_void,
+    lp_overlapped: *mut c_void,
+    lp_number_of_bytes_transferred: *mut u32,
+    dw_milliseconds: u32,
+    b_alertable: i32,
+) -> i32 {
+    let orig_ptr = ORIG_GET_OVERLAPPED_RESULT_EX.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetOverlappedResultExFn = unsafe { std::mem::transmute(orig_ptr) };
+    let ok = unsafe {
+        orig(
+            h_file,
+            lp_overlapped,
+            lp_number_of_bytes_transferred,
+            dw_milliseconds,
+            b_alertable,
+        )
+    };
+    if ok != 0 {
+        unsafe { finish_ps_overlapped_read(h_file, lp_overlapped, lp_number_of_bytes_transferred) };
+    }
+    ok
+}
+
+pub unsafe extern "system" fn hook_close_handle(h_object: *mut c_void) -> i32 {
+    if !h_object.is_null() {
+        ps_untrack_handle(h_object as usize);
+    }
+    let orig_ptr = ORIG_CLOSE_HANDLE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: CloseHandleFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(h_object) }
+}
+
 /// Installs the shared host PE32+ IAT input hooks once across all participating DLLs.
 pub(crate) fn install_host_input_iat_hooks(mapping: &SharedMapping) -> IatInstallOutcome {
     let _hub_guard = mapping.lock();
@@ -1214,7 +2075,12 @@ pub(crate) fn install_host_input_iat_hooks(mapping: &SharedMapping) -> IatInstal
         |dll_lower| {
             matches!(
                 dll_lower,
-                "user32.dll" | "xinput1_4.dll" | "xinput9_1_0.dll" | "xinput1_3.dll" | "hid.dll"
+                "user32.dll"
+                    | "xinput1_4.dll"
+                    | "xinput9_1_0.dll"
+                    | "xinput1_3.dll"
+                    | "hid.dll"
+                    | "kernel32.dll"
             )
         },
         |dll_lower, kind, slot_ptr| {
@@ -1233,4 +2099,247 @@ pub(crate) fn install_host_input_iat_hooks(mapping: &SharedMapping) -> IatInstal
     );
 
     IatInstallOutcome::Installed(hooked)
+}
+
+#[cfg(test)]
+mod ps_hid_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_ID: AtomicUsize = AtomicUsize::new(1);
+
+    fn isolated_hub(tag: &str) -> HookHub {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let map = format!("Local\\G2A_HookHub_PsHid_{tag}_{pid}_{id}");
+        let mtx = format!("Local\\G2A_HookHub_PsHidMtx_{tag}_{pid}_{id}");
+        HookHub::attach_or_create_named(&map, &mtx).expect("isolated hub")
+    }
+
+    #[test]
+    fn classifies_all_sony_pids_and_report_offsets() {
+        assert_eq!(classify_sony_pad(0x054C, 0x0CE6), Some(SonyPadKind::DualSense));
+        assert_eq!(classify_sony_pad(0x054C, 0x0DF2), Some(SonyPadKind::DualSense));
+        assert_eq!(classify_sony_pad(0x054C, 0x05C4), Some(SonyPadKind::DualShock4));
+        assert_eq!(classify_sony_pad(0x054C, 0x09CC), Some(SonyPadKind::DualShock4));
+        assert_eq!(classify_sony_pad(0x054C, 0x0BA0), Some(SonyPadKind::DualShock4));
+        assert_eq!(classify_sony_pad(0x045E, 0x0B12), None); // Xbox
+
+        let mut ds_usb = [0u8; 64];
+        ds_usb[0] = 0x01;
+        assert_eq!(ps_report_button_offset(SonyPadKind::DualSense, false, &ds_usb), Some(8));
+
+        let mut ds_bt_simple = [0u8; 10];
+        ds_bt_simple[0] = 0x01;
+        assert_eq!(ps_report_button_offset(SonyPadKind::DualSense, true, &ds_bt_simple), Some(5));
+
+        let mut ds_bt_full = [0u8; 78];
+        ds_bt_full[0] = 0x31;
+        assert_eq!(ps_report_button_offset(SonyPadKind::DualSense, true, &ds_bt_full), Some(9));
+
+        let mut ds4_usb = [0u8; 64];
+        ds4_usb[0] = 0x01;
+        assert_eq!(ps_report_button_offset(SonyPadKind::DualShock4, false, &ds4_usb), Some(5));
+
+        let mut ds4_bt_full = [0u8; 78];
+        ds4_bt_full[0] = 0x11;
+        assert_eq!(ps_report_button_offset(SonyPadKind::DualShock4, true, &ds4_bt_full), Some(7));
+    }
+
+    #[test]
+    fn decodes_and_suppresses_chord_and_menu_capture_without_touching_larpcity() {
+        ps_hid_reset_for_tests();
+        let hub = isolated_hub("suppress");
+        let st = InputSuppressState::new(0x7A);
+        st.block_pad_toggle_chord.store(0x0208, Ordering::Release); // RB + D-Pad Right
+        let _tok = unsafe { hub.register_input_filter_raw(&st, InputFilterCallbacks::default()) }
+            .expect("register input filter");
+
+        // 1. Menu closed, user presses R1 + D-Pad Right on DualSense USB (report 0x01, 64 bytes).
+        let mut rpt = [0u8; 64];
+        rpt[0] = 0x01;
+        rpt[1] = 0x80; // LX stick centered
+        rpt[8] = 0x02; // Hat = 2 (D-Pad Right)
+        rpt[9] = 0x02; // R1
+        let raw = filter_and_sniff_ps_report(Some(&hub), SonyPadKind::DualSense, false, &mut rpt)
+            .expect("decoded");
+        // Sniffer sees raw R1 (0x0800) | D-Pad Right (0x0200).
+        assert_eq!(raw, 0x0800 | 0x0200);
+        assert_eq!(ps_hid_read_buttons(5000), Some(0x0800 | 0x0200));
+        // Game sees D-Pad stripped to neutral (8) while R1 stays intact and sticks untouched!
+        assert_eq!(rpt[8] & 0x0F, 8);
+        assert_eq!(rpt[9], 0x02);
+        assert_eq!(rpt[1], 0x80);
+
+        // 2. Menu open: user presses Cross (A) + D-Pad Down + R1 + Touchpad on DualSense BT (0x31).
+        st.block_dpad.store(true, Ordering::Release);
+        st.block_pad_capture.store(true, Ordering::Release);
+        let mut bt = [0u8; 78];
+        bt[0] = 0x31;
+        bt[9] = 0x20 | 0x04; // Cross + D-Pad Down
+        bt[10] = 0x02 | 0x20; // R1 + Options
+        bt[11] = 0x02; // Touchpad click
+        let raw_bt = filter_and_sniff_ps_report(Some(&hub), SonyPadKind::DualSense, true, &mut bt)
+            .expect("decoded bt");
+        assert_eq!(raw_bt, 0x0004 | 0x0080 | 0x0800 | 0x0001);
+        assert_eq!(ps_hid_read_buttons(5000), Some(raw_bt));
+        // Game sees neutral hat, no face buttons, no shoulders/options, no touchpad click!
+        assert_eq!(bt[9], 0x08);
+        assert_eq!(bt[10], 0x00);
+        assert_eq!(bt[11] & 0x02, 0);
+
+        // 3. On LarpCity (larp_hold_attached == true), report MUST NOT be mutated!
+        hub.shared().input.larp_found.store(1, Ordering::Release);
+        let mut larp_rpt = [0u8; 64];
+        larp_rpt[0] = 0x01;
+        larp_rpt[8] = 0x20 | 0x00; // Cross + D-Pad Up
+        larp_rpt[9] = 0x02; // R1
+        let _ = filter_and_sniff_ps_report(Some(&hub), SonyPadKind::DualSense, false, &mut larp_rpt);
+        assert_eq!(larp_rpt[8], 0x20);
+        assert_eq!(larp_rpt[9], 0x02);
+        hub.shared().input.larp_found.store(0, Ordering::Release);
+        ps_hid_reset_for_tests();
+    }
+
+    #[test]
+    fn overlapped_iat_hook_flow_handles_timeout_then_completion_and_close() {
+        ps_hid_reset_for_tests();
+
+        unsafe extern "system" fn mock_get_attrs(_h: *mut c_void, attrs: *mut HiddAttributes) -> u8 {
+            unsafe {
+                (*attrs).vendor_id = SONY_VENDOR_ID;
+                (*attrs).product_id = 0x0CE6; // DualSense
+            }
+            1
+        }
+        unsafe extern "system" fn mock_read_file(
+            _h: *mut c_void,
+            _buf: *mut u8,
+            _len: u32,
+            _read: *mut u32,
+            _ov: *mut c_void,
+        ) -> i32 {
+            0 // Simulate ERROR_IO_PENDING
+        }
+        static MOCK_READY: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn mock_get_ov_ex(
+            _h: *mut c_void,
+            _ov: *mut c_void,
+            transferred: *mut u32,
+            _ms: u32,
+            _alertable: i32,
+        ) -> i32 {
+            if !MOCK_READY.load(Ordering::Acquire) {
+                return 0; // Simulate WAIT_TIMEOUT
+            }
+            unsafe {
+                *transferred = 64;
+            }
+            1
+        }
+        unsafe extern "system" fn mock_close(_h: *mut c_void) -> i32 {
+            1
+        }
+
+        ORIG_HIDD_GET_ATTRIBUTES.store(mock_get_attrs as *const () as usize, Ordering::Release);
+        ORIG_READ_FILE.store(mock_read_file as *const () as usize, Ordering::Release);
+        ORIG_GET_OVERLAPPED_RESULT_EX
+            .store(mock_get_ov_ex as *const () as usize, Ordering::Release);
+        ORIG_CLOSE_HANDLE.store(mock_close as *const () as usize, Ordering::Release);
+
+        let fake_handle = 0x1234usize as *mut c_void;
+        let mut fake_ov = [0u8; 32];
+        let mut attrs = HiddAttributes {
+            size: std::mem::size_of::<HiddAttributes>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(unsafe { hook_hidd_get_attributes(fake_handle, &mut attrs) }, 1);
+        assert_eq!(ps_lookup_handle(fake_handle as usize), Some(SonyPadKind::DualSense));
+
+        let mut buf = [0u8; 64];
+        buf[0] = 0x01;
+        buf[8] = 0x20 | 0x02; // Cross + D-Pad Right
+        buf[9] = 0x02; // R1
+        let mut transferred = 0u32;
+
+        // 1. ReadFile returns 0 (IO pending).
+        MOCK_READY.store(false, Ordering::Release);
+        assert_eq!(
+            unsafe {
+                hook_read_file(
+                    fake_handle,
+                    buf.as_mut_ptr(),
+                    64,
+                    std::ptr::null_mut(),
+                    fake_ov.as_mut_ptr().cast(),
+                )
+            },
+            0
+        );
+        // 2. First GetOverlappedResultEx times out (0) -> pending slot MUST remain intact!
+        assert_eq!(
+            unsafe {
+                hook_get_overlapped_result_ex(
+                    fake_handle,
+                    fake_ov.as_mut_ptr().cast(),
+                    &mut transferred,
+                    500,
+                    0,
+                )
+            },
+            0
+        );
+        assert!(ps_hid_read_buttons(5000).is_none());
+
+        // 3. Second GetOverlappedResultEx completes (1) -> sniffs buttons!
+        MOCK_READY.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe {
+                hook_get_overlapped_result_ex(
+                    fake_handle,
+                    fake_ov.as_mut_ptr().cast(),
+                    &mut transferred,
+                    500,
+                    0,
+                )
+            },
+            1
+        );
+        assert_eq!(ps_hid_read_buttons(5000), Some(0x0004 | 0x0200 | 0x0800));
+        assert_eq!(ps_hid_last_kind_label(), "DualSense");
+
+        // 4. CloseHandle untracks handle cleanly.
+        assert_eq!(unsafe { hook_close_handle(fake_handle) }, 1);
+        assert_eq!(ps_lookup_handle(fake_handle as usize), None);
+
+        ORIG_HIDD_GET_ATTRIBUTES.store(0, Ordering::Release);
+        ORIG_READ_FILE.store(0, Ordering::Release);
+        ORIG_GET_OVERLAPPED_RESULT_EX.store(0, Ordering::Release);
+        ORIG_CLOSE_HANDLE.store(0, Ordering::Release);
+        ps_hid_reset_for_tests();
+    }
+
+    #[test]
+    fn iat_matcher_includes_vodka_ps_hid_targets() {
+        assert_eq!(
+            match_iat_by_name("hid.dll", "HidD_GetAttributes"),
+            Some(IatHookTarget::HidDGetAttributes)
+        );
+        assert_eq!(
+            match_iat_by_name("kernel32.dll", "ReadFile"),
+            Some(IatHookTarget::ReadFile)
+        );
+        assert_eq!(
+            match_iat_by_name("kernel32.dll", "GetOverlappedResult"),
+            Some(IatHookTarget::GetOverlappedResult)
+        );
+        assert_eq!(
+            match_iat_by_name("kernel32.dll", "GetOverlappedResultEx"),
+            Some(IatHookTarget::GetOverlappedResultEx)
+        );
+        assert_eq!(
+            match_iat_by_name("kernel32.dll", "CloseHandle"),
+            Some(IatHookTarget::CloseHandle)
+        );
+    }
 }

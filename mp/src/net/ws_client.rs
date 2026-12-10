@@ -128,6 +128,9 @@ pub fn parse_ws_url(input: &str) -> Option<ParsedWsUrl> {
     })
 }
 
+/// How long [`WsClient::shutdown`] waits for the WinHTTP worker before detaching it.
+const WORKER_JOIN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Event delivered from the WinHTTP WebSocket worker thread to the `mp-net` loop.
 #[derive(Debug)]
 pub enum WsEvent {
@@ -228,10 +231,21 @@ impl WsClient {
     }
 
     /// Signals stop and joins the WinHTTP worker thread when `join == true`.
+    ///
+    /// The join is bounded by [`WORKER_JOIN_WAIT`]: before the upgrade the worker can sit in a
+    /// blocking WinHTTP call (DNS, TCP connect, waiting for the reply) that `signal_stop` cannot
+    /// abort. Such a worker is detached and exits on its own when WinHTTP gives up, so `mp-net`
+    /// (and the menu waiting on it) never hangs on an address that does not answer.
     pub fn shutdown(mut self, join: bool) {
         self.signal_stop();
         if join && let Some(h) = self.worker.take() {
-            let _ = h.join();
+            let deadline = std::time::Instant::now() + WORKER_JOIN_WAIT;
+            while !h.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -268,7 +282,8 @@ fn winhttp_worker(
     use std::ffi::c_void;
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
         WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE,
         WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE,
         WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
@@ -356,6 +371,17 @@ fn winhttp_worker(
             WinHttpCloseHandle(h_session);
             return;
         }
+
+        // Bound the wait for the HTTP 101 reply: an address that accepts TCP but never answers
+        // (wrong port, not a tunnel) would otherwise block `WinHttpReceiveResponse` with the
+        // infinite session receive timeout set above for the upgraded socket.
+        let resp_timeout: u32 = timeout_i32 as u32;
+        let _ = WinHttpSetOption(
+            h_req,
+            WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,
+            (&raw const resp_timeout).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
 
         if WinHttpSendRequest(h_req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0
             || WinHttpReceiveResponse(h_req, std::ptr::null_mut()) == 0

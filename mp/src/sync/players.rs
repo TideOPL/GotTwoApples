@@ -417,6 +417,39 @@ impl PlayerSyncModule {
     }
 }
 
+/// The entity a remote player's `vehicle_net_id` refers to in our game: a vehicle copy, or our
+/// own vehicle when the remote is a passenger in the car we are driving (our car has no copy
+/// here, so without this their passenger copy could never be seated and stayed hidden).
+fn resolve_seat_vehicle(w: &crate::sync::world::SyncWorld, net_id: u32) -> Option<u64> {
+    if net_id == 0 {
+        return None;
+    }
+    w.vehicle_entity(net_id).or_else(|| {
+        (w.local_vehicle.map(|(id, _)| id) == Some(net_id) && w.local_vehicle_entity != 0)
+            .then_some(w.local_vehicle_entity)
+    })
+}
+
+#[cfg(test)]
+mod seat_vehicle_tests {
+    use super::resolve_seat_vehicle;
+    use crate::sync::world::{SyncWorld, VehicleCopy};
+
+    #[test]
+    fn passenger_in_our_car_resolves_to_our_vehicle() {
+        let mut w = SyncWorld::default();
+        w.local_vehicle = Some((0x10001, 0));
+        w.local_vehicle_entity = 0x2000_0100;
+        w.vehicle_copies.insert(0x20001, VehicleCopy { entity: 0x2000_0200, owner_id: 2, model: 1 });
+        assert_eq!(resolve_seat_vehicle(&w, 0x10001), Some(0x2000_0100), "our own car");
+        assert_eq!(resolve_seat_vehicle(&w, 0x20001), Some(0x2000_0200), "a remote car copy");
+        assert_eq!(resolve_seat_vehicle(&w, 0x30001), None, "unknown car");
+        assert_eq!(resolve_seat_vehicle(&w, 0), None, "on foot");
+        w.local_vehicle_entity = 0;
+        assert_eq!(resolve_seat_vehicle(&w, 0x10001), None, "no entity known yet");
+    }
+}
+
 impl SyncModule for PlayerSyncModule {
     fn name(&self) -> &'static str {
         "players"
@@ -950,9 +983,7 @@ impl SyncModule for PlayerSyncModule {
             }
             let remote_in_vehicle = !target.on_foot();
             let (resolved_veh, local_veh, world_veh_count) = with_world(|w| {
-                let veh = (target.vehicle_net_id != 0)
-                    .then(|| w.vehicle_entity(target.vehicle_net_id))
-                    .flatten();
+                let veh = resolve_seat_vehicle(w, target.vehicle_net_id);
                 (veh, w.local_vehicle, w.vehicle_copies.len())
             });
             let veh_live = resolved_veh.is_some_and(|v| is_vehicle_live(veh_slab, v));

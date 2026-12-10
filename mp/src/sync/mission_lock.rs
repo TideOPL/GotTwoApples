@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use gottwoapples_game::budget::FrameBudget;
 use gottwoapples_game::entity::GameThread;
-use gottwoapples_game::mem::{PoolSlab, USER_MIN_ADDR};
+use gottwoapples_game::mem::{PoolSlab, PoolSlabDiscovery, USER_MIN_ADDR};
 use gottwoapples_game::missions::{
     ACTIVITY_TYPE_TOGGLEABLE_MASK, BlipInfo, LiveGameBackend, MissionBackend, MissionLock,
     MissionLockConfig, MissionLockCounters, OFF_CBLIP_TARGET, decode_blip_handle,
@@ -128,6 +128,11 @@ pub trait LockEngine: Send {
     fn tick(&mut self, gt: Option<&GameThread>, now: Instant, budget: &mut FrameBudget);
 
     fn leave(&mut self, gt: Option<&GameThread>) -> LeaveReport;
+
+    /// Returns the most recent `g_cblip_pool` slab discovery outcome, if any.
+    fn blip_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        None
+    }
 }
 
 /// Resolves the attached `CEntity*` for a live `CBlip` handle using Tier 1 [`PoolSlab`] reads and
@@ -338,6 +343,12 @@ impl LockEngine for LiveLockEngine {
             autosave_after,
         }
     }
+
+    fn blip_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        self.lock
+            .as_ref()
+            .and_then(|l| l.0.backend().last_blip_slab_discovery())
+    }
 }
 
 /// Mission lock settings from `mp.ini` `[mission_lock]` (see [`parse_mission_lock_ini`]).
@@ -477,6 +488,7 @@ pub struct MissionLockModule {
     dump_blips_override: Option<bool>,
     ini_path_override: Option<PathBuf>,
     dump_blips_on_enter: bool,
+    blip_slab_logged: bool,
     /// Leave sessions started mid-mission. OFF by default: the mid-mission check
     /// (`g_bOnMission` flag + active mission hash, S3) is not verified in game yet and reported
     /// "mid-mission" in free roam at Gate 2, which made hosting stop immediately. While off, a
@@ -503,6 +515,7 @@ impl MissionLockModule {
             dump_blips_override: None,
             ini_path_override: None,
             dump_blips_on_enter: false,
+            blip_slab_logged: false,
         }
     }
 
@@ -582,6 +595,22 @@ impl MissionLockModule {
         }
     }
 
+    fn maybe_log_blip_slab_discovery(&mut self, ctx_logger: Option<&LogHandle>) {
+        if self.blip_slab_logged {
+            return;
+        }
+        let Some(diag) = self.engine.blip_slab_discovery() else {
+            return;
+        };
+        self.blip_slab_logged = true;
+        let msg = format!("[mission_lock] blip_pool slab: {diag}");
+        if diag.is_ok() {
+            self.log_info(ctx_logger, msg);
+        } else {
+            self.log_warn(ctx_logger, msg);
+        }
+    }
+
     fn log_enter(&self, ctx_logger: Option<&LogHandle>, report: &EnterReport) {
         self.log_important(
             ctx_logger,
@@ -648,6 +677,7 @@ impl MissionLockModule {
                     .engine
                     .enter(ctx.game, ctx.title_base, ctx.rvas, ctx.now);
                 self.phase = LockPhase::Active;
+                self.maybe_log_blip_slab_discovery(ctx.logger);
                 self.log_enter(ctx.logger, &report);
 
                 if self.dump_blips_on_enter {
@@ -684,6 +714,7 @@ impl SyncModule for MissionLockModule {
     fn on_session_start(&mut self, _info: &SessionStartInfo) {
         // Clear any expired/stale refusal notice when starting a fresh session attempt.
         self.notice = None;
+        self.blip_slab_logged = false;
         self.dump_blips_on_enter = self.resolve_dump_blips_setting();
         self.phase = match self.phase {
             LockPhase::Active => LockPhase::Active,
@@ -757,6 +788,7 @@ impl SyncModule for MissionLockModule {
         }
 
         self.game_thread_id = Some(std::thread::current().id());
+        crate::profiler::publish_title_base(ctx.title_base);
 
         if let LockPhase::LeavePending {
             reenter_after_leave,
@@ -778,6 +810,7 @@ impl SyncModule for MissionLockModule {
             }
             LockPhase::Active => {
                 self.engine.tick(ctx.game, ctx.now, ctx.budget);
+                self.maybe_log_blip_slab_discovery(ctx.logger);
             }
             LockPhase::Idle | LockPhase::RefusedMidMission | LockPhase::LeavePending { .. } => {}
         }
@@ -871,6 +904,7 @@ mod tests {
         can_join_res: Result<(), &'static str>,
         stats: Arc<Mutex<FakeStats>>,
         dump_items: Vec<BlipInfo>,
+        blip_slab_diag: Arc<Mutex<Option<PoolSlabDiscovery>>>,
     }
 
     impl FakeEngine {
@@ -881,6 +915,7 @@ mod tests {
                     can_join_res,
                     stats: Arc::clone(&stats),
                     dump_items: Vec::new(),
+                    blip_slab_diag: Arc::new(Mutex::new(None)),
                 },
                 stats,
             )
@@ -888,6 +923,14 @@ mod tests {
 
         fn with_dump_items(mut self, items: Vec<BlipInfo>) -> Self {
             self.dump_items = items;
+            self
+        }
+
+        fn with_blip_slab_diag(
+            mut self,
+            diag: Arc<Mutex<Option<PoolSlabDiscovery>>>,
+        ) -> Self {
+            self.blip_slab_diag = diag;
             self
         }
     }
@@ -953,6 +996,10 @@ mod tests {
                 autosave_before: Some(1),
                 autosave_after: Some(0),
             }
+        }
+
+        fn blip_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+            *self.blip_slab_diag.lock().unwrap()
         }
     }
 
@@ -1407,14 +1454,15 @@ mod tests {
         write_slot(&mut storage, 1, friend_handle, target_friend);
         write_slot(&mut storage, 2, mission_handle, target_mission);
 
-        let slab = PoolSlab {
-            pool_ptr: 0x10000,
-            storage: storage.as_ptr() as usize,
+        let slab = PoolSlab::from_raw(
+            0x10000,
+            storage.as_ptr() as usize,
             elem_size,
-            max_count: 4,
-            flags_ptr: flags.as_ptr() as usize,
-            valid_mask: 1,
-        };
+            4,
+            flags.as_ptr() as usize,
+            1,
+        )
+        .expect("valid test blip slab");
 
         let mut targets = HashMap::new();
         targets.insert(target_friend, friend_ent);
@@ -1556,6 +1604,86 @@ mod tests {
         assert_eq!(
             bridge.read_ui_snapshot().hud_notice.as_deref(),
             Some(MID_MISSION_REFUSAL_NOTICE)
+        );
+    }
+
+    #[test]
+    fn logs_blip_slab_discovery_once_per_session_and_resets_next_session() {
+        use gottwoapples_game::mem::{PoolLoadError, PoolLoadFailureKind};
+
+        let dir = tempdir().expect("tempdir");
+        let log_path = dir.path().join("mp.log");
+        let prof_path = dir.path().join("profile.log");
+        let log = LogHandle::start(log_path.clone(), prof_path);
+
+        let slab = PoolSlab::from_raw(0x1000_0000, 0x2000_0000, 0x150, 2000, 0x3000_0000, 0x8000_0000)
+            .expect("valid test slab");
+        let diag = Arc::new(Mutex::new(Some(PoolSlabDiscovery::Loaded(slab))));
+        let (engine, _stats) = FakeEngine::new(Ok(()));
+        let engine = engine.with_blip_slab_diag(Arc::clone(&diag));
+        let mut m = MissionLockModule::with_engine(Box::new(engine), Some(log.clone()))
+            .with_dump_blips(false);
+
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let rvas = RvaTable::default();
+        let snap = SessionSnapshot::default();
+        let t0 = Instant::now();
+
+        // Session 1: ok discovery logged once despite multiple ticks.
+        m.on_session_start(&sample_start_info());
+        for i in 0..3 {
+            let mut budget = FrameBudget::start_frame();
+            let mut ctx = make_tick_ctx(
+                &rvas,
+                &mut budget,
+                &outbound,
+                &snap,
+                t0 + Duration::from_millis(i * 16),
+                Some(&log),
+            );
+            m.on_tick(&mut ctx);
+        }
+        m.on_session_end("End 1");
+
+        // Session 2: failed discovery logged once with reason.
+        *diag.lock().unwrap() = Some(PoolSlabDiscovery::Failed(PoolLoadError {
+            kind: PoolLoadFailureKind::FlagsHeadUnreadable,
+            probe_addr: 0x3000_0000,
+            pool_ptr: 0x1000_0000,
+            storage: 0x2000_0000,
+            elem_size: 0x150,
+            max_count: 2000,
+            flags_ptr: 0x3000_0000,
+            valid_mask: 0x8000_0000,
+        }));
+        m.on_session_start(&sample_start_info());
+        for i in 0..3 {
+            let mut budget = FrameBudget::start_frame();
+            let mut ctx = make_tick_ctx(
+                &rvas,
+                &mut budget,
+                &outbound,
+                &snap,
+                t0 + Duration::from_millis(100 + i * 16),
+                Some(&log),
+            );
+            m.on_tick(&mut ctx);
+        }
+        m.on_session_end("End 2");
+        log.shutdown();
+
+        let text = std::fs::read_to_string(&log_path).expect("read log");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("[mission_lock] blip_pool slab:"))
+            .collect();
+        assert_eq!(lines.len(), 2, "expected exactly 1 log per session:\n{text}");
+        assert!(lines[0].contains("ok (") && lines[0].contains("max_count=2000"), "{}", lines[0]);
+        assert!(
+            lines[1].contains("failed (flags_head_unreadable"),
+            "{}",
+            lines[1]
         );
     }
 }

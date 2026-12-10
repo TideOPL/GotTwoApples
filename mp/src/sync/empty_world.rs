@@ -24,10 +24,10 @@ use std::time::{Duration, Instant};
 
 use gottwoapples_game::budget::FrameBudget;
 use gottwoapples_game::entity::GameThread;
-use gottwoapples_game::mem::USER_MIN_ADDR;
+use gottwoapples_game::mem::{PoolSlabDiscovery, USER_MIN_ADDR};
 use gottwoapples_game::population::{
-    AmbientClearer, ClearConfig, ClearStepReport, DEFAULT_CLEAR_RADIUS_M, set_ped_density,
-    set_vehicle_density,
+    AmbientClearer, ClearConfig, ClearEarlyReturn, ClearStepReport, DEFAULT_CLEAR_RADIUS_M,
+    set_ped_density, set_vehicle_density,
 };
 use gottwoapples_game::rva::RvaTable;
 
@@ -78,6 +78,16 @@ pub trait PopulationBackend: Send {
     ) -> ClearStepReport;
 
     fn reset_clearer(&mut self) {}
+
+    /// Most recent `vehicle_pool` slab discovery outcome from the clearer, if any.
+    fn last_veh_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        None
+    }
+
+    /// Most recent `ped_pool` slab discovery outcome from the clearer, if any.
+    fn last_ped_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        None
+    }
 }
 
 /// Production [`PopulationBackend`] delegating to [`gottwoapples_game::population`].
@@ -140,6 +150,14 @@ impl PopulationBackend for LivePopulationBackend {
     fn reset_clearer(&mut self) {
         self.clearer.reset();
     }
+
+    fn last_veh_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        self.clearer.last_veh_slab_discovery()
+    }
+
+    fn last_ped_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        self.clearer.last_ped_slab_discovery()
+    }
 }
 
 enum EnabledSource {
@@ -183,6 +201,10 @@ pub struct EmptyWorldModule {
     window_vehs_removed: u64,
     session_peds_removed: u64,
     session_vehs_removed: u64,
+    // Once-per-session pool slab discovery & first-time-per-reason early-return diagnostics.
+    veh_slab_logged: bool,
+    ped_slab_logged: bool,
+    early_return_logged_mask: u32,
 }
 
 impl EmptyWorldModule {
@@ -228,6 +250,9 @@ impl EmptyWorldModule {
             window_vehs_removed: 0,
             session_peds_removed: 0,
             session_vehs_removed: 0,
+            veh_slab_logged: false,
+            ped_slab_logged: false,
+            early_return_logged_mask: 0,
         }
     }
 
@@ -264,6 +289,52 @@ impl EmptyWorldModule {
         if let Some(log) = self.logger.as_ref().or(ctx_logger) {
             log.info(msg);
         }
+    }
+
+    fn log_warn(&self, ctx_logger: Option<&LogHandle>, msg: impl Into<String>) {
+        if let Some(log) = self.logger.as_ref().or(ctx_logger) {
+            log.warn(msg);
+        }
+    }
+
+    fn maybe_log_slab_discoveries(&mut self, ctx_logger: Option<&LogHandle>) {
+        if !self.veh_slab_logged
+            && let Some(diag) = self.backend.last_veh_slab_discovery()
+        {
+            self.veh_slab_logged = true;
+            let msg = format!("[empty_world] vehicle_pool slab: {diag}");
+            if diag.is_ok() {
+                self.log_info(ctx_logger, msg);
+            } else {
+                self.log_warn(ctx_logger, msg);
+            }
+        }
+        if !self.ped_slab_logged
+            && let Some(diag) = self.backend.last_ped_slab_discovery()
+        {
+            self.ped_slab_logged = true;
+            let msg = format!("[empty_world] ped_pool slab: {diag}");
+            if diag.is_ok() {
+                self.log_info(ctx_logger, msg);
+            } else {
+                self.log_warn(ctx_logger, msg);
+            }
+        }
+    }
+
+    fn maybe_log_early_return(&mut self, ctx_logger: Option<&LogHandle>, reason: ClearEarlyReturn) {
+        let bit = reason.bit();
+        if (self.early_return_logged_mask & bit) != 0 {
+            return;
+        }
+        self.early_return_logged_mask |= bit;
+        self.log_warn(
+            ctx_logger,
+            format!(
+                "[empty_world] clear step returned early: {}",
+                reason.as_str()
+            ),
+        );
     }
 
     fn restore_density_once(
@@ -354,6 +425,9 @@ impl SyncModule for EmptyWorldModule {
         self.window_vehs_removed = 0;
         self.session_peds_removed = 0;
         self.session_vehs_removed = 0;
+        self.veh_slab_logged = false;
+        self.ped_slab_logged = false;
+        self.early_return_logged_mask = 0;
         let enabled = self.is_enabled();
         self.log_info(
             None,
@@ -376,6 +450,9 @@ impl SyncModule for EmptyWorldModule {
         self.window_vehs_removed = 0;
         self.session_peds_removed = 0;
         self.session_vehs_removed = 0;
+        self.veh_slab_logged = false;
+        self.ped_slab_logged = false;
+        self.early_return_logged_mask = 0;
 
         if self.density_suppressed {
             let can_restore_now = self.is_on_game_thread()
@@ -425,6 +502,7 @@ impl SyncModule for EmptyWorldModule {
             return;
         }
         self.game_thread_id = Some(std::thread::current().id());
+        crate::profiler::publish_title_base(ctx.title_base);
         if self.cached_rvas.is_none() || self.cached_title_base != ctx.title_base {
             self.cached_title_base = ctx.title_base;
             self.cached_rvas = Some(ctx.rvas.clone());
@@ -492,7 +570,9 @@ impl SyncModule for EmptyWorldModule {
         }
 
         // Budgeted incremental clear around local player, excluding all MP copies & local vehicle.
-        if !ctx.budget.overrun() {
+        if ctx.budget.overrun() {
+            self.maybe_log_early_return(ctx.logger, ClearEarlyReturn::BudgetOverrun);
+        } else {
             self.collect_world_exclusions();
             let report = self.backend.clear_ambient_step(
                 ctx.game,
@@ -502,6 +582,10 @@ impl SyncModule for EmptyWorldModule {
                 &self.exclude_scratch,
                 ctx.budget,
             );
+            self.maybe_log_slab_discoveries(ctx.logger);
+            if let Some(reason) = report.early_return {
+                self.maybe_log_early_return(ctx.logger, reason);
+            }
             let p = u64::from(report.peds_removed);
             let v = u64::from(report.vehicles_removed);
             self.window_peds_removed += p;
@@ -545,6 +629,8 @@ mod tests {
         clear_calls: Vec<(f32, Vec<u64>)>,
         next_report: ClearStepReport,
         resets: u32,
+        veh_slab_diag: Option<PoolSlabDiscovery>,
+        ped_slab_diag: Option<PoolSlabDiscovery>,
     }
 
     struct FakePopBackend {
@@ -612,6 +698,14 @@ mod tests {
         fn reset_clearer(&mut self) {
             self.state.lock().unwrap().resets += 1;
         }
+
+        fn last_veh_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+            self.state.lock().unwrap().veh_slab_diag
+        }
+
+        fn last_ped_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+            self.state.lock().unwrap().ped_slab_diag
+        }
     }
 
     fn sample_start_info() -> SessionStartInfo {
@@ -678,6 +772,7 @@ mod tests {
             peds_removed: 2,
             vehicles_removed: 1,
             slots_scanned: 96,
+            early_return: None,
         });
         let mut m = EmptyWorldModule::with_backend(Box::new(backend), Arc::clone(&enabled), None);
 
@@ -821,6 +916,7 @@ mod tests {
             peds_removed: 3,
             vehicles_removed: 2,
             slots_scanned: 96,
+            early_return: None,
         });
         let mut m = EmptyWorldModule::with_backend(
             Box::new(backend),
@@ -859,5 +955,89 @@ mod tests {
             .position(|&n| n == "empty_world")
             .expect("empty_world");
         assert!(ew_idx > veh_idx && ew_idx > ped_idx && ew_idx > prot_idx, "{names:?}");
+    }
+
+    #[test]
+    fn logs_pool_slab_discovery_once_and_early_return_first_time_per_reason() {
+        use gottwoapples_game::mem::{PoolLoadError, PoolLoadFailureKind, PoolSlab};
+
+        world::clear();
+        let dir = tempdir().expect("tempdir");
+        let log_path = dir.path().join("mp.log");
+        let prof_path = dir.path().join("profile.log");
+        let log = LogHandle::start(log_path.clone(), prof_path);
+
+        let veh_slab =
+            PoolSlab::from_raw(0x1000_0000, 0x2000_0000, 0x1800, 512, 0x3000_0000, 0x8000_0000)
+                .expect("veh slab");
+        let ped_err = PoolLoadError {
+            kind: PoolLoadFailureKind::FlagsHeadUnreadable,
+            probe_addr: 0x4000_0000,
+            pool_ptr: 0x1100_0000,
+            storage: 0x2100_0000,
+            elem_size: 0x2000,
+            max_count: 256,
+            flags_ptr: 0x4000_0000,
+            valid_mask: 0x8000_0000,
+        };
+
+        let enabled = Arc::new(AtomicBool::new(true));
+        let (backend, state) = FakePopBackend::new(ClearStepReport::early(
+            ClearEarlyReturn::BothPoolSlabsUnavailable,
+        ));
+        {
+            let mut st = state.lock().unwrap();
+            st.veh_slab_diag = Some(PoolSlabDiscovery::Loaded(veh_slab));
+            st.ped_slab_diag = Some(PoolSlabDiscovery::Failed(ped_err));
+        }
+
+        let mut m = EmptyWorldModule::with_backend(
+            Box::new(backend),
+            Arc::clone(&enabled),
+            Some(log.clone()),
+        );
+
+        let t0 = Instant::now();
+        // Session 1: repeat same early-return reason 3 times -> logged once; then switch reason -> logged once.
+        m.on_session_start(&sample_start_info());
+        for i in 0..3 {
+            run_tick(&mut m, t0 + Duration::from_millis(i * 16), Some(&log));
+        }
+        state.lock().unwrap().next_report =
+            ClearStepReport::early(ClearEarlyReturn::LocalPedNullOrLow);
+        for i in 3..5 {
+            run_tick(&mut m, t0 + Duration::from_millis(i * 16), Some(&log));
+        }
+        m.on_session_end("Done 1");
+
+        // Session 2: slab discovery and early-return logs reset for the new session.
+        m.on_session_start(&sample_start_info());
+        run_tick(&mut m, t0 + Duration::from_millis(100), Some(&log));
+        m.on_session_end("Done 2");
+
+        log.shutdown();
+        let text = std::fs::read_to_string(&log_path).expect("read log");
+        assert_eq!(
+            text.matches("[empty_world] vehicle_pool slab: ok (").count(),
+            2,
+            "expected once per session:\n{text}"
+        );
+        assert_eq!(
+            text.matches("[empty_world] ped_pool slab: failed (flags_head_unreadable").count(),
+            2,
+            "expected once per session:\n{text}"
+        );
+        assert_eq!(
+            text.matches("[empty_world] clear step returned early: both_pool_slabs_unavailable")
+                .count(),
+            1,
+            "expected first-time-per-reason in session 1:\n{text}"
+        );
+        assert_eq!(
+            text.matches("[empty_world] clear step returned early: local_ped_null_or_low")
+                .count(),
+            2,
+            "expected once in session 1 + once in session 2:\n{text}"
+        );
     }
 }

@@ -1231,6 +1231,36 @@ unsafe extern "system" fn hooked_execute_command_lists(
 /// `ResizeBuffers`/`ResizeBuffers1` + `ID3D12CommandQueue::ExecuteCommandLists` #10), and
 /// immediately destroys all temporary dummy objects.
 pub(crate) fn install_late_dummy_swapchain_fallback() -> Result<bool, HubError> {
+    install_late_dummy_swapchain_fallback_with(false)
+}
+
+/// Takes over Present hosting when our `dxgi.dll` proxy is loaded but never presents a frame
+/// (seen under launchers that route the swapchain past the proxy, e.g. through Streamline):
+/// installs the dummy-swapchain vtable hooks using the SYSTEM `dxgi.dll` (not the proxy loaded
+/// under that name), so the patched vtable is the one the game's real swapchain uses.
+///
+/// Call only after confirming the proxy dispatched no frames for a while; if both ever present,
+/// subscribers' `on_frame` would run twice per frame. Never call inside `DllMain`.
+pub fn take_over_from_silent_dxgi_proxy() -> Result<bool, HubError> {
+    let _ = pin_current_module(take_over_from_silent_dxgi_proxy as *const () as *const c_void);
+    install_late_dummy_swapchain_fallback_with(true)
+}
+
+/// Loads `%SystemRoot%\System32\dxgi.dll` by full path (a separate module from any proxy).
+fn load_system_dxgi() -> *mut c_void {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return std::ptr::null_mut();
+    }
+    let mut path: Vec<u16> = buf[..n].to_vec();
+    path.extend("\\dxgi.dll\0".encode_utf16());
+    unsafe { LoadLibraryW(path.as_ptr()) as *mut c_void }
+}
+
+fn install_late_dummy_swapchain_fallback_with(system_dxgi: bool) -> Result<bool, HubError> {
     if SWAPCHAIN_CAPTURED.load(Ordering::Acquire) {
         return Ok(false);
     }
@@ -1244,12 +1274,16 @@ pub(crate) fn install_late_dummy_swapchain_fallback() -> Result<bool, HubError> 
             LoadLibraryA(b"d3d12.dll\0".as_ptr())
         }
     };
-    let dxgi_h = unsafe {
-        let h = GetModuleHandleA(b"dxgi.dll\0".as_ptr());
-        if !h.is_null() {
-            h
-        } else {
-            LoadLibraryA(b"dxgi.dll\0".as_ptr())
+    let dxgi_h = if system_dxgi {
+        load_system_dxgi()
+    } else {
+        unsafe {
+            let h = GetModuleHandleA(b"dxgi.dll\0".as_ptr());
+            if !h.is_null() {
+                h
+            } else {
+                LoadLibraryA(b"dxgi.dll\0".as_ptr())
+            }
         }
     };
     if d3d12_h.is_null() || dxgi_h.is_null() {

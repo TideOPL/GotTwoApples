@@ -96,7 +96,14 @@ fn handles() -> &'static Mutex<RuntimeHandles> {
 // Present Callbacks (zero work when nothing is shown)
 // ---------------------------------------------------------------------------
 
+/// Frames any Present host dispatched to us (used to detect a loaded-but-silent menu proxy).
+static PRESENT_FRAMES_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long the game must be ticking with zero Present frames before MP takes over hosting.
+const SILENT_PROXY_TAKEOVER_AFTER: Duration = Duration::from_secs(15);
+
 unsafe extern "system" fn mp_present_on_frame(_user_data: usize) {
+    PRESENT_FRAMES_SEEN.fetch_add(1, Ordering::Relaxed);
     let prof = profiler();
     if !prof.is_enabled() {
         return;
@@ -405,7 +412,7 @@ fn run_ui_input_loop(
     hub: &'static HookHub,
     config: MpConfig,
     initial_about: AboutSnapshot,
-    host_mode: Option<PresentHostMode>,
+    mut host_mode: Option<PresentHostMode>,
     paths: MpPaths,
     logger: LogHandle,
 ) {
@@ -433,9 +440,38 @@ fn run_ui_input_loop(
     // Poll at ~125 Hz (8 ms) for responsive toggle, key repeat, and larp_hold heartbeat.
     let poll_interval = Duration::from_millis(8);
 
+    // Silent-proxy watchdog: our menu's dxgi.dll can be loaded yet never see the swapchain
+    // (e.g. VODKA routes it through Streamline). Then nothing draws and the window is never
+    // subclassed, so the MP menu looks dead. Take over Present hosting ourselves.
+    let mut silent_proxy_since: Option<Instant> = None;
+    let mut silent_proxy_checked = !matches!(host_mode, Some(PresentHostMode::DeferredToDxgiProxy));
+
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         let now = Instant::now();
         let now_ms = monotonic_ms();
+
+        if !silent_proxy_checked {
+            if PRESENT_FRAMES_SEEN.load(Ordering::Relaxed) > 0 {
+                silent_proxy_checked = true;
+            } else if bridge.is_main_tick_active() {
+                let since = *silent_proxy_since.get_or_insert(now);
+                if now.duration_since(since) >= SILENT_PROXY_TAKEOVER_AFTER {
+                    silent_proxy_checked = true;
+                    match gottwoapples_hookhub::present_host::take_over_from_silent_dxgi_proxy() {
+                        Ok(_) => {
+                            logger.important(format!(
+                                "Menu dxgi.dll is loaded but drew no frames in {}s of gameplay (another launcher owns the swapchain?): MP now hosts Present itself",
+                                SILENT_PROXY_TAKEOVER_AFTER.as_secs()
+                            ));
+                            host_mode = Some(PresentHostMode::StandaloneLateFallbackInstalled);
+                        }
+                        Err(e) => logger.error(format!(
+                            "Menu dxgi.dll drew no frames and the Present takeover failed: {e}; the MP menu cannot draw. Remove bin\\dxgi.dll from this game folder."
+                        )),
+                    }
+                }
+            }
+        }
 
         // Keep HookHub's shared LarpCity pad-hold heartbeat & 1500 ms release latch ticking.
         let _ = hub.tick_shared_larp_hold(now_ms);
@@ -505,7 +541,7 @@ fn run_ui_input_loop(
                 MenuSessionAction::StartHosting => {
                     host_error = None;
                     if let Some(prev) = active_net.take() {
-                        prev.leave();
+                        prev.leave_in_background();
                     }
                     bridge.clear_connection();
                     host_mgr.stop();
@@ -550,7 +586,7 @@ fn run_ui_input_loop(
                 MenuSessionAction::StopHosting | MenuSessionAction::Leave => {
                     host_error = None;
                     if let Some(prev) = active_net.take() {
-                        prev.leave();
+                        prev.leave_in_background();
                     }
                     bridge.clear_connection();
                     if host_mgr.is_hosting() {
@@ -573,7 +609,7 @@ fn run_ui_input_loop(
                     match parse_join_target(&raw) {
                         Ok(target) => {
                             if let Some(prev) = active_net.take() {
-                                prev.leave();
+                                prev.leave_in_background();
                             }
                             bridge.clear_connection();
                             host_mgr.stop();
@@ -629,7 +665,7 @@ fn run_ui_input_loop(
         // the previous session's "Disconnected" right after a new Join).
         if active_net.as_ref().is_some_and(|n| n.is_finished()) {
             if let Some(prev) = active_net.take() {
-                prev.leave();
+                prev.leave_in_background();
             }
             if host_mgr.is_hosting() {
                 host_mgr.stop();
