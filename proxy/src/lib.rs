@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HWND};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleA, GetModuleHandleW,
     GetProcAddress, LoadLibraryW,
@@ -50,10 +50,6 @@ use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, INFINITE, WaitForSingleObject,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GWLP_WNDPROC, SetWindowLongPtrW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_MOUSEWHEEL, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const NUM_ALLOCS: usize = 4;
@@ -285,10 +281,20 @@ pub extern "system" fn DllMain(hinst: *mut c_void, reason: u32, reserved: *mut c
         unsafe {
             let _ = DisableThreadLibraryCalls(hinst);
         }
-    } else if reason == 0 && reserved.is_null() {
-        // DLL_PROCESS_DETACH via dynamic FreeLibrary (skip when process is terminating so we
-        // never call FreeLibrary on plugin DLLs while the OS loader tears down the process).
-        menyoo_dx12::shutdown();
+    } else if reason == 0 {
+        if !reserved.is_null() {
+            // Process terminating: single atomic store so HookHub drops skip in_flight spins.
+            gottwoapples_hookhub::unregister_fast_on_process_exit();
+        } else {
+            // DLL_PROCESS_DETACH via dynamic FreeLibrary (skip when process is terminating so we
+            // never call FreeLibrary on plugin DLLs while the OS loader tears down the process).
+            if let Some(tokens) = MENU_PRESENT_TOKENS.get()
+                && let Ok(mut guard) = tokens.lock()
+            {
+                guard.clear();
+            }
+            menyoo_dx12::shutdown();
+        }
     }
     1
 }
@@ -959,12 +965,109 @@ fn current_exe_name() -> String {
     }
 }
 
+static MENU_POSTFX_WANTS_DRAW: AtomicBool = AtomicBool::new(false);
+static MENU_OVERLAY_WANTS_DRAW: AtomicBool = AtomicBool::new(false);
+static MENU_PRESENT_TOKENS: OnceLock<Mutex<Vec<gottwoapples_hookhub::PresentToken>>> =
+    OnceLock::new();
+
+unsafe extern "system" fn menu_present_on_frame(_user_data: usize) {
+    menyoo_dx12::note_present_frame();
+    menyoo_dx12::profiler::note_present();
+    MENU_POSTFX_WANTS_DRAW.store(
+        menyoo_dx12::live_postfx_params().is_some(),
+        Ordering::Release,
+    );
+    MENU_OVERLAY_WANTS_DRAW.store(menyoo_dx12::has_overlay_to_draw(), Ordering::Release);
+}
+
+unsafe extern "system" fn menu_present_record_postfx(
+    ctx: *const gottwoapples_hookhub::PresentFrameCtx,
+    _user_data: usize,
+) -> u8 {
+    if ctx.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*ctx };
+    let Some(device) = (unsafe { ID3D12Device::from_raw_borrowed(&ctx.device) }) else {
+        return 0;
+    };
+    let Some(list) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&ctx.cmd_list) }) else {
+        return 0;
+    };
+    let Some(back) = (unsafe { ID3D12Resource::from_raw_borrowed(&ctx.backbuffer) }) else {
+        return 0;
+    };
+    let format = DXGI_FORMAT(ctx.dxgi_format as i32);
+    u8::from(menyoo_dx12::record_present_postfx(device, list, back, format))
+}
+
+unsafe extern "system" fn menu_present_record_overlay(
+    ctx: *const gottwoapples_hookhub::PresentFrameCtx,
+    _user_data: usize,
+) -> u8 {
+    if ctx.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*ctx };
+    let Some(device) = (unsafe { ID3D12Device::from_raw_borrowed(&ctx.device) }) else {
+        return 0;
+    };
+    let Some(list) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&ctx.cmd_list) }) else {
+        return 0;
+    };
+    let Some(back) = (unsafe { ID3D12Resource::from_raw_borrowed(&ctx.backbuffer) }) else {
+        return 0;
+    };
+    let format = DXGI_FORMAT(ctx.dxgi_format as i32);
+    let _d = menyoo_dx12::profiler::scope(menyoo_dx12::profiler::Sect::OverlayDraw);
+    u8::from(menyoo_dx12::record_present_overlay(
+        device,
+        list,
+        back,
+        format,
+        (ctx.width, ctx.height),
+    ))
+}
+
+fn register_menu_with_hookhub() {
+    let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() else {
+        return;
+    };
+    let _ = hub.claim_present_host(true);
+    let tokens = MENU_PRESENT_TOKENS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = tokens.lock()
+        && guard.is_empty()
+    {
+        if let Ok(tok) = hub.register_present(gottwoapples_hookhub::PresentCallbacks {
+            priority: gottwoapples_hookhub::PRESENT_PRIORITY_POSTFX,
+            wants_draw: &MENU_POSTFX_WANTS_DRAW as *const AtomicBool,
+            on_frame: Some(menu_present_on_frame),
+            record: menu_present_record_postfx,
+            on_resize: None,
+            user_data: 0,
+        }) {
+            guard.push(tok);
+        }
+        if let Ok(tok) = hub.register_present(gottwoapples_hookhub::PresentCallbacks {
+            priority: gottwoapples_hookhub::PRESENT_PRIORITY_MENU,
+            wants_draw: &MENU_OVERLAY_WANTS_DRAW as *const AtomicBool,
+            on_frame: None,
+            record: menu_present_record_overlay,
+            on_resize: None,
+            user_data: 0,
+        }) {
+            guard.push(tok);
+        }
+    }
+}
+
 fn boot_menyoo_proxy_once() {
     PROXY_BOOTED.call_once(|| {
         let stuff_dir = DLL_DIR.get().map(|d| menyoo_dx12::config::stuff_dir_in(d));
         if !menyoo_dx12::enable_proxy_mode(stuff_dir) {
             return;
         }
+        register_menu_with_hookhub();
         install_host_input_iat_hooks();
         let open_vk = menyoo_dx12::open_key_vk();
         let stuff = menyoo_dx12::config::resolve_stuff_dir();
@@ -1506,6 +1609,9 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     } else {
         std::ptr::null_mut()
     };
+    if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() {
+        hub.set_active_swapchain(sc_raw, hwnd as *mut c_void);
+    }
     if !hwnd.is_null() {
         install_wheel_subclass(hwnd);
     }
@@ -1636,18 +1742,25 @@ fn transition_barrier(
 }
 
 fn composite_on_swapchain(sc_raw: *mut c_void) {
-    menyoo_dx12::note_present_frame();
-    menyoo_dx12::profiler::note_present();
+    let hub = gottwoapples_hookhub::HookHub::attach_or_create().ok();
+    if let Some(hub) = hub {
+        hub.notify_present_frame();
+    } else {
+        menyoo_dx12::note_present_frame();
+        menyoo_dx12::profiler::note_present();
+    }
     if !FIRST_PRESENT_LOGGED.swap(true, Ordering::Relaxed) {
         proxy_log("[GotTwoApples] SwapChain Present active — overlay ready! Press your open key (default F7) or RB + D-Pad Left.");
     }
 
-    let want_postfx = menyoo_dx12::live_postfx_params().is_some();
-    let want_overlay = menyoo_dx12::has_overlay_to_draw();
+    let any_draw = hub.map_or_else(
+        || menyoo_dx12::live_postfx_params().is_some() || menyoo_dx12::has_overlay_to_draw(),
+        |h| h.any_present_wants_draw(),
+    );
     let want_fps = menyoo_dx12::wants_fps_telemetry();
     // Ultra-fast 0.00 ms closed-menu passthrough: ZERO mutex locks, ZERO OS memory queries,
     // and ZERO Direct-queue `ExecuteCommandLists` / `Signal` submits (preserves Smooth Motion / FG!).
-    if !want_postfx && !want_overlay && !want_fps {
+    if !any_draw && !want_fps {
         return;
     }
 
@@ -1703,7 +1816,7 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         }
     }
 
-    if !want_postfx && !want_overlay {
+    if !any_draw {
         return;
     }
 
@@ -1753,14 +1866,33 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     let b_in = transition_barrier(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     unsafe { ctx.cmd_list.ResourceBarrier(&[b_in]) };
 
-    let mut drew = false;
-    if want_postfx {
-        drew |= menyoo_dx12::record_present_postfx(&ctx.device, &ctx.cmd_list, &back, format);
-    }
-    if want_overlay {
-        let _d = menyoo_dx12::profiler::scope(menyoo_dx12::profiler::Sect::OverlayDraw);
-        drew |= menyoo_dx12::record_present_overlay(&ctx.device, &ctx.cmd_list, &back, format, size);
-    }
+    let drew = if let Some(hub) = hub {
+        let frame_ctx = gottwoapples_hookhub::PresentFrameCtx {
+            struct_size: std::mem::size_of::<gottwoapples_hookhub::PresentFrameCtx>() as u32,
+            width: size.0,
+            height: size.1,
+            dxgi_format: format.0 as u32,
+            backbuffer_index: back_idx,
+            _pad: 0,
+            device: ctx.device.as_raw(),
+            queue: ctx.queue.as_raw(),
+            cmd_list: ctx.cmd_list.as_raw(),
+            backbuffer: back.as_raw(),
+            swapchain: swapchain3.as_raw(),
+            hwnd: ctx.hwnd as *mut c_void,
+        };
+        unsafe { hub.dispatch_present(&frame_ctx) }
+    } else {
+        let mut d = false;
+        if menyoo_dx12::live_postfx_params().is_some() {
+            d |= menyoo_dx12::record_present_postfx(&ctx.device, &ctx.cmd_list, &back, format);
+        }
+        if menyoo_dx12::has_overlay_to_draw() {
+            let _d = menyoo_dx12::profiler::scope(menyoo_dx12::profiler::Sect::OverlayDraw);
+            d |= menyoo_dx12::record_present_overlay(&ctx.device, &ctx.cmd_list, &back, format, size);
+        }
+        d
+    };
 
     let b_out = transition_barrier(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     unsafe { ctx.cmd_list.ResourceBarrier(&[b_out]) };
@@ -1885,6 +2017,9 @@ fn drain_swapchain_before_resize(sc_raw: *mut c_void) {
     {
         ctx.wait_idle();
     }
+    if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() {
+        unsafe { hub.dispatch_resize(sc_raw) };
+    }
 }
 
 unsafe extern "system" fn hooked_resize_buffers(
@@ -1945,825 +2080,62 @@ unsafe extern "system" fn hooked_resize_buffers1(
 }
 
 // ---------------------------------------------------------------------------
-// HWND Subclass for Smooth Mouse-Wheel Scrolling & Open-Menu Key Suppression
-// ---------------------------------------------------------------------------
-
-static ORIG_WNDPROCS: OnceLock<Mutex<HashMap<usize, isize>>> = OnceLock::new();
-static FAST_WNDPROC_HWND: AtomicUsize = AtomicUsize::new(0);
-static FAST_WNDPROC_FN: AtomicUsize = AtomicUsize::new(0);
-
-fn orig_wndprocs() -> &'static Mutex<HashMap<usize, isize>> {
-    ORIG_WNDPROCS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn install_wheel_subclass(hwnd: HWND) {
-    let key = hwnd as usize;
-    let Ok(mut map) = orig_wndprocs().lock() else {
-        return;
-    };
-    if map.contains_key(&key) {
-        return;
-    }
-    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proxy_wndproc as *const () as isize) };
-    if prev != 0 {
-        map.insert(key, prev);
-        if FAST_WNDPROC_HWND.load(Ordering::Relaxed) == 0 {
-            FAST_WNDPROC_FN.store(prev as usize, Ordering::Relaxed);
-            FAST_WNDPROC_HWND.store(key, Ordering::Release);
-        }
-    }
-}
-
-unsafe extern "system" fn proxy_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_MOUSEWHEEL {
-        let delta = ((wparam >> 16) as u16) as i16 as i32;
-        menyoo_dx12::notify_mouse_wheel(delta);
-        if menyoo_dx12::is_open() {
-            return 0;
-        }
-    }
-    if matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
-        if menyoo_dx12::blocks_game_vk((wparam & 0xFFFF) as u32) {
-            return 0;
-        }
-    }
-    if matches!(msg, WM_CHAR | WM_SYSCHAR) && menyoo_dx12::blocks_game_char() {
-        return 0;
-    }
-    let key = hwnd as usize;
-    let prev = if FAST_WNDPROC_HWND.load(Ordering::Acquire) == key {
-        FAST_WNDPROC_FN.load(Ordering::Relaxed) as isize
-    } else {
-        orig_wndprocs()
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&key).copied())
-            .unwrap_or(0)
-    };
-    if prev != 0 {
-        let f: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
-            unsafe { std::mem::transmute(prev) };
-        return unsafe { CallWindowProcW(Some(f), hwnd, msg, wparam, lparam) };
-    }
-    0
-}
-
-// ---------------------------------------------------------------------------
-// Crash-Safe Host PE IAT Input Hooks (Arrow Keys + Controller D-Pad Isolation)
+// Shared HWND Subclass & Host PE IAT Input Hooks (via gottwoapples-hookhub)
 // ---------------------------------------------------------------------------
 
 static INPUT_IAT_HOOKED: Once = Once::new();
 
-static ORIG_GET_ASYNC_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_GET_KEYBOARD_STATE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_GET_RAW_INPUT_DATA: AtomicUsize = AtomicUsize::new(0);
-static ORIG_XINPUT_1_4: AtomicUsize = AtomicUsize::new(0);
-static ORIG_XINPUT_1_4_EX: AtomicUsize = AtomicUsize::new(0);
-static ORIG_XINPUT_9_1_0: AtomicUsize = AtomicUsize::new(0);
-static ORIG_XINPUT_1_3: AtomicUsize = AtomicUsize::new(0);
-static ORIG_XINPUT_1_3_EX: AtomicUsize = AtomicUsize::new(0);
-static ORIG_HIDP_GET_USAGE_VALUE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_HIDP_GET_USAGES: AtomicUsize = AtomicUsize::new(0);
-
-type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
-type GetKeyStateFn = unsafe extern "system" fn(i32) -> i16;
-type GetKeyboardStateFn = unsafe extern "system" fn(*mut u8) -> i32;
-type GetRawInputDataFn =
-    unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32;
-type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
-type HidPGetUsageValueFn = unsafe extern "system" fn(
-    u32,
-    u16,
-    u16,
-    u16,
-    *mut u32,
-    *mut c_void,
-    *mut u8,
-    u32,
-) -> i32;
-type HidPGetUsagesFn = unsafe extern "system" fn(
-    u32,
-    u16,
-    u16,
-    *mut u16,
-    *mut u32,
-    *mut c_void,
-    *mut u8,
-    u32,
-) -> i32;
-
-const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
-const HIDP_INPUT_REPORT: u32 = 0;
-const HID_USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
-const HID_USAGE_GENERIC_HATSWITCH: u16 = 0x39;
-const HID_USAGE_PAGE_BUTTON: u16 = 0x09;
-const HID_HATSWITCH_NEUTRAL: u32 = 8;
-
-const RID_INPUT: u32 = 0x1000_0003;
-const RIM_TYPEKEYBOARD: u32 = 1;
-const XINPUT_DPAD_LEFT: u16 = 0x0004;
-const XINPUT_RB: u16 = 0x0200;
-
-#[repr(C)]
-struct RawInputHeader {
-    dw_type: u32,
-    dw_size: u32,
-    h_device: *mut c_void,
-    w_param: usize,
-}
-
-#[repr(C)]
-struct RawKeyboard {
-    make_code: u16,
-    flags: u16,
-    reserved: u16,
-    vkey: u16,
-    message: u32,
-    extra_information: u32,
-}
-
-#[repr(C)]
-struct RawInputKeyboardPacket {
-    header: RawInputHeader,
-    keyboard: RawKeyboard,
-}
-
-#[repr(C)]
-struct XInputGamepad {
-    w_buttons: u16,
-    b_left_trigger: u8,
-    b_right_trigger: u8,
-    s_thumb_lx: i16,
-    s_thumb_ly: i16,
-    s_thumb_rx: i16,
-    s_thumb_ry: i16,
-}
-
-#[repr(C)]
-struct XInputState {
-    dw_packet_number: u32,
-    gamepad: XInputGamepad,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ImageImportDescriptor {
-    original_first_thunk: u32,
-    time_date_stamp: u32,
-    forwarder_chain: u32,
-    name: u32,
-    first_thunk: u32,
-}
-
-unsafe extern "system" fn hook_get_async_key_state(vk: i32) -> i16 {
-    if vk >= 0 && menyoo_dx12::blocks_game_vk(vk as u32) {
-        return 0;
-    }
-    let orig_ptr = ORIG_GET_ASYNC_KEY_STATE.load(Ordering::Acquire);
-    if orig_ptr == 0 {
-        return 0;
-    }
-    let orig: GetAsyncKeyStateFn = unsafe { std::mem::transmute(orig_ptr) };
-    unsafe { orig(vk) }
-}
-
-unsafe extern "system" fn hook_get_key_state(vk: i32) -> i16 {
-    if vk >= 0 && menyoo_dx12::blocks_game_vk(vk as u32) {
-        return 0;
-    }
-    let orig_ptr = ORIG_GET_KEY_STATE.load(Ordering::Acquire);
-    if orig_ptr == 0 {
-        return 0;
-    }
-    let orig: GetKeyStateFn = unsafe { std::mem::transmute(orig_ptr) };
-    unsafe { orig(vk) }
-}
-
-unsafe extern "system" fn hook_get_keyboard_state(lp_key_state: *mut u8) -> i32 {
-    let orig_ptr = ORIG_GET_KEYBOARD_STATE.load(Ordering::Acquire);
-    if orig_ptr == 0 {
-        return 0;
-    }
-    let orig: GetKeyboardStateFn = unsafe { std::mem::transmute(orig_ptr) };
-    let ok = unsafe { orig(lp_key_state) };
-    if ok != 0 && !lp_key_state.is_null() && menyoo_dx12::enabled() {
-        for vk in 0u32..256u32 {
-            if menyoo_dx12::blocks_game_vk(vk) {
-                unsafe {
-                    *lp_key_state.add(vk as usize) = 0;
-                }
-            }
-        }
-    }
-    ok
-}
-
-unsafe extern "system" fn hook_get_raw_input_data(
-    h_raw_input: *mut c_void,
-    ui_command: u32,
-    p_data: *mut c_void,
-    pcb_size: *mut u32,
-    cb_size_header: u32,
-) -> u32 {
-    let orig_ptr = ORIG_GET_RAW_INPUT_DATA.load(Ordering::Acquire);
-    if orig_ptr == 0 {
-        return u32::MAX;
-    }
-    let orig: GetRawInputDataFn = unsafe { std::mem::transmute(orig_ptr) };
-    let res = unsafe { orig(h_raw_input, ui_command, p_data, pcb_size, cb_size_header) };
-    // Never alter size-query calls (`p_data == NULL`), errors (`u32::MAX`), or non-RID_INPUT reads.
-    if p_data.is_null()
-        || res == u32::MAX
-        || ui_command != RID_INPUT
-        || cb_size_header as usize != std::mem::size_of::<RawInputHeader>()
-        || (res as usize) < std::mem::size_of::<RawInputKeyboardPacket>()
-        || !menyoo_dx12::enabled()
-    {
-        return res;
-    }
-    let pkt = unsafe { &mut *(p_data as *mut RawInputKeyboardPacket) };
-    if pkt.header.dw_type == RIM_TYPEKEYBOARD {
-        let vkey = u32::from(pkt.keyboard.vkey);
-        let suppress = menyoo_dx12::blocks_game_vk(vkey)
-            || (vkey == 0xFF && menyoo_dx12::blocks_game_char());
-        if suppress {
-            pkt.keyboard.make_code = 0;
-            pkt.keyboard.flags = 0;
-            pkt.keyboard.reserved = 0;
-            pkt.keyboard.vkey = 0;
-            pkt.keyboard.message = 0;
-            pkt.keyboard.extra_information = 0;
-        }
-    }
-    res
-}
-
-#[inline]
-unsafe fn xinput_get_state_filtered(
-    orig_slot: &AtomicUsize,
-    dw_user_index: u32,
-    p_state: *mut XInputState,
-) -> u32 {
-    let orig_ptr = orig_slot.load(Ordering::Acquire);
-    if orig_ptr == 0 {
-        return 1167; // ERROR_DEVICE_NOT_CONNECTED
-    }
-    let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_ptr) };
-    let res = unsafe { orig(dw_user_index, p_state) };
-    if res == 0 && !p_state.is_null() && menyoo_dx12::enabled() {
-        let gp = unsafe { &mut (*p_state).gamepad };
-        let suppress_mask =
-            menyoo_dx12::xinput_suppressed_buttons_mask_for(dw_user_index, gp.w_buttons);
-        if suppress_mask != 0 {
-            gp.w_buttons &= !suppress_mask;
-        } else if (gp.w_buttons & (XINPUT_RB | XINPUT_DPAD_LEFT)) == (XINPUT_RB | XINPUT_DPAD_LEFT) {
-            // Suppress D-Pad Left on the exact toggle-chord frame before the 120 Hz poller wakes.
-            gp.w_buttons &= !XINPUT_DPAD_LEFT;
-        }
-    }
-    res
-}
-
-unsafe extern "system" fn hook_xinput_get_state_1_4(
-    dw_user_index: u32,
-    p_state: *mut XInputState,
-) -> u32 {
-    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_4, dw_user_index, p_state) }
-}
-
-unsafe extern "system" fn hook_xinput_get_state_ex_1_4(
-    dw_user_index: u32,
-    p_state: *mut XInputState,
-) -> u32 {
-    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_4_EX, dw_user_index, p_state) }
-}
-
-unsafe extern "system" fn hook_xinput_get_state_9_1_0(
-    dw_user_index: u32,
-    p_state: *mut XInputState,
-) -> u32 {
-    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_9_1_0, dw_user_index, p_state) }
-}
-
-unsafe extern "system" fn hook_xinput_get_state_1_3(
-    dw_user_index: u32,
-    p_state: *mut XInputState,
-) -> u32 {
-    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_3, dw_user_index, p_state) }
-}
-
-unsafe extern "system" fn hook_xinput_get_state_ex_1_3(
-    dw_user_index: u32,
-    p_state: *mut XInputState,
-) -> u32 {
-    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_3_EX, dw_user_index, p_state) }
-}
-
-/// Masks ONLY the HID D-Pad Hat Switch (`UsagePage 0x01 / Usage 0x39 -> 8` neutral) on native
-/// HID/DualSense/DS4 hosts while GotTwoApples is open or toggling, preserving sticks & triggers 100%!
-unsafe extern "system" fn hook_hidp_get_usage_value(
-    report_type: u32,
-    usage_page: u16,
-    link_collection: u16,
-    usage: u16,
-    usage_value: *mut u32,
-    preparsed_data: *mut c_void,
-    report: *mut u8,
-    report_length: u32,
-) -> i32 {
-    let orig_ptr = ORIG_HIDP_GET_USAGE_VALUE.load(Ordering::Acquire);
-    if orig_ptr == 0 {
-        return -1;
-    }
-    let orig: HidPGetUsageValueFn = unsafe { std::mem::transmute(orig_ptr) };
-    let status = unsafe {
-        orig(
-            report_type,
-            usage_page,
-            link_collection,
-            usage,
-            usage_value,
-            preparsed_data,
-            report,
-            report_length,
-        )
-    };
-    if status == HIDP_STATUS_SUCCESS
-        && report_type == HIDP_INPUT_REPORT
-        && usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP
-        && usage == HID_USAGE_GENERIC_HATSWITCH
-        && !usage_value.is_null()
-        && menyoo_dx12::blocks_game_dpad()
-    {
-        unsafe {
-            *usage_value = HID_HATSWITCH_NEUTRAL;
-        }
-    }
-    status
-}
-
-/// Suppresses native HID/DualSense button arrays (`UsagePage 0x09`) strictly during modal
-/// `text_prompt` / `awaiting_rebind` capture (never blocks normal gameplay face buttons!).
-unsafe extern "system" fn hook_hidp_get_usages(
-    report_type: u32,
-    usage_page: u16,
-    link_collection: u16,
-    usage_list: *mut u16,
-    usage_length: *mut u32,
-    preparsed_data: *mut c_void,
-    report: *mut u8,
-    report_length: u32,
-) -> i32 {
-    let orig_ptr = ORIG_HIDP_GET_USAGES.load(Ordering::Acquire);
-    if orig_ptr == 0 {
-        return -1;
-    }
-    let orig: HidPGetUsagesFn = unsafe { std::mem::transmute(orig_ptr) };
-    let status = unsafe {
-        orig(
-            report_type,
-            usage_page,
-            link_collection,
-            usage_list,
-            usage_length,
-            preparsed_data,
-            report,
-            report_length,
-        )
-    };
-    if status == HIDP_STATUS_SUCCESS
-        && report_type == HIDP_INPUT_REPORT
-        && usage_page == HID_USAGE_PAGE_BUTTON
-        && !usage_length.is_null()
-    {
-        if menyoo_dx12::blocks_game_pad_capture() {
-            unsafe {
-                *usage_length = 0;
-            }
-        } else if (menyoo_dx12::blocks_game_shoulder_buttons()
-            || menyoo_dx12::blocks_game_crouch()
-            || menyoo_dx12::is_open())
-            && !usage_list.is_null()
-        {
-            // Grapple FreeCam: drop DualSense/DS4 L1 (5) & R1 (6) so L1 + R1 never opens the weapon wheel.
-            // Red Hulk on foot: drop DualSense/DS4 Circle (3) so crouch never bugs out the non-protagonist skin.
-            // Menu open: drop Square (1) & Triangle (4) (Reset Default / Favorite).
-            let shoulders = menyoo_dx12::blocks_game_shoulder_buttons();
-            let crouch = menyoo_dx12::blocks_game_crouch();
-            let menu = menyoo_dx12::is_open();
-            unsafe {
-                let len = *usage_length as usize;
-                let mut write = 0usize;
-                for read in 0..len {
-                    let u = *usage_list.add(read);
-                    if !((shoulders && (u == 5 || u == 6))
-                        || (crouch && u == 3)
-                        || (menu && (u == 1 || u == 4)))
-                    {
-                        *usage_list.add(write) = u;
-                        write += 1;
-                    }
-                }
-                *usage_length = write as u32;
-            }
-        }
-    }
-    status
-}
-
-fn read_pe_cstr(base: usize, rva: usize, image_size: usize, max_len: usize) -> Option<String> {
-    if rva == 0 || rva >= image_size {
-        return None;
-    }
-    let limit = max_len.min(image_size - rva);
-    let mut bytes = Vec::with_capacity(limit.min(64));
-    for i in 0..limit {
-        let b = menyoo_dx12::trainer::safe_read::<u8>(base.checked_add(rva + i)?)?;
-        if b == 0 {
-            break;
-        }
-        bytes.push(b);
-    }
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn patch_iat_slot(slot_ptr: *mut usize, hook_fn: usize, orig_slot: &AtomicUsize) -> bool {
-    let Some(prev) = menyoo_dx12::trainer::safe_read::<usize>(slot_ptr as usize) else {
-        return false;
-    };
-    if prev == 0 || prev == hook_fn {
-        return false;
-    }
-    // Publish original target BEFORE overwriting the IAT slot so concurrent host threads
-    // immediately observe a valid function pointer on the very first hooked call.
-    let _ = orig_slot.compare_exchange(0, prev, Ordering::AcqRel, Ordering::Acquire);
-
-    let mut old_prot = 0u32;
-    let ok = unsafe {
-        VirtualProtect(
-            slot_ptr.cast(),
-            std::mem::size_of::<usize>(),
-            PAGE_READWRITE,
-            &mut old_prot,
-        ) != 0
-    };
-    if !ok {
-        return false;
-    }
-    unsafe {
-        AtomicUsize::from_ptr(slot_ptr).store(hook_fn, Ordering::Release);
-        let mut tmp = 0u32;
-        let _ = VirtualProtect(
-            slot_ptr.cast(),
-            std::mem::size_of::<usize>(),
-            old_prot,
-            &mut tmp,
-        );
-    }
-    true
-}
-
-#[derive(Clone, Copy)]
-enum IatHookTarget {
-    GetAsyncKeyState,
-    GetKeyState,
-    GetKeyboardState,
-    GetRawInputData,
-    XInput14,
-    XInput14Ex,
-    XInput910,
-    XInput13,
-    XInput13Ex,
-    HidPGetUsageValue,
-    HidPGetUsages,
-}
-
-impl IatHookTarget {
-    fn spec(self) -> (&'static AtomicUsize, usize, &'static str) {
-        match self {
-            Self::GetAsyncKeyState => (
-                &ORIG_GET_ASYNC_KEY_STATE,
-                hook_get_async_key_state as *const () as usize,
-                "user32.dll!GetAsyncKeyState",
-            ),
-            Self::GetKeyState => (
-                &ORIG_GET_KEY_STATE,
-                hook_get_key_state as *const () as usize,
-                "user32.dll!GetKeyState",
-            ),
-            Self::GetKeyboardState => (
-                &ORIG_GET_KEYBOARD_STATE,
-                hook_get_keyboard_state as *const () as usize,
-                "user32.dll!GetKeyboardState",
-            ),
-            Self::GetRawInputData => (
-                &ORIG_GET_RAW_INPUT_DATA,
-                hook_get_raw_input_data as *const () as usize,
-                "user32.dll!GetRawInputData",
-            ),
-            Self::XInput14 => (
-                &ORIG_XINPUT_1_4,
-                hook_xinput_get_state_1_4 as *const () as usize,
-                "xinput1_4.dll!XInputGetState",
-            ),
-            Self::XInput14Ex => (
-                &ORIG_XINPUT_1_4_EX,
-                hook_xinput_get_state_ex_1_4 as *const () as usize,
-                "xinput1_4.dll!#100",
-            ),
-            Self::XInput910 => (
-                &ORIG_XINPUT_9_1_0,
-                hook_xinput_get_state_9_1_0 as *const () as usize,
-                "xinput9_1_0.dll!XInputGetState",
-            ),
-            Self::XInput13 => (
-                &ORIG_XINPUT_1_3,
-                hook_xinput_get_state_1_3 as *const () as usize,
-                "xinput1_3.dll!XInputGetState",
-            ),
-            Self::XInput13Ex => (
-                &ORIG_XINPUT_1_3_EX,
-                hook_xinput_get_state_ex_1_3 as *const () as usize,
-                "xinput1_3.dll!#100",
-            ),
-            Self::HidPGetUsageValue => (
-                &ORIG_HIDP_GET_USAGE_VALUE,
-                hook_hidp_get_usage_value as *const () as usize,
-                "hid.dll!HidP_GetUsageValue",
-            ),
-            Self::HidPGetUsages => (
-                &ORIG_HIDP_GET_USAGES,
-                hook_hidp_get_usages as *const () as usize,
-                "hid.dll!HidP_GetUsages",
-            ),
-        }
+fn install_wheel_subclass(hwnd: HWND) {
+    if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() {
+        let _ = hub.install_wndproc_subclass(hwnd as *mut c_void);
     }
 }
 
-fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget> {
-    match dll_lower {
-        "user32.dll" => match fn_name {
-            "GetAsyncKeyState" => Some(IatHookTarget::GetAsyncKeyState),
-            "GetKeyState" => Some(IatHookTarget::GetKeyState),
-            "GetKeyboardState" => Some(IatHookTarget::GetKeyboardState),
-            "GetRawInputData" => Some(IatHookTarget::GetRawInputData),
-            _ => None,
-        },
-        "xinput1_4.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput14),
-        "xinput9_1_0.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput910),
-        "xinput1_3.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput13),
-        "hid.dll" => match fn_name {
-            "HidP_GetUsageValue" => Some(IatHookTarget::HidPGetUsageValue),
-            "HidP_GetUsages" => Some(IatHookTarget::HidPGetUsages),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn match_iat_by_ordinal(dll_lower: &str, ordinal: u16) -> Option<IatHookTarget> {
-    match (dll_lower, ordinal) {
-        // Verified System32 export ordinals:
-        // xinput1_4.dll & xinput1_3.dll: #2 = XInputGetState, #100 = XInputGetStateEx
-        // xinput9_1_0.dll:               #4 = XInputGetState (#2 is XInputGetCapabilities!)
-        ("xinput1_4.dll", 2) => Some(IatHookTarget::XInput14),
-        ("xinput1_4.dll", 100) => Some(IatHookTarget::XInput14Ex),
-        ("xinput1_3.dll", 2) => Some(IatHookTarget::XInput13),
-        ("xinput1_3.dll", 100) => Some(IatHookTarget::XInput13Ex),
-        ("xinput9_1_0.dll", 4) => Some(IatHookTarget::XInput910),
-        _ => None,
-    }
-}
-
-fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHookTarget> {
-    let resolve_export = |dll_cstr: &[u8], proc_name: *const u8| -> usize {
-        unsafe {
-            let h = GetModuleHandleA(dll_cstr.as_ptr());
-            if h.is_null() {
-                return 0;
-            }
-            GetProcAddress(h, proc_name).map_or(0, |f| f as usize)
-        }
-    };
-    match dll_lower {
-        "user32.dll" => {
-            for (name, target) in [
-                (b"GetAsyncKeyState\0".as_slice(), IatHookTarget::GetAsyncKeyState),
-                (b"GetKeyState\0".as_slice(), IatHookTarget::GetKeyState),
-                (b"GetKeyboardState\0".as_slice(), IatHookTarget::GetKeyboardState),
-                (b"GetRawInputData\0".as_slice(), IatHookTarget::GetRawInputData),
-            ] {
-                if resolve_export(b"user32.dll\0", name.as_ptr()) == iat_addr {
-                    return Some(target);
-                }
-            }
-            None
-        }
-        "xinput1_4.dll" => {
-            if resolve_export(b"xinput1_4.dll\0", b"XInputGetState\0".as_ptr()) == iat_addr {
-                return Some(IatHookTarget::XInput14);
-            }
-            if resolve_export(b"xinput1_4.dll\0", 100usize as *const u8) == iat_addr {
-                return Some(IatHookTarget::XInput14Ex);
-            }
-            None
-        }
-        "xinput9_1_0.dll" => {
-            if resolve_export(b"xinput9_1_0.dll\0", b"XInputGetState\0".as_ptr()) == iat_addr {
-                return Some(IatHookTarget::XInput910);
-            }
-            None
-        }
-        "xinput1_3.dll" => {
-            if resolve_export(b"xinput1_3.dll\0", b"XInputGetState\0".as_ptr()) == iat_addr {
-                return Some(IatHookTarget::XInput13);
-            }
-            if resolve_export(b"xinput1_3.dll\0", 100usize as *const u8) == iat_addr {
-                return Some(IatHookTarget::XInput13Ex);
-            }
-            None
-        }
-        "hid.dll" => {
-            if resolve_export(b"hid.dll\0", b"HidP_GetUsageValue\0".as_ptr()) == iat_addr {
-                return Some(IatHookTarget::HidPGetUsageValue);
-            }
-            if resolve_export(b"hid.dll\0", b"HidP_GetUsages\0".as_ptr()) == iat_addr {
-                return Some(IatHookTarget::HidPGetUsages);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Parses the host executable (`GetModuleHandleW(NULL)`) PE32+ Import Directory and patches
-/// selected keyboard (`user32.dll`) and controller (`xinput*.dll`) IAT slots so GotTwoApples's
-/// Arrow-Key / D-Pad / text-prompt suppression applies cleanly even when the host polls
-/// Win32 / RawInput / XInput directly outside `WndProc`.
+/// Delegates host PE32+ IAT input hooking (user32, xinput*, hid) to gottwoapples-hookhub
+/// so standalone GotTwoApplesMP.dll and co-loaded dxgi.dll share one set of input hooks and
+/// OR their suppression states cleanly. Preserves the exact legacy log lines.
 fn install_host_input_iat_hooks() {
     INPUT_IAT_HOOKED.call_once(|| {
-        let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
-        if base < 0x10000 {
-            proxy_log("[GotTwoApples] Input IAT hook skipped: null host module base.");
+        let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() else {
+            proxy_log("[GotTwoApples] Input IAT hook skipped: HookHub unavailable.");
             return;
-        }
-        let hooked = hook_module_input_iat(base);
-        if hooked.is_empty() {
-            proxy_log("[GotTwoApples] Input IAT scan complete: 0 matching host input imports found.");
-        } else {
-            proxy_log(&format!(
-                "[GotTwoApples] Input IAT hooks installed ({}): {}",
-                hooked.len(),
-                hooked.join(", ")
-            ));
+        };
+        match hub.install_host_input_iat_hooks() {
+            gottwoapples_hookhub::IatInstallOutcome::SkippedNullBase => {
+                proxy_log("[GotTwoApples] Input IAT hook skipped: null host module base.");
+            }
+            gottwoapples_hookhub::IatInstallOutcome::AlreadyInstalledByPeer => {
+                proxy_log("[GotTwoApples] Input IAT hooks already installed by HookHub peer.");
+            }
+            gottwoapples_hookhub::IatInstallOutcome::Installed(hooked) => {
+                if hooked.is_empty() {
+                    proxy_log("[GotTwoApples] Input IAT scan complete: 0 matching host input imports found.");
+                } else {
+                    proxy_log(&format!(
+                        "[GotTwoApples] Input IAT hooks installed ({}): {}",
+                        hooked.len(),
+                        hooked.join(", ")
+                    ));
+                }
+            }
         }
     });
-}
-
-fn hook_module_input_iat(base: usize) -> Vec<&'static str> {
-    let mut hooked = Vec::new();
-    // 1. Validate DOS header (`MZ`) and `e_lfanew`.
-    if menyoo_dx12::trainer::safe_read::<u16>(base) != Some(0x5A4D) {
-        return hooked;
-    }
-    let Some(e_lfanew) = menyoo_dx12::trainer::safe_read::<u32>(base + 0x3C) else {
-        return hooked;
-    };
-    if !(0x40..0x10000).contains(&e_lfanew) {
-        return hooked;
-    }
-    // 2. Validate NT64 signature (`PE\0\0`) and PE32+ optional header magic (`0x020B`).
-    let Some(nt) = base.checked_add(e_lfanew as usize) else {
-        return hooked;
-    };
-    if menyoo_dx12::trainer::safe_read::<u32>(nt) != Some(0x0000_4550) {
-        return hooked;
-    }
-    let opt = nt + 0x18;
-    if menyoo_dx12::trainer::safe_read::<u16>(opt) != Some(0x020B) {
-        return hooked;
-    }
-    let Some(size_of_image) = menyoo_dx12::trainer::safe_read::<u32>(opt + 0x38).map(|v| v as usize)
-    else {
-        return hooked;
-    };
-    if size_of_image < 0x1000 {
-        return hooked;
-    }
-    let Some(num_dirs) = menyoo_dx12::trainer::safe_read::<u32>(opt + 0x6C) else {
-        return hooked;
-    };
-    if num_dirs <= 1 {
-        return hooked;
-    }
-    // DataDirectory[1] = IMAGE_DIRECTORY_ENTRY_IMPORT (offset +0x78 from OptionalHeader).
-    let Some(import_rva) = menyoo_dx12::trainer::safe_read::<u32>(opt + 0x78).map(|v| v as usize)
-    else {
-        return hooked;
-    };
-    if import_rva == 0 || import_rva + std::mem::size_of::<ImageImportDescriptor>() > size_of_image
-    {
-        return hooked;
-    }
-
-    // 3. Walk IMAGE_IMPORT_DESCRIPTOR table with strict bounds checks.
-    const DESC_SIZE: usize = std::mem::size_of::<ImageImportDescriptor>();
-    for desc_idx in 0..1024usize {
-        let Some(desc_rva) = import_rva.checked_add(desc_idx * DESC_SIZE) else {
-            break;
-        };
-        if desc_rva + DESC_SIZE > size_of_image {
-            break;
-        }
-        let Some(desc) =
-            menyoo_dx12::trainer::safe_read::<ImageImportDescriptor>(base + desc_rva)
-        else {
-            break;
-        };
-        if desc.original_first_thunk == 0 && desc.name == 0 && desc.first_thunk == 0 {
-            break;
-        }
-        if desc.name == 0 || desc.first_thunk == 0 {
-            continue;
-        }
-        let Some(dll_raw) = read_pe_cstr(base, desc.name as usize, size_of_image, 256) else {
-            continue;
-        };
-        let dll_base = dll_raw
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(&dll_raw)
-            .to_ascii_lowercase();
-        if !matches!(
-            dll_base.as_str(),
-            "user32.dll" | "xinput1_4.dll" | "xinput9_1_0.dll" | "xinput1_3.dll" | "hid.dll"
-        ) {
-            continue;
-        }
-
-        let iat_base_rva = desc.first_thunk as usize;
-        let ilt_base_rva = desc.original_first_thunk as usize;
-        for thunk_idx in 0..8192usize {
-            let Some(iat_rva) = iat_base_rva.checked_add(thunk_idx * 8) else {
-                break;
-            };
-            if iat_rva + 8 > size_of_image {
-                break;
-            }
-            let Some(iat_val) = menyoo_dx12::trainer::safe_read::<u64>(base + iat_rva) else {
-                break;
-            };
-            if iat_val == 0 {
-                break;
-            }
-
-            let target = if ilt_base_rva != 0 {
-                let Some(ilt_rva) = ilt_base_rva.checked_add(thunk_idx * 8) else {
-                    break;
-                };
-                if ilt_rva + 8 > size_of_image {
-                    break;
-                }
-                let Some(ilt_val) = menyoo_dx12::trainer::safe_read::<u64>(base + ilt_rva) else {
-                    break;
-                };
-                if ilt_val == 0 {
-                    break;
-                }
-                if (ilt_val & (1u64 << 63)) != 0 {
-                    match_iat_by_ordinal(&dll_base, (ilt_val & 0xFFFF) as u16)
-                } else {
-                    let name_rva = (ilt_val as usize).saturating_add(2);
-                    read_pe_cstr(base, name_rva, size_of_image, 128)
-                        .and_then(|fn_name| match_iat_by_name(&dll_base, &fn_name))
-                }
-            } else {
-                match_iat_by_resolved_addr(&dll_base, iat_val as usize)
-            };
-
-            if let Some(t) = target {
-                let (orig_slot, hook_fn, label) = t.spec();
-                if patch_iat_slot((base + iat_rva) as *mut usize, hook_fn, orig_slot) {
-                    hooked.push(label);
-                }
-            }
-        }
-    }
-    hooked
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gottwoapples_hookhub::input::{
+        HID_HATSWITCH_NEUTRAL, HIDP_STATUS_SUCCESS, IatHookTarget, ORIG_GET_ASYNC_KEY_STATE,
+        ORIG_GET_KEY_STATE, ORIG_GET_KEYBOARD_STATE, ORIG_GET_RAW_INPUT_DATA,
+        ORIG_HIDP_GET_USAGE_VALUE, ORIG_HIDP_GET_USAGES, ORIG_XINPUT_1_4, RID_INPUT,
+        RIM_TYPEKEYBOARD, RawInputHeader, RawInputKeyboardPacket, RawKeyboard, XInputGamepad,
+        XInputState, hook_get_async_key_state, hook_get_key_state, hook_get_keyboard_state,
+        hook_get_raw_input_data, hook_hidp_get_usage_value, hook_hidp_get_usages,
+        hook_xinput_get_state_1_4, match_iat_by_name, match_iat_by_ordinal,
+    };
+    use gottwoapples_hookhub::pe_iat::ImageImportDescriptor;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
 
     /// Serializes proxy hook tests that mutate global `ORIG_*` slots or `BRIDGE` atomics.
     static TEST_HOOK_LOCK: Mutex<()> = Mutex::new(());

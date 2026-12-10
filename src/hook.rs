@@ -883,14 +883,14 @@ struct PendingPropLocate {
 }
 
 struct ActiveHook {
+    #[allow(dead_code)]
     callsite: usize,
-    orig_rel32: i32,
-    stub_mem: *mut u8,
+    _token: gottwoapples_hookhub::TickToken,
     base: u64,
     rvas: Arc<RvaTable>,
 }
 
-// SAFETY: `stub_mem` is process-wide executable memory managed solely under `HOOK_STATE`.
+// SAFETY: `TickToken` is `Send + Sync` and `HOOK_STATE` serializes install/uninstall.
 unsafe impl Send for ActiveHook {}
 
 struct ActiveCamHook {
@@ -1051,10 +1051,10 @@ struct TextResolveRequest {
 }
 
 static HOOK_STATE: Mutex<Option<ActiveHook>> = Mutex::new(None);
-static PAUSE_SAFE_HOOK_STATE: Mutex<Option<ActiveCamHook>> = Mutex::new(None);
+static PAUSE_SAFE_HOOK_STATE: Mutex<Option<gottwoapples_hookhub::TickToken>> = Mutex::new(None);
 static PAUSE_SAFE_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PAUSE_SAFE_TICKS: AtomicU64 = AtomicU64::new(0);
-static CAM_HOOK_STATE: Mutex<Option<ActiveCamHook>> = Mutex::new(None);
+static CAM_HOOK_STATE: Mutex<Option<gottwoapples_hookhub::TickToken>> = Mutex::new(None);
 static SKIN_MTX_HOOK_STATE: Mutex<Vec<ActiveCamHook>> = Mutex::new(Vec::new());
 static SKIN_MTX_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
 static SKIN_MTX_LOD_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
@@ -8266,43 +8266,38 @@ fn alloc_near(anchor: usize) -> Option<*mut u8> {
     None
 }
 
-/// Writes the 33-byte Win64-aligned stub:
-/// ```asm
-/// sub rsp, 0x28
-/// mov rax, orig_target
-/// call rax
-/// mov rax, callback
-/// call rax
-/// add rsp, 0x28
-/// ret
-/// ```
-fn write_stub(dst: *mut u8, orig_target: usize, callback: usize) {
-    let mut code = [0u8; 33];
-    // sub rsp, 0x28
-    code[0..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
-    // mov rax, orig_target
-    code[4..6].copy_from_slice(&[0x48, 0xB8]);
-    code[6..14].copy_from_slice(&(orig_target as u64).to_le_bytes());
-    // call rax
-    code[14..16].copy_from_slice(&[0xFF, 0xD0]);
-    // mov rax, callback
-    code[16..18].copy_from_slice(&[0x48, 0xB8]);
-    code[18..26].copy_from_slice(&(callback as u64).to_le_bytes());
-    // call rax
-    code[26..28].copy_from_slice(&[0xFF, 0xD0]);
-    // add rsp, 0x28
-    code[28..32].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
-    // ret
-    code[32] = 0xC3;
-
-    // SAFETY: `dst` points to a fresh 4 KiB RWX page from `VirtualAlloc`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-        let _ = FlushInstructionCache(GetCurrentProcess(), dst.cast(), code.len());
+/// Maps [`gottwoapples_hookhub::HubError`] onto stable diagnostic messages matching GotTwoApples logs.
+fn map_hub_err(err: gottwoapples_hookhub::HubError) -> &'static str {
+    use gottwoapples_hookhub::HubError;
+    match err {
+        HubError::MappingCreateFailed(_) => "HookHub shared mapping creation failed",
+        HubError::AbiMismatch { .. } => "HookHub ABI version mismatch",
+        HubError::UnreadableCallsite => "Callsite page unreadable",
+        HubError::InvalidCallsiteOpcode(_) => "Callsite byte is not CALL rel32 (0xE8) — build mismatch",
+        HubError::ForeignInlineDetour(_) => "Foreign inline detour at callsite — aborted for safety",
+        HubError::CallsiteTargetMismatch { .. } => "Callsite target does not match rvas.json — aborted for safety",
+        HubError::CallsiteAddressMismatch { .. } => "HookHub callsite already installed at a different address",
+        HubError::NearStubAllocFailed => "Failed to allocate near ±2 GB executable stub",
+        HubError::VirtualProtectFailed(_) => "VirtualProtect on callsite failed",
+        HubError::SlotsFull => "HookHub callback slots full",
+        HubError::LatePresentFallbackFailed => "HookHub late present fallback failed",
     }
 }
 
-/// Installs the self-validating 5-byte `CALL rel32` main-thread hook using RVAs from `rvas.json`.
+unsafe extern "system" fn menyoo_main_tick_trampoline_hub(_user_data: usize) {
+    menyoo_main_tick_trampoline();
+}
+
+unsafe extern "system" fn menyoo_pause_safe_tick_trampoline_hub(_user_data: usize) {
+    menyoo_pause_safe_tick_trampoline();
+}
+
+unsafe extern "system" fn menyoo_cam_fov_post_update_hub(_user_data: usize) {
+    menyoo_cam_fov_post_update();
+}
+
+/// Installs the self-validating 5-byte `CALL rel32` main-thread hook via `gottwoapples-hookhub`
+/// using RVAs from `rvas.json`.
 pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
     if base == 0 {
         return Err("Offline preview mode (launch title to install hook)");
@@ -8318,24 +8313,12 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
     let callsite = (base + rvas.main_tick_callsite) as usize;
     let expected_target = (base + rvas.main_tick_orig_target) as usize;
 
-    // 1. Validate exact 5-byte `E8 rel32` instruction before touching anything!
-    let opcode = trainer::safe_read::<u8>(callsite).ok_or("Callsite page unreadable")?;
-    if opcode != 0xE8 {
-        return Err("Callsite byte is not CALL rel32 (0xE8) — build mismatch");
-    }
-    let orig_rel32 = trainer::safe_read::<i32>(callsite + 1).ok_or("Callsite rel32 unreadable")?;
-    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
-    if actual_target != expected_target {
-        return Err("Callsite target does not match rvas.json — aborted for safety");
-    }
-
     install_raw_callsite(
         callsite,
-        orig_rel32,
         expected_target,
         base,
         rvas.clone(),
-        menyoo_main_tick_trampoline as *const () as usize,
+        menyoo_main_tick_trampoline_hub,
         &mut guard,
     )?;
 
@@ -8740,59 +8723,24 @@ fn install_pause_safe_hook(base: u64, rvas: &RvaTable) {
     if pguard.is_some() {
         return;
     }
-    let callsite = (base + rvas.pause_safe_tick_callsite) as usize;
-    let expected_target = (base + rvas.pause_safe_tick_orig_target) as usize;
-    let Some(opcode) = trainer::safe_read::<u8>(callsite) else {
+    let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() else {
         return;
     };
-    if opcode != 0xE8 {
-        return;
-    }
-    let Some(orig_rel32) = trainer::safe_read::<i32>(callsite + 1) else {
+    let spec = gottwoapples_hookhub::CallsiteSpec {
+        kind: gottwoapples_hookhub::CallsiteKind::PauseSafeTick,
+        callsite_addr: (base + rvas.pause_safe_tick_callsite) as usize,
+        expected_orig_target: (base + rvas.pause_safe_tick_orig_target) as usize,
+        allow_foreign_e8_chain: true,
+    };
+    let Ok(token) = hub.register_callsite(
+        spec,
+        gottwoapples_hookhub::PRIORITY_TRAINER,
+        menyoo_pause_safe_tick_trampoline_hub,
+        0,
+    ) else {
         return;
     };
-    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
-    if actual_target != expected_target {
-        return;
-    }
-    let Some(stub_mem) = alloc_near(callsite) else {
-        return;
-    };
-    write_stub(
-        stub_mem,
-        expected_target,
-        menyoo_pause_safe_tick_trampoline as *const () as usize,
-    );
-    let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
-    let Ok(new_rel32) = i32::try_from(new_rel) else {
-        unsafe {
-            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
-        }
-        return;
-    };
-    let mut old_prot = 0u32;
-    let patched = unsafe {
-        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            false
-        } else {
-            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
-            true
-        }
-    };
-    if !patched {
-        unsafe {
-            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
-        }
-        return;
-    }
-    *pguard = Some(ActiveCamHook {
-        callsite,
-        orig_rel32,
-        stub_mem,
-    });
+    *pguard = Some(token);
     PAUSE_SAFE_HOOK_INSTALLED.store(true, Ordering::Release);
 }
 
@@ -8801,34 +8749,7 @@ fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
     if cam_guard.is_some() {
         return;
     }
-    let callsite = (base + rvas.cam_update_callsite) as usize;
-    let expected_target = (base + rvas.cam_update_orig_target) as usize;
-    let Some(opcode) = trainer::safe_read::<u8>(callsite) else {
-        return;
-    };
-    if opcode != 0xE8 {
-        return;
-    }
-    let Some(orig_rel32) = trainer::safe_read::<i32>(callsite + 1) else {
-        return;
-    };
-    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
-    if actual_target != expected_target {
-        return;
-    }
-    let Some(stub_mem) = alloc_near(callsite) else {
-        return;
-    };
-    write_stub(
-        stub_mem,
-        expected_target,
-        menyoo_cam_fov_post_update as *const () as usize,
-    );
-    let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
-    let Ok(new_rel32) = i32::try_from(new_rel) else {
-        unsafe {
-            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
-        }
+    let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() else {
         return;
     };
     CAM_FOV_ADDR.store(base + rvas.cam_fov_deg, Ordering::Release);
@@ -8845,30 +8766,26 @@ fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
     CAM_ENT_FWD_OFF.store(rvas.ped_forward_vec, Ordering::Release);
     CAM_ENT_UP_OFF.store(rvas.ped_up_vec, Ordering::Release);
     CAM_ENT_POS_OFF.store(rvas.ped_pos_packed, Ordering::Release);
-    let mut old_prot = 0u32;
-    let patched = unsafe {
-        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            false
-        } else {
-            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
-            true
-        }
+
+    let spec = gottwoapples_hookhub::CallsiteSpec {
+        kind: gottwoapples_hookhub::CallsiteKind::CamUpdate,
+        callsite_addr: (base + rvas.cam_update_callsite) as usize,
+        expected_orig_target: (base + rvas.cam_update_orig_target) as usize,
+        allow_foreign_e8_chain: true,
     };
-    if !patched {
-        CAM_FOV_ADDR.store(0, Ordering::Release);
-        unsafe {
-            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
+    match hub.register_callsite(
+        spec,
+        gottwoapples_hookhub::PRIORITY_CAM_OVERRIDE,
+        menyoo_cam_fov_post_update_hub,
+        0,
+    ) {
+        Ok(token) => {
+            *cam_guard = Some(token);
         }
-        return;
+        Err(_) => {
+            CAM_FOV_ADDR.store(0, Ordering::Release);
+        }
     }
-    *cam_guard = Some(ActiveCamHook {
-        callsite,
-        orig_rel32,
-        stub_mem,
-    });
 }
 
 #[inline(always)]
@@ -9249,55 +9166,45 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn install_raw_callsite(
+fn install_raw_callsite_on_hub(
+    hub: &gottwoapples_hookhub::HookHub,
     callsite: usize,
-    orig_rel32: i32,
     orig_target: usize,
     base: u64,
     rvas: RvaTable,
-    callback: usize,
+    callback: gottwoapples_hookhub::TickCallback,
     guard: &mut Option<ActiveHook>,
 ) -> Result<(), &'static str> {
-    let stub_mem = alloc_near(callsite).ok_or("Failed to allocate near ±2 GB executable stub")?;
-    write_stub(stub_mem, orig_target, callback);
-
-    let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
-    let Ok(new_rel32) = i32::try_from(new_rel) else {
-        unsafe {
-            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
-        }
-        return Err("Stub out of rel32 range");
+    let spec = gottwoapples_hookhub::CallsiteSpec {
+        kind: gottwoapples_hookhub::CallsiteKind::MainTick,
+        callsite_addr: callsite,
+        expected_orig_target: orig_target,
+        allow_foreign_e8_chain: true,
     };
-
-    let mut old_prot = 0u32;
-    // SAFETY: temporarily making the 5-byte callsite page RWX to atomically patch `rel32`.
-    let patched = unsafe {
-        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            false
-        } else {
-            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
-            true
-        }
-    };
-    if !patched {
-        unsafe {
-            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
-        }
-        return Err("VirtualProtect on callsite failed");
-    }
+    let token = hub
+        .register_callsite(spec, gottwoapples_hookhub::PRIORITY_TRAINER, callback, 0)
+        .map_err(map_hub_err)?;
 
     *guard = Some(ActiveHook {
         callsite,
-        orig_rel32,
-        stub_mem,
+        _token: token,
         base,
         rvas: Arc::new(rvas),
     });
     HOOK_INSTALLED.store(true, Ordering::Release);
     Ok(())
+}
+
+fn install_raw_callsite(
+    callsite: usize,
+    orig_target: usize,
+    base: u64,
+    rvas: RvaTable,
+    callback: gottwoapples_hookhub::TickCallback,
+    guard: &mut Option<ActiveHook>,
+) -> Result<(), &'static str> {
+    let hub = gottwoapples_hookhub::HookHub::attach_or_create().map_err(map_hub_err)?;
+    install_raw_callsite_on_hub(hub, callsite, orig_target, base, rvas, callback, guard)
 }
 
 /// Restores the exact original 4-byte `rel32` displacement cleanly.
@@ -9616,47 +9523,25 @@ pub fn uninstall() -> Result<(), &'static str> {
             }
         }
     }
-    // Restore optional pause-safe main-thread callsite hook cleanly.
+    // Unregister optional pause-safe main-thread HookHub callback cleanly (never unpatches
+    // the shared callsite out from under peer DLLs such as GotTwoApplesMP.dll).
     if let Ok(mut pguard) = PAUSE_SAFE_HOOK_STATE.lock()
-        && let Some(ph) = pguard.take()
+        && let Some(token) = pguard.take()
     {
         PAUSE_SAFE_HOOK_INSTALLED.store(false, Ordering::Release);
-        unsafe {
-            if VirtualProtect(ph.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                std::ptr::write_unaligned((ph.callsite + 1) as *mut i32, ph.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(ph.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), ph.callsite as *const _, 5);
-            }
-            let _ = ph.stub_mem;
-        }
+        drop(token);
     }
-    // Restore optional camera-FOV callsite hook cleanly before restoring the main tick hook.
+    // Unregister optional camera-FOV HookHub callback cleanly.
     reset_photo_mode_cam();
     if let Ok(mut cam_guard) = CAM_HOOK_STATE.lock()
-        && let Some(ch) = cam_guard.take()
+        && let Some(token) = cam_guard.take()
     {
         CAM_FOV_ADDR.store(0, Ordering::Release);
-        unsafe {
-            if VirtualProtect(ch.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                std::ptr::write_unaligned((ch.callsite + 1) as *mut i32, ch.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(ch.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), ch.callsite as *const _, 5);
-            }
-            let _ = ch.stub_mem;
-        }
+        drop(token);
     }
-    // SAFETY: restoring the exact original 4-byte displacement saved at install time.
-    unsafe {
-        if VirtualProtect(h.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-            std::ptr::write_unaligned((h.callsite + 1) as *mut i32, h.orig_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(h.callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), h.callsite as *const _, 5);
-        }
-        let _ = h.stub_mem;
-    }
+    // Dropping `ActiveHook` drops its `TickToken`, draining `in_flight == 0` and leaving the
+    // process-owned HookHub stub intact for any co-loaded DLLs.
+    drop(h);
     Ok(())
 }
 
@@ -42500,33 +42385,42 @@ mod tests {
         assert_eq!(ORIG_HITS.load(Ordering::Relaxed), 1);
         assert_eq!(CB_HITS.load(Ordering::Relaxed), 0);
 
+        unsafe extern "system" fn dummy_cb_hub(_user_data: usize) {
+            dummy_cb();
+        }
+        let pid = std::process::id();
+        let hub = gottwoapples_hookhub::HookHub::attach_or_create_named(
+            &format!("Local\\Menyoo_HookRs_Test_{pid}"),
+            &format!("Local\\Menyoo_HookRs_TestMtx_{pid}"),
+        )
+        .expect("isolated hookhub");
+
         let mut slot = None;
-        install_raw_callsite(
+        install_raw_callsite_on_hub(
+            &hub,
             callsite,
-            orig_rel32,
             orig_target,
             0,
             RvaTable::default(),
-            dummy_cb as *const () as usize,
+            dummy_cb_hub,
             &mut slot,
         )
-        .expect("install_raw_callsite");
+        .expect("install_raw_callsite_on_hub");
         let h = slot.expect("active hook");
 
         caller();
         assert_eq!(ORIG_HITS.load(Ordering::Relaxed), 2);
         assert_eq!(CB_HITS.load(Ordering::Relaxed), 1);
 
-        unsafe {
-            std::ptr::write_unaligned((h.callsite + 1) as *mut i32, h.orig_rel32);
-            let _ = FlushInstructionCache(GetCurrentProcess(), h.callsite as *const _, 5);
-        }
+        // Dropping ActiveHook unregisters the HookHub callback cleanly while the shared stub
+        // continues dispatching to `orig_target` with zero crashes.
+        drop(h);
         caller();
         assert_eq!(ORIG_HITS.load(Ordering::Relaxed), 3);
         assert_eq!(CB_HITS.load(Ordering::Relaxed), 1);
 
+        drop(hub);
         unsafe {
-            let _ = VirtualFree(h.stub_mem.cast(), 0, MEM_RELEASE);
             let _ = VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }

@@ -45,7 +45,17 @@ static RELEASE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether larp's page was found (for diagnostics).
 pub fn attached() -> bool {
-    FOUND.load(Ordering::Acquire)
+    if FOUND.load(Ordering::Acquire) {
+        return true;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create()
+        && hub.larp_hold_attached()
+    {
+        FOUND.store(true, Ordering::Release);
+        return true;
+    }
+    false
 }
 
 fn page(now_ms: u64) -> Option<&'static Page> {
@@ -141,7 +151,26 @@ fn decide(want: bool, holding: bool, menu_buttons_down: bool, now_ms: u64, relea
 }
 
 /// Called from GotTwoApples's input thread (~120 Hz). `want` is true while the menu should own the pad.
+///
+/// Arbitrates through [`gottwoapples_hookhub::HookHub`] so co-loaded DLLs (e.g. `GotTwoApplesMP.dll`)
+/// OR their hold requests cleanly without clobbering `page.menu_open` (which `larp.exe` compares
+/// strictly against `1`).
 pub fn tick(want: bool, now_ms: u64) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        crate::ensure_hookhub_input_registered();
+        crate::MENU_INPUT_STATE
+            .hold_larp_pad
+            .store(want, Ordering::Release);
+        if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() {
+            let is_attached = hub.tick_shared_larp_hold(now_ms);
+            if is_attached && !FOUND.swap(true, Ordering::AcqRel) {
+                log("larp trainer page found (LARP_TRAINER=1): D-Pad/A/B/LB/RB held from the game while GotTwoApples is open");
+            }
+            return;
+        }
+    }
+
     let Some(page) = page(now_ms) else {
         return;
     };
@@ -254,6 +283,10 @@ mod tests {
         // SAFETY: allocated above, no references outlive this point.
         unsafe { VirtualFree(at, 0, MEM_RELEASE) };
         FOUND.store(false, Ordering::Release);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() {
+            hub.reset_larp_hold_state();
+        }
     }
 
     #[test]

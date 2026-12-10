@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "proxy", "server", "crates/gottwoapples-coop-proto", "crates/gottwoapples-mp-proto", "crates/menyoo-plugin-sdk", "examples/hello-plugin"]
+members = [".", "proxy", "server", "crates/gottwoapples-coop-proto", "crates/gottwoapples-mp-proto", "crates/gottwoapples-game", "crates/gottwoapples-hookhub", "crates/gottwoapples-mp-ui", "crates/menyoo-plugin-sdk", "examples/hello-plugin", "master"]
 default-members = [".", "proxy", "server", "crates/gottwoapples-coop-proto", "crates/gottwoapples-mp-proto"]
 resolver = "3"
 
@@ -23,6 +23,7 @@ path = "src/main.rs"
 
 [dependencies]
 gottwoapples-coop-proto = { path = "crates/gottwoapples-coop-proto" }
+gottwoapples-hookhub = { path = "crates/gottwoapples-hookhub" }
 # "Host in Your Game" runs the dedicated server on a thread of the game.
 gottwoapples-server = { path = "server" }
 anyhow = "1.0"

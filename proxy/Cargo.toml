@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 menyoo-dx12 = { path = ".." }
+gottwoapples-hookhub = { path = "../crates/gottwoapples-hookhub" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

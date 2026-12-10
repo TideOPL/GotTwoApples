@@ -1,0 +1,19 @@
+[package]
+name = "gottwoapples-game"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Shared fast, syscall-free game memory access, pool slabs, incremental scanner, RVA table, entity/native helpers, and frame budgeting for GotTwoApples MP."
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }

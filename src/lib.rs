@@ -283,6 +283,100 @@ pub fn notify_mouse_wheel(delta: i32) {
     push_mouse_wheel(delta);
 }
 
+/// Shared declarative input state published into `gottwoapples-hookhub` for the GotTwoApples menu.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) static MENU_INPUT_STATE: gottwoapples_hookhub::InputSuppressState =
+    gottwoapples_hookhub::InputSuppressState::new(0);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static MENU_INPUT_TOKEN: OnceLock<Mutex<Option<gottwoapples_hookhub::InputToken>>> =
+    OnceLock::new();
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn menu_hub_blocks_vk(vk: u32, _user_data: usize) -> u8 {
+    u8::from(blocks_game_vk(vk))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn menu_hub_blocks_char(_user_data: usize) -> u8 {
+    u8::from(blocks_game_char())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn menu_hub_mouse_wheel(delta: i32, _user_data: usize) -> u8 {
+    notify_mouse_wheel(delta);
+    u8::from(is_open())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn menu_hub_xinput_mask(
+    user_index: u32,
+    raw_buttons: u16,
+    _user_data: usize,
+) -> u16 {
+    if !enabled() {
+        return 0;
+    }
+    const XINPUT_DPAD_LEFT: u16 = 0x0004;
+    const XINPUT_RB: u16 = 0x0200;
+    let suppress_mask = xinput_suppressed_buttons_mask_for(user_index, raw_buttons);
+    if suppress_mask != 0 {
+        suppress_mask
+    } else if (raw_buttons & (XINPUT_RB | XINPUT_DPAD_LEFT)) == (XINPUT_RB | XINPUT_DPAD_LEFT) {
+        // Suppress D-Pad Left on the exact toggle-chord frame before the 120 Hz poller wakes.
+        XINPUT_DPAD_LEFT
+    } else {
+        0
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn menu_hub_hid_flags(_user_data: usize) -> u32 {
+    let mut flags = 0u32;
+    if blocks_game_dpad() {
+        flags |= gottwoapples_hookhub::HID_FLAG_DPAD_HAT;
+    }
+    if blocks_game_pad_capture() {
+        flags |= gottwoapples_hookhub::HID_FLAG_PAD_CAPTURE;
+    }
+    if blocks_game_shoulder_buttons() {
+        flags |= gottwoapples_hookhub::HID_FLAG_SHOULDERS;
+    }
+    if blocks_game_crouch() {
+        flags |= gottwoapples_hookhub::HID_FLAG_CROUCH;
+    }
+    if is_open() {
+        flags |= gottwoapples_hookhub::HID_FLAG_MENU_ACTIONS;
+    }
+    flags
+}
+
+/// Ensures the GotTwoApples menu's input filter and `larp_hold` slot are registered in `HookHub`.
+/// Safe to call repeatedly (outside `DllMain`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn ensure_hookhub_input_registered() {
+    let slot = MENU_INPUT_TOKEN.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = slot.lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() {
+        let cbs = gottwoapples_hookhub::InputFilterCallbacks {
+            blocks_vk: Some(menu_hub_blocks_vk),
+            blocks_char: Some(menu_hub_blocks_char),
+            on_mouse_wheel: Some(menu_hub_mouse_wheel),
+            xinput_mask: Some(menu_hub_xinput_mask),
+            hid_flags: Some(menu_hub_hid_flags),
+            user_data: 0,
+        };
+        if let Ok(tok) = hub.register_input_filter_with_callbacks(&MENU_INPUT_STATE, cbs) {
+            *guard = Some(tok);
+        }
+    }
+}
+
 /// Enables GotTwoApples automatically when loaded as a drop-in DX12 proxy (`dxgi.dll`),
 /// unless explicitly disabled via `MENYOO_DX12=0`.
 pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
@@ -302,6 +396,8 @@ pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
     PREVIEW_FORCED.store(true, Ordering::Release);
     // Load `GotTwoApples.ini` immediately so custom `open_key` / `startup_key` takes effect on frame 0.
     let _ = runtime();
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    ensure_hookhub_input_registered();
     ensure_input_thread();
     true
 }
@@ -331,6 +427,42 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
     if !rvas.loaded || rvas.main_tick_callsite == 0 || rvas.main_tick_orig_target == 0 {
         return None;
     }
+    // Fast O(1) cross-DLL check: if another GotTwoApples DLL (e.g. `GotTwoApplesMP.dll`, which
+    // loads ~20 s earlier under `larp::mods`) already discovered `game_scarlett_master.exe` and
+    // patched `main_tick_callsite`, read its published PE base directly from `HookHub`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let hub_main_stub = if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() {
+        if let Some(b) = hub.title_base() {
+            return Some(b as usize);
+        }
+        hub.callsite_stub(gottwoapples_hookhub::CallsiteKind::MainTick)
+    } else {
+        None
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let hub_main_stub: Option<usize> = None;
+
+    let matches_scarlett_pe_fingerprint = |base: usize| -> bool {
+        // Known immutable PE32+ header fingerprint for GTA VI Xbox Series 1.0.2.1
+        // (`game_scarlett_master.exe`: TimeDateStamp = 0x6AF783D4, SizeOfImage = 0x0B06D000).
+        const SCARLETT_1021_TIMESTAMP: u32 = 0x6AF7_83D4;
+        const SCARLETT_1021_IMAGE_SIZE: u32 = 0x0B06_D000;
+        if trainer::safe_read::<u16>(base) != Some(0x5A4D) {
+            return false;
+        }
+        let Some(e_lfanew) = trainer::safe_read::<u32>(base + 0x3C) else {
+            return false;
+        };
+        if !(0x40..0x4000).contains(&e_lfanew) {
+            return false;
+        }
+        let nt = base.wrapping_add(e_lfanew as usize);
+        trainer::safe_read::<u32>(nt) == Some(0x0000_4550)
+            && trainer::safe_read::<u16>(nt + 0x18) == Some(0x020B)
+            && trainer::safe_read::<u32>(nt + 0x08) == Some(SCARLETT_1021_TIMESTAMP)
+            && trainer::safe_read::<u32>(nt + 0x50) == Some(SCARLETT_1021_IMAGE_SIZE)
+    };
+
     let matches_base = |base: usize| -> bool {
         if base < 0x10000 {
             return false;
@@ -344,7 +476,13 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
             return false;
         };
         let actual = ((callsite + 5) as isize).wrapping_add(rel32 as isize) as usize;
-        actual == expected
+        if actual == expected {
+            return true;
+        }
+        if hub_main_stub == Some(actual) {
+            return true;
+        }
+        matches_scarlett_pe_fingerprint(base)
     };
 
     // 1. Fast path: native host/game main executable (`GetModuleHandleW(NULL)`).
@@ -1735,6 +1873,13 @@ pub fn shutdown() {
     scripts::stop_all_scripts();
     hook::uninstall_rainbomizer_hooks();
     plugins::unload_all_plugins();
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(slot) = MENU_INPUT_TOKEN.get()
+        && let Ok(mut guard) = slot.lock()
+    {
+        MENU_INPUT_STATE.hold_larp_pad.store(false, Ordering::Release);
+        *guard = None;
+    }
 }
 
 /// Records the mapped title PE base address for GotTwoApples's Engine Inspector &
@@ -1742,6 +1887,12 @@ pub fn shutdown() {
 /// when `MENYOO_DX12_LIVE_HOOKS=1`.
 pub fn set_title_image_base(base: usize) {
     BRIDGE.title_image_base.store(base as u64, Ordering::Relaxed);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if base >= 0x10000
+        && let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create()
+    {
+        let _ = hub.publish_title_base(base as u64);
+    }
     if enabled() && base != 0 {
         let stuff_dir = config::resolve_stuff_dir();
         let rvas = trainer::RvaTable::load(&stuff_dir);
