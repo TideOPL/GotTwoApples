@@ -341,6 +341,55 @@ pub struct InputPoller {
     was_typing: bool,
     prev_ctrl_v: bool,
     wndproc_hooked: AtomicBool,
+    /// Hold-to-repeat state for the text editing keys (Backspace, Delete, Left, Right).
+    edit_repeat: EditRepeat,
+}
+
+/// Editing keys that repeat while held, in `EditRepeat` slot order.
+const EDIT_REPEAT_KEYS: [usize; 4] = [0x08, 0x2E, 0x25, 0x27];
+
+/// Hold-to-repeat timer for text editing keys: a key fires once on press, then again every
+/// [`Self::RATE_MS`] once it has been held for [`Self::DELAY_MS`] (like Windows text boxes).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EditRepeat {
+    held_since_ms: [Option<u64>; 4],
+    last_fire_ms: [u64; 4],
+}
+
+impl EditRepeat {
+    pub const DELAY_MS: u64 = 400;
+    pub const RATE_MS: u64 = 33;
+
+    /// How many times slot `i` fires this poll, given whether its key is down at `now_ms`.
+    pub fn step(&mut self, i: usize, down: bool, now_ms: u64) -> u32 {
+        if !down {
+            self.held_since_ms[i] = None;
+            return 0;
+        }
+        match self.held_since_ms[i] {
+            None => {
+                self.held_since_ms[i] = Some(now_ms);
+                self.last_fire_ms[i] = now_ms;
+                1
+            }
+            Some(start) => {
+                let first_repeat = start + Self::DELAY_MS;
+                if now_ms < first_repeat {
+                    return 0;
+                }
+                let from = self.last_fire_ms[i].max(first_repeat - Self::RATE_MS);
+                let n = ((now_ms - from) / Self::RATE_MS) as u32;
+                if n > 0 {
+                    self.last_fire_ms[i] = from + u64::from(n) * Self::RATE_MS;
+                }
+                n.min(8)
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 impl InputPoller {
@@ -352,6 +401,7 @@ impl InputPoller {
             was_typing: false,
             prev_ctrl_v: false,
             wndproc_hooked: AtomicBool::new(false),
+            edit_repeat: EditRepeat::default(),
         }
     }
 
@@ -454,6 +504,15 @@ impl InputPoller {
             for (vk, slot) in self.prev_keys.iter_mut().enumerate() {
                 *slot = key_down(vk as i32);
             }
+            self.edit_repeat.reset();
+            // Keys already held when editing starts must be released before they act.
+            let now_ms = mono_ms();
+            for (i, &vk) in EDIT_REPEAT_KEYS.iter().enumerate() {
+                if self.prev_keys[vk] {
+                    let _ = self.edit_repeat.step(i, true, now_ms);
+                    self.edit_repeat.held_since_ms[i] = Some(u64::MAX / 2);
+                }
+            }
             return Vec::new();
         }
 
@@ -487,17 +546,26 @@ impl InputPoller {
             }
             return events;
         }
-        if edge(0x08, &mut self.prev_keys) {
-            events.push(InputEvent::Backspace);
+        // Ctrl+Backspace clears the whole field (long Cloudflare links).
+        if ctrl && !altgr && edge(0x08, &mut self.prev_keys) {
+            events.push(InputEvent::End);
+            events.extend(std::iter::repeat_n(InputEvent::Backspace, 512));
+            self.edit_repeat.held_since_ms[0] = Some(u64::MAX / 2);
+            return events;
         }
-        if edge(0x2E, &mut self.prev_keys) {
-            events.push(InputEvent::Delete);
-        }
-        if edge(0x25, &mut self.prev_keys) {
-            events.push(InputEvent::Left);
-        }
-        if edge(0x27, &mut self.prev_keys) {
-            events.push(InputEvent::Right);
+        // Backspace / Delete / Left / Right repeat while held.
+        let now_ms = mono_ms();
+        for (i, &vk) in EDIT_REPEAT_KEYS.iter().enumerate() {
+            let down = key_down(vk as i32);
+            self.prev_keys[vk] = down;
+            let n = self.edit_repeat.step(i, down, now_ms);
+            let ev = match vk {
+                0x08 => InputEvent::Backspace,
+                0x2E => InputEvent::Delete,
+                0x25 => InputEvent::Left,
+                _ => InputEvent::Right,
+            };
+            events.extend(std::iter::repeat_n(ev, n as usize));
         }
         if edge(0x24, &mut self.prev_keys) {
             events.push(InputEvent::Home);
@@ -637,5 +705,42 @@ mod tests {
 
         // Reset clean.
         sync_suppression_flags(false, false);
+    }
+}
+
+/// Monotonic milliseconds since the first call (for key repeat).
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(test)]
+mod edit_repeat_tests {
+    use super::EditRepeat;
+
+    #[test]
+    fn fires_once_then_repeats_after_delay() {
+        let mut r = EditRepeat::default();
+        assert_eq!(r.step(0, true, 1000), 1, "press fires once");
+        assert_eq!(r.step(0, true, 1100), 0);
+        assert_eq!(r.step(0, true, 1399), 0, "no repeat before the delay");
+        let mut total = 0;
+        let mut t = 1400;
+        while t <= 1400 + 330 {
+            total += r.step(0, true, t);
+            t += 8;
+        }
+        assert!((9..=11).contains(&total), "about 10 repeats in 330 ms at 33 ms, got {total}");
+        assert_eq!(r.step(0, false, 2000), 0, "release stops it");
+        assert_eq!(r.step(0, true, 2010), 1, "next press fires again");
+    }
+
+    #[test]
+    fn slots_are_independent_and_capped() {
+        let mut r = EditRepeat::default();
+        assert_eq!(r.step(1, true, 0), 1);
+        assert_eq!(r.step(2, false, 0), 0);
+        // A long stall (e.g. a hitch) fires at most 8 at once.
+        assert_eq!(r.step(1, true, 10_000), 8);
     }
 }

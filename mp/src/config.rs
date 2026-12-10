@@ -2,6 +2,7 @@
 //! Persistent configuration (`mp.ini`) for GotTwoApples MP.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gottwoapples_mp_proto::MAX_NAME_BYTES;
 use gottwoapples_mp_server::{DEFAULT_MAX_PLAYERS, DEFAULT_PORT, config::MAX_PLAYERS_LIMIT};
@@ -10,6 +11,23 @@ use gottwoapples_mp_server::{DEFAULT_MAX_PLAYERS, DEFAULT_PORT, config::MAX_PLAY
 pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
 /// Default player display name.
 pub const DEFAULT_PLAYER_NAME: &str = "Player";
+
+/// Process-wide live `empty_world` setting shared between `mp.ini` load / MP Settings menu and
+/// [`crate::sync::empty_world::EmptyWorldModule`] so mid-session toggles take effect on the next
+/// game tick with zero locks.
+static EMPTY_WORLD_LIVE: AtomicBool = AtomicBool::new(true);
+
+/// Updates the live `empty_world` toggle read on the game thread.
+#[inline]
+pub fn set_live_empty_world(enabled: bool) {
+    EMPTY_WORLD_LIVE.store(enabled, Ordering::Release);
+}
+
+/// Reads the live `empty_world` toggle (`true` by default).
+#[inline]
+pub fn live_empty_world() -> bool {
+    EMPTY_WORLD_LIVE.load(Ordering::Acquire)
+}
 
 // LarpCity GameInput shared-page button bits (`0x5A52_4F58_0000`, S2 §4.2).
 pub const LARP_BTN_A: u32 = 0x0004;
@@ -109,9 +127,11 @@ pub struct MpConfig {
     pub show_hud: bool,
     /// Enable 5-second `profile.log` telemetry (default `false`).
     pub profile: bool,
+    /// Force Empty World (no ambient traffic or pedestrians) while in an MP session (default `true`).
+    pub empty_world: bool,
     /// List hosted session in public server browser.
     pub public: bool,
-    /// Route hosted session through Cloudflare Tunnel to hide host IP.
+    /// Route hosted session through Cloudflare Tunnel to hide host IP (default `true`).
     pub use_tunnel: bool,
     /// UDP port used when hosting an in-process server (default `27460`).
     pub server_port: u16,
@@ -129,8 +149,9 @@ impl Default for MpConfig {
             pad_combo: PadCombo::RbDpadRight,
             show_hud: true,
             profile: false,
+            empty_world: true,
             public: false,
-            use_tunnel: false,
+            use_tunnel: true,
             server_port: DEFAULT_PORT,
             max_players: DEFAULT_MAX_PLAYERS,
             last_server: String::new(),
@@ -180,6 +201,11 @@ impl MpConfig {
                         cfg.profile = b;
                     }
                 }
+                "empty_world" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.empty_world = b;
+                    }
+                }
                 "public" | "public_server" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.public = b;
@@ -227,6 +253,7 @@ impl MpConfig {
         out.push_str(&format!("pad_combo = {}\r\n", self.pad_combo.as_ini_str()));
         out.push_str(&format!("show_hud = {}\r\n", self.show_hud));
         out.push_str(&format!("profile = {}\r\n", self.profile));
+        out.push_str(&format!("empty_world = {}\r\n", self.empty_world));
         out.push_str(&format!("last_server = {}\r\n", self.last_server));
         out.push_str("\r\n[server]\r\n");
         out.push_str(&format!("public = {}\r\n", self.public));
@@ -240,9 +267,12 @@ impl MpConfig {
     /// Returns `(config, created_default)`.
     pub fn load_or_create(path: &Path) -> (Self, bool) {
         if let Ok(text) = std::fs::read_to_string(path) {
-            return (Self::parse_ini(&text), false);
+            let cfg = Self::parse_ini(&text);
+            set_live_empty_world(cfg.empty_world);
+            return (cfg, false);
         }
         let cfg = Self::default();
+        set_live_empty_world(cfg.empty_world);
         let _ = cfg.save(path);
         (cfg, true)
     }
@@ -374,6 +404,7 @@ mod tests {
         assert!(created);
         assert!(ini_path.exists());
         assert_eq!(cfg, MpConfig::default());
+        assert!(cfg.empty_world, "empty_world must default to true");
         assert_eq!(cfg.menu_key, 0x7A);
         assert_eq!(cfg.pad_combo, PadCombo::RbDpadRight);
         assert_eq!(cfg.pad_combo.larp_mask(), LARP_BTN_RB | LARP_BTN_DPAD_RIGHT);
@@ -385,6 +416,7 @@ mod tests {
             pad_combo: PadCombo::LbDpadRight,
             show_hud: false,
             profile: true,
+            empty_world: false,
             public: true,
             use_tunnel: true,
             server_port: 27477,
@@ -396,6 +428,9 @@ mod tests {
         let (reloaded, created_again) = MpConfig::load_or_create(&ini_path);
         assert!(!created_again);
         assert_eq!(reloaded, edited);
+        assert!(!reloaded.empty_world);
+        assert!(!live_empty_world());
+        set_live_empty_world(true);
     }
 
     #[test]
@@ -408,6 +443,7 @@ mod tests {
             pad_combo = RB + D-pad Right
             show_hud = yes
             profile = 1
+            empty_world = false
             last_server = 192.168.1.50:7777
             [server]
             public = on
@@ -419,14 +455,16 @@ mod tests {
         assert_eq!(cfg.pad_combo, PadCombo::RbDpadRight);
         assert!(cfg.show_hud);
         assert!(cfg.profile);
+        assert!(!cfg.empty_world);
         assert!(cfg.public);
         assert!(!cfg.use_tunnel);
         assert_eq!(cfg.last_server, "192.168.1.50:7777");
 
         // Garbage values fall back cleanly to defaults without panicking.
-        let broken = "menu_key = not_a_key\npad_combo = bogus\nshow_hud = maybe\nplayer_name =   \n";
+        let broken = "menu_key = not_a_key\npad_combo = bogus\nshow_hud = maybe\nempty_world = bogus\nplayer_name =   \n";
         let fallback = MpConfig::parse_ini(broken);
         assert_eq!(fallback, MpConfig::default());
+        assert!(fallback.empty_world);
     }
 
     #[test]
