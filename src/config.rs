@@ -563,6 +563,9 @@ pub struct MenyooConfig {
     /// Last dedicated server joined from the menu (empty until one is).
     pub coop_last_server: String,
     pub coop_port: u16,
+    /// Host co-op servers through a bundled Cloudflare Tunnel so the host's public IP stays
+    /// hidden and no router port forwarding is required (`[coop] use_tunnel`, default true).
+    pub coop_use_tunnel: bool,
     /// Co-op "Share Traffic": players near each other see the same cars and people (default on).
     pub coop_share_traffic: bool,
     /// Show map/minimap blips for other co-op players (`[coop] player_blips`, default true).
@@ -898,6 +901,7 @@ impl Default for MenyooConfig {
             coop_last_peer: "[::1]:7788".to_owned(),
             coop_last_server: String::new(),
             coop_port: 7788,
+            coop_use_tunnel: true,
             coop_share_traffic: true,
             coop_player_blips: true,
             coop_sync_radio: true,
@@ -1425,13 +1429,13 @@ impl MenyooConfig {
                 }
                 ("coop", "last_peer") => {
                     let p = v.trim();
-                    if !p.is_empty() && p.len() <= 96 {
+                    if !p.is_empty() && p.len() <= 128 {
                         cfg.coop_last_peer = p.to_owned();
                     }
                 }
                 ("coop", "last_server") => {
                     let p = v.trim();
-                    if p.len() <= 96 {
+                    if p.len() <= 128 {
                         cfg.coop_last_server = p.to_owned();
                     }
                 }
@@ -1442,6 +1446,7 @@ impl MenyooConfig {
                         cfg.coop_port = port;
                     }
                 }
+                ("coop", "use_tunnel") => cfg.coop_use_tunnel = b(),
                 ("coop", "share_traffic") => cfg.coop_share_traffic = b(),
                 ("coop", "player_blips") => cfg.coop_player_blips = b(),
                 ("coop", "sync_radio") => cfg.coop_sync_radio = b(),
@@ -1904,6 +1909,7 @@ impl MenyooConfig {
              last_peer = {}\n\
              last_server = {}\n\
              port = {}\n\
+             use_tunnel = {}\n\
              share_traffic = {}\n\
              player_blips = {}\n\
              sync_radio = {}\n\
@@ -2047,6 +2053,7 @@ impl MenyooConfig {
             if self.coop_last_peer.trim().is_empty() { "[::1]:7788" } else { self.coop_last_peer.trim() },
             self.coop_last_server.trim(),
             if self.coop_port < 1024 { 7788 } else { self.coop_port },
+            b(self.coop_use_tunnel),
             b(self.coop_share_traffic),
             b(self.coop_player_blips),
             b(self.coop_sync_radio),
@@ -2906,6 +2913,8 @@ mod tests {
         assert_eq!(cfg.language, "en");
         assert!(cfg.keep_weapons_on_model_change);
         assert_eq!(cfg.coop_port, 7788);
+        assert!(cfg.coop_use_tunnel);
+        cfg.coop_use_tunnel = false;
         cfg.controller_glyphs = 2;
         cfg.startup_preset_auto_apply = false;
         cfg.language = "pt-BR".to_owned();
@@ -2926,6 +2935,7 @@ mod tests {
         let again = MenyooConfig::parse_ini(&with_server.format_ini());
         assert_eq!(again.coop_last_server, "myserver.example.com:7788");
         assert_eq!(parsed.coop_port, 8899);
+        assert!(!parsed.coop_use_tunnel);
 
         let dir = std::env::temp_dir().join("menyoo_startup_preset_test");
         let _ = std::fs::remove_dir_all(&dir);

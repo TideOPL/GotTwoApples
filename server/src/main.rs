@@ -15,7 +15,7 @@ use gottwoapples_server::{Event, local_addresses, run};
 const USAGE: &str = "\
 gottwoapples-server: dedicated co-op server for GotTwoApples
 
-  gottwoapples-server [--config FILE] [--port N] [--name NAME]
+  gottwoapples-server [--config FILE] [--port N] [--name NAME] [--tunnel | --no-tunnel]
 
 Settings come from gottwoapples-server.ini next to this program (written on the first run;
 falls back to an existing legacy config if missing), then from these options. Type `help` once it
@@ -41,6 +41,8 @@ fn main() {
             "--config" | "-c" => ini = value("a file").into(),
             "--port" | "-p" => overrides.push(("port", value("a port number"))),
             "--name" | "-n" => overrides.push(("name", value("a name"))),
+            "--tunnel" => overrides.push(("tunnel", "true".into())),
+            "--no-tunnel" => overrides.push(("tunnel", "false".into())),
             "--help" | "-h" | "/?" => {
                 println!("{USAGE}");
                 return;
@@ -69,6 +71,14 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(2);
         }
+    }
+    if cfg.tunnel {
+        let url_file = ini_used
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(gottwoapples_server::tunnel::TUNNEL_URL_FILE_NAME))
+            .unwrap_or_else(|| gottwoapples_server::tunnel::TUNNEL_URL_FILE_NAME.into());
+        cfg.tunnel_url_file = Some(url_file);
     }
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
@@ -102,14 +112,18 @@ fn main() {
                 if let (true, Some(ip)) = (v4, lan4) {
                     println!("  Same home network:     {ip}:{port}");
                 }
-                if v4 && cfg.upnp {
-                    println!("  Over the internet:     asking your router to open UDP port {port}... (the address follows)");
-                } else if v4 {
-                    println!("  Over the internet:     <your public IP>:{port}  (forward UDP port {port} on your router to this PC;");
-                    println!("                         or set upnp = true in the .ini to have the server ask the router)");
-                }
-                if let (true, Some(ip)) = (v6, pub6) {
-                    println!("  Over the internet, IPv6: [{ip}]:{port}  (no forwarding if your router lets it in)");
+                if cfg.tunnel {
+                    println!("  Over the internet:     starting Cloudflare Tunnel (your public IP stays hidden; URL follows)...");
+                } else {
+                    if v4 && cfg.upnp {
+                        println!("  Over the internet:     asking your router to open UDP port {port}... (the address follows)");
+                    } else if v4 {
+                        println!("  Over the internet:     <your public IP>:{port}  (forward UDP port {port} on your router to this PC;");
+                        println!("                         or set upnp = true in the .ini to have the server ask the router)");
+                    }
+                    if let (true, Some(ip)) = (v6, pub6) {
+                        println!("  Over the internet, IPv6: [{ip}]:{port}  (no forwarding if your router lets it in)");
+                    }
                 }
                 println!();
                 println!("Type help for commands, status for the address friends join at, stop to shut down.");

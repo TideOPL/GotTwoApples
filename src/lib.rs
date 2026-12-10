@@ -1617,6 +1617,8 @@ fn poll_keyboard_now() {
             fired
         };
         let shift = key_down(0x10);
+        let ctrl = key_down(0x11);
+        let altgr = key_down(0xA5);
         if edge(0x1B, &mut prev) {
             arm_capture_close_latch(0x1B);
             rt.state.handle_text_input(None, false, false, true);
@@ -1629,12 +1631,19 @@ fn poll_keyboard_now() {
             PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
             rt.timer.prev_select = key_down(0x0D) || key_down(0x65);
             rt.timer.prev_back = key_down(0x08) || key_down(0x60);
+        } else if ctrl && !altgr && edge(0x56, &mut prev) {
+            // Ctrl+V: paste text (e.g., https://<random>.trycloudflare.com) from Windows clipboard.
+            if let Some(clip) = crate::coop::read_from_clipboard() {
+                rt.state.handle_text_paste(&clip);
+            }
+        } else if ctrl && !altgr && edge(0x08, &mut prev) {
+            // Ctrl+Backspace: clear prompt buffer quickly before pasting a new link.
+            rt.state.handle_text_clear();
         } else if edge(0x08, &mut prev) {
             rt.state.handle_text_input(None, true, false, false);
-        } else {
+        } else if !ctrl || altgr {
             // Every key that types something, read through the player's own keyboard layout, so
             // `: [ ] / @` and the rest work on any layout (IP addresses need `:` and `[ ]`).
-            let altgr = key_down(0xA5);
             let caps = caps_lock_on();
             for vk in TYPING_KEYS.iter().flat_map(|r| r.clone()) {
                 if edge(vk, &mut prev)

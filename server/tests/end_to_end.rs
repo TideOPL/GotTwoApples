@@ -60,7 +60,7 @@ impl Peer {
 
 #[test]
 fn two_players_meet_on_a_real_server_then_one_is_kicked() {
-    let cfg = Config { name: "Test Srv".into(), port: port(0), world: WorldMode::Fixed, time: (21, 30), minute_secs: 0.0, weather: 4, ..Config::default() };
+    let cfg = Config { name: "Test Srv".into(), port: port(0), world: WorldMode::Fixed, time: (21, 30), minute_secs: 0.0, weather: 4, tunnel: false, upnp: false, ..Config::default() };
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));

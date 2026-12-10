@@ -8,6 +8,8 @@ Cargo.lock
 *.zip
 GotTwoApples.ini
 gottwoapples-server.ini
+cloudflared.exe
+tunnel-url.txt
 # Legacy (pre-rename) local configs kept ignored for compatibility
 TidesTrainer.ini
 tides-server.ini

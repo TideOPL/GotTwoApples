@@ -24,7 +24,7 @@ GotTwoApples loads as a drop-in `dxgi.dll` proxy next to `larp.exe`, renders its
 - **Testing submenu (Experimental):** newer or less-tested trainer tools and the Online Co-op menu live under **Testing** until verified in-game.
 
 ### Free-Roam Co-Op *(Experimental)*
-Available under **Testing > Online (P2P Co-Op)**. One player hosts a server (either in-game or via standalone `gottwoapples-server.exe`) and friends connect over UDP.
+Available under **Testing > Online (P2P Co-Op)**. One player hosts a server (either in-game or via standalone `gottwoapples-server.exe`) and friends connect either through a bundled **Cloudflare Tunnel** (`https://<random>.trycloudflare.com`, default ON — hides the host's public IP with zero port forwarding) or directly over UDP.
 
 - **Working / under active tuning:** time & weather sync, player positions & on-foot locomotion, vehicles & riding along as a passenger, held weapon, vehicle lights/sirens/horn/steering/inputs, vehicle and ped looks, and shared ambient traffic/police *(experimental — expect occasional desync and ongoing tuning)*.
 - **Version lock:** every player and the server must run the **same GotTwoApples build**; mismatched builds ignore newer sync fields.
@@ -72,12 +72,17 @@ To uninstall, double-click **`Uninstall GotTwoApples.cmd`**. See [docs/INSTALL.m
 
 You can host either directly inside the menu (**Testing > Online (P2P Co-Op) > Host in Your Game**) or as a standalone console server by running `<LarpCity folder>\bin\GotTwoApples\gottwoapples-server.exe` (type `help` in the server console for commands).
 
-1. **Server config:** edit `gottwoapples-server.ini` next to `gottwoapples-server.exe` to set the UDP port (default `7788`), max players, tick rate, and traffic sync options.
-2. **Router / Port forwarding:**
-   - GotTwoApples attempts **UPnP** automatic port mapping when hosting, and logs the result in `GotTwoApples.log`.
-   - If UPnP is unavailable on your router, manually forward **UDP port `7788`** (or your chosen port) to the host PC's local IP address.
-3. **Windows Firewall:** allow inbound/outbound **UDP** traffic on your server port for `gottwoapples-server.exe` (or `larp.exe` when using in-game hosting).
-4. **Joining:** open **Testing > Online (P2P Co-Op)**, set your player name, choose **Join Server...**, and enter `<host-ip>:7788` (for example `203.0.113.5:7788`).
+1. **Private IP Hosting via Cloudflare Tunnel (Default):**
+   - Release packages bundle `cloudflared.exe` (Apache-2.0) in `bin\GotTwoApples\`.
+   - With **`Cloudflare Tunnel (Hide IP)` ON** (`tunnel = true` in `gottwoapples-server.ini`), the server opens a free zero-account `https://<random>.trycloudflare.com` tunnel over WebSockets — **your public IPv4/IPv6 is never exposed, UPnP is skipped, and no router port forwarding is required** (even behind CGNAT).
+   - Click **Copy Address to Clipboard** in the Online menu (or copy the link from the server console) and send it to friends.
+   - Joining friends open **Testing > Online (P2P Co-Op) > Join Server...**, press **`Ctrl+Backspace`** to clear, **`Ctrl+V`** to paste the `trycloudflare.com` link, and press **Enter** (no extra software needed on the client).
+2. **Direct UDP / LAN Hosting (Optional, Lowest Latency):**
+   - Turn **Cloudflare Tunnel (Hide IP)** OFF (or set `tunnel = false` under `[network]` in `gottwoapples-server.ini` / pass `--no-tunnel`).
+   - GotTwoApples then attempts **UPnP** automatic port mapping, or you can forward **UDP port `7788`** manually and allow UDP through Windows Firewall.
+   - Local/LAN UDP peers and remote Cloudflare Tunnel peers can join the same server simultaneously.
+3. **Permanent Custom Domain (Optional):**
+   - Set `tunnel_token` and `tunnel_url` under `[network]` in `gottwoapples-server.ini` to use a Named Cloudflare Tunnel instead of an ephemeral Quick Tunnel.
 
 ---
 
@@ -135,6 +140,7 @@ See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for more detail.
 
 - **[menyoo-dx12](https://github.com/joeplenty/menyoo-dx12)** by **joeplenty** — upstream DX12 overlay and trainer framework (MIT License; see [LICENSES/MIT-menyoo-dx12.txt](LICENSES/MIT-menyoo-dx12.txt)).
 - **[VISE](https://github.com/letilav0/VISE)** by **letilav0** — natives catalogue research and ABI reference (MIT License; see [LICENSES/MIT-VISE.txt](LICENSES/MIT-VISE.txt)).
+- **[cloudflared](https://github.com/cloudflare/cloudflared)** by **Cloudflare, Inc.** — bundled tunnel client for IP-private co-op hosting (Apache License 2.0; see [LICENSES/Apache-2.0-cloudflared.txt](LICENSES/Apache-2.0-cloudflared.txt)).
 - **Contributors:** **TideOPL** and **Andy** (see [AUTHORS.md](AUTHORS.md)).
 
 ---

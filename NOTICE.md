@@ -22,6 +22,12 @@ Natives catalogue research and filtered native reference lists in `docs/research
 - Full MIT licence notice: [LICENSES/MIT-VISE.txt](LICENSES/MIT-VISE.txt)
 - VISE's native catalogue and ABI metadata build on community research including `ragetools/vi-natives`, `reditec/SparkIV` (MIT), and `reditec/openrage` (MIT).
 
+### cloudflared (Cloudflare Tunnel client)
+Release packages bundle the unmodified official `cloudflared` executable by **Cloudflare, Inc.** under the Apache License 2.0 so co-op hosts can share a `trycloudflare.com` link without revealing their public IP address.
+- Copyright Cloudflare, Inc.
+- Upstream project: <https://github.com/cloudflare/cloudflared>
+- Full Apache-2.0 licence notice: [LICENSES/Apache-2.0-cloudflared.txt](LICENSES/Apache-2.0-cloudflared.txt)
+
 ---
 
 ## Disclaimer

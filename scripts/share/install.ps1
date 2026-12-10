@@ -80,8 +80,19 @@ $legacyMenyoo = Join-Path $bin 'menyooStuff'
 Say ''
 Say "LarpCity folder: $larp" 'Cyan'
 
-while (Get-Process -Name larp, gottwoapples-server, tides-server -ErrorAction SilentlyContinue) {
-    Say 'The game or co-op server is running. Close it, then press Enter.' 'Yellow'
+function Test-GotTwoApplesRunning($dataDir) {
+    if (Get-Process -Name larp, gottwoapples-server, tides-server -ErrorAction SilentlyContinue) {
+        return $true
+    }
+    $cfExe = Join-Path $dataDir 'cloudflared.exe'
+    $cfProcs = Get-Process -Name cloudflared -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -ieq $cfExe } catch { $false }
+    }
+    return [bool]$cfProcs
+}
+
+while (Test-GotTwoApplesRunning $dst) {
+    Say 'The game, co-op server, or GotTwoApples tunnel is running. Close it, then press Enter.' 'Yellow'
     [void](Read-Host)
 }
 
@@ -94,8 +105,8 @@ if ($Uninstall) {
             break
         }
     }
-    # Remove both new and legacy server binaries if present.
-    foreach ($srv in (Join-Path $dst 'gottwoapples-server.exe'), (Join-Path $dst 'tides-server.exe'), (Join-Path $legacyTides 'tides-server.exe')) {
+    # Remove both new and legacy server binaries and bundled tunnel binary if present.
+    foreach ($srv in (Join-Path $dst 'gottwoapples-server.exe'), (Join-Path $dst 'cloudflared.exe'), (Join-Path $dst 'tunnel-url.txt'), (Join-Path $dst 'tides-server.exe'), (Join-Path $legacyTides 'tides-server.exe')) {
         if (Test-Path -LiteralPath $srv) { Remove-Item -LiteralPath $srv -Force }
     }
     Say ''

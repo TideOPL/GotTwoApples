@@ -61,8 +61,21 @@ pub struct Config {
     /// Players and cars farther than this (m) from a player are not sent to them.
     pub stream_radius: u16,
     /// Ask the router to open `port` (UPnP) while the server runs, and find the address friends
-    /// join at (`[network] upnp`).
+    /// join at (`[network] upnp`). Automatically skipped when `tunnel = true`.
     pub upnp: bool,
+    /// Expose the server through a bundled Cloudflare Tunnel (`cloudflared`) so friends join via
+    /// a `https://<random>.trycloudflare.com` link without revealing the host's public IP or
+    /// forwarding router ports (`[network] tunnel`).
+    pub tunnel: bool,
+    /// Optional Named Cloudflare Tunnel token (`cloudflared tunnel run --token ...`). Leave empty
+    /// to use a zero-account Quick Tunnel (`trycloudflare.com`).
+    pub tunnel_token: String,
+    /// Optional custom URL to display when using a Named Cloudflare Tunnel token.
+    pub tunnel_url: String,
+    /// Runtime override for the `cloudflared` executable path (not written to the ini).
+    pub cloudflared_path: Option<PathBuf>,
+    /// Optional path where the server writes its active tunnel URL while running (removed on stop).
+    pub tunnel_url_file: Option<PathBuf>,
     /// Shared traffic (`[traffic]`): cars and people an owner shares with each follower (nearest
     /// to them first), whole sets and updates of the near cars a second, and the most KB a second
     /// one follower is sent (updates are left out first). Builds before round 2 get 16 + 12 at
@@ -98,6 +111,11 @@ impl Default for Config {
             weather: -1,
             stream_radius: DEFAULT_STREAM_RADIUS,
             upnp: true,
+            tunnel: true,
+            tunnel_token: String::new(),
+            tunnel_url: String::new(),
+            cloudflared_path: None,
+            tunnel_url_file: None,
             traffic_cars: 48,
             traffic_peds: 24,
             traffic_hz: 10,
@@ -142,8 +160,15 @@ weather = off
 stream_radius = 500
 
 [network]
-; Open the port on your router automatically (UPnP) while the server runs, and close it when it
-; stops. The console then says the address friends join at (also the `status` command).
+; Host through a bundled Cloudflare Tunnel (cloudflared) so friends join a trycloudflare.com link
+; instead of your public IP address (no router port forwarding or UPnP required).
+; false = direct UDP hosting (uses UPnP below or manual port forwarding).
+tunnel = true
+; Optional: use your own permanent Cloudflare Tunnel (from Zero Trust dashboard) instead of a
+; random Quick Tunnel. Leave both blank for free zero-account Quick Tunnels.
+; tunnel_token =
+; tunnel_url = https://coop.example.com
+; Open the UDP port on your router automatically (UPnP) when tunnel = false.
 ; false = you forward the port yourself.
 upnp = true
 
@@ -255,6 +280,9 @@ impl Config {
                 self.stream_radius = r;
             }
             "upnp" => self.upnp = parse_bool(v).ok_or(format!("upnp: true or false, not {v}"))?,
+            "tunnel" => self.tunnel = parse_bool(v).ok_or(format!("tunnel: true or false, not {v}"))?,
+            "tunnel_token" => self.tunnel_token = v.trim().to_owned(),
+            "tunnel_url" => self.tunnel_url = v.trim().to_owned(),
             "player_updates" => self.player_updates = parse_bool(v).ok_or(format!("player_updates: true or false, not {v}"))?,
             "life_events" => self.life_events = parse_bool(v).ok_or(format!("life_events: true or false, not {v}"))?,
             "player_rate" => {
@@ -369,6 +397,21 @@ upnp = maybe").len(), 1);
         assert!(!c.upnp, "a bad value leaves the setting alone");
         assert!(c.apply_ini("upnp = yes").is_empty());
         assert!(c.upnp);
+    }
+
+    #[test]
+    fn tunnel_is_on_by_default_and_read_from_the_network_section() {
+        assert!(Config::default().tunnel);
+        assert!(DEFAULT_INI.contains("tunnel = true"));
+        let mut c = Config::default();
+        assert!(c.apply_ini("[network]\ntunnel = false\ntunnel_token = tok123\ntunnel_url = https://coop.example.com\n").is_empty());
+        assert!(!c.tunnel);
+        assert_eq!(c.tunnel_token, "tok123");
+        assert_eq!(c.tunnel_url, "https://coop.example.com");
+        assert_eq!(c.apply_ini("tunnel = maybe").len(), 1);
+        assert!(!c.tunnel, "a bad value leaves the setting alone");
+        assert!(c.apply_ini("tunnel = yes").is_empty());
+        assert!(c.tunnel);
     }
 
     #[test]

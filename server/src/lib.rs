@@ -19,7 +19,9 @@
 
 pub mod config;
 pub mod traffic;
+pub mod tunnel;
 pub mod upnp;
+pub mod ws;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -30,6 +32,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use config::{Config, WorldMode};
+pub use tunnel::{TunnelOptions, TunnelState, TunnelStatus};
 pub use upnp::{UpnpState, UpnpStatus};
 use gottwoapples_coop_proto::{
     COOP_MAX_PACKET, COOP_PROTO_VER, DecodeError, DisconnectReason, HEADER_SIZE, Hello, MAX_EXT, MAX_PLAYER_RATE, MAX_VEHICLES_PER_PLAYER,
@@ -200,6 +203,8 @@ pub struct Server {
     pub log: Vec<String>,
     /// Whether the router opened the port, shown by `status`. Set by whoever runs the sockets.
     pub upnp: UpnpState,
+    /// Cloudflare Tunnel status, shown by `status`. Set by whoever runs the transport.
+    pub tunnel: TunnelState,
     /// When the last periodic traffic stats line was logged, and the counter snapshot then.
     traffic_log_at: Option<Instant>,
     traffic_log_base: traffic::TrafficStats,
@@ -280,6 +285,7 @@ impl Server {
             hellos: HashMap::new(),
             log: Vec::new(),
             upnp: UpnpState::default(),
+            tunnel: TunnelState::default(),
             traffic_log_at: None,
             traffic_log_base: traffic::TrafficStats::default(),
         }
@@ -1512,9 +1518,10 @@ impl Server {
                     "status               server name, port, players, world, and the address friends join at",
                     "stop                 tell everyone and shut down",
                     "<who> is the player's number from `players` or the start of their name.",
-                    "Friends outside your home network: the server asks your router to open its UDP port",
-                    "(UPnP) and `status` shows the address they join at, or why it couldn't. Turn it off",
-                    "with upnp = false under [network] in gottwoapples-server.ini to forward the port yourself.",
+                    "Friends outside your home network: by default the server opens a Cloudflare Tunnel",
+                    "(tunnel = true under [network] in gottwoapples-server.ini) so your public IP stays",
+                    "hidden and no router port forwarding is needed. Set tunnel = false to use UPnP / direct UDP",
+                    "(turn UPnP off with upnp = false under [network] to forward the port yourself).",
                 ] {
                     say(&mut r, l.to_owned());
                 }
@@ -1691,7 +1698,12 @@ impl Server {
                 ));
                 say(&mut r, format!("World: {}", self.fmt_world()));
                 say(&mut r, format!("Players' movement: {}", self.fmt_player_updates()));
-                say(&mut r, format!("Internet: {}", self.upnp.get().describe(self.cfg.port)));
+                let internet = if self.cfg.tunnel {
+                    self.tunnel.get().describe()
+                } else {
+                    self.upnp.get().describe(self.cfg.port)
+                };
+                say(&mut r, format!("Internet: {internet}"));
             }
             "stop" | "quit" | "exit" => {
                 r.send.extend(self.stop_all());
@@ -1768,7 +1780,8 @@ impl Sockets {
 /// port is closed again on the way out.
 pub fn run(cfg: Config, commands: Receiver<String>, events: Sender<Event>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     let (socks, port) = Sockets::bind(cfg.port)?;
-    serve(cfg, socks, port, commands, events, stop, UpnpState::default())
+    let tunnel = TunnelState::new(if cfg.tunnel { TunnelStatus::Starting } else { TunnelStatus::Off });
+    serve(cfg, socks, port, commands, events, stop, UpnpState::default(), tunnel, None)
 }
 
 fn serve(
@@ -1779,9 +1792,11 @@ fn serve(
     events: Sender<Event>,
     stop: Arc<AtomicBool>,
     upnp: UpnpState,
+    tunnel: TunnelState,
+    ws_port_out: Option<Sender<Option<u16>>>,
 ) -> std::io::Result<()> {
     let _ = events.send(Event::Ready { port, v4: socks.v4.is_some(), v6: socks.v6.is_some() });
-    let mapper = if cfg.upnp && socks.v4.is_some() {
+    let mapper = if !cfg.tunnel && cfg.upnp && socks.v4.is_some() {
         let ev = events.clone();
         Some(upnp::PortMapper::start(port, upnp::MapperOptions::default(), upnp.clone(), move |l| {
             let _ = ev.send(Event::Line(l));
@@ -1792,6 +1807,59 @@ fn serve(
     };
     let socks = Arc::new(socks);
     let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>();
+
+    let (mut ws_hub, tunnel_runner) = if cfg.tunnel {
+        match ws::WsHub::start(pkt_tx.clone(), stop.clone()) {
+            Ok(hub) => {
+                let ws_port = hub.port();
+                if let Some(tx) = ws_port_out {
+                    let _ = tx.send(Some(ws_port));
+                }
+                let ev = events.clone();
+                let runner = tunnel::TunnelRunner::start(
+                    ws_port,
+                    TunnelOptions {
+                        binary: cfg.cloudflared_path.clone(),
+                        token: cfg.tunnel_token.clone(),
+                        custom_url: cfg.tunnel_url.clone(),
+                        url_file: cfg.tunnel_url_file.clone(),
+                    },
+                    tunnel.clone(),
+                    move |l| {
+                        let _ = ev.send(Event::Line(l));
+                    },
+                );
+                (Some(hub), Some(runner))
+            }
+            Err(e) => {
+                if let Some(tx) = ws_port_out {
+                    let _ = tx.send(None);
+                }
+                let st = TunnelStatus::Failed(format!("could not start local WebSocket bridge: {e}"));
+                let _ = events.send(Event::Line(st.describe()));
+                tunnel.set(st);
+                (None, None)
+            }
+        }
+    } else {
+        if let Some(tx) = ws_port_out {
+            let _ = tx.send(None);
+        }
+        tunnel.set(TunnelStatus::Off);
+        (None, None)
+    };
+
+    let send_datagram = |d: &Datagram, socks: &Sockets, ws_hub: Option<&ws::WsHub>| {
+        if let Some(ws) = ws_hub
+            && ws.send(d.0, &d.1)
+        {
+            return;
+        }
+        if !ws::WsHub::is_ws_addr(d.0) {
+            socks.send(d);
+        }
+    };
+
     let mut readers = Vec::new();
     for s in [socks.v4.as_ref(), socks.v6.as_ref()].into_iter().flatten() {
         let s = s.try_clone()?;
@@ -1818,13 +1886,14 @@ fn serve(
     let mut server = Server::new(cfg, Instant::now());
     server.cfg.port = port;
     server.upnp = upnp;
+    server.tunnel = tunnel;
     let mut next_tick = Instant::now() + TICK;
     while !stop.load(Ordering::Relaxed) {
         let wait = next_tick.saturating_duration_since(Instant::now()).min(TICK);
         match pkt_rx.recv_timeout(wait) {
             Ok((src, bytes)) => {
                 for d in server.on_datagram(src, &bytes, Instant::now()) {
-                    socks.send(&d);
+                    send_datagram(&d, &socks, ws_hub.as_ref());
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -1833,7 +1902,7 @@ fn serve(
         while let Ok(line) = commands.try_recv() {
             let r = server.command(&line, Instant::now());
             for d in &r.send {
-                socks.send(d);
+                send_datagram(d, &socks, ws_hub.as_ref());
             }
             for l in r.output {
                 let _ = events.send(Event::Line(l));
@@ -1849,7 +1918,7 @@ fn serve(
                 next_tick = now + TICK;
             }
             for d in server.tick(now) {
-                socks.send(&d);
+                send_datagram(&d, &socks, ws_hub.as_ref());
             }
         }
         for l in server.log.drain(..) {
@@ -1858,10 +1927,14 @@ fn serve(
     }
     // Stopped from outside (the game that hosts it closing): say goodbye to whoever is left.
     for d in server.stop_all() {
-        socks.send(&d);
+        send_datagram(&d, &socks, ws_hub.as_ref());
     }
     stop.store(true, Ordering::Relaxed);
-    // Close the port on the router (bounded by the router's answer time).
+    // Stop cloudflared and close any UPnP mapping cleanly.
+    drop(tunnel_runner);
+    if let Some(ref mut ws) = ws_hub {
+        ws.shutdown();
+    }
     drop(mapper);
     for r in readers {
         let _ = r.join();
@@ -1874,13 +1947,16 @@ fn serve(
 /// Dropping it stops the server (players are told it was shut down).
 pub struct ServerHandle {
     port: u16,
+    ws_port: Option<u16>,
     v4: bool,
     v6: bool,
+    tunnel_enabled: bool,
     commands: Sender<String>,
     events: Receiver<Event>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<std::io::Result<()>>>,
     upnp: UpnpState,
+    tunnel: TunnelState,
 }
 
 /// Binds the server's port (an error comes back here, e.g. the port is in use) and runs it on a
@@ -1888,22 +1964,46 @@ pub struct ServerHandle {
 pub fn start(cfg: Config) -> std::io::Result<ServerHandle> {
     let (socks, port) = Sockets::bind(cfg.port)?;
     let (v4, v6) = (socks.v4.is_some(), socks.v6.is_some());
+    let tunnel_enabled = cfg.tunnel;
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
+    let (ws_tx, ws_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let upnp = UpnpState::new(if cfg.upnp && v4 { UpnpStatus::Mapping } else { UpnpStatus::Off });
+    let upnp = UpnpState::new(if !cfg.tunnel && cfg.upnp && v4 { UpnpStatus::Mapping } else { UpnpStatus::Off });
+    let tunnel = TunnelState::new(if cfg.tunnel { TunnelStatus::Starting } else { TunnelStatus::Off });
     let thread = {
         let stop = stop.clone();
         let upnp = upnp.clone();
-        std::thread::Builder::new().name("gottwoapples-server".into()).spawn(move || serve(cfg, socks, port, cmd_rx, ev_tx, stop, upnp))?
+        let tunnel = tunnel.clone();
+        std::thread::Builder::new().name("gottwoapples-server".into()).spawn(move || {
+            serve(cfg, socks, port, cmd_rx, ev_tx, stop, upnp, tunnel, Some(ws_tx))
+        })?
     };
-    Ok(ServerHandle { port, v4, v6, commands: cmd_tx, events: ev_rx, stop, thread: Some(thread), upnp })
+    let ws_port = ws_rx.recv_timeout(Duration::from_secs(2)).ok().flatten();
+    Ok(ServerHandle {
+        port,
+        ws_port,
+        v4,
+        v6,
+        tunnel_enabled,
+        commands: cmd_tx,
+        events: ev_rx,
+        stop,
+        thread: Some(thread),
+        upnp,
+        tunnel,
+    })
 }
 
 impl ServerHandle {
     /// The UDP port it listens on (the one asked for, or the one picked for port 0).
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The loopback WebSocket port (`127.0.0.1:<port>`) when tunnel mode is active.
+    pub fn ws_port(&self) -> Option<u16> {
+        self.ws_port
     }
 
     /// Whether the IPv4 and IPv6 sockets are open.
@@ -1931,14 +2031,28 @@ impl ServerHandle {
         self.upnp.get()
     }
 
+    /// Current Cloudflare Tunnel status. Safe to poll every frame.
+    pub fn tunnel(&self) -> TunnelStatus {
+        self.tunnel.get()
+    }
+
+    /// Public Cloudflare Tunnel URL (`https://<random>.trycloudflare.com`), once ready.
+    pub fn tunnel_url(&self) -> Option<String> {
+        self.tunnel.url()
+    }
+
     /// The address friends outside the home network join at, once the router opened the port.
     pub fn public_endpoint(&self) -> Option<SocketAddr> {
         self.upnp.public_endpoint()
     }
 
-    /// One line saying where friends join, or why the router couldn't be set up.
+    /// One line saying where friends join, or why the tunnel / router couldn't be set up.
     pub fn join_hint(&self) -> String {
-        self.upnp.get().describe(self.port)
+        if self.tunnel_enabled {
+            self.tunnel.get().describe()
+        } else {
+            self.upnp.get().describe(self.port)
+        }
     }
 
     pub fn is_running(&self) -> bool {

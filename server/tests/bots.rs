@@ -21,7 +21,7 @@ fn port(offset: u16) -> Option<u16> {
 
 #[test]
 fn six_bots_over_a_lossy_network_stay_in_sync() {
-    let server = start(Config { port: port(13).unwrap_or(0), name: "Bot test".into(), ..Config::default() }).expect("start a server");
+    let server = start(Config { port: port(13).unwrap_or(0), name: "Bot test".into(), tunnel: false, upnp: false, ..Config::default() }).expect("start a server");
     let cfg = BotsConfig {
         server: SocketAddr::from(([127, 0, 0, 1], server.port())),
         count: 6,
@@ -99,7 +99,7 @@ fn six_bots_over_a_lossy_network_stay_in_sync() {
 /// control all run, and the empty car is not passed back and forth.
 #[test]
 fn a_passenger_rides_along_over_a_lossy_network() {
-    let server = start(Config { port: port(3).unwrap_or(0), name: "Ride test".into(), ..Config::default() }).expect("start a server");
+    let server = start(Config { port: port(3).unwrap_or(0), name: "Ride test".into(), tunnel: false, upnp: false, ..Config::default() }).expect("start a server");
     let cfg = BotsConfig {
         server: SocketAddr::from(([127, 0, 0, 1], server.port())),
         count: 2,
@@ -139,7 +139,7 @@ fn a_passenger_rides_along_over_a_lossy_network() {
 /// seen driving and the car is drawn, else the wheel): the run must fail on it.
 #[test]
 fn the_bots_catch_a_passenger_that_claims_the_wheel() {
-    let server = start(Config { port: port(6).unwrap_or(0), name: "Ride test".into(), ..Config::default() }).expect("start a server");
+    let server = start(Config { port: port(6).unwrap_or(0), name: "Ride test".into(), tunnel: false, upnp: false, ..Config::default() }).expect("start a server");
     let cfg = BotsConfig {
         server: SocketAddr::from(([127, 0, 0, 1], server.port())),
         count: 2,
@@ -174,7 +174,7 @@ fn the_bots_catch_a_passenger_that_claims_the_wheel() {
 /// follower of a non-owner, never more than the budget or 10 lists a second.
 #[test]
 fn four_bots_share_traffic_and_hand_it_over_when_the_owner_leaves() {
-    let server = start(Config { port: port(2).unwrap_or(0), name: "Traffic test".into(), ..Config::default() }).expect("start a server");
+    let server = start(Config { port: port(2).unwrap_or(0), name: "Traffic test".into(), tunnel: false, upnp: false, ..Config::default() }).expect("start a server");
     let cfg = BotsConfig {
         server: SocketAddr::from(([127, 0, 0, 1], server.port())),
         count: 4,
@@ -220,7 +220,7 @@ fn four_bots_share_traffic_and_hand_it_over_when_the_owner_leaves() {
 /// reach the wanted bot and come back dead, under 10% loss and 30 ms jitter.
 #[test]
 fn a_wanted_bots_police_are_shared_with_the_others() {
-    let server = start(Config { port: port(15).unwrap_or(0), name: "Police test".into(), ..Config::default() }).expect("start a server");
+    let server = start(Config { port: port(15).unwrap_or(0), name: "Police test".into(), tunnel: false, upnp: false, ..Config::default() }).expect("start a server");
     let cfg = BotsConfig {
         server: SocketAddr::from(([127, 0, 0, 1], server.port())),
         count: 4,

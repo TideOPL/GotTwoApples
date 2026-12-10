@@ -422,7 +422,7 @@ fn no_router_is_reported_quickly() {
 
 #[test]
 fn a_server_with_upnp_off_says_so_in_status() {
-    let host = start(Config { name: "No UPnP".into(), port: port(19), upnp: false, ..Config::default() }).expect("start the server");
+    let host = start(Config { name: "No UPnP".into(), port: port(19), tunnel: false, upnp: false, ..Config::default() }).expect("start the server");
     assert!(matches!(host.events().recv_timeout(Duration::from_secs(2)), Ok(Event::Ready { .. })));
     assert_eq!(host.upnp(), UpnpStatus::Off);
     assert_eq!(host.public_endpoint(), None);

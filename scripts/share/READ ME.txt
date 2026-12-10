@@ -18,14 +18,23 @@ Open the menu
 
 Play together (test feature)
   In the menu: Testing > Online (P2P Co-Op).
-  - Joining: pick Join Server... and type the address the host gives you (as 203.0.113.5:7788).
-  - Hosting: pick Start Server On This PC. Friends outside your home need UDP port 7788
-    forwarded on your router to your PC, and your public IP (search "what is my IP").
+  - Hosting (Private IP via Cloudflare Tunnel — ON by default):
+    Keep "Cloudflare Tunnel (Hide IP)" ON and pick "Host in Your Game (Cloudflare Tunnel)" or
+    "Start Server On This PC". No router port forwarding is needed and your public IP is never
+    shown. Once "Your Address" shows a https://...trycloudflare.com link, pick "Copy Address to
+    Clipboard" and send it to friends.
+  - Joining: pick "Join Server..." (or "Join a Friend's Game..."), press Ctrl+Backspace to clear,
+    press Ctrl+V to paste the https://...trycloudflare.com link (or type ip:port for direct UDP),
+    and press Enter.
+  - Direct UDP hosting (lowest latency): turn "Cloudflare Tunnel (Hide IP)" OFF (or set
+    tunnel = false in gottwoapples-server.ini) and forward UDP port 7788 on your router (or let
+    UPnP open it).
   - Set Your Name first so people know who you are.
   - To ride in a friend's car, stand next to it and press F (Y on a controller): you get in
     the passenger seat. Get out the normal way.
-  The server is gottwoapples-server.exe in <LarpCity>\bin\GotTwoApples. You can also double-click
-  it to run it without playing; type help in its window for commands (kick, time, weather, stop).
+  The server is gottwoapples-server.exe in <LarpCity>\bin\GotTwoApples (alongside bundled
+  cloudflared.exe). You can also double-click it to run it without playing; type help in its
+  window for commands (kick, time, weather, status, stop).
 
 Remove it
   Double-click "Uninstall GotTwoApples". Your old dxgi.dll comes back if you had one.

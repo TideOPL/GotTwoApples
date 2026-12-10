@@ -30,6 +30,9 @@ pub mod police;
 pub mod removal;
 pub mod sync;
 pub mod traffic;
+pub mod ws_client;
+
+pub use ws_client::{copy_to_clipboard, read_from_clipboard};
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -267,8 +270,13 @@ pub struct CoopStatus {
     pub bind_display: String,
     /// The server joined.
     pub remote_addr: String,
-    /// While hosting: whether the router opened the port, and where friends outside join.
+    /// While hosting: whether the router / tunnel opened the address, and where friends outside join.
     pub host_hint: String,
+    /// Active Cloudflare Tunnel URL (`https://<random>.trycloudflare.com`) when hosting via tunnel,
+    /// or empty while starting / in direct UDP mode.
+    pub tunnel_url: String,
+    /// True when the active session is connected over a Cloudflare Tunnel / WebSocket (`wss://`).
+    pub transport_is_tunnel: bool,
     /// Other players shown (near you).
     pub peer_count: usize,
     pub tx_packets: u64,
@@ -418,9 +426,14 @@ enum End {
     Undecodable,
 }
 
+enum SessionTransport {
+    Udp(UdpSocket),
+    Ws(ws_client::WsClient),
+}
+
 /// One connection to a server.
 struct Session {
-    sock: UdpSocket,
+    transport: SessionTransport,
     server: SocketAddr,
     rx: Receiver<(Instant, SocketAddr, Vec<u8>)>,
     rx_stop: Arc<AtomicBool>,
@@ -595,6 +608,9 @@ const SEAT_LOG_MAX: u32 = 6;
 impl Drop for Session {
     fn drop(&mut self) {
         self.rx_stop.store(true, Ordering::Relaxed);
+        if let SessionTransport::Ws(ref ws) = self.transport {
+            ws.signal_stop();
+        }
     }
 }
 
@@ -660,10 +676,24 @@ pub fn take_notices() -> Vec<String> {
     std::mem::take(&mut *COOP_NOTICES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Tracks `tunnel-url.txt` written by a standalone `gottwoapples-server.exe` started from the menu.
+static LOCAL_TUNNEL_URL_FILE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
 /// Starts `gottwoapples-server.exe` from `dir` in its own minimised window, listening on `port`.
 /// Returns `Ok(false)` without starting another if something already uses that port (most likely a
 /// server started earlier), so the caller can just join it.
 pub fn start_local_server(dir: &std::path::Path, port: u16) -> Result<bool, String> {
+    start_local_server_with_tunnel(dir, port, true)
+}
+
+/// Starts `gottwoapples-server.exe` with explicit Cloudflare Tunnel mode (`--tunnel` / `--no-tunnel`).
+pub fn start_local_server_with_tunnel(dir: &std::path::Path, port: u16, use_tunnel: bool) -> Result<bool, String> {
+    let url_file = dir.join(gottwoapples_server::tunnel::TUNNEL_URL_FILE_NAME);
+    if use_tunnel {
+        *LOCAL_TUNNEL_URL_FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(url_file.clone());
+    } else {
+        *LOCAL_TUNNEL_URL_FILE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     if UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() {
         return Ok(false);
     }
@@ -671,9 +701,12 @@ pub fn start_local_server(dir: &std::path::Path, port: u16) -> Result<bool, Stri
     if !exe.is_file() {
         return Err(format!("gottwoapples-server.exe is not in {}", dir.display()));
     }
+    if use_tunnel {
+        let _ = std::fs::remove_file(&url_file);
+    }
     #[cfg(windows)]
     {
-        spawn_detached_server(&exe, dir, port)?;
+        spawn_detached_server(&exe, dir, port, use_tunnel)?;
         Ok(true)
     }
     #[cfg(not(windows))]
@@ -686,7 +719,7 @@ pub fn start_local_server(dir: &std::path::Path, port: u16) -> Result<bool, Stri
 /// It inherits NO handles: larp's launcher points the game's stdout/stderr at logs\play.log, and a
 /// server that inherited them (as `cmd /c start` did) kept play.log open after the game exited.
 #[cfg(windows)]
-fn spawn_detached_server(exe: &std::path::Path, dir: &std::path::Path, port: u16) -> Result<(), String> {
+fn spawn_detached_server(exe: &std::path::Path, dir: &std::path::Path, port: u16, use_tunnel: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
@@ -696,7 +729,8 @@ fn spawn_detached_server(exe: &std::path::Path, dir: &std::path::Path, port: u16
     const SW_SHOWMINNOACTIVE: u16 = 7;
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let app = wide(exe.as_os_str());
-    let mut cmdline = wide(std::ffi::OsStr::new(&format!("\"{}\" --port {port}", exe.display())));
+    let tunnel_flag = if use_tunnel { "--tunnel" } else { "--no-tunnel" };
+    let mut cmdline = wide(std::ffi::OsStr::new(&format!("\"{}\" --port {port} {tunnel_flag}", exe.display())));
     let cwd = wide(dir.as_os_str());
     let title = wide(std::ffi::OsStr::new("GotTwoApples Server"));
     // SAFETY: plain Win32 call; every pointer is a NUL-terminated buffer that outlives the call.
@@ -1130,11 +1164,34 @@ pub fn traffic_skip_pop() -> u16 {
 pub fn status() -> CoopStatus {
     let rt = runtime();
     let s = rt.session.as_ref();
+    let (bind_display, tunnel_url) = if let Some(h) = rt.host.as_ref() {
+        match h.tunnel() {
+            gottwoapples_server::TunnelStatus::Off => (rt.bind_display.clone(), String::new()),
+            gottwoapples_server::TunnelStatus::Starting => ("Starting Cloudflare Tunnel...".to_owned(), String::new()),
+            gottwoapples_server::TunnelStatus::Ready(url) => (url.clone(), url),
+            gottwoapples_server::TunnelStatus::MissingBinary => ("cloudflared.exe missing".to_owned(), String::new()),
+            gottwoapples_server::TunnelStatus::Failed(_) => ("Cloudflare Tunnel failed".to_owned(), String::new()),
+        }
+    } else if rt.mode == COOP_MODE_CLIENT && rt.remote_display.starts_with("127.0.0.1:") {
+        let from_file = LOCAL_TUNNEL_URL_FILE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_default();
+        (rt.bind_display.clone(), from_file)
+    } else {
+        (rt.bind_display.clone(), String::new())
+    };
     CoopStatus {
         mode: rt.mode,
-        bind_display: rt.bind_display.clone(),
+        bind_display,
         remote_addr: rt.remote_display.clone(),
         host_hint: rt.host.as_ref().map(gottwoapples_server::ServerHandle::join_hint).unwrap_or_default(),
+        tunnel_url,
+        transport_is_tunnel: s.is_some_and(|s| matches!(s.transport, SessionTransport::Ws(_))),
         peer_count: s.map_or(0, |s| s.players.len()),
         tx_packets: COOP_TX_PACKETS.load(Ordering::Relaxed),
         rx_packets: COOP_RX_PACKETS.load(Ordering::Relaxed),
@@ -1255,9 +1312,34 @@ fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
 impl Session {
     fn new(sock: UdpSocket, server: SocketAddr, name: &str) -> Result<Self, String> {
         let (rx, rx_stop) = spawn_receiver(&sock)?;
+        Ok(Self::from_parts(SessionTransport::Udp(sock), server, rx, rx_stop, name))
+    }
+
+    fn new_ws(parsed: ws_client::ParsedWsUrl, name: &str) -> Result<Self, String> {
+        let (ws, rx, rx_stop) = ws_client::WsClient::connect(
+            parsed,
+            |msg| coop_log(msg),
+            |err| push_notice(err),
+        )?;
+        Ok(Self::from_parts(
+            SessionTransport::Ws(ws),
+            ws_client::VIRTUAL_WS_SERVER_ADDR,
+            rx,
+            rx_stop,
+            name,
+        ))
+    }
+
+    fn from_parts(
+        transport: SessionTransport,
+        server: SocketAddr,
+        rx: Receiver<(Instant, SocketAddr, Vec<u8>)>,
+        rx_stop: Arc<AtomicBool>,
+        name: &str,
+    ) -> Self {
         let now = Instant::now();
-        Ok(Self {
-            sock,
+        Self {
+            transport,
             server,
             rx,
             rx_stop,
@@ -1295,11 +1377,15 @@ impl Session {
             traffic_rx_rate: ByteRateWindow::new(now),
             debug_published_at: None,
             radio_log: (now, 0, None),
-        })
+        }
     }
 
     fn send(&self, bytes: &[u8]) {
-        if self.sock.send_to(bytes, self.server).is_ok() {
+        let ok = match &self.transport {
+            SessionTransport::Udp(sock) => sock.send_to(bytes, self.server).is_ok(),
+            SessionTransport::Ws(ws) => ws.try_send(bytes),
+        };
+        if ok {
             COOP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2344,6 +2430,8 @@ impl CoopRuntime {
                         push_notice(&format!("{who} joined your game"));
                     } else if l.contains(" left (") {
                         push_notice(l.split(". ").next().unwrap_or(&l));
+                    } else if l.starts_with("Friends join at https://") || l.starts_with("Cloudflare Tunnel ") {
+                        push_notice(&l);
                     }
                 }
                 gottwoapples_server::Event::Ready { port, v4, v6 } => {
@@ -2415,45 +2503,106 @@ fn join_inner(addr: SocketAddr, name: &str, local_port: u16, host: Option<gottwo
     Ok(display)
 }
 
+fn join_inner_ws(parsed: ws_client::ParsedWsUrl, name: &str) -> Result<String, String> {
+    let name = clean_name(name, "Player");
+    let display = parsed.display.clone();
+    let session = Session::new_ws(parsed, &name)?;
+    {
+        let mut rt = runtime();
+        rt.mode = COOP_MODE_CLIENT;
+        rt.player_name = name.clone();
+        rt.bind_display.clear();
+        rt.remote_display = display.clone();
+        rt.session = Some(session);
+        rt.host = None;
+        rt.server_name.clear();
+        rt.server_info = ServerInfo::default();
+        COOP_MODE.store(rt.mode, Ordering::Release);
+    }
+    COOP_TX_PACKETS.store(0, Ordering::Relaxed);
+    COOP_RX_PACKETS.store(0, Ordering::Relaxed);
+    COOP_ACTIVE.store(true, Ordering::Release);
+    coop_log(&format!("joining {display} via Cloudflare Tunnel (WSS) as '{name}' (co-op v{COOP_PROTO_VER})"));
+    Ok(display)
+}
+
 /// "Host in Your Game": runs a `gottwoapples-server` inside this game on `port` and joins it, exactly as
 /// friends join it. Returns the addresses friends can use.
 pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
-    host_lobby_from(port, player_name, 0, true)
+    host_lobby_from(port, player_name, 0, true, false, None)
 }
 
-/// `upnp`: ask the router to open the port (off in tests: they never touch the network).
-fn host_lobby_from(port: u16, player_name: &str, local_port: u16, upnp: bool) -> Result<String, String> {
+/// "Host in Your Game" with optional Cloudflare Tunnel (hides host public IP and requires no port
+/// forwarding when `use_tunnel` is `true`).
+pub fn host_lobby_with_tunnel(
+    port: u16,
+    player_name: &str,
+    use_tunnel: bool,
+    stuff_dir: &std::path::Path,
+) -> Result<String, String> {
+    let bin = stuff_dir.join(gottwoapples_server::tunnel::CLOUDFLARED_BIN_NAME);
+    host_lobby_from(port, player_name, 0, !use_tunnel, use_tunnel, Some(bin))
+}
+
+/// `upnp`: ask the router to open the port (off in tests and when tunneling).
+fn host_lobby_from(
+    port: u16,
+    player_name: &str,
+    local_port: u16,
+    upnp: bool,
+    tunnel: bool,
+    cloudflared_path: Option<std::path::PathBuf>,
+) -> Result<String, String> {
     leave_for_new_session();
     let name = clean_name(player_name, "Host");
-    let cfg = gottwoapples_server::Config { name: format!("{name}'s game"), port, upnp, ..gottwoapples_server::Config::default() };
+    let cfg = gottwoapples_server::Config {
+        name: format!("{name}'s game"),
+        port,
+        upnp: upnp && !tunnel,
+        tunnel,
+        cloudflared_path,
+        ..gottwoapples_server::Config::default()
+    };
     let handle = gottwoapples_server::start(cfg).map_err(|e| {
         coop_log(&format!("could not host on port {port}: {e}"));
         format!("Port {port} is busy ({e}). If a server already runs on this PC, use Join Server with 127.0.0.1:{port}")
     })?;
     let port = handle.port();
-    let (v4, v6) = gottwoapples_server::local_addresses();
-    let mut shown: Vec<String> = Vec::new();
-    if let Some(a) = v4 {
-        shown.push(format!("{a}:{port}"));
+    let bind_display = if tunnel {
+        "Starting Cloudflare Tunnel...".to_owned()
+    } else {
+        let (v4, v6) = gottwoapples_server::local_addresses();
+        let mut shown: Vec<String> = Vec::new();
+        if let Some(a) = v4 {
+            shown.push(format!("{a}:{port}"));
+        }
+        if let Some(a) = v6 {
+            shown.push(format!("[{a}]:{port}"));
+        }
+        if shown.is_empty() {
+            shown.push(format!("127.0.0.1:{port} (this PC only)"));
+        }
+        shown.join("  or  ")
+    };
+    if tunnel {
+        coop_log(&format!("hosting in your game on local port {port} via Cloudflare Tunnel (public IP hidden)"));
+    } else {
+        coop_log(&format!("hosting in your game on port {port}: friends join {bind_display}"));
     }
-    if let Some(a) = v6 {
-        shown.push(format!("[{a}]:{port}"));
-    }
-    if shown.is_empty() {
-        shown.push(format!("127.0.0.1:{port} (this PC only)"));
-    }
-    let bind_display = shown.join("  or  ");
-    coop_log(&format!("hosting in your game on port {port}: friends join {bind_display}"));
     join_inner(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &name, local_port, Some(handle), bind_display.clone())?;
     Ok(bind_display)
 }
 
-/// Joins a server (`address:port`, `[IPv6]:port`, or a name; the default port when left out).
+/// Joins a server (`https://<random>.trycloudflare.com`, `wss://...`, `address:port`, `[IPv6]:port`, or a name).
 pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> {
     join_lobby_from(peer_addr, player_name, 0)
 }
 
 fn join_lobby_from(peer_addr: &str, player_name: &str, local_port: u16) -> Result<String, String> {
+    if let Some(parsed) = ws_client::parse_ws_url(peer_addr) {
+        leave_for_new_session();
+        return join_inner_ws(parsed, player_name);
+    }
     let addr = parse_address(peer_addr)?;
     leave_for_new_session();
     join_inner(addr, player_name, local_port, None, String::new())
@@ -2493,7 +2642,8 @@ pub fn start_loopback_test_peer(anchor: [f32; 3], ped_model: u64, car_model: u64
 fn start_loopback_from(anchor: [f32; 3], ped_model: u64, car_model: u64, local_port: u16, host_port: u16) -> Result<String, String> {
     if !is_active() {
         let upnp = !cfg!(test);
-        host_lobby_from(host_port, "Host", 0, upnp).or_else(|_| host_lobby_from(0, "Host", 0, upnp))?;
+        host_lobby_from(host_port, "Host", 0, upnp, false, None)
+            .or_else(|_| host_lobby_from(0, "Host", 0, upnp, false, None))?;
     }
     stop_loopback_test_peer();
     let server = current_server().ok_or("Not on a server")?;
@@ -3905,7 +4055,7 @@ mod tests {
         assert!(exe.is_file(), "build the bots first: {}", exe.display());
         let _ = leave_lobby();
         let _ = take_notices();
-        host_lobby_from(test_port(19), "Watcher", test_port(11), false).expect("host in-process");
+        host_lobby_from(test_port(19), "Watcher", test_port(11), false, false, None).expect("host in-process");
         let server = current_server().expect("on the server");
         let centre = [-1037.0, -2737.0, 13.8];
         let mut local = frame_at(centre);
@@ -4002,7 +4152,7 @@ mod tests {
         assert!(!is_active());
 
         // Host in this process (as "Host in Your Game" does) and join it.
-        let shown = host_lobby_from(test_port(12), "Tester", test_port(13), false).expect("host in-process");
+        let shown = host_lobby_from(test_port(12), "Tester", test_port(13), false, false, None).expect("host in-process");
         assert!(is_active());
         assert!(!shown.is_empty());
         let mut local = frame_at([100.0, 200.0, 10.0]);

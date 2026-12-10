@@ -1489,6 +1489,8 @@ pub enum Action {
     CoopLeaveLobby,
     CoopJoinSavedServer,
     CoopStartLocalServer,
+    CoopToggleTunnel,
+    CoopCopyAddress,
     CoopToggleEmptyWorld,
     CoopToggleSyncWorld,
     CoopToggleNametags,
@@ -3921,13 +3923,13 @@ impl MenyooState {
                 format!("Stunt Map #{}", self.spooner_maps.len() + 1),
             ),
             TextPromptKind::CoopJoinAddr => (
-                "Join P2P Co-Op Host ([IPv6]:port or IPv4:port)",
-                "Example: [::1]:7788 (local loopback), [2601::1]:7788, or 192.168.1.50:7788",
+                "Join Friend (Cloudflare Tunnel URL or IP:port)",
+                "Paste link with Ctrl+V (Ctrl+Backspace clears), e.g. https://...trycloudflare.com or 192.168.1.50:7788",
                 self.cfg.coop_last_peer.clone(),
             ),
             TextPromptKind::CoopJoinServer => (
-                "Join Server",
-                "Address and port, as 203.0.113.5:7788, myserver.example.com:7788 or [2001:db8::5]:7788",
+                "Join Server (Tunnel URL or Address:port)",
+                "Paste link with Ctrl+V (Ctrl+Backspace clears), e.g. https://...trycloudflare.com or 203.0.113.5:7788",
                 if self.cfg.coop_last_server.trim().is_empty() {
                     format!("127.0.0.1:{}", self.cfg.coop_port)
                 } else {
@@ -4062,16 +4064,52 @@ impl MenyooState {
             return;
         }
         if let Some(p) = self.text_prompt.as_mut() {
+            let max_len = match p.kind {
+                TextPromptKind::CoopJoinAddr | TextPromptKind::CoopJoinServer => 128,
+                _ => 64,
+            };
             if backspace {
                 if p.buffer.pop().is_some() {
                     self.dirty = true;
                 }
             } else if let Some(c) = ch
-                && p.buffer.chars().count() < 64
+                && p.buffer.chars().count() < max_len
             {
                 p.buffer.push(c);
                 self.dirty = true;
             }
+        }
+    }
+
+    /// Pastes sanitized single-line printable text (e.g., from `Ctrl+V`) into the active prompt.
+    pub fn handle_text_paste(&mut self, text: &str) {
+        if let Some(p) = self.text_prompt.as_mut() {
+            let max_len = match p.kind {
+                TextPromptKind::CoopJoinAddr | TextPromptKind::CoopJoinServer => 128,
+                _ => 64,
+            };
+            let first_line = text.lines().next().unwrap_or("").trim();
+            let mut changed = false;
+            for c in first_line.chars().filter(|c| !c.is_control()) {
+                if p.buffer.chars().count() >= max_len {
+                    break;
+                }
+                p.buffer.push(c);
+                changed = true;
+            }
+            if changed {
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Clears the active text prompt buffer (`Ctrl+Backspace`).
+    pub fn handle_text_clear(&mut self) {
+        if let Some(p) = self.text_prompt.as_mut()
+            && !p.buffer.is_empty()
+        {
+            p.buffer.clear();
+            self.dirty = true;
         }
     }
 
@@ -4302,10 +4340,15 @@ impl MenyooState {
                     Ok(remote) => {
                         self.cfg.coop_last_peer = addr.to_owned();
                         let _ = self.cfg.save(&self.stuff_dir);
+                        let via = if crate::coop::ws_client::parse_ws_url(addr).is_some() {
+                            format!("Connecting via Cloudflare Tunnel to {remote}")
+                        } else {
+                            format!("Connected UDP peer to {remote} (20 Hz sync active)")
+                        };
                         self.push_toast(
                             "P2P Co-Op",
                             "Joining Host",
-                            &format!("Connected UDP peer to {remote} (20 Hz sync active)"),
+                            &via,
                             Duration::from_secs(5),
                             true,
                         );
@@ -10502,11 +10545,43 @@ impl MenyooState {
                     "The name other players see above you (12 letters)",
                     true,
                 ));
+                items.push(MenuItem::toggle(
+                    "Cloudflare Tunnel (Hide IP)",
+                    self.cfg.coop_use_tunnel,
+                    Action::CoopToggleTunnel,
+                    "Host through bundled cloudflared so your public IP is never revealed and no port forwarding is needed",
+                    true,
+                ));
+                let share_addr = if !st.tunnel_url.is_empty() {
+                    st.tunnel_url.clone()
+                } else if st.mode == crate::coop::COOP_MODE_HOST {
+                    st.bind_display.clone()
+                } else {
+                    String::new()
+                };
+                if !share_addr.is_empty() {
+                    let hint = if !st.host_hint.is_empty() {
+                        st.host_hint.clone()
+                    } else if !st.tunnel_url.is_empty() {
+                        "Friends paste this link with Ctrl+V in Join Server (your public IP stays hidden)".to_owned()
+                    } else {
+                        "Friends join this address with Join a Friend's Game".to_owned()
+                    };
+                    items.push(MenuItem::tag("Your Address", share_addr.clone(), &hint, true));
+                    if !share_addr.starts_with("Starting ") && !share_addr.contains("missing") && !share_addr.contains("failed") {
+                        items.push(MenuItem::option(
+                            "Copy Address to Clipboard",
+                            Action::CoopCopyAddress,
+                            "Copies your join address to the Windows clipboard so you can paste it to friends",
+                            true,
+                        ));
+                    }
+                }
                 items.push(MenuItem::sep("---Dedicated Server---"));
                 items.push(MenuItem::option(
                     "Join Server...",
                     Action::OpenTextPrompt(TextPromptKind::CoopJoinServer),
-                    "Type the server's address and port, as 203.0.113.5:7788",
+                    "Paste a https://...trycloudflare.com link (Ctrl+V) or type ip:port",
                     true,
                 ));
                 if !self.cfg.coop_last_server.trim().is_empty() {
@@ -10520,31 +10595,35 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Start Server On This PC",
                     Action::CoopStartLocalServer,
-                    &format!(
-                        "Runs gottwoapples-server.exe (minimised) and joins it. Friends join your address on port {}",
-                        self.cfg.coop_port
-                    ),
+                    &if self.cfg.coop_use_tunnel {
+                        "Runs gottwoapples-server.exe (minimised) with a Cloudflare Tunnel (public IP hidden) and joins it".to_owned()
+                    } else {
+                        format!(
+                            "Runs gottwoapples-server.exe (minimised) and joins it. Friends join your address on port {}",
+                            self.cfg.coop_port
+                        )
+                    },
                     true,
                 ));
                 items.push(MenuItem::sep("---Without a Server---"));
-                if st.mode == crate::coop::COOP_MODE_HOST && !st.bind_display.is_empty() {
-                    let hint = if st.host_hint.is_empty() {
-                        "Friends join this address with Join a Friend's Game".to_owned()
-                    } else {
-                        st.host_hint.clone()
-                    };
-                    items.push(MenuItem::tag("Your Address", st.bind_display.clone(), &hint, true));
-                }
                 items.push(MenuItem::option(
-                    &format!("Host in Your Game (port {})", self.cfg.coop_port),
+                    &if self.cfg.coop_use_tunnel {
+                        "Host in Your Game (Cloudflare Tunnel)".to_owned()
+                    } else {
+                        format!("Host in Your Game (port {})", self.cfg.coop_port)
+                    },
                     Action::CoopHostLobby,
-                    "Runs a server inside your game and joins it. Friends join your address on this port (same GotTwoApples build)",
+                    if self.cfg.coop_use_tunnel {
+                        "Runs a server inside your game behind a Cloudflare Tunnel (hides your public IP, no port forwarding)"
+                    } else {
+                        "Runs a server inside your game and joins it. Friends join your address on this port (same GotTwoApples build)"
+                    },
                     true,
                 ));
                 items.push(MenuItem::option(
                     &format!("Join a Friend's Game ({})...", self.cfg.coop_last_peer),
                     Action::OpenTextPrompt(TextPromptKind::CoopJoinAddr),
-                    "Type the address your friend's menu shows",
+                    "Paste a Cloudflare Tunnel link (Ctrl+V) or type your friend's address",
                     true,
                 ));
                 items.push(MenuItem::sep("---Players & World---"));
@@ -17471,12 +17550,49 @@ impl MenyooState {
                 let addr = self.cfg.coop_last_server.clone();
                 self.coop_join_server(addr.trim());
             }
+            Action::CoopToggleTunnel => {
+                self.cfg.coop_use_tunnel = !self.cfg.coop_use_tunnel;
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Online",
+                    if self.cfg.coop_use_tunnel { "Cloudflare Tunnel ON" } else { "Cloudflare Tunnel OFF" },
+                    if self.cfg.coop_use_tunnel {
+                        "Next hosted session hides your public IP behind a trycloudflare.com link"
+                    } else {
+                        "Next hosted session uses direct UDP / UPnP"
+                    },
+                    Duration::from_secs(4),
+                    self.cfg.coop_use_tunnel,
+                );
+            }
+            Action::CoopCopyAddress => {
+                let st = crate::coop::status();
+                let addr = if !st.tunnel_url.is_empty() {
+                    st.tunnel_url
+                } else {
+                    st.bind_display
+                };
+                if addr.is_empty() || addr.starts_with("Starting ") {
+                    self.push_toast("Online", "Not Ready", "Wait for the tunnel URL to appear first", Duration::from_secs(3), false);
+                } else {
+                    match crate::coop::copy_to_clipboard(&addr) {
+                        Ok(()) => self.push_toast("Online", "Address Copied", &format!("Copied {addr}"), Duration::from_secs(4), true),
+                        Err(e) => self.push_toast("Online", "Copy Failed", &e, Duration::from_secs(4), false),
+                    }
+                }
+            }
             Action::CoopStartLocalServer => {
                 let port = self.cfg.coop_port;
-                match crate::coop::start_local_server(&self.stuff_dir, port) {
+                let use_tunnel = self.cfg.coop_use_tunnel;
+                match crate::coop::start_local_server_with_tunnel(&self.stuff_dir, port, use_tunnel) {
                     Ok(started) => {
                         if started {
-                            self.push_toast("Online", "Server Started", "gottwoapples-server is running minimised on this PC", Duration::from_secs(4), true);
+                            let msg = if use_tunnel {
+                                "gottwoapples-server is starting a Cloudflare Tunnel (public IP hidden)"
+                            } else {
+                                "gottwoapples-server is running minimised on this PC"
+                            };
+                            self.push_toast("Online", "Server Started", msg, Duration::from_secs(4), true);
                         }
                         self.coop_join_server(&format!("127.0.0.1:{port}"));
                     }
@@ -17484,12 +17600,23 @@ impl MenyooState {
                 }
             }
             Action::CoopHostLobby => {
-                match crate::coop::host_lobby(self.cfg.coop_port, &self.cfg.coop_player_name) {
+                let use_tunnel = self.cfg.coop_use_tunnel;
+                match crate::coop::host_lobby_with_tunnel(
+                    self.cfg.coop_port,
+                    &self.cfg.coop_player_name,
+                    use_tunnel,
+                    &self.stuff_dir,
+                ) {
                     Ok(bind_addr) => {
+                        let msg = if use_tunnel {
+                            "Starting Cloudflare Tunnel (public IP hidden) — copy link from Online menu once ready".to_owned()
+                        } else {
+                            format!("Friends join {bind_addr}")
+                        };
                         self.push_toast(
                             "P2P Co-Op",
                             "Lobby Hosting",
-                            &format!("Friends join {bind_addr}"),
+                            &msg,
                             Duration::from_secs(6),
                             true,
                         );
@@ -19494,6 +19621,38 @@ mod tests {
         assert!(!s.super_punch_mode);
         assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_SUPER_PUNCH, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloudflare_tunnel_menu_toggle_and_long_url_paste_work() {
+        let dir = std::env::temp_dir().join("menyoo_cf_tunnel_menu_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = MenyooState::new();
+        s.stuff_dir = dir.clone();
+        assert!(s.cfg.coop_use_tunnel, "Cloudflare Tunnel should default ON for IP privacy");
+
+        s.enter_sub(SubmenuId::CoopOnline);
+        let items = s.build_items();
+        assert!(items.iter().any(|it| it.label == "Cloudflare Tunnel (Hide IP)"));
+        assert!(items.iter().any(|it| it.label == "Host in Your Game (Cloudflare Tunnel)"));
+
+        s.execute(Action::CoopToggleTunnel, 1);
+        assert!(!s.cfg.coop_use_tunnel);
+        let items_off = s.build_items();
+        assert!(items_off.iter().any(|it| it.label.starts_with("Host in Your Game (port ")));
+
+        // Text prompt supports >64-char trycloudflare URLs + Ctrl+Backspace clear + Ctrl+V paste.
+        s.open_text_prompt(TextPromptKind::CoopJoinServer);
+        s.handle_text_clear();
+        assert_eq!(s.text_prompt.as_ref().unwrap().buffer, "");
+        let long_url = "  https://extra-long-random-four-words-tunnel-name-example-12345.trycloudflare.com\r\nignored-second-line";
+        s.handle_text_paste(long_url);
+        assert_eq!(
+            s.text_prompt.as_ref().unwrap().buffer,
+            "https://extra-long-random-four-words-tunnel-name-example-12345.trycloudflare.com"
+        );
+        s.handle_text_input(None, false, false, true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
