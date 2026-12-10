@@ -807,7 +807,7 @@ fn lifecycle_idempotency_double_enter_double_leave_and_leave_without_enter() {
         .pool
         .spawn_blip(1, 1, BLIP_STYLE_OBJECTIVE, 0, 0, 0, None, &[]);
 
-    let mut lock = MissionLock::with_backend(backend, MissionLockConfig::default());
+    let mut lock = MissionLock::with_backend(backend, MissionLockConfig { block_autosave: true, ..MissionLockConfig::default() });
 
     // 1. leave() before enter() -> complete no-op.
     lock.leave(&gt);
@@ -849,6 +849,7 @@ fn incremental_sweep_slicing_and_frame_budget() {
     let backend = FakeMissionBackend::new(256);
 
     let mut cfg = MissionLockConfig::default();
+    cfg.block_autosave = true;
     cfg.sweep_interval = Duration::from_millis(300);
     cfg.slots_per_frame = 64;
     cfg.max_hide_ops_per_frame = 16;
@@ -938,7 +939,7 @@ fn bitset_and_secondary_gates_save_restore_exact() {
     backend.autosave_blocked = 0;
     backend.suppress_ambient = 0;
 
-    let mut lock = MissionLock::with_backend(backend, MissionLockConfig::default());
+    let mut lock = MissionLock::with_backend(backend, MissionLockConfig { block_autosave: true, ..MissionLockConfig::default() });
     lock.enter_at(&gt, Instant::now());
 
     // Autosave MUST be the very first write in enter().
@@ -1007,6 +1008,7 @@ fn bitset_and_secondary_gates_save_restore_exact() {
     ];
 
     let mut cfg2 = MissionLockConfig::default();
+    cfg2.block_autosave = true;
     cfg2.use_set_mission_flag = true;
     cfg2.block_player_activity_flags_mask = 0x000F; // requests bits 0..3 -> delta is 0x000C
     cfg2.disable_script_instances = true;
@@ -1214,4 +1216,22 @@ fn live_category_map_and_script_owner_walkers_over_heap_buffers() {
     );
     assert_eq!(owner_map.get(&handles_cat2[0]), Some(&mission_script_hash));
     assert_eq!(owner_map.len(), 1);
+}
+
+/// Gate 2: `0x09DF77C0` is "autosave in progress"; holding it killed the phone, map, weapon
+/// wheel and wanted HUD. By default MP must never write it.
+#[test]
+fn default_config_never_touches_autosave_flag() {
+    let _veh = VehGuard::install().expect("install VEH");
+    let gt = fake_gt();
+    let mut backend = FakeMissionBackend::new(16);
+    backend.autosave_blocked = 0;
+    let mut lock = MissionLock::with_backend(backend, MissionLockConfig::default());
+    let t0 = Instant::now();
+    lock.enter_at(&gt, t0);
+    assert_eq!(lock.backend().autosave_blocked, 0);
+    lock.tick(&gt, t0 + Duration::from_secs(1));
+    assert_eq!(lock.backend().autosave_blocked, 0);
+    lock.leave(&gt);
+    assert_eq!(lock.backend().autosave_blocked, 0);
 }

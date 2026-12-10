@@ -155,6 +155,12 @@ pub struct MissionLockConfig {
     /// (`0x03C1DC60`). Default: `false` (high collateral impact on shops).
     pub use_disable_all_script_areas_fallback: bool,
 
+    /// Hold `0x09DF77C0` = 1 while in MP. Default `false`: that byte is the game's
+    /// "autosave in progress" flag (its only reader besides the save code is the native at
+    /// `0x04461D70` returning it, i.e. `IS_AUTO_SAVE_IN_PROGRESS`), so holding it made the game
+    /// switch off the phone, map, weapon wheel and wanted HUD for the whole session (Gate 2).
+    pub block_autosave: bool,
+
     /// Interval between incremental pool sweeps (default: 300 ms).
     pub sweep_interval: Duration,
 
@@ -187,6 +193,7 @@ impl Default for MissionLockConfig {
             use_set_mission_flag: false,
             block_player_activity_flags_mask: 0,
             use_disable_all_script_areas_fallback: false,
+            block_autosave: false,
             sweep_interval: DEFAULT_SWEEP_INTERVAL,
             slots_per_frame: DEFAULT_SLOTS_PER_FRAME,
             max_hide_ops_per_frame: DEFAULT_MAX_HIDE_OPS_PER_FRAME,
@@ -703,8 +710,11 @@ impl<B: MissionBackend> MissionLock<B> {
         }
 
         // 1. Lock autosave FIRST so no SP save can be written while MP state is active.
-        self.saved_autosave_blocked = self.backend.read_autosave_blocked();
-        let _ = self.backend.write_autosave_blocked(1);
+        self.saved_autosave_blocked = None;
+        if self.config.block_autosave {
+            self.saved_autosave_blocked = self.backend.read_autosave_blocked();
+            let _ = self.backend.write_autosave_blocked(1);
+        }
 
         // 2. Save activity-type bitset (`0x07BD6178`) and disable only the
         // currently-enabled bits in `blocked_activity_type_mask & 0x1EFC`.
@@ -818,7 +828,7 @@ impl<B: MissionBackend> MissionLock<B> {
         }
 
         // P0 (~3 ns): Re-assert autosave guard if any script cleared it.
-        if self.backend.read_autosave_blocked() == Some(0) {
+        if self.config.block_autosave && self.backend.read_autosave_blocked() == Some(0) {
             let _ = self.backend.write_autosave_blocked(1);
         }
 
