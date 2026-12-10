@@ -26,26 +26,27 @@ use crate::vehicle::math::{
     BlendConfig, MotionCommand, basis_from_quat, compute_vehicle_blend, quat_from_basis,
 };
 use crate::vehicle::read::{
-    decode_headlights, fetch_ci_float, read_ci_key_def, read_vehicle_doors_with_handle,
+    fetch_ci_float, read_ci_key_def, read_vehicle_doors_with_handle, read_vehicle_lights_raw,
     read_vehicle_looks, siren_state_of,
 };
 use crate::vehicle::{
     AircraftControls, CI_FORCED, CI_KEY_BRAKE, CI_KEY_HANDBRAKE, CI_KEY_PITCH, CI_KEY_ROLL,
-    CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, MAX_SIREN_STATE,
-    OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_REQUEST, OFF_VEH_LIGHT_STATE, ROAD_CI_KEYS,
-    RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP, RVA_GET_VEH_FUEL_COMP,
+    CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, LIGHT_HASH_HIGH_BEAMS,
+    MAX_SIREN_STATE, OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_REQUEST, OFF_VEH_LIGHT_STATE,
+    ROAD_CI_KEYS, RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP, RVA_GET_VEH_FUEL_COMP,
     RVA_GET_VEH_MOD_COMP, RVA_SET_ENTITY_ANGULAR_VELOCITY_H, RVA_VEH_ADD_MOD_ITEM_NATIVE,
     RVA_VEH_APPLY_PRESET_NATIVE, RVA_VEH_CI_STORE, RVA_VEH_DOOR_OPEN, RVA_VEH_DOOR_SHUT,
     RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_PLAY_HORN_FOR_DURATION_H,
     RVA_VEH_REMOVE_MOD_ITEM_NATIVE, RVA_VEH_SET_BODY_HEALTH_H, RVA_VEH_SET_BRAKE_H,
     RVA_VEH_SET_BRAKE_LIGHTS_H, RVA_VEH_SET_CI_ENABLED_H, RVA_VEH_SET_CI_FLOAT_H,
     RVA_VEH_SET_DOOR_CONTROL, RVA_VEH_SET_EMERGENCY_SIREN_STATE_H, RVA_VEH_SET_ENGINE_HEALTH_H,
-    RVA_VEH_SET_ENGINE_ON_H, RVA_VEH_SET_HEADLIGHTS_NATIVE, RVA_VEH_SET_HIGHBEAMS_NATIVE,
-    RVA_VEH_SET_INDICATOR_LIGHTS_H, RVA_VEH_SET_LIGHTS_H, RVA_VEH_SET_NEON_FLAGS,
+    RVA_VEH_SET_ENGINE_ON_H, RVA_VEH_SET_FULLBEAM_H, RVA_VEH_SET_HEADLIGHT_STATE_H,
+    RVA_VEH_SET_HEADLIGHTS_NATIVE, RVA_VEH_SET_HIGHBEAMS_NATIVE, RVA_VEH_SET_INDICATOR_LIGHTS_H,
+    RVA_VEH_SET_LIGHTS_H, RVA_VEH_SET_LIGHTS_STATE_H, RVA_VEH_SET_NEON_FLAGS,
     RVA_VEH_SET_PETROL_TANK_HEALTH_H, RVA_VEH_SET_SIREN_H, RVA_VEH_SET_SIREN_NO_DRIVER_H,
     RVA_VEH_SET_STEER_BIAS_H, RVA_VEH_STEER_COMP, RVA_VEH_STOP_HORN_H, RemoteVehicleTarget,
-    VEH_ENGINE_RUNNING_BIT, VehicleClass, VehicleControls, VehicleLooks, ci_key64, classify,
-    ecs_comp, read_entity_id, resolve_rva, vdoor, vflag,
+    VEH_ENGINE_RUNNING_BIT, VehicleClass, VehicleControls, VehicleLightsRaw, VehicleLooks,
+    ci_key64, classify, ecs_comp, read_entity_id, resolve_rva, vdoor, vflag,
 };
 
 /// Read-back tolerance for `carinput` write confirmation (`docs/research/carinput/NOTES.md` §11.3).
@@ -359,6 +360,9 @@ pub struct StatusApplyReport {
     pub engine_applied: Option<bool>,
     pub lights_applied: Option<bool>,
     pub high_beams_applied: Option<bool>,
+    /// Post-apply live readback from `VEHICLE::_GET_LIGHTS_STATE` + `CVehicleLightsComponent`,
+    /// populated whenever headlights or high beams were applied on this tick.
+    pub lights_readback: Option<VehicleLightsRaw>,
     pub brake_lights_applied: Option<bool>,
     pub indicator_left_applied: Option<bool>,
     pub indicator_right_applied: Option<bool>,
@@ -1296,30 +1300,7 @@ pub fn apply_vehicle_status(
             .high_beams
             .needs_readback(want_high_beams, target.now_ms)
     {
-        let light_state = ecs_comp(
-            gt,
-            base,
-            rvas,
-            resolve_rva(rvas, "get_veh_door_lock_comp", RVA_GET_VEH_DOOR_LOCK_COMP),
-            veh_slab,
-            veh,
-        )
-        .and_then(|c| veh_read::<u8>((c + OFF_VEH_LIGHT_STATE) as usize))
-        .map(|b| b & 0x07);
-        let light_req = if live_class.is_road_or_bike() {
-            ecs_comp(
-                gt,
-                base,
-                rvas,
-                resolve_rva(rvas, "get_veh_engine_comp", RVA_GET_VEH_ENGINE_COMP),
-                veh_slab,
-                veh,
-            )
-            .and_then(|c| veh_read::<[u8; 2]>((c + OFF_VEH_LIGHT_REQUEST) as usize))
-        } else {
-            None
-        };
-        decode_headlights(light_state, light_req)
+        read_vehicle_lights_raw(gt, base, rvas, veh_slab, veh, Some(handle), None).decode()
     } else {
         (None, None)
     };
@@ -1331,36 +1312,62 @@ pub fn apply_vehicle_status(
     if apply_lights.is_some() || apply_high.is_some() {
         let mut lights_dispatched = false;
         let mut high_dispatched = false;
+        let mode = if want_lights { 2 } else { 1 };
 
-        // 1. Verified `VEHICLE::SET_VEHICLE_LIGHTS(&h, mode)`: 2 = force on, 1 = force off.
+        // 1. Verified `VEHICLE::_SET_HEADLIGHT_STATE_OF_VEHICLE(&h, mode, 0, 0)` (`0x05E8B870`):
+        // writes `comp + 0x60 & 7` (`2 = on`, `1 = off`) so auto-headlights/auto-high-beams
+        // (`mode == 0`) stop running on the copy.
+        let fn_set_hl_state = resolve_rva(
+            rvas,
+            "veh_set_headlight_state_h",
+            RVA_VEH_SET_HEADLIGHT_STATE_H,
+        );
+        if fn_set_hl_state != 0 {
+            // SAFETY: verified `0x05E8B870(*const ScriptHandle, i32 mode, i32 delay_mode, i32 delay_ms)`.
+            let f: extern "system" fn(*const ScriptHandle, i32, i32, i32) =
+                unsafe { core::mem::transmute((base + fn_set_hl_state) as usize) };
+            f(&handle, mode, 0, 0);
+            lights_dispatched = true;
+        }
+
+        // 2. Verified `VEHICLE::SET_VEHICLE_LIGHTS(&h, mode)` (`0x058E01F0`): `2` = force on,
+        // `1` = force off. Locks `LIGHT_HASH_HEADLIGHTS` (`0xC6A2C4F2`) and clears
+        // `LIGHT_HASH_DRL` (`0x3EDD8F5C`) in `comp + 0x28` at priority 4 so AI/auto cannot override.
         let fn_set_lights = resolve_rva(rvas, "veh_set_lights_h", RVA_VEH_SET_LIGHTS_H);
         if fn_set_lights != 0 {
             // SAFETY: verified `veh_set_lights_h(*const ScriptHandle, i32 mode)`
-            // (`docs/research/sync-state/NOTES.md` §7 & Appendix).
+            // (`docs/research/sync-state/NOTES.md` §7 & Appendix, `0x058E0240`).
             let f: extern "system" fn(*const ScriptHandle, i32) =
                 unsafe { core::mem::transmute((base + fn_set_lights) as usize) };
-            f(&handle, if want_lights { 2 } else { 1 });
+            f(&handle, mode);
             lights_dispatched = true;
         }
 
-        // 2. Engine-component lighting buffer (`comp + 0x278` + `veh_set_neon_flags`, Road/Bike).
-        // Updates headlights (byte 0) and high beams (byte 1) in one commit while preserving neon bytes.
-        if live_class.is_road_or_bike()
-            && apply_vehicle_light_channels(
-                gt,
-                base,
-                rvas,
-                veh_slab,
-                veh,
-                want_lights,
-                want_high_beams,
-            )
-        {
-            lights_dispatched = true;
+        // 3. High beams (`LIGHT_HASH_HIGH_BEAMS` = `0xE3A0BAC9`):
+        // Prefer `VEHICLE::_SET_LIGHTS_STATE(&h, hash, on, 0, 0)` (`0x04AA1640`), which calls the
+        // exact same `0x019B8E40` priority-4 locked path (`comp + 0x28`) as `SET_VEHICLE_LIGHTS`
+        // for both ON and OFF (including clearing high beams when `want_lights == false`), with
+        // `VEHICLE::SET_VEHICLE_FULLBEAM(&h, on)` (`0x04A9D610`) as fallback if disabled in `rvas.json`.
+        let fn_set_lights_state = resolve_rva(
+            rvas,
+            "veh_set_lights_state_h",
+            RVA_VEH_SET_LIGHTS_STATE_H,
+        );
+        if fn_set_lights_state != 0 {
+            // SAFETY: verified `VEHICLE::_SET_LIGHTS_STATE` impl `0x04AA1640`
+            // `(*const ScriptHandle, u32 light_hash, u8 on, u32 delay_mode, u32 delay_ms)`.
+            let f: extern "system" fn(*const ScriptHandle, u32, u8, u32, u32) =
+                unsafe { core::mem::transmute((base + fn_set_lights_state) as usize) };
+            f(&handle, LIGHT_HASH_HIGH_BEAMS, u8::from(want_high_beams), 0, 0);
             high_dispatched = true;
+        } else {
+            let fn_fullbeam = resolve_rva(rvas, "veh_set_fullbeam_h", RVA_VEH_SET_FULLBEAM_H);
+            if call_u8(fn_fullbeam, want_high_beams) {
+                high_dispatched = true;
+            }
         }
 
-        // 3. Optional explicit native overrides if populated in `rvas.json`.
+        // 4. Optional explicit native overrides if populated in `rvas.json` (default `0`).
         if let Some(on) = apply_lights
             && call_u8(
                 resolve_rva(
@@ -1384,6 +1391,18 @@ pub fn apply_vehicle_status(
             )
         {
             high_dispatched = true;
+        }
+
+        if lights_dispatched || high_dispatched {
+            report.lights_readback = Some(read_vehicle_lights_raw(
+                gt,
+                base,
+                rvas,
+                veh_slab,
+                veh,
+                Some(handle),
+                None,
+            ));
         }
 
         if apply_lights.is_some() && lights_dispatched {

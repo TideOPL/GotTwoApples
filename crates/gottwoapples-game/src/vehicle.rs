@@ -58,9 +58,10 @@ pub use math::{
 pub use read::{
     CiKeyDefInfo, ReadVehicleOptions, decode_headlights, fetch_ci_float, normalize_seat_occupancy,
     probe_aircraft_ci_defs, read_aircraft_controls_from_comp, read_angular_velocity_with_handle,
-    read_car_parts_with_handle, read_ci_key_def, read_driver_inputs_from_comp, read_vehicle,
-    read_vehicle_doors_with_handle, read_vehicle_looks, read_vehicle_seats,
-    resolve_ped_handle_in_slab, siren_state_of,
+    read_car_parts_with_handle, read_ci_key_def, read_driver_inputs_from_comp,
+    read_lights_state_channel, read_vehicle, read_vehicle_doors_with_handle,
+    read_vehicle_lights_raw, read_vehicle_looks, read_vehicle_seats, resolve_ped_handle_in_slab,
+    siren_state_of,
 };
 pub use spawn::{
     ASYNC_VEH_MAX_INFLIGHT, ASYNC_VEH_TIMEOUT, AsyncSubmitOutcome, DestroyVerdict, ReleaseOptions,
@@ -89,10 +90,20 @@ pub const OFF_MODEL_INFO_VEH_TYPE: u64 = 0x1DC;
 /// `CVehicleFuelComp + 0x10` flags byte; bit 2 (`0x04`) = engine running (`src/hook.rs:2951`).
 pub const OFF_VEH_ENGINE_RUNNING: u64 = 0x10;
 pub const VEH_ENGINE_RUNNING_BIT: u8 = 0x04;
-/// `CVehicleDoorLockComp + 0x60`: bits `0..2` headlight state, bits `3..5` siren (`src/hook.rs:2955`).
+/// `CVehicleDoorLockComp` (`CVehicleLightsComponent`, `0x04E9DBE0`) `+ 0x20`:
+/// live 64-bit active light-channel bitmask (read by `VEHICLE::_GET_LIGHTS_STATE` via `0x0006BD00` -> `0x04EC39F0`).
+pub const OFF_VEH_LIGHTS_MASK: u64 = 0x20;
+/// `CVehicleLightsComponent + 0x28`: 64-bit script/override locked light-channel bitmask
+/// (read by `VEHICLE::_GET_LIGHTS_FLAG` `0x010DBDA0`; bits set here block non-override AI/auto writers).
+pub const OFF_VEH_LIGHTS_LOCK: u64 = 0x28;
+/// `CVehicleLightsComponent + 0x60`: bits `0..2` headlight switch mode (`0=auto, 1=off, 2=on, 3=special`),
+/// bits `3..5` siren (`0..=5`), bit `6` dirty flag.
 pub const OFF_VEH_LIGHT_STATE: u64 = 0x60;
+/// `CVehicleLightsComponent + 0x6C`: streamed light-entry count (`0` until light entries finish streaming).
+pub const OFF_VEH_LIGHTS_ENTRY_COUNT: u64 = 0x6C;
 pub const VEH_SIREN_BITS: u8 = 0x38;
-/// `CVehicleEngineComp + 0x278`: `[u8; 2]` `[headlights, high_beams]` request bytes (`src/hook.rs:2959`).
+/// `CVehicleEngineComp + 0x278`: 36-byte vehicle options/damage buffer (`_SET_VEHICLE_DAMAGE_ENABLED` `0x04A9E550`;
+/// NOT headlights — retained only for legacy `apply_vehicle_light_channels` API compatibility).
 pub const OFF_VEH_LIGHT_REQUEST: u64 = 0x278;
 /// `CI comp + 0x1C` current value count, `+ 0x20` pointer to 16-byte entries (`carinput/NOTES.md` §2).
 pub const OFF_CI_VALUES_COUNT: u64 = 0x1C;
@@ -209,9 +220,25 @@ pub const RVA_VEH_SET_PETROL_TANK_HEALTH_H: u64 = 0x04A9_CA40;
 pub const RVA_VEH_SET_HEADLIGHTS_NATIVE: u64 = 0;
 /// `veh_set_highbeams_native` (`config/rvas.json:833` — currently `0x0`, read dynamically if populated).
 pub const RVA_VEH_SET_HIGHBEAMS_NATIVE: u64 = 0;
-/// `veh_set_lights_h` (`VEHICLE::SET_VEHICLE_LIGHTS(&ScriptHandle, i32 mode)`: 0=normal, 1=off, 2=on;
-/// `docs/research/sync-state/NOTES.md` §7 & Appendix, `rvas-proposed.json:30`).
+/// `veh_get_lights_state_h` (`VEHICLE::_GET_LIGHTS_STATE(&ScriptHandle, u32 light_hash) -> u8`,
+/// handler `0x04A83F70` -> impl `0x04AB14C0` -> `0x0006BD00(comp, hash)`).
+pub const RVA_VEH_GET_LIGHTS_STATE_H: u64 = 0x04AB_14C0;
+/// `veh_get_lights_state_comp` (`(CVehicleLightsComp*, u32 light_hash) -> u8`, `0x0006BD00`,
+/// tests live bit in `comp + 0x20` resolved by `0x0006BEE0(hash)`).
+pub const RVA_VEH_GET_LIGHTS_STATE_COMP: u64 = 0x0006_BD00;
+/// `veh_set_lights_h` (`VEHICLE::SET_VEHICLE_LIGHTS(&ScriptHandle, i32 mode)`, handler `0x04A93C10`
+/// -> impl `0x058E01F0` -> `0x058E0240`: `2` = force on, `1` = force off, `0` = no-op; locks
+/// `LIGHT_HASH_HEADLIGHTS` and clears `LIGHT_HASH_DRL` at priority 4 via `0x019B8E40`).
 pub const RVA_VEH_SET_LIGHTS_H: u64 = 0x058E_01F0;
+/// `veh_set_headlight_state_h` (`VEHICLE::_SET_HEADLIGHT_STATE_OF_VEHICLE(&ScriptHandle, i32 mode, i32 delay_mode, i32 delay_ms)`,
+/// handler `0x04A8FB40` -> impl `0x05E8B870` -> `0x04EC4230`: writes `comp + 0x60 & 7` (`1=off, 2=on`) at priority 4).
+pub const RVA_VEH_SET_HEADLIGHT_STATE_H: u64 = 0x05E8_B870;
+/// `veh_set_lights_state_h` (`VEHICLE::_SET_LIGHTS_STATE(&ScriptHandle, u32 light_hash, u8 on, u32 delay_mode, u32 delay_ms)`,
+/// handler `0x04A90310` -> impl `0x04AA1640` -> `0x04AA1570` -> `0x019B8E40`: sets & locks any light channel at priority 4).
+pub const RVA_VEH_SET_LIGHTS_STATE_H: u64 = 0x04AA_1640;
+/// `veh_set_fullbeam_h` (`VEHICLE::SET_VEHICLE_FULLBEAM(&ScriptHandle, u8 on)`, handler `0x04A93480`
+/// -> impl `0x04A9D610` -> `0x04A9D660` -> `0x0006BE10(comp, &LIGHT_HASH_HIGH_BEAMS, prio=4, on)`).
+pub const RVA_VEH_SET_FULLBEAM_H: u64 = 0x04A9_D610;
 /// `veh_set_neon_flags` (`config/rvas.json:597`, `src/hook.rs:20652`: commits 36-byte
 /// `CVehicleEngineComp + 0x278` lighting state buffer — byte 0 headlights, byte 1 high beams, bytes 8..11 neon).
 pub const RVA_VEH_SET_NEON_FLAGS: u64 = 0x00FB_00B0;
@@ -283,6 +310,16 @@ pub const POPTYPE_RANDOM_WANDER: u8 = 5;
 pub const POPTYPE_PERMANENT: u8 = 6;
 /// `POPTYPE_MISSION` (set by `submit_vehicle_create` `+0x638 = 7`).
 pub const POPTYPE_MISSION: u8 = 7;
+
+// Verified vehicle light channel JOAAT hashes (`game_scarlett_master.exe` 1.0.2.1:
+// `SET_VEHICLE_LIGHTS` `0x058E0240`, `SET_VEHICLE_FULLBEAM` `0x04A9D660`,
+// `headlight_set` `0x04EC4230`, player toggle `0x05D96801`, dashboard `0x04EC3DED`).
+/// Headlights / low-beam channel hash (`0x06700B88`).
+pub const LIGHT_HASH_HEADLIGHTS: u32 = 0xC6A2_C4F2;
+/// High-beams / fullbeam channel hash (`0x06700B8C`).
+pub const LIGHT_HASH_HIGH_BEAMS: u32 = 0xE3A0_BAC9;
+/// Daytime running / parking lights channel hash (`0x066CEA34`, cleared by `SET_VEHICLE_LIGHTS`).
+pub const LIGHT_HASH_DRL: u32 = 0x3EDD_8F5C;
 
 // Control-input constants (`docs/research/carinput/NOTES.md` §2 & §4)
 /// Forced write priority flag: beats every other writer (AI, player, modifiers, scripts).
@@ -677,6 +714,70 @@ pub struct VehicleLooks {
     pub parts: Vec<(u32, u32)>,
 }
 
+/// Raw diagnostic light state read from `CVehicleLightsComponent` (`get_veh_door_lock_comp`
+/// `0x04E9DBE0`) and `VEHICLE::_GET_LIGHTS_STATE` (`0x04AB14C0` / `0x0006BD00`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleLightsRaw {
+    /// Raw byte at `comp + 0x60` (bits `0..=2`: switch mode `0=auto, 1=off, 2=on, 3=special`; bits `3..=5`: siren).
+    pub state_byte: Option<u8>,
+    /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_HEADLIGHTS)` (`0xC6A2C4F2`) result.
+    pub low_beam: Option<bool>,
+    /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_HIGH_BEAMS)` (`0xE3A0BAC9`) result.
+    pub high_beam: Option<bool>,
+    /// Live 64-bit active light-channel mask (`comp + 0x20`).
+    pub active_mask: Option<u64>,
+    /// Live 64-bit script/override locked light-channel mask (`comp + 0x28`).
+    pub lock_mask: Option<u64>,
+    /// Raw byte at `comp + 0x61` (bit 1 = overridden lights, bit 3 = headlights disabled).
+    pub flags61: Option<u8>,
+    /// Raw byte at `comp + 0x63` (bit 1 = lights forced off, bit 6 = can operate lights).
+    pub flags63: Option<u8>,
+    /// Streamed light entry count (`comp + 0x6C`); `0` while light entries are still streaming.
+    pub entry_count: Option<u32>,
+}
+
+impl VehicleLightsRaw {
+    /// Decodes `(headlights_on, high_beams_on)` using [`decode_headlights`].
+    #[inline]
+    pub const fn decode(&self) -> (Option<bool>, Option<bool>) {
+        decode_headlights(self.low_beam, self.high_beam, self.state_byte)
+    }
+
+    /// Formats the raw light fields and decoded `(lights, high)` booleans for diagnostics logs.
+    pub fn format_diag(&self, lights: Option<bool>, high: Option<bool>) -> String {
+        let opt_bool = |v: Option<bool>| match v {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "?",
+        };
+        let state60 = self
+            .state_byte
+            .map_or_else(|| "?".to_string(), |b| format!("{b:#04x} (mode={})", b & 0x07));
+        let mask20 = self
+            .active_mask
+            .map_or_else(|| "?".to_string(), |m| format!("{m:#x}"));
+        let lock28 = self
+            .lock_mask
+            .map_or_else(|| "?".to_string(), |m| format!("{m:#x}"));
+        let f61 = self
+            .flags61
+            .map_or_else(|| "?".to_string(), |b| format!("{b:#04x}"));
+        let f63 = self
+            .flags63
+            .map_or_else(|| "?".to_string(), |b| format!("{b:#04x}"));
+        let entries = self
+            .entry_count
+            .map_or_else(|| "?".to_string(), |n| n.to_string());
+        format!(
+            "state60={state60} low={} high={} mask20={mask20} lock28={lock28} f61={f61} f63={f63} entries={entries} -> lights={} high={}",
+            opt_bool(self.low_beam),
+            opt_bool(self.high_beam),
+            opt_bool(lights),
+            opt_bool(high),
+        )
+    }
+}
+
 /// Complete game-side vehicle snapshot returned by [`read_vehicle`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleSnapshot {
@@ -695,6 +796,7 @@ pub struct VehicleSnapshot {
     pub headlights: Option<bool>,
     pub high_beams: Option<bool>,
     pub light_state: Option<u8>,
+    pub lights_raw: VehicleLightsRaw,
     pub siren_on: Option<bool>,
     pub siren_state: u8,
     pub horn: Option<bool>,
@@ -727,6 +829,7 @@ impl Default for VehicleSnapshot {
             headlights: None,
             high_beams: None,
             light_state: None,
+            lights_raw: VehicleLightsRaw::default(),
             siren_on: None,
             siren_state: 0,
             horn: None,

@@ -16,20 +16,22 @@ use crate::rva::RvaTable;
 use crate::vehicle::math::{normalize_quat, quat_from_basis};
 use crate::vehicle::{
     AIRCRAFT_CI_KEYS, AircraftControls, CI_KEY_BRAKE, CI_KEY_HANDBRAKE, CI_KEY_PITCH, CI_KEY_ROLL,
-    CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, LandingGearState,
-    MAX_ANG_SPEED, MAX_SIREN_STATE, MAX_SPEED, OFF_CI_VALUES_COUNT, OFF_CI_VALUES_PTR,
-    OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_REQUEST, OFF_VEH_LIGHT_STATE, OFF_VEH_MOD_COMP_ARR,
-    OFF_VEH_MOD_COMP_COUNT, OFF_VEH_MOD_COMP_KIT, OFF_VEH_MOD_COMP_PRESET, OFF_VEH_MOD_DEF_SLOT,
-    OFF_VEH_MOD_ITEM_DEF, OFF_VEH_MOD_ITEM_HASH, RVA_GET_ENTITY_ROTATION_VELOCITY_H,
-    RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP, RVA_GET_VEH_FUEL_COMP,
+    CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, LIGHT_HASH_HEADLIGHTS,
+    LIGHT_HASH_HIGH_BEAMS, LandingGearState, MAX_ANG_SPEED, MAX_SIREN_STATE, MAX_SPEED,
+    OFF_CI_VALUES_COUNT, OFF_CI_VALUES_PTR, OFF_VEH_DOOR_LOCK_FLAGS61, OFF_VEH_DOOR_LOCK_FLAGS63,
+    OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_STATE, OFF_VEH_LIGHTS_ENTRY_COUNT, OFF_VEH_LIGHTS_LOCK,
+    OFF_VEH_LIGHTS_MASK, OFF_VEH_MOD_COMP_ARR, OFF_VEH_MOD_COMP_COUNT, OFF_VEH_MOD_COMP_KIT,
+    OFF_VEH_MOD_COMP_PRESET, OFF_VEH_MOD_DEF_SLOT, OFF_VEH_MOD_ITEM_DEF, OFF_VEH_MOD_ITEM_HASH,
+    RVA_GET_ENTITY_ROTATION_VELOCITY_H, RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_FUEL_COMP,
     RVA_GET_VEH_MOD_COMP, RVA_GET_VEH_SEAT_MGR, RVA_PED_IS_PRESSING_HORN, RVA_VEH_CI_DEF_OF,
     RVA_VEH_CI_FETCH, RVA_VEH_GET_BODY_HEALTH_H, RVA_VEH_GET_BRAKE_FROM_COMP,
     RVA_VEH_GET_DOOR_ANGLE_RATIO_H, RVA_VEH_GET_ENGINE_HEALTH_H, RVA_VEH_GET_HANDBRAKE_FROM_COMP,
-    RVA_VEH_GET_PETROL_TANK_HEALTH_H, RVA_VEH_GET_STEERING_FROM_COMP,
-    RVA_VEH_GET_THROTTLE_FROM_COMP, RVA_VEH_PARKED_COMP, RVA_VEH_STEER_COMP, RemoteVehicleTarget,
-    SeatOccupancy, VEH_ENGINE_RUNNING_BIT, VEH_SIREN_BITS, VehicleClass, VehicleControls,
-    VehicleLooks, VehicleSnapshot, WireVehicleState, ci_key64, classify, ecs_comp, read_entity_id,
-    read_model_hash64, resolve_rva, vdoor, vflag,
+    RVA_VEH_GET_LIGHTS_STATE_COMP, RVA_VEH_GET_LIGHTS_STATE_H, RVA_VEH_GET_PETROL_TANK_HEALTH_H,
+    RVA_VEH_GET_STEERING_FROM_COMP, RVA_VEH_GET_THROTTLE_FROM_COMP, RVA_VEH_PARKED_COMP,
+    RVA_VEH_STEER_COMP, RemoteVehicleTarget, SeatOccupancy, VEH_ENGINE_RUNNING_BIT, VEH_SIREN_BITS,
+    VehicleClass, VehicleControls, VehicleLightsRaw, VehicleLooks, VehicleSnapshot,
+    WireVehicleState, ci_key64, classify, ecs_comp, read_entity_id, read_model_hash64, resolve_rva,
+    vdoor, vflag,
 };
 
 /// Options controlling optional fields sampled by [`read_vehicle`].
@@ -80,39 +82,128 @@ impl ReadVehicleOptions {
     }
 }
 
-/// Decodes `(headlights_on, high_beams_on)` by combining the game's live 3-bit headlight state
-/// (`get_veh_door_lock_comp + 0x60 & 0x07`, backing `VEHICLE::_GET_HEADLIGHT_STATE`) with the
-/// engine-component light request bytes (`get_veh_engine_comp + 0x278`: `[headlights, high_beams]`).
+/// Decodes `(headlights_on, high_beams_on)` from the authoritative `VEHICLE::_GET_LIGHTS_STATE`
+/// live channel bits (`low_beam` = `0xC6A2C4F2`, `high_beam` = `0xE3A0BAC9`, verified against
+/// the game's own dashboard reader `0x04EC3DED`), falling back to the headlight switch mode byte
+/// (`CVehicleLightsComponent + 0x60 & 0x07`, backing `VEHICLE::_GET_HEADLIGHT_STATE`) ONLY when
+/// neither `_GET_LIGHTS_STATE` channel could be queried.
 ///
-/// Previously `read_vehicle` only checked `light_req`, leaving `vflag::LIGHTS` / `vflag::HIGH_BEAMS`
-/// unset whenever the player toggled headlights via the game's own button instead of the trainer.
-/// - `light_state`: `0` = off, `1` = low beams on, `>= 2` = high beams on.
-/// - `light_req`: `[headlights_req != 0, high_beams_req != 0]`.
+/// Verified `comp + 0x60 & 0x07` switch modes (`headlight_set` `0x04EC4230`, player toggle `0x05D96801`):
+/// - `0` = AUTO (daytime off / night & tunnel on — actual on/off comes from `_GET_LIGHTS_STATE`).
+/// - `1` = OFF (explicitly off, NOT low beams!).
+/// - `2` = ON (used for BOTH low beams and high beams; high beams are controlled separately via
+///   `0xE3A0BAC9` / `SET_VEHICLE_FULLBEAM`).
+/// - `3` = parking / special (`0x82C20DEF`, headlights off).
 #[inline]
 pub const fn decode_headlights(
-    light_state: Option<u8>,
-    light_req: Option<[u8; 2]>,
+    low_beam: Option<bool>,
+    high_beam: Option<bool>,
+    headlight_mode: Option<u8>,
 ) -> (Option<bool>, Option<bool>) {
-    if light_state.is_none() && light_req.is_none() {
-        return (None, None);
+    if low_beam.is_some() || high_beam.is_some() {
+        let hb = match high_beam {
+            Some(v) => v,
+            None => false,
+        };
+        let hl = match low_beam {
+            Some(v) => v || hb,
+            None => hb,
+        };
+        return (Some(hl), Some(hb));
     }
-    let req_low = match light_req {
-        Some([h, _]) => h != 0,
-        None => false,
-    };
-    let req_high = match light_req {
-        Some([_, hb]) => hb != 0,
-        None => false,
-    };
-    let state_bits = match light_state {
-        Some(s) => s & 0x07,
-        None => 0,
-    };
-    let state_low = state_bits != 0;
-    let state_high = state_bits >= 2;
-    let high_beams = req_high || state_high;
-    let headlights = req_low || state_low || high_beams;
-    (Some(headlights), Some(high_beams))
+    match headlight_mode {
+        Some(raw) => match raw & 0x07 {
+            2 => (Some(true), Some(false)),
+            _ => (Some(false), Some(false)),
+        },
+        None => (None, None),
+    }
+}
+
+/// Queries a single live vehicle light channel (`LIGHT_HASH_HEADLIGHTS` = `0xC6A2C4F2`,
+/// `LIGHT_HASH_HIGH_BEAMS` = `0xE3A0BAC9`) via `VEHICLE::_GET_LIGHTS_STATE`
+/// (`0x04AB14C0(&ScriptHandle, u32) -> u8`), falling back to the lock-free component helper
+/// `0x0006BD00(CVehicleLightsComp*, u32) -> u8` when no `ScriptHandle` is available.
+pub fn read_lights_state_channel(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    handle: Option<ScriptHandle>,
+    lights_comp: Option<u64>,
+    light_hash: u32,
+) -> Option<bool> {
+    if base == 0 {
+        return None;
+    }
+    let fn_get_h = resolve_rva(rvas, "veh_get_lights_state_h", RVA_VEH_GET_LIGHTS_STATE_H);
+    if fn_get_h != 0
+        && let Some(h) = handle.filter(|h| h.is_valid())
+    {
+        // SAFETY: verified `VEHICLE::_GET_LIGHTS_STATE` impl `0x04AB14C0(*const ScriptHandle, u32) -> u8`
+        // (handler `0x04A83F70`), lock-free and game-thread safe.
+        let f: extern "system" fn(*const ScriptHandle, u32) -> u8 =
+            unsafe { core::mem::transmute((base + fn_get_h) as usize) };
+        return Some(f(&h, light_hash) != 0);
+    }
+    let fn_get_comp = resolve_rva(
+        rvas,
+        "veh_get_lights_state_comp",
+        RVA_VEH_GET_LIGHTS_STATE_COMP,
+    );
+    if fn_get_comp != 0
+        && let Some(comp) = lights_comp.filter(|&c| (c as usize) >= USER_MIN_ADDR)
+    {
+        // SAFETY: verified `0x0006BD00(CVehicleLightsComp*, u32) -> u8`, tail-called by `0x04AB14C0`.
+        let f: extern "system" fn(u64, u32) -> u8 =
+            unsafe { core::mem::transmute((base + fn_get_comp) as usize) };
+        return Some(f(comp, light_hash) != 0);
+    }
+    None
+}
+
+/// Reads live headlight/high-beam channel states (`VEHICLE::_GET_LIGHTS_STATE`) plus raw
+/// `CVehicleLightsComponent` (`get_veh_door_lock_comp` `0x04E9DBE0`) diagnostic fields
+/// (`+0x20` active mask, `+0x28` lock mask, `+0x60` mode/siren byte, `+0x61`/`+0x63` flags,
+/// `+0x6C` streamed light-entry count).
+pub fn read_vehicle_lights_raw(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    veh: u64,
+    handle: Option<ScriptHandle>,
+    lights_comp_hint: Option<u64>,
+) -> VehicleLightsRaw {
+    let comp = lights_comp_hint
+        .filter(|&c| (c as usize) >= USER_MIN_ADDR)
+        .or_else(|| {
+            ecs_comp(
+                gt,
+                base,
+                rvas,
+                resolve_rva(rvas, "get_veh_door_lock_comp", RVA_GET_VEH_DOOR_LOCK_COMP),
+                veh_slab,
+                veh,
+            )
+        });
+    let low_beam = read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_HEADLIGHTS);
+    let high_beam = read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_HIGH_BEAMS);
+    let state_byte = comp.and_then(|c| veh_read::<u8>((c + OFF_VEH_LIGHT_STATE) as usize));
+    let active_mask = comp.and_then(|c| veh_read::<u64>((c + OFF_VEH_LIGHTS_MASK) as usize));
+    let lock_mask = comp.and_then(|c| veh_read::<u64>((c + OFF_VEH_LIGHTS_LOCK) as usize));
+    let flags61 = comp.and_then(|c| veh_read::<u8>((c + OFF_VEH_DOOR_LOCK_FLAGS61) as usize));
+    let flags63 = comp.and_then(|c| veh_read::<u8>((c + OFF_VEH_DOOR_LOCK_FLAGS63) as usize));
+    let entry_count = comp.and_then(|c| veh_read::<u32>((c + OFF_VEH_LIGHTS_ENTRY_COUNT) as usize));
+    VehicleLightsRaw {
+        state_byte,
+        low_beam,
+        high_beam,
+        active_mask,
+        lock_mask,
+        flags61,
+        flags63,
+        entry_count,
+    }
 }
 
 /// Minimum door open ratio (`0.0..=1.0`) reported by `GET_VEHICLE_DOOR_ANGLE_RATIO`
@@ -771,17 +862,10 @@ pub fn read_vehicle(
     let siren_state = door_lock_byte.map(siren_state_of);
     let light_state = door_lock_byte.map(|b| b & 0x07);
 
-    // Headlight & high-beam request bytes (`get_veh_engine_comp + 0x278`).
-    let light_req = ecs_comp(
-        gt,
-        base,
-        rvas,
-        resolve_rva(rvas, "get_veh_engine_comp", RVA_GET_VEH_ENGINE_COMP),
-        veh_slab,
-        veh,
-    )
-    .and_then(|c| veh_read::<[u8; 2]>((c + OFF_VEH_LIGHT_REQUEST) as usize));
-    let (headlights, high_beams) = decode_headlights(light_state, light_req);
+    // Live headlights & high beams via `VEHICLE::_GET_LIGHTS_STATE` (`0xC6A2C4F2`, `0xE3A0BAC9`)
+    // plus raw `CVehicleLightsComponent` (`get_veh_door_lock_comp`) diagnostic fields.
+    let lights_raw = read_vehicle_lights_raw(gt, base, rvas, veh_slab, veh, handle, door_lock_comp);
+    let (headlights, high_beams) = lights_raw.decode();
 
     // Doors open bitmask (`0..=5` incl. bonnet/boot): live angle reader when RVA is available,
     // otherwise caller-supplied fallback (e.g. tracked trainer door open/shut commands).
@@ -913,6 +997,7 @@ pub fn read_vehicle(
         headlights,
         high_beams,
         light_state,
+        lights_raw,
         siren_on,
         siren_state: siren_state.unwrap_or(0),
         horn,
@@ -1042,22 +1127,90 @@ mod tests {
     }
 
     #[test]
-    fn decode_headlights_combines_door_lock_state_and_engine_request() {
-        // Neither component readable -> (None, None)
-        assert_eq!(decode_headlights(None, None), (None, None));
-        // Both off -> (Some(false), Some(false))
-        assert_eq!(decode_headlights(Some(0), Some([0, 0])), (Some(false), Some(false)));
-        // Normal gameplay: door_lock light_state = 1 (low beams) even when engine light_req = [0, 0]!
-        assert_eq!(decode_headlights(Some(1), Some([0, 0])), (Some(true), Some(false)));
-        // Normal gameplay: door_lock light_state = 2 (high beams) -> both headlights and high beams true!
-        assert_eq!(decode_headlights(Some(2), Some([0, 0])), (Some(true), Some(true)));
-        assert_eq!(decode_headlights(Some(3), None), (Some(true), Some(true)));
-        // Trainer override: light_req = [1, 0] or [0, 1] or [1, 1]
-        assert_eq!(decode_headlights(Some(0), Some([1, 0])), (Some(true), Some(false)));
-        assert_eq!(decode_headlights(Some(0), Some([0, 1])), (Some(true), Some(true)));
-        assert_eq!(decode_headlights(None, Some([1, 1])), (Some(true), Some(true)));
-        // High bits above 0x07 (e.g. siren bits) in light_state are ignored
-        assert_eq!(decode_headlights(Some(0x38), Some([0, 0])), (Some(false), Some(false)));
+    fn decode_headlights_uses_live_lights_state_channels_and_safe_mode_fallback() {
+        // Nothing readable -> (None, None)
+        assert_eq!(decode_headlights(None, None, None), (None, None));
+
+        // Authoritative `_GET_LIGHTS_STATE` channels override switch mode `comp + 0x60 & 7`:
+        // Daytime auto (`mode=0`): low=0, high=0 -> OFF
+        assert_eq!(
+            decode_headlights(Some(false), Some(false), Some(0)),
+            (Some(false), Some(false))
+        );
+        // Night/tunnel auto (`mode=0`): low=1, high=0 -> LOW BEAMS ON
+        assert_eq!(
+            decode_headlights(Some(true), Some(false), Some(0)),
+            (Some(true), Some(false))
+        );
+        // Night auto high-beams (`mode=0`): low=1, high=1 -> HIGH BEAMS ON
+        assert_eq!(
+            decode_headlights(Some(true), Some(true), Some(0)),
+            (Some(true), Some(true))
+        );
+        // Manual OFF (`mode=1`, previously misdecoded as low beams ON!): low=0, high=0 -> OFF
+        assert_eq!(
+            decode_headlights(Some(false), Some(false), Some(1)),
+            (Some(false), Some(false))
+        );
+        // Manual LOW BEAMS (`mode=2`, previously misdecoded as high beams ON!): low=1, high=0 -> LOW BEAMS ONLY
+        assert_eq!(
+            decode_headlights(Some(true), Some(false), Some(2)),
+            (Some(true), Some(false))
+        );
+        // Manual HIGH BEAMS (`mode=2`): low=1, high=1 -> BOTH ON
+        assert_eq!(
+            decode_headlights(Some(true), Some(true), Some(2)),
+            (Some(true), Some(true))
+        );
+        // High beams on without low-beam channel bit -> implies headlights ON too
+        assert_eq!(
+            decode_headlights(Some(false), Some(true), Some(2)),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            decode_headlights(None, Some(true), None),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            decode_headlights(Some(true), None, None),
+            (Some(true), Some(false))
+        );
+        // Even if mode byte says 2, authoritative live channels (false, false) win (e.g. engine off)
+        assert_eq!(
+            decode_headlights(Some(false), Some(false), Some(2)),
+            (Some(false), Some(false))
+        );
+
+        // Fallback when `_GET_LIGHTS_STATE` is unavailable (only `comp + 0x60` mode byte):
+        // mode 0 (auto) -> false, false (no false-positive daytime lights)
+        assert_eq!(decode_headlights(None, None, Some(0)), (Some(false), Some(false)));
+        // mode 1 (OFF!) -> false, false
+        assert_eq!(decode_headlights(None, None, Some(1)), (Some(false), Some(false)));
+        // mode 2 (ON) -> low beams only (mode byte alone cannot tell high beams)
+        assert_eq!(decode_headlights(None, None, Some(2)), (Some(true), Some(false)));
+        // mode 3 (parking/special) -> false, false
+        assert_eq!(decode_headlights(None, None, Some(3)), (Some(false), Some(false)));
+        // High bits (siren bits 3..5, dirty bit 6) are masked off
+        assert_eq!(decode_headlights(None, None, Some(0x38 | 1)), (Some(false), Some(false)));
+        assert_eq!(decode_headlights(None, None, Some(0x38 | 2)), (Some(true), Some(false)));
+
+        // `VehicleLightsRaw::decode` & `format_diag` sanity
+        let raw = VehicleLightsRaw {
+            state_byte: Some(0x42),
+            low_beam: Some(true),
+            high_beam: Some(false),
+            active_mask: Some(0x10),
+            lock_mask: Some(0x10),
+            flags61: Some(0x10),
+            flags63: Some(0x40),
+            entry_count: Some(12),
+        };
+        assert_eq!(raw.decode(), (Some(true), Some(false)));
+        let diag = raw.format_diag(Some(true), Some(false));
+        assert!(diag.contains("state60=0x42 (mode=2)"), "{diag}");
+        assert!(diag.contains("low=1 high=0"), "{diag}");
+        assert!(diag.contains("mask20=0x10 lock28=0x10"), "{diag}");
+        assert!(diag.contains("entries=12 -> lights=1 high=0"), "{diag}");
     }
 
     #[test]

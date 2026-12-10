@@ -40,9 +40,10 @@ use gottwoapples_game::vehicle::{
     LandingGearState as GameLandingGearState, MotionCommand, ReadVehicleOptions, ReleaseOptions,
     RemoteVehicleTarget, SpawnCompletion, SpawnDiagnostics, SpawnPath, SpawnPurpose, SpawnResult,
     StatusApplyReport, VehicleClass as GameVehicleClass, VehicleControls as GameVehicleControls,
-    VehicleCopyState, VehicleRadio as GameVehicleRadio, VehicleSnapshot, VehicleSpawner,
-    WireVehicleState, apply_vehicle, classify, read_car_parts_with_handle, read_vehicle,
-    read_vehicle_seats, release_vehicle_copy, spawn_vehicle_copy, vdoor, write_neutral_car_inputs,
+    VehicleCopyState, VehicleLightsRaw, VehicleRadio as GameVehicleRadio, VehicleSnapshot,
+    VehicleSpawner, WireVehicleState, apply_vehicle, classify, read_car_parts_with_handle,
+    read_vehicle, read_vehicle_seats, release_vehicle_copy, spawn_vehicle_copy, vdoor,
+    write_neutral_car_inputs,
 };
 use gottwoapples_mp_proto::{
     AircraftControls, DEFAULT_VEHICLE_TICK_HZ, DriverInputs, LandingGearState, VehicleClass,
@@ -87,9 +88,9 @@ const COPY_STABLE_DURATION: Duration = Duration::from_secs(10);
 /// Maximum cached local entity -> net_id bindings remembered across brief exit/re-entry.
 const MAX_LOCAL_ENTITY_CACHE: usize = 32;
 
-/// Minimum interval between repeated lights/doors apply log lines for the same remote copy
-/// (the very first lights apply and very first doors apply on each copy are always logged).
-const STATUS_LOG_COOLDOWN: Duration = Duration::from_secs(2);
+/// Minimum interval between repeated lights/doors diagnostic log lines for the same car
+/// (at most 1 line per second per car; the very first lights/doors event is always logged).
+const STATUS_LOG_COOLDOWN: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // Diagnostics counters
@@ -483,6 +484,56 @@ impl CopyLifecycle {
     }
 }
 
+/// Change-only, rate-limited (`<= 1 line/sec/car`) diagnostic tracker for the local
+/// player's raw vehicle light bytes/channels and decoded `(lights, high_beams)` flags.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalLightsLogState {
+    last_net_id: Option<u32>,
+    last_logged: Option<(VehicleLightsRaw, Option<bool>, Option<bool>)>,
+    last_log_at: Option<Instant>,
+}
+
+impl LocalLightsLogState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Formats a sender-side `[sync_vehicles] local lights raw: ... -> lights=.. high=..`
+    /// line whenever raw light bytes/channels or decoded flags change, rate-limited to at most
+    /// once per [`STATUS_LOG_COOLDOWN`] (1 s) per car without losing transitions that happen
+    /// during the cooldown window.
+    pub fn maybe_format(
+        &mut self,
+        net_id: u32,
+        raw: VehicleLightsRaw,
+        headlights: Option<bool>,
+        high_beams: Option<bool>,
+        now: Instant,
+    ) -> Option<String> {
+        if self.last_net_id != Some(net_id) {
+            self.last_net_id = Some(net_id);
+            self.last_logged = None;
+            self.last_log_at = None;
+        }
+        let cur = (raw, headlights, high_beams);
+        if self.last_logged == Some(cur) {
+            return None;
+        }
+        if self
+            .last_log_at
+            .is_some_and(|t| now.saturating_duration_since(t) < STATUS_LOG_COOLDOWN)
+        {
+            return None;
+        }
+        self.last_logged = Some(cur);
+        self.last_log_at = Some(now);
+        Some(format!(
+            "[sync_vehicles] local lights raw: net_id={net_id:#x} {}",
+            raw.format_diag(headlights, high_beams),
+        ))
+    }
+}
+
 /// Per-copy rate-limited logging tracker for lights and door state applications.
 /// Always logs the very first lights apply and the very first doors apply on a copy,
 /// then rate-limits subsequent log lines to at most once per [`STATUS_LOG_COOLDOWN`].
@@ -499,7 +550,8 @@ impl StatusLogState {
         *self = Self::default();
     }
 
-    /// Formats a lights-apply log line for `net_id` if lights/siren were applied and logging is due.
+    /// Formats a lights-apply log line for `net_id` if lights/siren were applied and logging is due,
+    /// including the post-apply live readback when available.
     pub fn maybe_format_lights(
         &mut self,
         net_id: u32,
@@ -520,8 +572,12 @@ impl StatusLogState {
         let first_tag = if !self.lights_logged { " (first)" } else { "" };
         self.lights_logged = true;
         self.last_lights_log = Some(now);
+        let readback_suffix = status.lights_readback.map_or_else(String::new, |rb| {
+            let (hl, hb) = rb.decode();
+            format!(" | readback: {}", rb.format_diag(hl, hb))
+        });
         Some(format!(
-            "[sync_vehicles] copy net_id={net_id:#x} lights applied{first_tag}: lights={} high_beams={} brake={} ind=({},{}) siren={}/{} engine={}",
+            "[sync_vehicles] copy net_id={net_id:#x} lights applied{first_tag}: lights={} high_beams={} brake={} ind=({},{}) siren={}/{} engine={}{readback_suffix}",
             u8::from((target.flags & vflag::LIGHTS) != 0),
             u8::from((target.flags & vflag::HIGH_BEAMS) != 0),
             u8::from((target.flags & vflag::BRAKE_LIGHTS) != 0),
@@ -655,6 +711,7 @@ pub struct VehiclesModule {
     local_cached_veh: u64,
     local_cached_handle: Option<ScriptHandle>,
     local_radio_tracker: RadioSendTracker,
+    local_lights_log: LocalLightsLogState,
 
     /// Remote vehicles tracked by `net_id` (strictly one copy per `net_id`).
     remotes: HashMap<u32, RemoteVehicle>,
@@ -699,6 +756,7 @@ impl VehiclesModule {
             local_cached_veh: 0,
             local_cached_handle: None,
             local_radio_tracker: RadioSendTracker::default(),
+            local_lights_log: LocalLightsLogState::default(),
             remotes: HashMap::new(),
             remote_player_driving: HashMap::new(),
             pending_releases: Vec::new(),
@@ -980,6 +1038,7 @@ impl VehiclesModule {
         if cur_veh == 0 {
             if let Some(prev_id) = self.active_driver_net_id.take() {
                 self.local_radio_tracker.reset();
+                self.local_lights_log.reset();
                 self.log_info(
                     logger,
                     format!("[sync_vehicles] left driver seat of net_id={prev_id:#x}"),
@@ -1007,6 +1066,7 @@ impl VehiclesModule {
             if seat_idx != 0 {
                 if let Some(prev_id) = self.active_driver_net_id.take() {
                     self.local_radio_tracker.reset();
+                    self.local_lights_log.reset();
                     self.log_info(
                         logger,
                         format!(
@@ -1043,6 +1103,7 @@ impl VehiclesModule {
             // assigned one to this vehicle.
             if let Some(prev_id) = self.active_driver_net_id.take() {
                 self.local_radio_tracker.reset();
+                self.local_lights_log.reset();
                 self.log_info(
                     logger,
                     format!("[sync_vehicles] left driver seat of net_id={prev_id:#x}"),
@@ -1071,6 +1132,19 @@ impl VehiclesModule {
             w.local_vehicle = Some((net_id, 0));
             w.local_vehicle_entity = cur_veh;
         });
+
+        // Log sender-side raw light bytes & decoded flags on change (<= 1 line/sec/car).
+        if let Some(ref snap) = input.snapshot
+            && let Some(line) = self.local_lights_log.maybe_format(
+                net_id,
+                snap.lights_raw,
+                snap.headlights,
+                snap.high_beams,
+                now,
+            )
+        {
+            self.log_info(logger, line);
+        }
 
         // 4. Send `VehicleState` at 30 Hz (or configured `vehicle_tick_hz`).
         if self.is_send_due(now)
@@ -2069,6 +2143,7 @@ impl SyncModule for VehiclesModule {
         self.local_cached_veh = 0;
         self.local_cached_handle = None;
         self.local_radio_tracker.reset();
+        self.local_lights_log.reset();
         self.remotes.clear();
         self.remote_player_driving.clear();
         self.pending_releases.clear();
@@ -2129,6 +2204,7 @@ impl SyncModule for VehiclesModule {
         self.local_cached_veh = 0;
         self.local_cached_handle = None;
         self.local_radio_tracker.reset();
+        self.local_lights_log.reset();
         self.remote_player_driving.clear();
         self.radio.reset();
         self.last_local_vehicle_entity = 0;
@@ -3077,12 +3153,23 @@ mod tests {
         module.record_local_door_action(veh, -1, false); // shut all
         assert_eq!(module.local_doors_open(veh), 0);
 
-        // Per-copy status logging: logs first lights apply and first doors apply, then rate-limits!
+        // Per-copy status logging: logs first lights apply (with readback) and first doors apply, then rate-limits!
         let mut log_state = StatusLogState::default();
         let t0 = Instant::now();
+        let rb = VehicleLightsRaw {
+            state_byte: Some(0x42),
+            low_beam: Some(true),
+            high_beam: Some(true),
+            active_mask: Some(0x30),
+            lock_mask: Some(0x30),
+            flags61: Some(0x10),
+            flags63: Some(0x40),
+            entry_count: Some(10),
+        };
         let status_lights = StatusApplyReport {
             lights_applied: Some(true),
             high_beams_applied: Some(true),
+            lights_readback: Some(rb),
             ..StatusApplyReport::default()
         };
         let status_doors = StatusApplyReport {
@@ -3094,6 +3181,9 @@ mod tests {
             .maybe_format_lights(0x0001_0002, &status_lights, &target, t0)
             .expect("first lights apply must log");
         assert!(first_lights.contains("lights applied (first)"), "{first_lights}");
+        assert!(first_lights.contains("| readback:"), "{first_lights}");
+        assert!(first_lights.contains("state60=0x42 (mode=2)"), "{first_lights}");
+        assert!(first_lights.contains("-> lights=1 high=1"), "{first_lights}");
         // Within cooldown -> suppressed
         assert!(
             log_state
@@ -3115,6 +3205,83 @@ mod tests {
             )
             .expect("lights apply after cooldown must log");
         assert!(!second_lights.contains("(first)"), "{second_lights}");
+        assert!(second_lights.contains("| readback:"), "{second_lights}");
+
+        // Sender-side raw light diagnostics: change-only, <= 1 line/sec/car, preserves transitions during cooldown!
+        let mut local_log = LocalLightsLogState::default();
+        let raw_off = VehicleLightsRaw {
+            state_byte: Some(0x01),
+            low_beam: Some(false),
+            high_beam: Some(false),
+            active_mask: Some(0),
+            lock_mask: Some(0),
+            flags61: Some(0x10),
+            flags63: Some(0x40),
+            entry_count: Some(8),
+        };
+        let raw_low = VehicleLightsRaw {
+            state_byte: Some(0x02),
+            low_beam: Some(true),
+            high_beam: Some(false),
+            active_mask: Some(0x10),
+            lock_mask: Some(0),
+            flags61: Some(0x10),
+            flags63: Some(0x40),
+            entry_count: Some(8),
+        };
+        let l1 = local_log
+            .maybe_format(0x10001, raw_off, Some(false), Some(false), t0)
+            .expect("first local lights raw must log");
+        assert!(l1.starts_with("[sync_vehicles] local lights raw:"), "{l1}");
+        assert!(l1.contains("state60=0x01 (mode=1)"), "{l1}");
+        assert!(l1.contains("-> lights=0 high=0"), "{l1}");
+        // Unchanged after cooldown -> does NOT log
+        assert!(
+            local_log
+                .maybe_format(
+                    0x10001,
+                    raw_off,
+                    Some(false),
+                    Some(false),
+                    t0 + Duration::from_secs(5),
+                )
+                .is_none()
+        );
+        // Changed within 1 s cooldown -> suppressed, but NOT forgotten!
+        assert!(
+            local_log
+                .maybe_format(
+                    0x10001,
+                    raw_low,
+                    Some(true),
+                    Some(false),
+                    t0 + Duration::from_millis(500),
+                )
+                .is_none()
+        );
+        // Once 1 s cooldown elapses -> logs the new state!
+        let l2 = local_log
+            .maybe_format(
+                0x10001,
+                raw_low,
+                Some(true),
+                Some(false),
+                t0 + STATUS_LOG_COOLDOWN,
+            )
+            .expect("pending local lights change must log once 1 s cooldown elapses");
+        assert!(l2.contains("state60=0x02 (mode=2)"), "{l2}");
+        assert!(l2.contains("-> lights=1 high=0"), "{l2}");
+        // Different car net_id logs immediately even inside cooldown
+        let l3 = local_log
+            .maybe_format(
+                0x10002,
+                raw_off,
+                Some(false),
+                Some(false),
+                t0 + STATUS_LOG_COOLDOWN + Duration::from_millis(100),
+            )
+            .expect("new local vehicle net_id must log immediately");
+        assert!(l3.contains("net_id=0x10002"), "{l3}");
 
         let first_doors = log_state
             .maybe_format_doors(0x0001_0002, &status_doors, target.doors_open, t0)
