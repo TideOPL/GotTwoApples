@@ -1,0 +1,892 @@
+//! Game-access layer for vehicle & aircraft synchronization in GotTwoApples MP.
+//!
+//! Provides the five core building blocks on top of zero-syscall Tier 1/2 reads
+//! (`crate::mem`, `crate::pools`, `crate::entity`):
+//! 1. [`classify`] (`classify_raw`, [`vehicle_is_road_class_safe`]): safe
+//!    classification into [`VehicleClass`] (`Road | Bike | Boat | Heli | Plane | Other`,
+//!    defaulting to [`VehicleClass::Other`]).
+//! 2. [`read_vehicle`]: full transform + quaternion, engine linear & angular
+//!    velocity (no finite differences), class-gated controls (`DriverInputs` for
+//!    `Road | Bike`; `AircraftControls` for `Heli | Plane` only when verified),
+//!    lights/siren/horn/doors/damage/looks, and normalized 16-seat occupancy.
+//! 3. [`spawn_vehicle_copy`] & [`release_vehicle_copy`]: async
+//!    `submit_vehicle_create` (`0x04ABE250`) with full diagnostics on any
+//!    `out_status != 5`, guaranteed `spawn_cheat_vehicle` (`0x03011D30`) fallback
+//!    for [`SpawnPurpose::Player`], zero cooldown lockout when request building
+//!    fails, and leak-free mission-vehicle release.
+//! 4. [`apply_vehicle`]: projective velocity blending using remote
+//!    `pos`/`rot`/`lin_vel`/`ang_vel`/`send_timestamp_ms`, speed-scaled snap
+//!    threshold `max(6 m, speed * 0.3 s)`, speed-scaled correction cap, full 3D
+//!    quaternion SLERP for aircraft, strict `Road | Bike` gating on `carinput`
+//!    and the 60-frame `veh_set_ci_enabled_h` fallback.
+//! 5. [`copy_to_live_ai`]: S4 Part C Recipe 1 handoff turning a vehicle copy
+//!    (and driver) into live autonomous GTA AI without despawning.
+
+pub mod ai;
+pub mod apply;
+pub mod math;
+pub mod read;
+pub mod spawn;
+
+use crate::entity::{EntityTransform, GameThread};
+use crate::mem::{PoolSlab, USER_MIN_ADDR, veh_read};
+use crate::rva::RvaTable;
+
+// Re-export primary public API at `gottwoapples_game::vehicle::*`.
+pub use ai::{
+    AI_DRIVING_STYLE_NORMAL, AI_WANDER_MAX_SPEED_MPS, AI_WANDER_MIN_SPEED_MPS, AiHandoffPlan,
+    AiHandoffResult, CopyToAiOptions, PARKED_SPEED_THRESHOLD_MPS, copy_to_live_ai,
+    plan_ai_handoff, resolve_driver_seat_idx,
+};
+pub use apply::{
+    ApplyVehicleOptions, ApplyVehicleReport, CI_ENABLE_FALLBACK_FRAMES, CI_READBACK_TOLERANCE,
+    CarInputState, CarStatusApplied, Edge, HornAction, HornRelay, SirenApply, VehicleCopyState,
+    apply_vehicle, apply_vehicle_looks, apply_vehicle_status, should_apply_aircraft_controls,
+    should_apply_driver_inputs, should_run_ci_readback_enable, write_aircraft_controls,
+    write_driver_inputs, write_neutral_car_inputs,
+};
+pub use math::{
+    BlendConfig, BlendedMotion, MAX_EXTRAPOLATE_S, MIN_SNAP_THRESHOLD_M, MotionCommand,
+    QUAT_IDENTITY, SNAP_THRESHOLD_SPEED_FACTOR, basis_from_quat, compute_vehicle_blend,
+    correction_cap_mps, heading_deg_from_quat, heading_rad_from_quat, normalize_quat,
+    project_remote_pose, projective_velocity_blend, quat_angle_deg, quat_from_basis,
+    quat_from_heading_deg, quat_integrate_ang_vel, quat_mul, slerp, snap_threshold, vec3_dist,
+    vec3_len, yaw_diff_deg,
+};
+pub use read::{
+    CiKeyDefInfo, ReadVehicleOptions, fetch_ci_float, normalize_seat_occupancy,
+    probe_aircraft_ci_defs, read_aircraft_controls_from_comp, read_angular_velocity_with_handle,
+    read_car_parts_with_handle, read_ci_key_def, read_driver_inputs_from_comp, read_vehicle,
+    read_vehicle_looks, read_vehicle_seats, resolve_ped_handle_in_slab, siren_state_of,
+};
+pub use spawn::{
+    ASYNC_VEH_MAX_INFLIGHT, ASYNC_VEH_TIMEOUT, AsyncSubmitOutcome, DestroyVerdict, ReleaseOptions,
+    ReleaseResult, SpawnCompletion, SpawnDecision, SpawnDiagnostics, SpawnPath, SpawnPurpose,
+    SpawnResult, VehicleCreateRequest, VehicleSpawner, build_vehicle_create_request,
+    call_damage_proof, collect_spawn_diagnostics, decide_spawn_action, destroy_vehicle_checked,
+    encode_entity_pop_flags, read_entity_pop, release_vehicle_copy, spawn_vehicle_copy,
+    unlock_vehicle_copy_safe, veh_id_names_slot, write_entity_pop,
+};
+
+// ---------------------------------------------------------------------------
+// Verified 1.0.2.1 (`game_scarlett_master.exe`) RVA & offset constants
+// Read at runtime via `resolve_rva(rvas, "key", CONST)` so `config/rvas.json`
+// does not need editing and explicit `"0x0"` overrides are respected.
+// ---------------------------------------------------------------------------
+
+// Globals (verified in `config/rvas.json` schema v28)
+/// `cheat_vehicle_handle` global (`config/rvas.json:18`, `src/hook.rs:12782`).
+pub const RVA_CHEAT_VEHICLE_HANDLE: u64 = 0x06A9_3230;
+
+// Struct offsets (verified in `config/rvas.json` schema v28 & `src/trainer.rs:2672-2678`)
+/// `CVehicle + 0xFA` class byte (`<= 6` road, `>= 7` watercraft/aircraft; `config/rvas.json:282`, `carinput/NOTES.md` §2).
+pub const OFF_VEH_CLASS_BYTE: u64 = 0xFA;
+/// `CVehicleModelInfo + 0x1DC` `VehicleType` byte (`config/rvas.json:269`, `src/hook.rs:17221`).
+pub const OFF_MODEL_INFO_VEH_TYPE: u64 = 0x1DC;
+/// `CVehicleFuelComp + 0x10` flags byte; bit 2 (`0x04`) = engine running (`src/hook.rs:2951`).
+pub const OFF_VEH_ENGINE_RUNNING: u64 = 0x10;
+pub const VEH_ENGINE_RUNNING_BIT: u8 = 0x04;
+/// `CVehicleDoorLockComp + 0x60`: bits `0..2` headlight state, bits `3..5` siren (`src/hook.rs:2955`).
+pub const OFF_VEH_LIGHT_STATE: u64 = 0x60;
+pub const VEH_SIREN_BITS: u8 = 0x38;
+/// `CVehicleEngineComp + 0x278`: `[u8; 2]` `[headlights, high_beams]` request bytes (`src/hook.rs:2959`).
+pub const OFF_VEH_LIGHT_REQUEST: u64 = 0x278;
+/// `CI comp + 0x1C` current value count, `+ 0x20` pointer to 16-byte entries (`carinput/NOTES.md` §2).
+pub const OFF_CI_VALUES_COUNT: u64 = 0x1C;
+pub const OFF_CI_VALUES_PTR: u64 = 0x20;
+/// `CI comp + 0x148` cached steering wheel angle in radians (`carinput/NOTES.md` §2).
+pub const OFF_CI_WHEEL_ANGLE: u64 = 0x148;
+/// Door lock / seat manager / variation offsets (`config/rvas.json:297-298, 347-357`).
+pub const OFF_VEH_DOOR_LOCK_BITSET: u64 = 0x20;
+pub const OFF_VEH_DOOR_LOCK_OVERRIDE: u64 = 0x28;
+pub const OFF_VEH_DOOR_LOCK_FLAGS: u64 = 0x60;
+pub const OFF_VEH_DOOR_LOCK_FLAGS61: u64 = 0x61;
+pub const OFF_VEH_DOOR_LOCK_FLAGS63: u64 = 0x63;
+pub const OFF_VEH_SEAT_MGR_FLAGS10: u64 = 0x10;
+pub const OFF_VEH_SEAT_MGR_FLAGS14: u64 = 0x14;
+pub const OFF_VEH_SEAT_MGR_BLOCK_ENTRY: u64 = 0x41;
+pub const OFF_VEH_SEAT_MGR_LOCK: u64 = 0xF4C;
+pub const OFF_VEH_VAR_COMP_FLAGS: u64 = 0x10;
+pub const OFF_VEH_ENTRY_STATE: u64 = 0xE8;
+/// Vehicle mod component field offsets (`src/trainer.rs:2672-2678`).
+pub const OFF_VEH_MOD_COMP_KIT: u64 = 0x2E0;
+pub const OFF_VEH_MOD_COMP_PRESET: u64 = 0x2E4;
+pub const OFF_VEH_MOD_COMP_COUNT: u64 = 0x304;
+pub const OFF_VEH_MOD_COMP_ARR: u64 = 0x308;
+pub const OFF_VEH_MOD_ITEM_HASH: u64 = 0x20;
+pub const OFF_VEH_MOD_ITEM_DEF: u64 = 0x10;
+pub const OFF_VEH_MOD_DEF_SLOT: u64 = 0x0C;
+
+// Functions (verified in `config/rvas.json` schema v28, `carinput/NOTES.md`, & `s4-aircraft-anim-ai.md`)
+/// `submit_vehicle_create` (`config/rvas.json:1065`, S4 A.3).
+pub const RVA_SUBMIT_VEHICLE_CREATE: u64 = 0x04AB_E250;
+/// `spawn_cheat_vehicle` (`config/rvas.json:524`, S4 A.4 Rank 1).
+pub const RVA_SPAWN_CHEAT_VEHICLE: u64 = 0x0301_1D30;
+/// `get_entity_from_handle` (`config/rvas.json:534`).
+pub const RVA_GET_ENTITY_FROM_HANDLE: u64 = 0x04DD_0BD0;
+/// `get_model_id_from_hash64` (`config/rvas.json:491`).
+pub const RVA_GET_MODEL_ID_FROM_HASH64: u64 = 0x000B_F810;
+/// `request_model_by_id` (`config/rvas.json:550`).
+pub const RVA_REQUEST_MODEL_BY_ID: u64 = 0x03B2_5440;
+/// `has_model_loaded` (`config/rvas.json:551`).
+pub const RVA_HAS_MODEL_LOADED: u64 = 0x03B2_54C0;
+/// `release_model_request` (`config/rvas.json:552`).
+pub const RVA_RELEASE_MODEL_REQUEST: u64 = 0x052D_56F0;
+/// `destroy_entity` (`config/rvas.json:549`).
+pub const RVA_DESTROY_ENTITY: u64 = 0x009E_A7E0;
+/// `veh_delete_record` (`config/rvas.json:1022`, `src/coop/removal.rs:39`).
+pub const RVA_VEH_DELETE_RECORD: u64 = 0x04DB_6340;
+/// `get_veh_fuel_comp` (`config/rvas.json:619`).
+pub const RVA_GET_VEH_FUEL_COMP: u64 = 0x0505_72A0;
+/// `get_veh_door_lock_comp` (`config/rvas.json:808`).
+pub const RVA_GET_VEH_DOOR_LOCK_COMP: u64 = 0x04E9_DBE0;
+/// `get_veh_engine_comp` (`config/rvas.json:598`).
+pub const RVA_GET_VEH_ENGINE_COMP: u64 = 0x04DB_7A10;
+/// `get_veh_seat_mgr` (`config/rvas.json:723`).
+pub const RVA_GET_VEH_SEAT_MGR: u64 = 0x04EB_3780;
+/// `get_veh_mod_comp` (`config/rvas.json:957`).
+pub const RVA_GET_VEH_MOD_COMP: u64 = 0x04E6_8150;
+/// `get_veh_variation_comp_fast` (`config/rvas.json:782`).
+pub const RVA_GET_VEH_VARIATION_COMP_FAST: u64 = 0x04E2_4670;
+/// `veh_parked_comp` (`config/rvas.json:1012`).
+pub const RVA_VEH_PARKED_COMP: u64 = 0x04EB_34D0;
+/// `veh_steer_comp` — ECS vehicle control-input component slot `0x0C` (`config/rvas.json:967`, `carinput/NOTES.md` §2).
+pub const RVA_VEH_STEER_COMP: u64 = 0x04EC_2D10;
+/// `veh_get_steering_from_comp` (`config/rvas.json:968`, `carinput/NOTES.md` §7).
+pub const RVA_VEH_GET_STEERING_FROM_COMP: u64 = 0x0549_43E0;
+/// `veh_get_throttle_from_comp` (`config/rvas.json:980`, `carinput/NOTES.md` §7).
+pub const RVA_VEH_GET_THROTTLE_FROM_COMP: u64 = 0x04EC_2D60;
+/// `veh_get_brake_from_comp` (`config/rvas.json:981`, `carinput/NOTES.md` §7).
+pub const RVA_VEH_GET_BRAKE_FROM_COMP: u64 = 0x04EC_2F00;
+/// `veh_get_handbrake_from_comp` (`config/rvas.json:982`, `carinput/NOTES.md` §7).
+pub const RVA_VEH_GET_HANDBRAKE_FROM_COMP: u64 = 0x04FC_F9D0;
+/// `veh_ci_store` (`config/rvas.json:976`, `carinput/NOTES.md` §3).
+pub const RVA_VEH_CI_STORE: u64 = 0x0163_1990;
+/// `veh_ci_fetch` (`config/rvas.json:978`, `carinput/NOTES.md` §7).
+pub const RVA_VEH_CI_FETCH: u64 = 0x04EC_2DA0;
+/// `veh_ci_def_of` (`config/rvas.json:979`, `carinput/NOTES.md` §2).
+pub const RVA_VEH_CI_DEF_OF: u64 = 0x04EC_2F60;
+/// `veh_set_ci_float_h` (`config/rvas.json:983`, `carinput/NOTES.md` §9).
+pub const RVA_VEH_SET_CI_FLOAT_H: u64 = 0x05D9_6B10;
+/// `veh_set_ci_enabled_h` (`config/rvas.json:984`, `carinput/NOTES.md` §9 — Road/Bike ONLY!).
+pub const RVA_VEH_SET_CI_ENABLED_H: u64 = 0x0382_6C90;
+/// `veh_keep_engine_on_abandoned_h` (`config/rvas.json:988`, `carinput/NOTES.md` §9).
+pub const RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H: u64 = 0x04A9_CF60;
+/// `veh_set_handbrake_h` (`config/rvas.json:987`, `carinput/NOTES.md` §9).
+pub const RVA_VEH_SET_HANDBRAKE_H: u64 = 0x05E8_B6B0;
+/// `veh_set_engine_on_h` (`config/rvas.json:963`).
+pub const RVA_VEH_SET_ENGINE_ON_H: u64 = 0x01B8_A8E0;
+/// `veh_set_siren_h` (`config/rvas.json:964`).
+pub const RVA_VEH_SET_SIREN_H: u64 = 0x04A9_C510;
+/// `veh_set_emergency_siren_state_h` (`config/rvas.json:992`).
+pub const RVA_VEH_SET_EMERGENCY_SIREN_STATE_H: u64 = 0x04AA_26A0;
+/// `veh_set_siren_no_driver_h` (`config/rvas.json:993`).
+pub const RVA_VEH_SET_SIREN_NO_DRIVER_H: u64 = 0x05E8_F9C0;
+/// `veh_play_horn_for_duration_h` (`config/rvas.json:965`).
+pub const RVA_VEH_PLAY_HORN_FOR_DURATION_H: u64 = 0x04AA_5940;
+/// `veh_stop_horn_h` (`config/rvas.json:966`).
+pub const RVA_VEH_STOP_HORN_H: u64 = 0x04A9_A770;
+/// `ped_is_pressing_horn` (`config/rvas.json:962`).
+pub const RVA_PED_IS_PRESSING_HORN: u64 = 0x04BE_7370;
+/// `veh_set_steer_bias_h` (`config/rvas.json:969`).
+pub const RVA_VEH_SET_STEER_BIAS_H: u64 = 0x04A9_C210;
+/// `veh_get_engine_health_h` (`config/rvas.json:970`).
+pub const RVA_VEH_GET_ENGINE_HEALTH_H: u64 = 0x0173_3D60;
+/// `veh_get_body_health_h` (`config/rvas.json:971`).
+pub const RVA_VEH_GET_BODY_HEALTH_H: u64 = 0x01A9_C9C0;
+/// `veh_get_petrol_tank_health_h` (`config/rvas.json:972`).
+pub const RVA_VEH_GET_PETROL_TANK_HEALTH_H: u64 = 0x04AA_A890;
+/// `veh_set_engine_health_h` (`config/rvas.json:973`).
+pub const RVA_VEH_SET_ENGINE_HEALTH_H: u64 = 0x04A9_D900;
+/// `veh_set_body_health_h` (`config/rvas.json:974`).
+pub const RVA_VEH_SET_BODY_HEALTH_H: u64 = 0x04A9_EE20;
+/// `veh_set_petrol_tank_health_h` (`config/rvas.json:975`).
+pub const RVA_VEH_SET_PETROL_TANK_HEALTH_H: u64 = 0x04A9_CA40;
+/// `veh_set_headlights_native` (`config/rvas.json:832` — currently `0x0`, read dynamically if populated).
+pub const RVA_VEH_SET_HEADLIGHTS_NATIVE: u64 = 0;
+/// `veh_set_highbeams_native` (`config/rvas.json:833` — currently `0x0`, read dynamically if populated).
+pub const RVA_VEH_SET_HIGHBEAMS_NATIVE: u64 = 0;
+/// `veh_set_doors_locked_direct` (`config/rvas.json:951`).
+pub const RVA_VEH_SET_DOORS_LOCKED_DIRECT: u64 = 0x04A9_D2E0;
+/// `veh_door_lock_set_state` (`config/rvas.json:952`).
+pub const RVA_VEH_DOOR_LOCK_SET_STATE: u64 = 0x019B_8030;
+/// `veh_clear_exclusive_drivers` (`config/rvas.json:953`).
+pub const RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS: u64 = 0x0411_9BC0;
+/// `veh_set_lock_flag` (`config/rvas.json:664`).
+pub const RVA_VEH_SET_LOCK_FLAG: u64 = 0x00FC_4FD0;
+/// `veh_add_mod_item_native` (`config/rvas.json:786`).
+pub const RVA_VEH_ADD_MOD_ITEM_NATIVE: u64 = 0x04AB_E000;
+/// `veh_remove_mod_item_native` (`config/rvas.json:787`).
+pub const RVA_VEH_REMOVE_MOD_ITEM_NATIVE: u64 = 0x04AA_5360;
+/// `veh_apply_preset_native` (`config/rvas.json:958`).
+pub const RVA_VEH_APPLY_PRESET_NATIVE: u64 = 0x04AB_D8E0;
+/// `veh_population_budget_mgr` (`config/rvas.json:1005`, `src/hook.rs:38316`).
+pub const RVA_VEH_POPULATION_BUDGET_MGR: u64 = 0x0510_C780;
+/// `set_entity_damage_proof` / `get_damage_proof_comp` / `get_or_create_damage_proof_comp` / `set_damage_proof_comp_flag` (`config/rvas.json:500-503`).
+pub const RVA_SET_ENTITY_DAMAGE_PROOF: u64 = 0x0157_B6C0;
+pub const RVA_GET_DAMAGE_PROOF_COMP: u64 = 0x003D_DB40;
+pub const RVA_GET_OR_CREATE_DAMAGE_PROOF_COMP: u64 = 0x0157_B710;
+pub const RVA_SET_DAMAGE_PROOF_COMP_FLAG: u64 = 0x003D_D960;
+/// Copy -> Live AI RVAs (S4 Part C §C.3, `config/rvas.json:632, 645, 695, 721, 1018-1019`).
+pub const RVA_PED_SET_MISSION_OWNER: u64 = 0x00CD_D5B0;
+pub const RVA_SET_PED_KEEP_TASK: u64 = 0x0214_4690;
+pub const RVA_SET_BLOCKING_OF_NON_TEMPORARY_EVENTS_H: u64 = 0x013C_E0A0;
+pub const RVA_CLEAR_PED_TASKS: u64 = 0x044F_7490;
+pub const RVA_SET_PED_INTO_VEHICLE_DIRECT: u64 = 0x04C0_3280;
+/// Note S4 C.2/C.3 Test C1: trainer autopilot key `0x044DA6E0` vs native `TASK_VEHICLE_DRIVE_WANDER`
+/// impl `0x01B7E0E0` (handler `0x044C9430`). Overridable at runtime via `rvas.json`.
+pub const RVA_TASK_VEHICLE_DRIVE_WANDER: u64 = 0x044D_A6E0;
+
+// Unverified / unextracted impl RVAs — defaulted to `0` so they NEVER crash
+// until extracted and verified in-game (override via `rvas.json` for testing):
+/// `ENTITY::GET_ENTITY_ROTATION_VELOCITY` impl (handler `0x03C0A740`, hash `0x9749C5EA51F1FB46`,
+/// `docs/research/vise/leonida-natives-refresh-proposal.tsv:49` — impl RVA not yet extracted).
+pub const RVA_GET_ENTITY_ROTATION_VELOCITY_H: u64 = 0;
+/// `ENTITY::SET_ENTITY_ANGULAR_VELOCITY` impl (handler `0x03C12E90`, hash `0x6C024422F1CAC1EA`,
+/// `docs/research/vise/leonida-natives-refresh-proposal.tsv:64` — impl RVA not yet extracted).
+pub const RVA_SET_ENTITY_ANGULAR_VELOCITY_H: u64 = 0;
+/// `ENTITY::SET_VEHICLE_AS_NO_LONGER_NEEDED` impl (S4 Part C Test C3 — verify `scrThread`-free).
+pub const RVA_SET_VEHICLE_AS_NO_LONGER_NEEDED_H: u64 = 0;
+/// `ENTITY::SET_PED_AS_NO_LONGER_NEEDED` impl (`0x01556AED` in S4 C.3, gated to `0` until Test C3 verifies `scrThread`-free).
+pub const RVA_SET_PED_AS_NO_LONGER_NEEDED_H: u64 = 0;
+
+// Population type constants (`CEntity + 0xE8` bits `18..=21`)
+/// `POPTYPE_RANDOM_WANDER` (ambient traffic cleaned up naturally by the game).
+pub const POPTYPE_RANDOM_WANDER: u8 = 5;
+/// `POPTYPE_PERMANENT` (protected from ambient culling).
+pub const POPTYPE_PERMANENT: u8 = 6;
+/// `POPTYPE_MISSION` (set by `submit_vehicle_create` `+0x638 = 7`).
+pub const POPTYPE_MISSION: u8 = 7;
+
+// Control-input constants (`docs/research/carinput/NOTES.md` §2 & §4)
+/// Forced write priority flag: beats every other writer (AI, player, modifiers, scripts).
+pub const CI_FORCED: u32 = 0x2_0000;
+/// Road control-input JOAAT keys (`carinput/NOTES.md` §2).
+pub const CI_KEY_STEERING: u32 = 0x74D5_E091;
+pub const CI_KEY_THROTTLE: u32 = 0xEA01_51DC;
+pub const CI_KEY_BRAKE: u32 = 0x0E83_633C;
+pub const CI_KEY_HANDBRAKE: u32 = 0x281E_61A5;
+/// Aircraft control-input JOAAT keys (`carinput/NOTES.md` §2).
+pub const CI_KEY_YAW: u32 = 0xFDFF_BE30;
+pub const CI_KEY_PITCH: u32 = 0x3F4B_B8CC;
+pub const CI_KEY_ROLL: u32 = 0xCB24_48C6;
+pub const CI_KEY_STRAFE: u32 = 0xC906_54B7;
+
+pub const ROAD_CI_KEYS: [(&str, u32); 4] = [
+    ("steering", CI_KEY_STEERING),
+    ("throttle", CI_KEY_THROTTLE),
+    ("brake", CI_KEY_BRAKE),
+    ("handbrake", CI_KEY_HANDBRAKE),
+];
+
+pub const AIRCRAFT_CI_KEYS: [(&str, u32); 5] = [
+    ("yaw", CI_KEY_YAW),
+    ("pitch", CI_KEY_PITCH),
+    ("roll", CI_KEY_ROLL),
+    ("strafe", CI_KEY_STRAFE),
+    ("throttle", CI_KEY_THROTTLE),
+];
+
+/// Encodes a 32-bit JOAAT key into the 64-bit `hash << 32` format expected by
+/// `veh_ci_store`, `veh_ci_fetch`, and `veh_ci_def_of`.
+#[inline]
+pub const fn ci_key64(hash: u32) -> u64 {
+    (hash as u64) << 32
+}
+
+/// 16-byte-aligned control-input value (`{f32, u32 type}`, `type 0 = float`),
+/// required because `veh_ci_store` (`0x01631990`) loads it with `vmovaps`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CiValue {
+    pub v: f32,
+    pub ty: u32,
+    pub _pad: [u32; 2],
+}
+
+impl CiValue {
+    #[inline]
+    pub const fn float(v: f32) -> Self {
+        Self {
+            v,
+            ty: 0,
+            _pad: [0; 2],
+        }
+    }
+}
+
+/// Resolves an RVA from `rvas.json`, falling back to `default` when the key is
+/// absent, while respecting an explicit `"0x0"` disable entry in `rvas.json`.
+#[inline]
+pub(crate) fn resolve_rva(rvas: &RvaTable, key: &str, default: u64) -> u64 {
+    if rvas.get_raw(key) == Some(0) {
+        return 0;
+    }
+    rvas.get(key).unwrap_or(default)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol-compatible wire constants & types (1:1 with `gottwoapples-mp-proto`)
+// ---------------------------------------------------------------------------
+
+/// Maximum linear velocity component (m/s), matching `gottwoapples_mp_proto::MAX_SPEED`.
+pub const MAX_SPEED: f32 = 1_000.0;
+/// Maximum angular velocity component (rad/s), matching `gottwoapples_mp_proto::MAX_ANG_SPEED`.
+pub const MAX_ANG_SPEED: f32 = 100.0;
+/// Maximum emergency siren state (`0..=5`), matching `gottwoapples_mp_proto::MAX_SIREN_STATE`.
+pub const MAX_SIREN_STATE: u8 = 5;
+
+/// Bit flags matching `gottwoapples_mp_proto::vehicle::vflag` bit-for-bit.
+pub mod vflag {
+    pub const ENGINE_ON: u16 = 1 << 0;
+    pub const LIGHTS: u16 = 1 << 1;
+    pub const HIGH_BEAMS: u16 = 1 << 2;
+    pub const SIREN: u16 = 1 << 3;
+    pub const HORN: u16 = 1 << 4;
+    pub const DESTROYED: u16 = 1 << 5;
+    pub const ON_FIRE: u16 = 1 << 6;
+    pub const BRAKE_LIGHTS: u16 = 1 << 7;
+    pub const WIRE_MASK: u16 = (1 << 14) | (1 << 15);
+}
+
+/// High-level vehicle locomotion class with safe default [`VehicleClass::Other`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VehicleClass {
+    /// Motorized 4-wheeled road/offroad vehicles (`Car = 0`, `Quad = 2`, class byte `<= 6`).
+    Road,
+    /// Motorized motorcycles (`Bike = 7`, class byte `<= 6`).
+    Bike,
+    /// Watercraft (`Boat/Jetski = 9`, `Canoe = 10`, `RowingBoat = 11`).
+    Boat,
+    /// Helicopters (`Heli = 5`).
+    Heli,
+    /// Fixed-wing aircraft & airships (`Plane = 1`, `Blimp = 6`).
+    Plane,
+    /// Bicycles (`8`), trains (`12..=14`), draft/mounted (`3..=4`), or unreadable/unknown.
+    #[default]
+    Other,
+}
+
+impl VehicleClass {
+    /// Returns `true` ONLY for motorized wheeled road vehicles (`Road` or `Bike`)
+    /// that safely support `carinput` (`steering/throttle/brake/handbrake`) and
+    /// automotive mod kits.
+    #[inline]
+    pub const fn is_road_or_bike(self) -> bool {
+        matches!(self, Self::Road | Self::Bike)
+    }
+
+    /// Returns `true` for aircraft (`Heli` or `Plane`).
+    #[inline]
+    pub const fn is_aircraft(self) -> bool {
+        matches!(self, Self::Heli | Self::Plane)
+    }
+
+    /// Converts to the exact `repr(u8)` discriminant of
+    /// `gottwoapples_mp_proto::vehicle::VehicleClass`:
+    /// `0=Wheeled(Road), 1=Bike, 2=Boat, 3=Plane, 4=Heli, 5=Other`.
+    #[inline]
+    pub const fn to_proto_u8(self) -> u8 {
+        match self {
+            Self::Road => 0,
+            Self::Bike => 1,
+            Self::Boat => 2,
+            Self::Plane => 3,
+            Self::Heli => 4,
+            Self::Other => 5,
+        }
+    }
+
+    /// Converts from the `repr(u8)` discriminant of
+    /// `gottwoapples_mp_proto::vehicle::VehicleClass` (unknown values default to `Other`).
+    #[inline]
+    pub const fn from_proto_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Road,
+            1 => Self::Bike,
+            2 => Self::Boat,
+            3 => Self::Plane,
+            4 => Self::Heli,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Pure classification table mapping `(CVehicleModelInfo + 0x1DC veh_type,
+/// CVehicle + 0xFA class_byte)` into [`VehicleClass`].
+///
+/// Mirrors `vehicle_is_road_class_safe` (`src/hook.rs:17221-17262`):
+/// - `Car (0)` / `Quad (2)` require `class_byte <= 6` to be [`VehicleClass::Road`];
+///   any higher or missing class byte safely falls back to [`VehicleClass::Other`].
+/// - `Bike (7)` requires `class_byte <= 6` to be [`VehicleClass::Bike`].
+/// - `Plane (1)` / `Blimp (6)` -> [`VehicleClass::Plane`].
+/// - `Heli (5)` -> [`VehicleClass::Heli`].
+/// - `Boat/Jetski (9)` / `Canoe (10)` / `RowingBoat (11)` -> [`VehicleClass::Boat`].
+/// - `Draft/Mounted (3, 4)`, `Bicycle (8)`, `Trains (12..=14)`, unknown, or `None` -> [`VehicleClass::Other`].
+pub const fn classify_raw(veh_type: Option<u8>, class_byte: Option<u8>) -> VehicleClass {
+    let class_is_road = matches!(class_byte, Some(0..=6));
+    match veh_type {
+        Some(0 | 2) => {
+            if class_is_road {
+                VehicleClass::Road
+            } else {
+                VehicleClass::Other
+            }
+        }
+        Some(7) => {
+            if class_is_road {
+                VehicleClass::Bike
+            } else {
+                VehicleClass::Other
+            }
+        }
+        Some(1 | 6) => VehicleClass::Plane,
+        Some(5) => VehicleClass::Heli,
+        Some(9..=11) => VehicleClass::Boat,
+        _ => VehicleClass::Other,
+    }
+}
+
+/// Classifies a live `CVehicle*` into [`VehicleClass`] using zero-syscall
+/// Tier 1 (`PoolSlab`) / Tier 2 (`veh_read`) reads. Returns [`VehicleClass::Other`]
+/// safely if the pointer, model info, or fields are unreadable.
+pub fn classify(veh: u64, veh_slab: Option<&PoolSlab>, rvas: &RvaTable) -> VehicleClass {
+    let veh_u = veh as usize;
+    if veh_u < USER_MIN_ADDR {
+        return VehicleClass::Other;
+    }
+    let mi_off = rvas.entity_model_info_off as usize;
+    let mi = match veh_slab {
+        Some(s) => s.read_field_in_entity::<u64>(veh_u, mi_off),
+        None => veh_u.checked_add(mi_off).and_then(veh_read::<u64>),
+    };
+    let Some(mi_addr) = mi
+        .map(|p| p as usize)
+        .filter(|&p| p >= USER_MIN_ADDR)
+    else {
+        return VehicleClass::Other;
+    };
+
+    let vt_off = resolve_rva(rvas, "model_info_veh_type", OFF_MODEL_INFO_VEH_TYPE) as usize;
+    let veh_type = mi_addr.checked_add(vt_off).and_then(veh_read::<u8>);
+
+    let cls_off = resolve_rva(rvas, "veh_class_byte", OFF_VEH_CLASS_BYTE) as usize;
+    let class_byte = if cls_off != 0 {
+        match veh_slab {
+            Some(s) => s.read_field_in_entity::<u8>(veh_u, cls_off),
+            None => veh_u.checked_add(cls_off).and_then(veh_read::<u8>),
+        }
+    } else {
+        None
+    };
+
+    classify_raw(veh_type, class_byte)
+}
+
+/// Full road-vehicle safety gate (equivalent to `vehicle_is_road_class_safe` in
+/// `src/hook.rs:17248`, backed by [`classify`]).
+#[inline]
+pub fn vehicle_is_road_class_safe(
+    veh: u64,
+    veh_slab: Option<&PoolSlab>,
+    rvas: &RvaTable,
+) -> bool {
+    classify(veh, veh_slab, rvas).is_road_or_bike()
+}
+
+/// Driver controls for [`VehicleClass::Road`] and [`VehicleClass::Bike`],
+/// matching `gottwoapples_mp_proto::vehicle::DriverInputs` 1:1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DriverInputs {
+    pub steer: f32,
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: bool,
+}
+
+/// Aircraft landing gear state matching `gottwoapples_mp_proto::vehicle::LandingGearState` 1:1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LandingGearState {
+    #[default]
+    Deployed = 0,
+    Retracting = 1,
+    Retracted = 2,
+    Deploying = 3,
+    Broken = 4,
+}
+
+/// Flight controls for [`VehicleClass::Plane`] and [`VehicleClass::Heli`],
+/// matching `gottwoapples_mp_proto::vehicle::AircraftControls` 1:1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AircraftControls {
+    pub pitch: f32,
+    pub roll: f32,
+    pub yaw: f32,
+    pub throttle: f32,
+    pub landing_gear: LandingGearState,
+}
+
+/// Class-specific control payload matching `gottwoapples_mp_proto::vehicle::VehicleControls` 1:1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum VehicleControls {
+    #[default]
+    None,
+    Driver(DriverInputs),
+    Aircraft(AircraftControls),
+}
+
+/// Vehicle radio sub-record matching `gottwoapples_mp_proto::vehicle::VehicleRadio` 1:1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleRadio {
+    pub flags: u8,
+    pub station_hash: u32,
+    pub track_list_hash: u32,
+    pub track_sound_hash: u32,
+    pub track_time_ms: u32,
+    pub sent_server_ms: u32,
+}
+
+/// 1:1 field-for-field mirror of `gottwoapples_mp_proto::vehicle::VehicleState`
+/// (allowing `gottwoapples-game` to map cleanly without adding cross-crate
+/// dependencies in `Cargo.toml`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WireVehicleState {
+    pub net_id: u32,
+    pub owner_id: u16,
+    pub model: u64,
+    /// Proto `VehicleClass` discriminant (`0=Wheeled, 1=Bike, 2=Boat, 3=Plane, 4=Heli, 5=Other`).
+    pub class: u8,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub lin_vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub flags: u16,
+    pub siren_state: u8,
+    pub health: i16,
+    pub controls: VehicleControls,
+    pub radio: Option<VehicleRadio>,
+}
+
+impl Default for WireVehicleState {
+    fn default() -> Self {
+        Self {
+            net_id: 0,
+            owner_id: 0,
+            model: 0,
+            class: 0,
+            pos: [0.0; 3],
+            rot: QUAT_IDENTITY,
+            lin_vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            flags: 0,
+            siren_state: 0,
+            health: 1000,
+            controls: VehicleControls::None,
+            radio: None,
+        }
+    }
+}
+
+/// Seat occupancy snapshot supporting all `0..=15` vehicle seats, normalized so
+/// logical seat `0` is always the driver seat (`driver_seat_raw` from `list + 0x00`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeatOccupancy {
+    /// Raw engine driver seat index read from `seat_list + 0x00`.
+    pub driver_seat_raw: u8,
+    /// Total seats reported by the vehicle (`0..=16`).
+    pub max_seats: u8,
+    /// Live `CPed*` currently occupying the driver seat, if any.
+    pub driver: Option<u64>,
+    /// Live `CPed*` occupants indexed by normalized seat (`0` = driver, `1..16` = passengers).
+    pub occupants: [Option<u64>; 16],
+}
+
+impl SeatOccupancy {
+    /// Returns the normalized seat index (`0` = driver, `1..=15` = passenger)
+    /// occupied by `ped`, or `None` if `ped` is not seated in this vehicle.
+    pub fn seat_of_ped(&self, ped: u64) -> Option<u8> {
+        if ped == 0 {
+            return None;
+        }
+        self.occupants
+            .iter()
+            .position(|&p| p == Some(ped))
+            .map(|i| i as u8)
+    }
+
+    /// Number of currently occupied seats.
+    pub fn occupied_count(&self) -> usize {
+        self.occupants.iter().filter(|p| p.is_some()).count()
+    }
+}
+
+/// Vehicle visual mod kit, factory preset, and installed `(slot, item)` parts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VehicleLooks {
+    pub kit: u32,
+    pub preset: u32,
+    pub parts: Vec<(u32, u32)>,
+}
+
+/// Complete game-side vehicle snapshot returned by [`read_vehicle`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleSnapshot {
+    pub entity: u64,
+    pub entity_id: u32,
+    pub model: u64,
+    pub class: VehicleClass,
+    pub transform: EntityTransform,
+    pub rot: [f32; 4],
+    pub lin_vel: [f32; 3],
+    pub lin_vel_valid: bool,
+    pub ang_vel: [f32; 3],
+    pub ang_vel_valid: bool,
+    pub flags: u16,
+    pub engine_on: Option<bool>,
+    pub headlights: Option<bool>,
+    pub high_beams: Option<bool>,
+    pub light_state: Option<u8>,
+    pub siren_on: Option<bool>,
+    pub siren_state: u8,
+    pub horn: Option<bool>,
+    pub door_lock_flags: Option<u32>,
+    pub parked: bool,
+    pub health: i16,
+    pub damage_parts: Option<[f32; 3]>,
+    pub controls: VehicleControls,
+    pub looks: Option<VehicleLooks>,
+    pub seats: SeatOccupancy,
+}
+
+impl Default for VehicleSnapshot {
+    fn default() -> Self {
+        Self {
+            entity: 0,
+            entity_id: 0,
+            model: 0,
+            class: VehicleClass::Other,
+            transform: EntityTransform::default(),
+            rot: QUAT_IDENTITY,
+            lin_vel: [0.0; 3],
+            lin_vel_valid: false,
+            ang_vel: [0.0; 3],
+            ang_vel_valid: false,
+            flags: 0,
+            engine_on: None,
+            headlights: None,
+            high_beams: None,
+            light_state: None,
+            siren_on: None,
+            siren_state: 0,
+            horn: None,
+            door_lock_flags: None,
+            parked: false,
+            health: 1000,
+            damage_parts: None,
+            controls: VehicleControls::None,
+            looks: None,
+            seats: SeatOccupancy::default(),
+        }
+    }
+}
+
+/// Authoritative remote vehicle target passed into [`apply_vehicle`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemoteVehicleTarget {
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub lin_vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub class: VehicleClass,
+    pub flags: u16,
+    pub siren_state: u8,
+    pub health: i16,
+    pub damage_parts: Option<[f32; 3]>,
+    pub controls: VehicleControls,
+    /// Remote/server timestamp (ms) when `pos`/`rot`/`lin_vel`/`ang_vel` were sampled.
+    pub send_timestamp_ms: f64,
+    /// Current estimated remote/server clock (ms) for projective extrapolation.
+    pub now_ms: f64,
+    /// Explicit discontinuity / teleport flag from the network layer.
+    pub snapped: bool,
+}
+
+impl Default for RemoteVehicleTarget {
+    fn default() -> Self {
+        Self {
+            pos: [0.0; 3],
+            rot: QUAT_IDENTITY,
+            lin_vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            class: VehicleClass::Other,
+            flags: 0,
+            siren_state: 0,
+            health: 1000,
+            damage_parts: None,
+            controls: VehicleControls::None,
+            send_timestamp_ms: 0.0,
+            now_ms: 0.0,
+            snapped: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal zero-syscall entity metadata & ECS component helpers
+// ---------------------------------------------------------------------------
+
+/// Reads `CEntity + ped_entity_id` (`+0x9C`) via Tier 1 (`PoolSlab`) or Tier 2 (`veh_read`).
+#[inline]
+pub(crate) fn read_entity_id(
+    ent: u64,
+    slab: Option<&PoolSlab>,
+    rvas: &RvaTable,
+) -> Option<u32> {
+    let ent_u = ent as usize;
+    let off = rvas.ped_entity_id as usize;
+    if ent_u < USER_MIN_ADDR || off == 0 {
+        return None;
+    }
+    let id = match slab {
+        Some(s) => s.read_field_in_entity::<u32>(ent_u, off)?,
+        None => veh_read::<u32>(ent_u.checked_add(off)?)?,
+    };
+    (id != 0).then_some(id)
+}
+
+/// Reads `[[CEntity + 0x20] + 0x60]` 64-bit model hash via Tier 1/2 reads.
+#[inline]
+pub(crate) fn read_model_hash64(
+    ent: u64,
+    slab: Option<&PoolSlab>,
+    rvas: &RvaTable,
+) -> Option<u64> {
+    let ent_u = ent as usize;
+    let mi_off = rvas.entity_model_info_off as usize;
+    if ent_u < USER_MIN_ADDR {
+        return None;
+    }
+    let mi = match slab {
+        Some(s) => s.read_field_in_entity::<u64>(ent_u, mi_off)?,
+        None => veh_read::<u64>(ent_u.checked_add(mi_off)?)?,
+    } as usize;
+    if mi < USER_MIN_ADDR {
+        return None;
+    }
+    let hash = veh_read::<u64>(mi.checked_add(rvas.model_info_hash64_off as usize)?)?;
+    (hash != 0).then_some(hash)
+}
+
+/// Resolves an ECS component `(u32 entity_id) -> comp*` on the game thread.
+#[inline]
+pub(crate) fn ecs_comp(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    fn_rva: u64,
+    slab: Option<&PoolSlab>,
+    ent: u64,
+) -> Option<u64> {
+    if base == 0 || fn_rva == 0 {
+        return None;
+    }
+    let id = read_entity_id(ent, slab, rvas)?;
+    // SAFETY: verified 1-arg ECS component getter `(u32 entity_id) -> comp*`
+    // invoked strictly on the main simulation thread (`_gt: &GameThread`).
+    let get: extern "system" fn(u32) -> u64 =
+        unsafe { core::mem::transmute((base + fn_rva) as usize) };
+    let comp = get(id);
+    ((comp as usize) >= USER_MIN_ADDR).then_some(comp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classification_table_covers_every_gta_vehicle_type_and_safe_default() {
+        // Safe default is Other
+        assert_eq!(VehicleClass::default(), VehicleClass::Other);
+        assert_eq!(classify_raw(None, None), VehicleClass::Other);
+        assert_eq!(classify_raw(None, Some(0)), VehicleClass::Other);
+
+        // Car (0) & Quad (2) with road class byte 0..=6 -> Road
+        for vt in [0u8, 2] {
+            for cls in 0..=6u8 {
+                assert_eq!(classify_raw(Some(vt), Some(cls)), VehicleClass::Road);
+            }
+            // Non-road class byte (>= 7) or missing class byte -> safe Other!
+            assert_eq!(classify_raw(Some(vt), Some(7)), VehicleClass::Other);
+            assert_eq!(classify_raw(Some(vt), Some(15)), VehicleClass::Other);
+            assert_eq!(classify_raw(Some(vt), None), VehicleClass::Other);
+        }
+
+        // Motorcycle (7) with road class byte 0..=6 -> Bike
+        for cls in 0..=6u8 {
+            assert_eq!(classify_raw(Some(7), Some(cls)), VehicleClass::Bike);
+        }
+        assert_eq!(classify_raw(Some(7), Some(7)), VehicleClass::Other);
+        assert_eq!(classify_raw(Some(7), None), VehicleClass::Other);
+
+        // Aircraft: Plane (1), Blimp (6) -> Plane; Heli (5) -> Heli
+        assert_eq!(classify_raw(Some(1), Some(16)), VehicleClass::Plane);
+        assert_eq!(classify_raw(Some(1), None), VehicleClass::Plane);
+        assert_eq!(classify_raw(Some(6), Some(16)), VehicleClass::Plane);
+        assert_eq!(classify_raw(Some(5), Some(15)), VehicleClass::Heli);
+        assert_eq!(classify_raw(Some(5), None), VehicleClass::Heli);
+
+        // Boats: Boat/Jetski (9), Canoe (10), RowingBoat (11) -> Boat
+        for vt in [9u8, 10, 11] {
+            assert_eq!(classify_raw(Some(vt), Some(14)), VehicleClass::Boat);
+            assert_eq!(classify_raw(Some(vt), None), VehicleClass::Boat);
+        }
+
+        // Draft/Mounted (3, 4), Bicycle (8), Trains (12..=14), unknown (99) -> Other
+        for vt in [3u8, 4, 8, 12, 13, 14, 99, 255] {
+            assert_eq!(classify_raw(Some(vt), Some(0)), VehicleClass::Other);
+            assert_eq!(classify_raw(Some(vt), None), VehicleClass::Other);
+        }
+
+        // Predicates
+        assert!(VehicleClass::Road.is_road_or_bike());
+        assert!(VehicleClass::Bike.is_road_or_bike());
+        assert!(!VehicleClass::Boat.is_road_or_bike());
+        assert!(!VehicleClass::Heli.is_road_or_bike());
+        assert!(!VehicleClass::Plane.is_road_or_bike());
+        assert!(!VehicleClass::Other.is_road_or_bike());
+
+        assert!(VehicleClass::Heli.is_aircraft());
+        assert!(VehicleClass::Plane.is_aircraft());
+        assert!(!VehicleClass::Road.is_aircraft());
+        assert!(!VehicleClass::Bike.is_aircraft());
+        assert!(!VehicleClass::Boat.is_aircraft());
+        assert!(!VehicleClass::Other.is_aircraft());
+    }
+
+    #[test]
+    fn vehicle_class_proto_u8_mapping_is_bijective() {
+        let table = [
+            (VehicleClass::Road, 0u8),
+            (VehicleClass::Bike, 1),
+            (VehicleClass::Boat, 2),
+            (VehicleClass::Plane, 3),
+            (VehicleClass::Heli, 4),
+            (VehicleClass::Other, 5),
+        ];
+        for (cls, raw) in table {
+            assert_eq!(cls.to_proto_u8(), raw);
+            assert_eq!(VehicleClass::from_proto_u8(raw), cls);
+        }
+        assert_eq!(VehicleClass::from_proto_u8(6), VehicleClass::Other);
+        assert_eq!(VehicleClass::from_proto_u8(255), VehicleClass::Other);
+    }
+
+    #[test]
+    fn classify_rejects_null_and_low_pointers_safely() {
+        let rvas = RvaTable::default();
+        assert_eq!(classify(0, None, &rvas), VehicleClass::Other);
+        assert_eq!(classify(0x1000, None, &rvas), VehicleClass::Other);
+        assert!(!vehicle_is_road_class_safe(0, None, &rvas));
+    }
+}
