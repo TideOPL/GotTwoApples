@@ -205,6 +205,10 @@ impl SendCadence {
 
     /// Returns `true` if `candidate` should be sent at `now` (does not advance internal state
     /// until [`Self::mark_sent`] is called).
+    ///
+    /// Jump / climb / vault rising edges bypass the 30 Hz interval once so the exact
+    /// take-off pose and discrete state are transmitted immediately without dropping
+    /// short pulses between 30 Hz ticks.
     pub fn should_send(&self, now: Instant, candidate: &PlayerState) -> bool {
         let (Some(last_at), Some(last_state)) = (self.last_sent_at, self.last_sent_state.as_ref())
         else {
@@ -212,6 +216,9 @@ impl SendCadence {
         };
         let elapsed = now.saturating_duration_since(last_at);
         if elapsed >= self.idle_interval {
+            return true;
+        }
+        if is_takeoff_rising_edge(last_state, candidate) {
             return true;
         }
         elapsed >= self.active_interval && player_state_changed(last_state, candidate)
@@ -222,6 +229,13 @@ impl SendCadence {
         self.last_sent_at = Some(now);
         self.last_sent_state = Some(state);
     }
+}
+
+/// Returns `true` when `next` represents a rising-edge on-foot jump, climb, or vault takeoff
+/// relative to `prev`.
+#[inline]
+pub fn is_takeoff_rising_edge(prev: &PlayerState, next: &PlayerState) -> bool {
+    detect_raw_takeoff(prev, next, 0.0).is_some()
 }
 
 /// Returns `true` when `next` differs meaningfully from `prev` (position, velocity, heading,
@@ -312,10 +326,15 @@ pub struct PlayerTrack {
     snap: bool,
     last_target_ms: Option<f64>,
     last_rx_at: Option<Instant>,
-    /// Most recent jump/climb/vault rising-edge takeoff captured from raw packets so short
-    /// 1-packet jumps are never skipped between frames.
-    last_takeoff: Option<TakeoffEvent>,
+    /// Recent jump/climb/vault rising-edge takeoffs captured from raw packets so short
+    /// 1-packet jumps and back-to-back parkour moves (e.g. jump -> climb) are never skipped.
+    takeoffs: VecDeque<TakeoffEvent>,
 }
+
+/// Maximum buffered takeoff events retained per remote track.
+const TAKEOFF_HISTORY: usize = 8;
+/// Window (ms) a captured takeoff remains visible after playback reaches it.
+const TAKEOFF_EXPIRE_MS: f64 = 500.0;
 
 impl Default for PlayerTrack {
     fn default() -> Self {
@@ -336,7 +355,7 @@ impl PlayerTrack {
             snap: true,
             last_target_ms: None,
             last_rx_at: None,
-            last_takeoff: None,
+            takeoffs: VecDeque::with_capacity(TAKEOFF_HISTORY),
         }
     }
 
@@ -406,24 +425,27 @@ impl PlayerTrack {
             }
         };
 
-        // Detect one-shot jump / climb / vault rising edges at raw packet granularity.
-        if let Some((_, prev)) = self.hist.back() {
-            if let Some(ev) = detect_raw_takeoff(prev, &state, ts_ms) {
-                self.last_takeoff = Some(ev);
-            }
-        }
-
         let mut outcome = PushOutcome::Added;
-        if let Some((prev_ms, prev_state)) = self.hist.back() {
+        if let Some((prev_ms, prev_state)) = self.hist.back().copied() {
             let gap = ts_ms - prev_ms;
             let dt_s = (gap / 1000.0) as f32;
-            if is_position_jump(prev_state, &state, dt_s) {
+            if is_position_jump(&prev_state, &state, dt_s) {
                 self.hist.clear();
+                self.takeoffs.clear();
                 self.snap = true;
                 self.last_target_ms = None;
                 outcome = PushOutcome::Jumped;
-            } else if gap > 0.0 && gap < 500.0 {
-                self.interval_ms += (gap - self.interval_ms) * 0.1;
+            } else {
+                // Detect one-shot jump / climb / vault rising edges at raw packet granularity.
+                if let Some(ev) = detect_raw_takeoff(&prev_state, &state, ts_ms) {
+                    if self.takeoffs.len() == TAKEOFF_HISTORY {
+                        self.takeoffs.pop_front();
+                    }
+                    self.takeoffs.push_back(ev);
+                }
+                if gap > 0.0 && gap < 500.0 {
+                    self.interval_ms += (gap - self.interval_ms) * 0.1;
+                }
             }
         }
 
@@ -482,13 +504,30 @@ impl PlayerTrack {
         let snapped = std::mem::take(&mut self.snap);
         let age_s = ((sender_now_ms - last_ms).max(0.0) / 1000.0) as f32;
 
-        // Expose captured takeoff once playback reaches it (kept valid for 500 ms so
-        // `detect_discrete_transitions` deduplicates by timestamp and fires once).
-        let takeoff = self
-            .last_takeoff
-            .filter(|ev| target_ms + 35.0 >= ev.timestamp_ms && target_ms - ev.timestamp_ms <= 500.0);
+        // Prune expired takeoffs once playback has moved well past them.
+        while let Some(front) = self.takeoffs.front() {
+            if target_ms - front.timestamp_ms > TAKEOFF_EXPIRE_MS {
+                self.takeoffs.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        // Expose the newest captured takeoff synchronized with the discrete-state
+        // boundary (`near_ms`) so `takeoff` and interpolated `state_id` flip on the
+        // exact same frame and never double-fire.
+        let takeoff_at = |near_ms: f64| -> Option<TakeoffEvent> {
+            self.takeoffs
+                .iter()
+                .rev()
+                .find(|ev| {
+                    ev.timestamp_ms <= near_ms && target_ms - ev.timestamp_ms <= TAKEOFF_EXPIRE_MS
+                })
+                .copied()
+        };
 
         if self.hist.len() == 1 || target_ms <= first_ms {
+            let takeoff = takeoff_at(first_ms);
             return Some(SampledPlayerState {
                 state: first,
                 snapped,
@@ -530,7 +569,8 @@ impl PlayerTrack {
                 hermite(a.pos, tangent(a.vel), b.pos, tangent(b.vel), dt_s, t)
             };
 
-            let near = if t < 0.5 { a } else { b };
+            let (near_ms, near) = if t < 0.5 { (ta, a) } else { (tb, b) };
+            let takeoff = takeoff_at(near_ms);
             let heading_deg = lerp_heading_deg(a.heading_deg, b.heading_deg, t);
             let move_blend_ratio =
                 a.move_blend_ratio + (b.move_blend_ratio - a.move_blend_ratio) * t;
@@ -552,6 +592,7 @@ impl PlayerTrack {
         }
 
         // Past the newest sample: extrapolate along velocity up to `MAX_EXTRAPOLATE_MS`, then hold.
+        let takeoff = takeoff_at(last_ms);
         let ahead_ms = (target_ms - last_ms).max(0.0);
         let (pos, vel, mbr) = if ahead_ms <= MAX_EXTRAPOLATE_MS {
             let s = (ahead_ms / 1000.0) as f32;
@@ -603,12 +644,31 @@ fn unwrap_u32_ms(prev_raw: u32, prev_unwrapped: f64, raw: u32) -> Option<f64> {
     }
 }
 
+#[inline]
+fn is_air_or_parkour(s: &PlayerState) -> bool {
+    s.has_flag(pflag::IN_AIR)
+        || matches!(
+            s.state_id,
+            PlayerDiscreteState::Jumping
+                | PlayerDiscreteState::Climbing
+                | PlayerDiscreteState::Vaulting
+                | PlayerDiscreteState::Falling
+        )
+}
+
 /// Returns `true` if the transition from `a` to `b` over `dt_s` cannot be explained by velocity
 /// (e.g. teleport / respawn / map jump) and should reset interpolation history.
+///
+/// Jump, climb, vault, and airborne segments receive a wider floor so take-offs, ledge
+/// root motion, and normal air arcs are never misclassified as teleport discontinuities.
 fn is_position_jump(a: &PlayerState, b: &PlayerState, dt_s: f32) -> bool {
     let dt = dt_s.max(0.0);
     let avg_speed = ((vec3_len(a.vel) + vec3_len(b.vel)) * 0.5).min(150.0);
-    let limit = (avg_speed * dt * 2.0 + 5.0).max(10.0);
+    let limit = if is_air_or_parkour(a) || is_air_or_parkour(b) {
+        (avg_speed * dt * 2.5 + 8.0).max(20.0)
+    } else {
+        (avg_speed * dt * 2.0 + 5.0).max(10.0)
+    };
     dist_3d(a.pos, b.pos) > limit
 }
 
@@ -634,7 +694,10 @@ fn detect_raw_takeoff(prev: &PlayerState, next: &PlayerState, ts_ms: f64) -> Opt
             heading_deg: next.heading_deg,
             timestamp_ms: ts_ms,
         }),
-        PlayerDiscreteState::Jumping if prev.state_id != PlayerDiscreteState::Jumping => {
+        // Ignore `Climb/Vault -> Jumping` because RAGE shares `CTaskJump` across both.
+        PlayerDiscreteState::Jumping
+            if !prev_climb && prev.state_id != PlayerDiscreteState::Jumping =>
+        {
             Some(TakeoffEvent {
                 kind: TakeoffKind::Jump,
                 pos: next.pos,

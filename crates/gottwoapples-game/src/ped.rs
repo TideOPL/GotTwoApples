@@ -58,6 +58,7 @@ pub use rvas::{
     resolve_rva,
 };
 pub use state::{
+    AIR_ENGAGE_FRAMES, AIR_FALL_TIMEOUT_MS, AIR_TIMEOUT_MS, AIR_TRIGGER_MAX_DIST_M,
     AIR_XY_CONVERGE_MIN_M, AimAction, AimInput, AimPlan, AimStateMachine, AirAction, AirInput,
     AirPlan, AirTracker, CMD_ID_CLIMB, CMD_ID_GO_WHILE_AIMING, CMD_ID_JUMP, ClimbKind,
     DiscreteEvent, DiscreteFlags, EmoteState, LocalPedState, MAX_MOVE_BLEND_RATIO,
@@ -1728,12 +1729,142 @@ pub fn despawn_player_copy(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Copy movement driver (`apply_copy_movement`)
+// 3. Copy movement driver (`plan_hold_movement`, `plan_copy_movement`, `apply_copy_movement`)
 // ---------------------------------------------------------------------------
+
+/// Result of an active discrete hold (`WalkHold::Busy`, `AirXyOnly`, `AirFallbackXyz`,
+/// `Aiming`, `Emote`, `InVehicle`) when locomotion & snap are skipped for this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HoldStep {
+    /// Optional gentle light position trim `(next_pos, step_m)` applied via
+    /// `CEntity::SetPosition(..., bWarp=0)` without cancelling the active task.
+    pub light_pos: Option<([f32; 3], f32)>,
+}
+
+/// Pure per-frame movement decision shared between [`apply_copy_movement`] and
+/// headless unit tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MovementDecision {
+    /// An active discrete hold owns the ped this frame (no `Walker::plan`, no snap).
+    Hold(HoldStep),
+    /// Normal on-foot locomotion plan produced by [`Walker::plan`].
+    Walk(LocoPlan),
+}
+
+/// Evaluates whether an active [`WalkHold`] handles this frame without running
+/// [`Walker::plan`] or snapping.
+///
+/// Air/parkour and busy holds (`Busy`, `AirXyOnly`, `AirFallbackXyz`) stay active
+/// for the entire air arc within `max(snap_thresh, 10.0 m)` regardless of
+/// `target_snapped` so a jump/climb/vault task is never interrupted by a
+/// `SnapReason::Jumped` teleport.
+pub fn plan_hold_movement(
+    hold: WalkHold,
+    settings: &LocoSettings,
+    here: [f32; 3],
+    target_pos: [f32; 3],
+    target_vel: [f32; 3],
+    target_snapped: bool,
+    dt: f32,
+) -> Option<HoldStep> {
+    if hold == WalkHold::InVehicle {
+        return Some(HoldStep { light_pos: None });
+    }
+    let err = [
+        target_pos[0] - here[0],
+        target_pos[1] - here[1],
+        target_pos[2] - here[2],
+    ];
+    let dist = (err[0] * err[0] + err[1] * err[1] + err[2] * err[2]).sqrt();
+    let off_xy = err[0].hypot(err[1]);
+    let speed_3d =
+        (target_vel[0] * target_vel[0] + target_vel[1] * target_vel[1] + target_vel[2] * target_vel[2])
+            .sqrt();
+    let snap_thresh = correction_threshold_m(speed_3d);
+    let air_snap = snap_thresh.max(10.0);
+    let dt_scale = (loco::sanitize_dt(dt) * 60.0).clamp(0.25, 2.0);
+
+    match hold {
+        WalkHold::Busy if dist <= air_snap => Some(HoldStep { light_pos: None }),
+        WalkHold::AirXyOnly if dist <= air_snap => {
+            // Engaged jump / climb / vault / fall: never fight the task's Z arc;
+            // apply gentle XY-only convergence when horizontal error exceeds 0.8 m.
+            let light_pos = if off_xy > AIR_XY_CONVERGE_MIN_M {
+                let alpha = (0.15 * dt_scale).clamp(0.05, 0.30);
+                let next_p = [
+                    here[0] + err[0] * alpha,
+                    here[1] + err[1] * alpha,
+                    here[2],
+                ];
+                Some((next_p, (err[0] * alpha).hypot(err[1] * alpha)))
+            } else {
+                None
+            };
+            Some(HoldStep { light_pos })
+        }
+        WalkHold::AirFallbackXyz if dist <= air_snap => {
+            let light_pos = if dist > 0.15 {
+                let alpha = (0.25 * dt_scale).clamp(0.08, 0.45);
+                let next_p = [
+                    here[0] + err[0] * alpha,
+                    here[1] + err[1] * alpha,
+                    here[2] + err[2] * alpha,
+                ];
+                Some((next_p, dist * alpha))
+            } else {
+                None
+            };
+            Some(HoldStep { light_pos })
+        }
+        WalkHold::Aiming if dist <= snap_thresh && !target_snapped => {
+            let light_pos = soft_converge(settings, here, target_pos, dt)
+                .map(|conv| (conv.pos, conv.step_m));
+            Some(HoldStep { light_pos })
+        }
+        WalkHold::Emote if dist <= snap_thresh && !target_snapped => {
+            let light_pos = if dist > 0.5 {
+                let next_p = [
+                    here[0] + err[0] * 0.2,
+                    here[1] + err[1] * 0.2,
+                    here[2] + err[2] * 0.2,
+                ];
+                Some((next_p, dist * 0.2))
+            } else {
+                None
+            };
+            Some(HoldStep { light_pos })
+        }
+        _ => None,
+    }
+}
+
+/// Pure movement planner combining active [`WalkHold`] dispatch and [`Walker::plan`].
+pub fn plan_copy_movement(
+    hold: WalkHold,
+    settings: &LocoSettings,
+    input: &LocoInput,
+    walker: &mut Walker,
+    budget: &mut PedOrderBudget,
+    tier: PedOrderTier,
+) -> MovementDecision {
+    if let Some(step) = plan_hold_movement(
+        hold,
+        settings,
+        input.here,
+        input.pos,
+        input.vel,
+        input.snapped,
+        input.dt_s,
+    ) {
+        walker.forget();
+        return MovementDecision::Hold(step);
+    }
+    MovementDecision::Walk(walker.plan(settings, input, budget, tier))
+}
 
 /// Drives `copy` toward `target` using far-horizon movement tasks, remote
 /// velocity & MoveBlendRatio/gait, speed-scaled teleport correction
-/// (`max(3.0 m, speed * 0.3 s)`), bounded sprint move-rate catch-up, and
+/// (`max(4.5 m, speed * 0.3 s)`), bounded sprint move-rate catch-up, and
 /// animating-only soft convergence.
 pub fn apply_copy_movement(
     gt: &GameThread,
@@ -1787,65 +1918,23 @@ pub fn apply_copy_movement(
     out.snap_threshold_m = snap_thresh;
 
     // Respect active discrete holds (ragdoll, air arc, aiming, full-body emote).
-    let air_snap = snap_thresh.max(10.0);
-    match copy.walk_hold {
-        WalkHold::Busy if dist <= air_snap && !target.snapped => {
-            clear_move_rate_if_boosted(gt, ctx, copy);
-            copy.walker.forget();
-            return out;
+    if let Some(hold_step) = plan_hold_movement(
+        copy.walk_hold,
+        &copy.loco_settings,
+        here,
+        target.pos,
+        target.vel,
+        target.snapped,
+        dt,
+    ) {
+        clear_move_rate_if_boosted(gt, ctx, copy);
+        if let Some((next_p, step_m)) = hold_step.light_pos
+            && set_position_light(gt, ctx.ped_slab, ped, next_p)
+        {
+            out.converged_m = Some(step_m);
         }
-        WalkHold::AirXyOnly if dist <= air_snap && !target.snapped => {
-            clear_move_rate_if_boosted(gt, ctx, copy);
-            if off_xy > AIR_XY_CONVERGE_MIN_M {
-                let next_p = [here[0] + err[0] * 0.15, here[1] + err[1] * 0.15, here[2]];
-                if set_position_light(gt, ctx.ped_slab, ped, next_p) {
-                    out.converged_m = Some((err[0] * 0.15).hypot(err[1] * 0.15));
-                }
-            }
-            copy.walker.forget();
-            return out;
-        }
-        WalkHold::AirFallbackXyz if dist <= air_snap && !target.snapped => {
-            clear_move_rate_if_boosted(gt, ctx, copy);
-            if dist > 0.15 {
-                let next_p = [
-                    here[0] + err[0] * 0.25,
-                    here[1] + err[1] * 0.25,
-                    here[2] + err[2] * 0.25,
-                ];
-                if set_position_light(gt, ctx.ped_slab, ped, next_p) {
-                    out.converged_m = Some(dist * 0.25);
-                }
-            }
-            copy.walker.forget();
-            return out;
-        }
-        WalkHold::Aiming if dist <= snap_thresh && !target.snapped => {
-            clear_move_rate_if_boosted(gt, ctx, copy);
-            if let Some(conv) = soft_converge(&copy.loco_settings, here, target.pos, dt)
-                && set_position_light(gt, ctx.ped_slab, ped, conv.pos)
-            {
-                out.converged_m = Some(conv.step_m);
-            }
-            copy.walker.forget();
-            return out;
-        }
-        WalkHold::Emote if dist <= snap_thresh && !target.snapped => {
-            clear_move_rate_if_boosted(gt, ctx, copy);
-            if dist > 0.5 {
-                let next_p = [
-                    here[0] + err[0] * 0.2,
-                    here[1] + err[1] * 0.2,
-                    here[2] + err[2] * 0.2,
-                ];
-                if set_position_light(gt, ctx.ped_slab, ped, next_p) {
-                    out.converged_m = Some(dist * 0.2);
-                }
-            }
-            copy.walker.forget();
-            return out;
-        }
-        _ => {}
+        copy.walker.forget();
+        return out;
     }
 
     let handle = copy.ensure_script_handle(gt, ctx);
@@ -1893,6 +1982,7 @@ pub fn apply_copy_movement(
 
     if plan.snap.is_some() {
         clear_move_rate_if_boosted(gt, ctx, copy);
+        copy.air.reset();
         let moving = plan.go.is_some() || speed_xy(target.vel) >= loco::MOVING_ON_MPS;
         snap_copy_ped(
             gt,
@@ -2298,7 +2388,7 @@ pub fn apply_discrete_state(
             || climb_edge.is_some()
             || next.discrete_flags.contains(DiscreteFlags::FALLING));
     let (copy_jumping, copy_climbing, copy_falling, copy_in_air) = if need_air_read {
-        read_copy_air_predicates(gt, ctx, ped, ent_id)
+        read_copy_air_predicates(gt, ctx, ped, ent_id, handle)
     } else {
         (false, false, false, false)
     };
@@ -2340,7 +2430,8 @@ pub fn apply_discrete_state(
             align_heading_deg,
         } => {
             if let Some(h) = handle {
-                // Align to take-off pose when within trigger radius before TASK_JUMP.
+                // Align to take-off pose only when close (within trigger radius) before TASK_JUMP,
+                // preserving horizontal running momentum so the jump arc matches the remote.
                 if dist_3d(here, align_pos) > 0.25 {
                     let _ = set_entity_coords_heading_no_offset(
                         gt,
@@ -2349,6 +2440,15 @@ pub fn apply_discrete_state(
                         align_pos,
                         align_heading_deg,
                     );
+                    if speed_xy(next.vel) >= loco::MOVING_ON_MPS {
+                        let _ = set_velocity_with_handle(
+                            gt,
+                            ctx.base,
+                            ctx.rvas,
+                            h,
+                            [next.vel[0], next.vel[1], 0.0],
+                        );
+                    }
                 }
                 if issue_task_jump(gt, ctx, h) {
                     out.jump_triggered = true;
@@ -2358,7 +2458,7 @@ pub fn apply_discrete_state(
             copy.walker.forget();
         }
         AirAction::Landed => {
-            copy.walker.forget();
+            copy.walker.reset_handback();
         }
         AirAction::None | AirAction::TrackXyOnly | AirAction::FallbackXyz => {}
     }
@@ -2497,11 +2597,12 @@ fn read_copy_air_predicates(
     ctx: &PedContext<'_>,
     ped: u64,
     ent_id: u32,
+    handle: Option<ScriptHandle>,
 ) -> (bool, bool, bool, bool) {
     let r_jump = resolve_rva(ctx.rvas, "ped_is_jumping", rvas::RVA_PED_IS_JUMPING);
-    let jumping = call_ped_bool(gt, ctx.base, r_jump, ped).unwrap_or(false);
+    let mut jumping = call_ped_bool(gt, ctx.base, r_jump, ped).unwrap_or(false);
     let sc_rva = resolve_rva(ctx.rvas, "ped_shooting_comp", rvas::RVA_PED_SHOOTING_COMP);
-    let (climbing, falling) = if let Some(sc) = lookup_ecs_comp(gt, ctx.base, sc_rva, ent_id) {
+    let (mut climbing, falling) = if let Some(sc) = lookup_ecs_comp(gt, ctx.base, sc_rva, ent_id) {
         let c = veh_read::<u8>((sc + rvas::OFF_SHOOTING_COMP_CLIMBING) as usize)
             .is_some_and(|b| (b & rvas::MASK_SHOOTING_COMP_CLIMBING) != 0);
         let v = veh_read::<u8>((sc + rvas::OFF_SHOOTING_COMP_VAULTING) as usize)
@@ -2510,8 +2611,25 @@ fn read_copy_air_predicates(
             .is_some_and(|b| (b & rvas::MASK_SHOOTING_COMP_FALLING) != 0);
         (c || v, f)
     } else {
-        (false, false)
+        let r_climb = resolve_rva(ctx.rvas, "ped_is_climbing", rvas::RVA_PED_IS_CLIMBING);
+        let r_vault = resolve_rva(ctx.rvas, "ped_is_vaulting", rvas::RVA_PED_IS_VAULTING);
+        let r_fall = resolve_rva(ctx.rvas, "ped_is_falling", rvas::RVA_PED_IS_FALLING);
+        let c = call_ped_bool(gt, ctx.base, r_climb, ped) == Some(true)
+            || call_ped_bool(gt, ctx.base, r_vault, ped) == Some(true);
+        let f = call_ped_bool(gt, ctx.base, r_fall, ped) == Some(true);
+        (c, f)
     };
+    // Also honor live verified `GET_SCRIPT_TASK_STATUS` performing state (`1`) for
+    // `TASK_JUMP` (`0x70`) and `TASK_CLIMB` (`0x13`) so anticipation/transition frames
+    // are recognized without double-triggering or falling back prematurely.
+    if let Some(h) = handle {
+        if !jumping && get_script_task_status(gt, ctx, h, CMD_ID_JUMP) == Some(1) {
+            jumping = true;
+        }
+        if !climbing && get_script_task_status(gt, ctx, h, CMD_ID_CLIMB) == Some(1) {
+            climbing = true;
+        }
+    }
     let rc_rva = resolve_rva(
         ctx.rvas,
         "get_ped_ragdoll_comp",
@@ -4160,5 +4278,555 @@ mod tests {
             PedOrderTier::Friend,
         );
         assert!(matches!(t2.turn, Some(TurnOrder::Slew(deg)) if deg > 0.0 && deg < 90.0));
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. End-to-end jump / climb / vault / landing & sprint trailing tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn recorded_jump_sequence_triggers_one_jump_task_xy_air_follow_and_zero_snaps() {
+        let settings = LocoSettings::DEFAULT;
+        let mut budget = PedOrderBudget::default();
+        let mut walker = Walker::default();
+        let mut air = AirTracker::default();
+
+        let mut here = [0.0f32, 0.0, 10.0];
+        let mut prev = RemotePedTarget {
+            pos: [0.0, 0.0, 10.0],
+            vel: [4.0, 0.0, 0.0],
+            heading_deg: 270.0,
+            move_blend_ratio: 2.0,
+            flags: ped_flag::ON_FOOT,
+            state_id: PedDiscreteState::Run,
+            timestamp_ms: 1000.0,
+            ..RemotePedTarget::default()
+        };
+
+        let mut jump_tasks = 0u32;
+        let mut snaps = 0u32;
+        let mut saw_xy_only_air_nudge = false;
+        let mut landed_once = false;
+        let mut resumed_walk_after_land = false;
+
+        let takeoff_ev = TakeoffEvent {
+            kind: TakeoffKind::Jump,
+            pos: [0.40, 0.0, 10.0],
+            heading_deg: 270.0,
+            timestamp_ms: 1100.0,
+        };
+
+        // 40 frames at 60 Hz:
+        //  1..=6  : run along +X at 4 m/s
+        //  7..=24 : jump take-off at frame 7, airborne arc (parabolic Z), copy engages on frame 9
+        // 25..=40 : land back on ground and resume running smoothly
+        for frame in 1u64..=40 {
+            let now_ms = 1000.0 + (frame as f64) * (1000.0 / 60.0);
+            let t_s = (frame as f32) / 60.0;
+            let remote_x = 4.0 * t_s;
+            let (remote_z, vz, state_id, flags, discrete_flags, takeoff) = if frame < 7 {
+                (
+                    10.0,
+                    0.0,
+                    PedDiscreteState::Run,
+                    ped_flag::ON_FOOT,
+                    DiscreteFlags::EMPTY,
+                    None,
+                )
+            } else if frame <= 16 {
+                let air_t = ((frame - 7) as f32) / 60.0;
+                (
+                    10.0 + 4.5 * air_t - 4.9 * air_t * air_t,
+                    4.5 - 9.8 * air_t,
+                    PedDiscreteState::Jumping,
+                    ped_flag::ON_FOOT | ped_flag::IN_AIR,
+                    DiscreteFlags::EMPTY
+                        .with(DiscreteFlags::JUMPING)
+                        .with(DiscreteFlags::IN_AIR),
+                    Some(takeoff_ev),
+                )
+            } else if frame <= 24 {
+                let air_t = ((frame - 7) as f32) / 60.0;
+                (
+                    (10.0 + 4.5 * air_t - 4.9 * air_t * air_t).max(10.0),
+                    -2.5,
+                    PedDiscreteState::Falling,
+                    ped_flag::ON_FOOT | ped_flag::IN_AIR,
+                    DiscreteFlags::EMPTY
+                        .with(DiscreteFlags::FALLING)
+                        .with(DiscreteFlags::IN_AIR),
+                    Some(takeoff_ev),
+                )
+            } else {
+                (
+                    10.0,
+                    0.0,
+                    PedDiscreteState::Run,
+                    ped_flag::ON_FOOT,
+                    DiscreteFlags::EMPTY,
+                    None,
+                )
+            };
+
+            let target = RemotePedTarget {
+                pos: [remote_x, 0.0, remote_z],
+                vel: [4.0, 0.0, vz],
+                heading_deg: 270.0,
+                move_blend_ratio: 2.0,
+                flags,
+                discrete_flags,
+                state_id,
+                // Simulate a stale snapped flag mid-air on frame 12: AirXyOnly must still NOT snap.
+                snapped: frame == 12,
+                takeoff,
+                timestamp_ms: now_ms,
+                ..RemotePedTarget::default()
+            };
+
+            let mut jump_edge = None;
+            let mut climb_edge = None;
+            for ev in detect_discrete_transitions(&prev, &target) {
+                match ev {
+                    DiscreteEvent::Jump {
+                        pos, heading_deg, ..
+                    } => jump_edge = Some((pos, heading_deg)),
+                    DiscreteEvent::Climb {
+                        kind,
+                        pos,
+                        heading_deg,
+                        ..
+                    } => climb_edge = Some((kind, pos, heading_deg)),
+                    _ => {}
+                }
+            }
+
+            // Copy ped engages TASK_JUMP 2 frames after trigger and lands on frame 25.
+            let copy_air = (9..=24).contains(&frame);
+            let air_plan = air.step(&AirInput {
+                frame,
+                now_ms,
+                enabled: true,
+                on_foot: true,
+                blocked: false,
+                jump_edge,
+                climb_edge,
+                remote_discrete: target.discrete_flags,
+                here,
+                copy_jumping: (9..=18).contains(&frame),
+                copy_climbing_or_vaulting: false,
+                copy_falling: (19..=24).contains(&frame),
+                copy_in_air: copy_air,
+                has_task_jump: true,
+                has_task_climb: true,
+            });
+
+            match air_plan.action {
+                AirAction::TriggerJump { align_pos, .. } => {
+                    jump_tasks += 1;
+                    assert!(
+                        dist_3d(here, align_pos) <= AIR_TRIGGER_MAX_DIST_M,
+                        "TriggerJump must only fire within trigger radius"
+                    );
+                    if dist_3d(here, align_pos) > 0.25 {
+                        here = align_pos;
+                    }
+                    walker.forget();
+                }
+                AirAction::Landed => {
+                    landed_once = true;
+                    walker.reset_handback();
+                }
+                AirAction::TriggerClimb { .. } => panic!("unexpected climb during plain jump"),
+                AirAction::None | AirAction::TrackXyOnly | AirAction::FallbackXyz => {}
+            }
+
+            let walk_hold = if matches!(air_plan.action, AirAction::FallbackXyz) {
+                WalkHold::AirFallbackXyz
+            } else if air_plan.active() {
+                WalkHold::AirXyOnly
+            } else {
+                WalkHold::Normal
+            };
+
+            // Introduce >0.8 m XY lag on frame 15 to verify XY-only air convergence leaves Z untouched.
+            if frame == 15 {
+                here[0] = target.pos[0] - 1.2;
+                here[2] = 10.6;
+            }
+            let z_before = here[2];
+
+            let decision = plan_copy_movement(
+                walk_hold,
+                &settings,
+                &LocoInput {
+                    frame,
+                    dt_s: DEFAULT_DT_S,
+                    pos: target.pos,
+                    vel: target.vel,
+                    heading_deg: target.heading_deg,
+                    remote_mbr: Some(target.move_blend_ratio),
+                    here,
+                    here_heading_deg: 270.0,
+                    snapped: target.snapped,
+                    task_ended: false,
+                    actual_speed_mps: Some(4.0),
+                    actual_mbr: Some(2.0),
+                },
+                &mut walker,
+                &mut budget,
+                PedOrderTier::Friend,
+            );
+
+            match decision {
+                MovementDecision::Hold(step) => {
+                    assert!(
+                        (7..=24).contains(&frame),
+                        "hold should only be active during jump/air frames (frame={frame})"
+                    );
+                    if let Some((next_p, _)) = step.light_pos {
+                        if walk_hold == WalkHold::AirXyOnly {
+                            assert!(
+                                (next_p[2] - z_before).abs() < 1e-6,
+                                "AirXyOnly must never alter Z (before={z_before}, after={})",
+                                next_p[2]
+                            );
+                            saw_xy_only_air_nudge = true;
+                        }
+                        here = next_p;
+                    }
+                }
+                MovementDecision::Walk(plan) => {
+                    if plan.snap.is_some() {
+                        snaps += 1;
+                    }
+                    if landed_once && plan.go.is_some() {
+                        resumed_walk_after_land = true;
+                    }
+                    here[0] += 4.0 * DEFAULT_DT_S;
+                    here[2] = 10.0;
+                }
+            }
+
+            prev = target;
+        }
+
+        assert_eq!(jump_tasks, 1, "jump sequence must issue TASK_JUMP exactly once");
+        assert_eq!(snaps, 0, "jump sequence must produce zero snaps");
+        assert!(saw_xy_only_air_nudge, "airborne XY lag must converge XY without touching Z");
+        assert!(landed_once, "jump must cleanly transition through AirAction::Landed");
+        assert!(
+            resumed_walk_after_land,
+            "landing handback must resume locomotion immediately without waiting"
+        );
+
+        // Outside trigger radius (> AIR_TRIGGER_MAX_DIST_M): must NOT trigger TASK_JUMP or snap.
+        let mut far_air = AirTracker::default();
+        let far_plan = far_air.step(&AirInput {
+            frame: 1,
+            now_ms: 2000.0,
+            enabled: true,
+            on_foot: true,
+            blocked: false,
+            jump_edge: Some(([10.0, 0.0, 10.0], 270.0)),
+            climb_edge: None,
+            remote_discrete: DiscreteFlags::EMPTY
+                .with(DiscreteFlags::JUMPING)
+                .with(DiscreteFlags::IN_AIR),
+            here: [5.0, 0.0, 10.0], // 5.0 m away > 2.5 m trigger radius
+            copy_jumping: false,
+            copy_climbing_or_vaulting: false,
+            copy_falling: false,
+            copy_in_air: false,
+            has_task_jump: true,
+            has_task_climb: true,
+        });
+        assert_eq!(far_plan.action, AirAction::FallbackXyz);
+    }
+
+    #[test]
+    fn recorded_climb_and_vault_sequence_triggers_one_climb_task_and_zero_snaps() {
+        for (kind, discrete_bit, state_id, takeoff_kind) in [
+            (
+                ClimbKind::Climb,
+                DiscreteFlags::CLIMBING,
+                PedDiscreteState::Climbing,
+                TakeoffKind::Climb,
+            ),
+            (
+                ClimbKind::Vault,
+                DiscreteFlags::VAULTING,
+                PedDiscreteState::Vaulting,
+                TakeoffKind::Vault,
+            ),
+        ] {
+            let settings = LocoSettings::DEFAULT;
+            let mut budget = PedOrderBudget::default();
+            let mut walker = Walker::default();
+            let mut air = AirTracker::default();
+
+            let mut here = [0.0f32, 0.0, 5.0];
+            let mut prev = RemotePedTarget {
+                pos: [0.0, 0.0, 5.0],
+                vel: [3.0, 0.0, 0.0],
+                heading_deg: 270.0,
+                move_blend_ratio: 1.5,
+                flags: ped_flag::ON_FOOT,
+                state_id: PedDiscreteState::Run,
+                timestamp_ms: 500.0,
+                ..RemotePedTarget::default()
+            };
+
+            let ledge_pos = [0.5, 0.0, 5.0];
+            let takeoff_ev = TakeoffEvent {
+                kind: takeoff_kind,
+                pos: ledge_pos,
+                heading_deg: 270.0,
+                timestamp_ms: 600.0,
+            };
+
+            let mut climb_tasks = 0u32;
+            let mut jump_tasks = 0u32;
+            let mut snaps = 0u32;
+            let mut landed = false;
+
+            for frame in 1u64..=36 {
+                let now_ms = 500.0 + (frame as f64) * (1000.0 / 60.0);
+                let (pos, vel, st, fl, df, to) = if frame < 6 {
+                    let x = (frame as f32) * 0.08;
+                    (
+                        [x, 0.0, 5.0],
+                        [3.0, 0.0, 0.0],
+                        PedDiscreteState::Run,
+                        ped_flag::ON_FOOT,
+                        DiscreteFlags::EMPTY,
+                        None,
+                    )
+                } else if frame <= 20 {
+                    let frac = ((frame - 6) as f32) / 14.0;
+                    (
+                        [0.5 + frac * 1.0, 0.0, 5.0 + frac * 1.4],
+                        [1.5, 0.0, 1.5],
+                        state_id,
+                        ped_flag::ON_FOOT | ped_flag::IN_AIR,
+                        DiscreteFlags::EMPTY.with(discrete_bit).with(DiscreteFlags::IN_AIR),
+                        Some(takeoff_ev),
+                    )
+                } else if frame == 21 {
+                    // Simulate RAGE CTaskJump artifact where IS_PED_VAULTING/CLIMBING clears
+                    // one frame before IS_PED_JUMPING clears: must NOT fire a bogus Jump!
+                    (
+                        [1.6, 0.0, 6.4],
+                        [2.0, 0.0, 0.0],
+                        PedDiscreteState::Jumping,
+                        ped_flag::ON_FOOT,
+                        DiscreteFlags::EMPTY.with(DiscreteFlags::JUMPING),
+                        Some(takeoff_ev),
+                    )
+                } else {
+                    let x = 1.6 + ((frame - 21) as f32) * 0.05;
+                    (
+                        [x, 0.0, 6.4],
+                        [3.0, 0.0, 0.0],
+                        PedDiscreteState::Run,
+                        ped_flag::ON_FOOT,
+                        DiscreteFlags::EMPTY,
+                        None,
+                    )
+                };
+
+                let target = RemotePedTarget {
+                    pos,
+                    vel,
+                    heading_deg: 270.0,
+                    move_blend_ratio: 1.5,
+                    flags: fl,
+                    discrete_flags: df,
+                    state_id: st,
+                    takeoff: to,
+                    timestamp_ms: now_ms,
+                    ..RemotePedTarget::default()
+                };
+
+                let mut jump_edge = None;
+                let mut climb_edge = None;
+                for ev in detect_discrete_transitions(&prev, &target) {
+                    match ev {
+                        DiscreteEvent::Jump {
+                            pos, heading_deg, ..
+                        } => jump_edge = Some((pos, heading_deg)),
+                        DiscreteEvent::Climb {
+                            kind,
+                            pos,
+                            heading_deg,
+                            ..
+                        } => climb_edge = Some((kind, pos, heading_deg)),
+                        _ => {}
+                    }
+                }
+
+                let air_plan = air.step(&AirInput {
+                    frame,
+                    now_ms,
+                    enabled: true,
+                    on_foot: true,
+                    blocked: false,
+                    jump_edge,
+                    climb_edge,
+                    remote_discrete: target.discrete_flags,
+                    here,
+                    copy_jumping: false,
+                    copy_climbing_or_vaulting: (8..=20).contains(&frame),
+                    copy_falling: false,
+                    copy_in_air: (8..=20).contains(&frame),
+                    has_task_jump: true,
+                    has_task_climb: true,
+                });
+
+                match air_plan.action {
+                    AirAction::TriggerClimb {
+                        align_pos,
+                        align_heading_deg,
+                        kind: got_kind,
+                    } => {
+                        climb_tasks += 1;
+                        assert_eq!(got_kind, kind);
+                        assert_eq!(align_pos, ledge_pos);
+                        assert!((align_heading_deg - 270.0).abs() < 1e-3);
+                        here = align_pos;
+                        walker.forget();
+                    }
+                    AirAction::TriggerJump { .. } => {
+                        jump_tasks += 1;
+                    }
+                    AirAction::Landed => {
+                        landed = true;
+                        here = target.pos;
+                        walker.reset_handback();
+                    }
+                    AirAction::None | AirAction::TrackXyOnly | AirAction::FallbackXyz => {}
+                }
+
+                let walk_hold = if matches!(air_plan.action, AirAction::FallbackXyz) {
+                    WalkHold::AirFallbackXyz
+                } else if air_plan.active() {
+                    WalkHold::AirXyOnly
+                } else {
+                    WalkHold::Normal
+                };
+
+                match plan_copy_movement(
+                    walk_hold,
+                    &settings,
+                    &LocoInput {
+                        frame,
+                        dt_s: DEFAULT_DT_S,
+                        pos: target.pos,
+                        vel: target.vel,
+                        heading_deg: target.heading_deg,
+                        remote_mbr: Some(target.move_blend_ratio),
+                        here,
+                        here_heading_deg: 270.0,
+                        snapped: false,
+                        task_ended: false,
+                        actual_speed_mps: Some(3.0),
+                        actual_mbr: Some(1.5),
+                    },
+                    &mut walker,
+                    &mut budget,
+                    PedOrderTier::Friend,
+                ) {
+                    MovementDecision::Hold(step) => {
+                        if let Some((p, _)) = step.light_pos {
+                            here = p;
+                        }
+                    }
+                    MovementDecision::Walk(plan) => {
+                        if plan.snap.is_some() {
+                            snaps += 1;
+                        }
+                        here[0] += 3.0 * DEFAULT_DT_S;
+                    }
+                }
+
+                prev = target;
+            }
+
+            assert_eq!(climb_tasks, 1, "{kind:?} must issue TASK_CLIMB exactly once");
+            assert_eq!(jump_tasks, 0, "{kind:?} must never emit a spurious TASK_JUMP");
+            assert_eq!(snaps, 0, "{kind:?} must produce zero snaps");
+            assert!(landed, "{kind:?} must cleanly hand back on landing");
+        }
+    }
+
+    #[test]
+    fn sprint_at_7mps_with_3m_trailing_boosts_gait_and_move_rate_with_zero_snaps() {
+        let s = LocoSettings::DEFAULT;
+        let mut budget = PedOrderBudget::default();
+        let mut walker = Walker::default();
+
+        // Remote sprints at 7.0 m/s along +X; copy starts 3.0 m behind with a slightly
+        // lower base sprint speed (6.2 m/s), boosted by move_rate + soft convergence.
+        let mut remote_x = 3.0f32;
+        let mut copy_x = 0.0f32;
+        let mut snaps = 0u32;
+        let mut boosted_frames = 0u32;
+
+        // Even when remote reports MBR=2.2 (mid-sprint), catch-up speed must unlock full 3.0 MBR!
+        let (catchup_mbr, _) = pick_blend(&s, target_speed_mps(&s, 7.0, 3.0), None, Some(2.2));
+        assert!(
+            (catchup_mbr - 3.0).abs() < 1e-4,
+            "catch-up sprint must reach full MBR 3.0 (got {catchup_mbr})"
+        );
+
+        for frame in 1u64..=120 {
+            let plan = walker.plan(
+                &s,
+                &LocoInput {
+                    frame,
+                    dt_s: DEFAULT_DT_S,
+                    pos: [remote_x, 0.0, 10.0],
+                    vel: [7.0, 0.0, 0.0],
+                    heading_deg: 270.0,
+                    remote_mbr: Some(2.4),
+                    here: [copy_x, 0.0, 10.0],
+                    here_heading_deg: 270.0,
+                    snapped: false,
+                    task_ended: false,
+                    actual_speed_mps: Some(6.2),
+                    actual_mbr: Some(3.0),
+                },
+                &mut budget,
+                PedOrderTier::Friend,
+            );
+            assert_eq!(
+                plan.snap, None,
+                "sprinting at 7 m/s with <=3 m trailing must not snap (frame={frame}, err={:.2}m)",
+                plan.err_m
+            );
+            if plan.snap.is_some() {
+                snaps += 1;
+            }
+            let rate = plan.move_rate.unwrap_or(1.0);
+            if rate > 1.0 {
+                boosted_frames += 1;
+            }
+            // Simulate copy running at 6.2 m/s * move_rate plus soft convergence trim.
+            if let Some(conv) = plan.converge {
+                copy_x = conv.pos[0];
+            }
+            copy_x += 6.2 * rate * DEFAULT_DT_S;
+            remote_x += 7.0 * DEFAULT_DT_S;
+        }
+
+        assert_eq!(snaps, 0);
+        assert!(
+            boosted_frames > 0,
+            "trailing copy at 7 m/s must engage loco move-rate boost"
+        );
+        assert!(
+            remote_x - copy_x < 1.5,
+            "boosted copy should close the 3.0 m gap (remaining={:.2} m)",
+            remote_x - copy_x
+        );
     }
 }

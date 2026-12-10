@@ -742,6 +742,7 @@ impl SyncModule for PlayerSyncModule {
             }
 
             // 6b. Async across-frames spawn (at most 1 spawn per frame per S5 budget).
+            let mut just_spawned = false;
             let needs_spawn = matches!(
                 self.remotes.get(&player_id).map(|r| &r.copy),
                 Some(CopySlot::PendingSpawn { .. })
@@ -803,6 +804,7 @@ impl SyncModule for PlayerSyncModule {
                         let entity = handle.entity;
                         let actual_model = handle.model_hash;
                         spawned_this_frame = true;
+                        just_spawned = true;
                         let remote = self.remotes.get_mut(&player_id).unwrap();
                         remote.copy = CopySlot::Live(handle);
                         remote.prev_target = None;
@@ -855,7 +857,12 @@ impl SyncModule for PlayerSyncModule {
             }
 
             // 6c. Drive the live copy: vehicle seat decision table + discrete edges + on-foot motion.
-            let target = sampled.to_remote_target();
+            let mut target = sampled.to_remote_target();
+            if just_spawned {
+                // Copy was just placed at `sampled.state.pos`; suppress the initial track snap flag
+                // so spawn never triggers a redundant `(Jumped)` teleport on frame 0.
+                target.snapped = false;
+            }
             let remote_in_vehicle = !target.on_foot();
             let (resolved_veh, local_veh) = with_world(|w| {
                 let veh = (target.vehicle_net_id != 0)
@@ -1001,7 +1008,15 @@ impl SyncModule for PlayerSyncModule {
                 }
 
                 // Discrete edges (jump/climb/vault/ragdoll/aim/stance/death); seat handled above.
-                let prev = remote.prev_target.unwrap_or_default();
+                // On first live observation after spawn, baseline takeoff/air flags from `target`
+                // so jumps/climbs that began before the copy spawned do not replay spuriously,
+                // while still letting initial stance/emote/death apply cleanly.
+                let prev = remote.prev_target.unwrap_or_else(|| RemotePedTarget {
+                    takeoff: target.takeoff,
+                    state_id: target.state_id,
+                    discrete_flags: target.discrete_flags,
+                    ..RemotePedTarget::default()
+                });
                 let disc_opts = DiscreteApplyOptions {
                     sync_vehicle_seat: false,
                     enable_unverified_natives: false,
@@ -2018,5 +2033,422 @@ mod tests {
         bob_net.leave();
         bob_driver.detach_direct("Left");
         server.stop().expect("stop server cleanly");
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. End-to-end recorded jump / climb / vault playback through PlayerTrack
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn send_cadence_sends_takeoff_rising_edge_immediately_without_breaking_30hz_throttle() {
+        let mut cadence = SendCadence::new(30);
+        let t0 = Instant::now();
+        let run = make_on_foot_state([10.0, 20.0, 5.0], [4.0, 0.0, 0.0], 270.0);
+        assert!(cadence.should_send(t0, &run));
+        cadence.mark_sent(t0, run);
+
+        // Ordinary running motion inside 33 ms active interval is still throttled.
+        let run2 = make_on_foot_state([10.1, 20.0, 5.0], [4.0, 0.0, 0.0], 270.0);
+        assert!(!cadence.should_send(t0 + Duration::from_millis(16), &run2));
+
+        // Jump rising edge inside 16 ms sends immediately to preserve exact take-off pose.
+        let mut jump = run2;
+        jump.state_id = PlayerDiscreteState::Jumping;
+        jump.flags |= pflag::IN_AIR;
+        assert!(cadence.should_send(t0 + Duration::from_millis(16), &jump));
+        cadence.mark_sent(t0 + Duration::from_millis(16), jump);
+
+        // Sustained Jumping on the very next frame (no longer a rising edge) respects 30 Hz.
+        let mut jump2 = jump;
+        jump2.pos[2] += 0.1;
+        assert!(!cadence.should_send(t0 + Duration::from_millis(24), &jump2));
+
+        // Climb / vault rising edge also sends immediately.
+        let mut climb = jump2;
+        climb.state_id = PlayerDiscreteState::Climbing;
+        assert!(cadence.should_send(t0 + Duration::from_millis(24), &climb));
+    }
+
+    #[test]
+    fn recorded_jump_and_climb_tracks_produce_one_task_and_zero_snaps() {
+        use gottwoapples_game::ped::{
+            AIR_TRIGGER_MAX_DIST_M, AirAction, AirInput, AirTracker, DEFAULT_DT_S, DiscreteEvent,
+            LocoInput, LocoSettings, MovementDecision, PedOrderBudget, PedOrderTier,
+            RemotePedTarget, WalkHold, Walker, detect_discrete_transitions, plan_copy_movement,
+        };
+
+        let t0 = Instant::now();
+
+        // --- A. Recorded jump sequence: run -> take-off -> air -> land -> run ---
+        let mut track = PlayerTrack::new();
+        let mut seq = 1u16;
+        // 30 Hz recorded packets across 0..=1200 ms:
+        //   0..=264 ms  : running at 4.0 m/s
+        // 297..=528 ms  : Jumping (take-off at 297 ms)
+        // 561..=693 ms  : Falling (descending)
+        // 726..=1200 ms : landed, running at 4.0 m/s
+        for step in 0..=36u32 {
+            let ts_ms = step * 33;
+            let t_s = (ts_ms as f32) / 1000.0;
+            let x = 4.0 * t_s;
+            let (z, vz, state_id, flags) = if ts_ms < 297 {
+                (10.0, 0.0, PlayerDiscreteState::Run, pflag::ON_FOOT)
+            } else if ts_ms <= 528 {
+                let at = ((ts_ms - 297) as f32) / 1000.0;
+                (
+                    10.0 + 4.0 * at - 4.9 * at * at,
+                    4.0 - 9.8 * at,
+                    PlayerDiscreteState::Jumping,
+                    pflag::ON_FOOT | pflag::IN_AIR,
+                )
+            } else if ts_ms <= 693 {
+                let at = ((ts_ms - 297) as f32) / 1000.0;
+                (
+                    (10.0 + 4.0 * at - 4.9 * at * at).max(10.0),
+                    -2.5,
+                    PlayerDiscreteState::Falling,
+                    pflag::ON_FOOT | pflag::IN_AIR,
+                )
+            } else {
+                (10.0, 0.0, PlayerDiscreteState::Run, pflag::ON_FOOT)
+            };
+            let st = PlayerState {
+                pos: [x, 0.0, z],
+                vel: [4.0, 0.0, vz],
+                heading_deg: 270.0,
+                move_blend_ratio: 2.0,
+                model_hash: 0x6b13_b6b4_3f95_9856,
+                weapon_hash: 0,
+                flags,
+                vehicle_net_id: 0,
+                seat: 0,
+                state_id,
+                aim_target: None,
+            };
+            let outcome = track.push(
+                seq,
+                1000 + ts_ms,
+                st,
+                f64::from(ts_ms),
+                t0 + Duration::from_millis(u64::from(ts_ms)),
+            );
+            assert_eq!(
+                outcome,
+                PushOutcome::Added,
+                "recorded jump packet at {ts_ms} ms must never trigger PushOutcome::Jumped"
+            );
+            seq += 1;
+        }
+
+        // Play back at 60 Hz from local_now = 150 ms to 1250 ms (after initial spawn sample).
+        let settings = LocoSettings::DEFAULT;
+        let mut budget = PedOrderBudget::default();
+        let mut walker = Walker::default();
+        let mut air = AirTracker::default();
+        let mut here = [0.2f32, 0.0, 10.0];
+        let mut prev_target: Option<RemotePedTarget> = None;
+        let mut jump_triggers = 0u32;
+        let mut climb_triggers = 0u32;
+        let mut snaps = 0u32;
+        let mut jump_engaged_until_ms = 0.0f64;
+
+        for frame in 1u64..=68 {
+            let local_ms = 150.0 + (frame as f64) * (1000.0 / 60.0);
+            let sampled = track.sample(local_ms).expect("sampled");
+            let mut target = sampled.to_remote_target();
+            if frame == 1 {
+                // First spawn frame places the copy directly at target.pos.
+                here = target.pos;
+                target.snapped = false;
+            }
+            let prev = prev_target.unwrap_or_else(|| RemotePedTarget {
+                takeoff: target.takeoff,
+                state_id: target.state_id,
+                discrete_flags: target.discrete_flags,
+                ..RemotePedTarget::default()
+            });
+
+            let mut jump_edge = None;
+            let mut climb_edge = None;
+            for ev in detect_discrete_transitions(&prev, &target) {
+                match ev {
+                    DiscreteEvent::Jump {
+                        pos, heading_deg, ..
+                    } => jump_edge = Some((pos, heading_deg)),
+                    DiscreteEvent::Climb {
+                        kind,
+                        pos,
+                        heading_deg,
+                        ..
+                    } => climb_edge = Some((kind, pos, heading_deg)),
+                    _ => {}
+                }
+            }
+
+            let copy_air = jump_engaged_until_ms > 0.0 && target.timestamp_ms <= jump_engaged_until_ms;
+            let air_plan = air.step(&AirInput {
+                frame,
+                now_ms: target.timestamp_ms,
+                enabled: true,
+                on_foot: true,
+                blocked: false,
+                jump_edge,
+                climb_edge,
+                remote_discrete: target.discrete_flags,
+                here,
+                copy_jumping: copy_air,
+                copy_climbing_or_vaulting: false,
+                copy_falling: false,
+                copy_in_air: copy_air,
+                has_task_jump: true,
+                has_task_climb: true,
+            });
+
+            match air_plan.action {
+                AirAction::TriggerJump { align_pos, .. } => {
+                    jump_triggers += 1;
+                    assert!(dist_3d(here, align_pos) <= AIR_TRIGGER_MAX_DIST_M);
+                    here = align_pos;
+                    jump_engaged_until_ms = target.timestamp_ms + 380.0;
+                    walker.forget();
+                }
+                AirAction::TriggerClimb { .. } => {
+                    climb_triggers += 1;
+                }
+                AirAction::Landed => {
+                    walker.reset_handback();
+                }
+                AirAction::None | AirAction::TrackXyOnly | AirAction::FallbackXyz => {}
+            }
+
+            let walk_hold = if matches!(air_plan.action, AirAction::FallbackXyz) {
+                WalkHold::AirFallbackXyz
+            } else if air_plan.active() {
+                WalkHold::AirXyOnly
+            } else {
+                WalkHold::Normal
+            };
+
+            match plan_copy_movement(
+                walk_hold,
+                &settings,
+                &LocoInput {
+                    frame,
+                    dt_s: DEFAULT_DT_S,
+                    pos: target.pos,
+                    vel: target.vel,
+                    heading_deg: target.heading_deg,
+                    remote_mbr: Some(target.move_blend_ratio),
+                    here,
+                    here_heading_deg: 270.0,
+                    snapped: target.snapped,
+                    task_ended: false,
+                    actual_speed_mps: Some(4.0),
+                    actual_mbr: Some(2.0),
+                },
+                &mut walker,
+                &mut budget,
+                PedOrderTier::Friend,
+            ) {
+                MovementDecision::Hold(step) => {
+                    if let Some((p, _)) = step.light_pos {
+                        here = p;
+                    } else {
+                        here[0] += 4.0 * DEFAULT_DT_S;
+                    }
+                }
+                MovementDecision::Walk(plan) => {
+                    if plan.snap.is_some() {
+                        snaps += 1;
+                    }
+                    here[0] += 4.0 * DEFAULT_DT_S;
+                    here[2] = target.pos[2];
+                }
+            }
+            prev_target = Some(target);
+        }
+
+        assert_eq!(jump_triggers, 1, "recorded jump track must fire TASK_JUMP exactly once");
+        assert_eq!(climb_triggers, 0);
+        assert_eq!(snaps, 0, "recorded jump track must produce zero snaps");
+
+        // --- B. Recorded climb/vault sequence through PlayerTrack ---
+        let mut climb_track = PlayerTrack::new();
+        for step in 0..=30u32 {
+            let ts_ms = step * 33;
+            let (pos, vel, state_id, flags) = if ts_ms < 231 {
+                let x = 2.0 * (ts_ms as f32) / 1000.0;
+                ([x, 0.0, 5.0], [2.0, 0.0, 0.0], PlayerDiscreteState::Run, pflag::ON_FOOT)
+            } else if ts_ms <= 594 {
+                let frac = ((ts_ms - 231) as f32) / 363.0;
+                (
+                    [0.46 + frac * 1.1, 0.0, 5.0 + frac * 1.3],
+                    [1.5, 0.0, 1.5],
+                    PlayerDiscreteState::Vaulting,
+                    pflag::ON_FOOT | pflag::IN_AIR,
+                )
+            } else if ts_ms == 627 {
+                // Trailing Jumping packet at end of CTaskJump vault: must NOT emit a Jump!
+                (
+                    [1.6, 0.0, 6.3],
+                    [2.0, 0.0, 0.0],
+                    PlayerDiscreteState::Jumping,
+                    pflag::ON_FOOT,
+                )
+            } else {
+                let x = 1.6 + 2.0 * ((ts_ms - 627) as f32) / 1000.0;
+                ([x, 0.0, 6.3], [2.0, 0.0, 0.0], PlayerDiscreteState::Run, pflag::ON_FOOT)
+            };
+            let st = PlayerState {
+                pos,
+                vel,
+                heading_deg: 270.0,
+                move_blend_ratio: 1.5,
+                model_hash: 0x6b13_b6b4_3f95_9856,
+                weapon_hash: 0,
+                flags,
+                vehicle_net_id: 0,
+                seat: 0,
+                state_id,
+                aim_target: None,
+            };
+            assert_eq!(
+                climb_track.push(
+                    (step as u16) + 1,
+                    2000 + ts_ms,
+                    st,
+                    f64::from(ts_ms),
+                    t0 + Duration::from_millis(u64::from(ts_ms)),
+                ),
+                PushOutcome::Added
+            );
+        }
+
+        let mut walker_c = Walker::default();
+        let mut air_c = AirTracker::default();
+        let mut here_c = [0.0f32, 0.0, 5.0];
+        let mut prev_c: Option<RemotePedTarget> = None;
+        let mut climb_count = 0u32;
+        let mut jump_count = 0u32;
+        let mut climb_snaps = 0u32;
+        let mut climb_engaged_until_ms = 0.0f64;
+
+        for frame in 1u64..=60 {
+            let local_ms = 130.0 + (frame as f64) * (1000.0 / 60.0);
+            let sampled = climb_track.sample(local_ms).expect("climb sampled");
+            let mut target = sampled.to_remote_target();
+            if frame == 1 {
+                here_c = target.pos;
+                target.snapped = false;
+            }
+            let prev = prev_c.unwrap_or_else(|| RemotePedTarget {
+                takeoff: target.takeoff,
+                state_id: target.state_id,
+                discrete_flags: target.discrete_flags,
+                ..RemotePedTarget::default()
+            });
+
+            let mut jump_edge = None;
+            let mut climb_edge = None;
+            for ev in detect_discrete_transitions(&prev, &target) {
+                match ev {
+                    DiscreteEvent::Jump {
+                        pos, heading_deg, ..
+                    } => jump_edge = Some((pos, heading_deg)),
+                    DiscreteEvent::Climb {
+                        kind,
+                        pos,
+                        heading_deg,
+                        ..
+                    } => climb_edge = Some((kind, pos, heading_deg)),
+                    _ => {}
+                }
+            }
+
+            let copy_climb =
+                climb_engaged_until_ms > 0.0 && target.timestamp_ms <= climb_engaged_until_ms;
+            let air_plan = air_c.step(&AirInput {
+                frame,
+                now_ms: target.timestamp_ms,
+                enabled: true,
+                on_foot: true,
+                blocked: false,
+                jump_edge,
+                climb_edge,
+                remote_discrete: target.discrete_flags,
+                here: here_c,
+                copy_jumping: false,
+                copy_climbing_or_vaulting: copy_climb,
+                copy_falling: false,
+                copy_in_air: copy_climb,
+                has_task_jump: true,
+                has_task_climb: true,
+            });
+
+            match air_plan.action {
+                AirAction::TriggerClimb { align_pos, .. } => {
+                    climb_count += 1;
+                    here_c = align_pos;
+                    climb_engaged_until_ms = target.timestamp_ms + 340.0;
+                    walker_c.forget();
+                }
+                AirAction::TriggerJump { .. } => {
+                    jump_count += 1;
+                }
+                AirAction::Landed => {
+                    here_c = target.pos;
+                    walker_c.reset_handback();
+                }
+                AirAction::None | AirAction::TrackXyOnly | AirAction::FallbackXyz => {}
+            }
+
+            let walk_hold = if matches!(air_plan.action, AirAction::FallbackXyz) {
+                WalkHold::AirFallbackXyz
+            } else if air_plan.active() {
+                WalkHold::AirXyOnly
+            } else {
+                WalkHold::Normal
+            };
+
+            match plan_copy_movement(
+                walk_hold,
+                &settings,
+                &LocoInput {
+                    frame,
+                    dt_s: DEFAULT_DT_S,
+                    pos: target.pos,
+                    vel: target.vel,
+                    heading_deg: target.heading_deg,
+                    remote_mbr: Some(target.move_blend_ratio),
+                    here: here_c,
+                    here_heading_deg: 270.0,
+                    snapped: target.snapped,
+                    task_ended: false,
+                    actual_speed_mps: Some(2.0),
+                    actual_mbr: Some(1.5),
+                },
+                &mut walker_c,
+                &mut budget,
+                PedOrderTier::Friend,
+            ) {
+                MovementDecision::Hold(step) => {
+                    if let Some((p, _)) = step.light_pos {
+                        here_c = p;
+                    }
+                }
+                MovementDecision::Walk(plan) => {
+                    if plan.snap.is_some() {
+                        climb_snaps += 1;
+                    }
+                    here_c[0] += 2.0 * DEFAULT_DT_S;
+                    here_c[2] = target.pos[2];
+                }
+            }
+            prev_c = Some(target);
+        }
+
+        assert_eq!(climb_count, 1, "recorded vault/climb track must fire TASK_CLIMB exactly once");
+        assert_eq!(jump_count, 0, "trailing CTaskJump Jumping bit must not fire a second TASK_JUMP");
+        assert_eq!(climb_snaps, 0, "recorded vault/climb track must produce zero snaps");
     }
 }

@@ -109,14 +109,14 @@ impl LocoSettings {
         renew_deg: 20.0,
         min_frames: 8,
         turn_deg: 12.0,
-        stuck_frames: 16,
+        stuck_frames: 30,
         walk_mps: 1.5,
         run_mps: 4.0,
         sprint_mps: 7.0,
         catchup: 0.6,
         converge_gain: 0.05,
-        converge_base_m: 0.03,
-        sprint_rate_max: 1.12,
+        converge_base_m: 0.04,
+        sprint_rate_max: SPRINT_RATE_ENGINE_MAX,
         game_blend: true,
     };
 
@@ -465,17 +465,17 @@ pub fn target_speed_mps(s: &LocoSettings, speed: f32, along: f32) -> f32 {
     (v + s.catchup * along).clamp(lo, hi)
 }
 
-/// Bounded sprint locomotion move-rate override (`1.0..=1.15`) when lagging at sprint speed.
+/// Bounded sprint locomotion move-rate override (`1.0..=1.15`) when lagging at run/sprint speed.
 pub fn sprint_move_rate(s: &LocoSettings, target_speed: f32, along: f32) -> Option<f32> {
     if s.sprint_rate_max <= 1.0
         || !along.is_finite()
         || !target_speed.is_finite()
         || along <= SPRINT_RATE_ALONG_M
-        || target_speed < s.sprint_mps * 0.85
+        || target_speed < s.sprint_mps * 0.80
     {
         return None;
     }
-    let t = ((along - SPRINT_RATE_ALONG_M) / 2.0).clamp(0.0, 1.0);
+    let t = ((along - SPRINT_RATE_ALONG_M) / 1.5).clamp(0.0, 1.0);
     let max_rate = s.sprint_rate_max.min(SPRINT_RATE_ENGINE_MAX);
     Some(1.0 + (max_rate - 1.0) * t)
 }
@@ -591,8 +591,8 @@ pub fn pick_blend(
         && rm.is_finite()
         && (0.05..=3.0).contains(&rm)
     {
-        // Honor sender's analog gait floor while still allowing catch-up speed to push higher.
-        return (rm.max(base_from_engine.0 * 0.85).clamp(0.0, 3.0), base_from_engine.1);
+        // Honor sender's analog gait floor while letting catch-up speed reach full sprint (3.0).
+        return (rm.max(base_from_engine.0).clamp(0.0, 3.0), base_from_engine.1);
     }
     base_from_engine
 }
@@ -753,7 +753,11 @@ impl Walker {
         let settled = self
             .order
             .is_some_and(|o| i.frame.saturating_sub(o.frame) >= u64::from(s.stuck_frames));
-        if !wants || !settled || err_m < STUCK_MIN_M {
+        // A copy actively moving at >= 0.5 m/s is trailing/catching up, not stuck against geometry.
+        let actively_moving = i
+            .actual_speed_mps
+            .is_some_and(|v| v.is_finite() && v >= 0.5);
+        if !wants || !settled || err_m < STUCK_MIN_M || actively_moving {
             self.stuck_ref = None;
             self.stuck_frames = 0;
             return false;
@@ -879,7 +883,18 @@ impl Walker {
             let along = err[0] * raw_dir[0] + err[1] * raw_dir[1];
             let spd = target_speed_mps(s, v, along);
             plan.speed = Some(spd);
-            plan.move_rate = sprint_move_rate(s, spd, along);
+            // Boost locomotion move rate when lagging at sprint speed, or whenever live telemetry
+            // shows the copy moving slower than a running/sprinting remote while trailing.
+            let trailing_slower = along > SPRINT_RATE_ALONG_M
+                && v >= s.run_mps
+                && i.actual_speed_mps
+                    .is_some_and(|actual| actual.is_finite() && actual < v * 0.92);
+            let rate_speed = if trailing_slower {
+                spd.max(s.sprint_mps)
+            } else {
+                spd
+            };
+            plan.move_rate = sprint_move_rate(s, rate_speed, along);
 
             let lead = lead_point(s, i.pos, i.vel);
             let horiz = horizon_m(s, v);

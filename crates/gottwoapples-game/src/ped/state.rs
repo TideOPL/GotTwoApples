@@ -836,6 +836,10 @@ pub fn detect_discrete_transitions(
     }
 
     // Timestamped one-shot jump / climb / vault events (takeoff pos/heading).
+    // When `next.takeoff` is present, its kind is already owned by the timestamped
+    // one-shot path so the fallback flag-edge detector below cannot double-fire on
+    // the frame where interpolated `state_id` catches up to the takeoff event.
+    let explicit_takeoff_kind = next.takeoff.map(|to| to.kind);
     let explicit_takeoff_emitted = if let Some(to) = next.takeoff {
         let is_new = prev
             .takeoff
@@ -881,7 +885,13 @@ pub fn detect_discrete_transitions(
             || next.state_id == PedDiscreteState::Climbing;
         let next_any_climb = next_climb || next_vault;
 
-        if next_any_climb && !prev_climb {
+        let climb_owned_by_takeoff = matches!(
+            explicit_takeoff_kind,
+            Some(TakeoffKind::Climb | TakeoffKind::Vault)
+        );
+        let jump_owned_by_takeoff = matches!(explicit_takeoff_kind, Some(TakeoffKind::Jump));
+
+        if next_any_climb && !prev_climb && !climb_owned_by_takeoff {
             events.push(DiscreteEvent::Climb {
                 kind: if next_vault {
                     ClimbKind::Vault
@@ -892,12 +902,14 @@ pub fn detect_discrete_transitions(
                 heading_deg: next.heading_deg,
                 timestamp_ms: next.timestamp_ms,
             });
-        } else {
+        } else if !next_any_climb {
             let prev_jump = prev.discrete_flags.contains(DiscreteFlags::JUMPING)
                 || prev.state_id == PedDiscreteState::Jumping;
             let next_jump = next.discrete_flags.contains(DiscreteFlags::JUMPING)
                 || next.state_id == PedDiscreteState::Jumping;
-            if next_jump && !prev_jump && !next_any_climb {
+            // In RAGE, `TASK_CLIMB` shares `CTaskJump`, so `IS_PED_CLIMBING`/`IS_PED_VAULTING`
+            // can clear a frame before `IS_PED_JUMPING`; ignore `Climb/Vault -> Jumping`.
+            if next_jump && !prev_jump && !prev_climb && !jump_owned_by_takeoff {
                 events.push(DiscreteEvent::Jump {
                     pos: next.pos,
                     heading_deg: next.heading_deg,
@@ -1447,8 +1459,11 @@ impl AirTracker {
             return none;
         }
 
-        // 1. Climb / vault trigger takes priority over plain jump.
-        if let Some((kind, align_pos, align_heading_deg)) = i.climb_edge {
+        // 1. Climb / vault trigger takes priority over plain jump (can interrupt Jump/Fall,
+        //    but never re-triggers while an active Climb/Vault is already running).
+        if let Some((kind, align_pos, align_heading_deg)) = i.climb_edge
+            && !matches!(self.mode, AirMode::Climb { .. })
+        {
             let dist = Self::dist3(i.here, align_pos);
             if i.has_task_climb
                 && dist <= AIR_TRIGGER_MAX_DIST_M
@@ -1484,9 +1499,9 @@ impl AirTracker {
             };
         }
 
-        // 2. Jump trigger at take-off pos/heading.
+        // 2. Jump trigger at take-off pos/heading (once per jump; never re-triggers mid-jump).
         if let Some((align_pos, align_heading_deg)) = i.jump_edge
-            && !matches!(self.mode, AirMode::Climb { .. })
+            && !matches!(self.mode, AirMode::Climb { .. } | AirMode::Jump { .. })
         {
             let dist = Self::dist3(i.here, align_pos);
             if i.has_task_jump
