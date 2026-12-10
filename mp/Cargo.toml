@@ -15,11 +15,13 @@ path = "src/lib.rs"
 gottwoapples-game = { path = "../crates/gottwoapples-game" }
 gottwoapples-hookhub = { path = "../crates/gottwoapples-hookhub" }
 gottwoapples-mp-proto = { path = "../crates/gottwoapples-mp-proto" }
+gottwoapples-mp-server = { path = "../mp-server" }
 gottwoapples-mp-ui = { path = "../crates/gottwoapples-mp-ui" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",

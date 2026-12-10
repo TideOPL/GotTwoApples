@@ -2,16 +2,20 @@
 //! Title image base discovery, `HookHub` `MainTick` registration (priority after the menu's),
 //! and Gate 1 `FrameBudget`-guarded 1 Hz local player position reads via `gottwoapples-game`.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gottwoapples_game::budget::FrameBudget;
-use gottwoapples_game::entity::read_position_veh;
+use gottwoapples_game::entity::{GameThread, read_position_veh};
 use gottwoapples_game::mem::{USER_MIN_ADDR, VehGuard, veh_read};
 use gottwoapples_game::rva::RvaTable;
 use gottwoapples_hookhub::{CallsiteKind, CallsiteSpec, HookHub, PRIORITY_MP, TickToken};
 
+use crate::driver::{SessionDriver, SharedSessionBridge};
+use crate::logger::LogHandle;
 use crate::profiler::MpProfiler;
+use crate::sync::SyncRegistry;
 
 /// GTA VI Xbox Series 1.0.2.1 (`game_scarlett_master.exe`) immutable PE32+ header fingerprint.
 const SCARLETT_1021_TIMESTAMP: u32 = 0x6AF7_83D4;
@@ -70,10 +74,22 @@ pub struct GameTickContext {
     last_pos_read_ms: AtomicU64,
     epoch: Instant,
     profiler: &'static MpProfiler,
+    bridge: &'static SharedSessionBridge,
+    /// Exclusively driven by `MainTick` (no other thread locks this during ticks).
+    driver: Mutex<SessionDriver>,
 }
 
 impl GameTickContext {
-    pub fn new(title_base: u64, rvas: RvaTable, profiler: &'static MpProfiler) -> Self {
+    pub fn new(
+        title_base: u64,
+        rvas: RvaTable,
+        profiler: &'static MpProfiler,
+        bridge: &'static SharedSessionBridge,
+        logger: Option<LogHandle>,
+    ) -> Self {
+        let registry = SyncRegistry::with_defaults(logger.clone());
+        let driver = SessionDriver::new(registry, logger);
+        driver.register_profiler_sections(profiler);
         Self {
             title_base,
             rvas,
@@ -81,23 +97,46 @@ impl GameTickContext {
             last_pos_read_ms: AtomicU64::new(0),
             epoch: Instant::now(),
             profiler,
+            bridge,
+            driver: Mutex::new(driver),
         }
     }
 
     /// Runs once per game frame inside `HookHub`'s `MainTick` callback (`PRIORITY_MP`).
     ///
-    /// Executes under `gottwoapples-game`'s [`FrameBudget`], reads the local player position
-    /// once per second using zero-syscall `veh_read` / `read_position_veh`, and records
-    /// `mp_total` (and `local`) timing into [`MpProfiler`].
+    /// Executes under `gottwoapples-game`'s [`FrameBudget`]:
+    /// 1. Drains bounded `mp-net` queues and drives all registered [`SyncModule`]s on the game
+    ///    thread (`&GameThread`, `&RvaTable`, `&OutboundSender`) with zero shared locks held.
+    /// 2. Reads local player position at ~1 Hz for the About page using zero-syscall VEH reads.
+    /// 3. Records `mp_total`, `local`, `net_xfer`, and `sync_<name>` timings into [`MpProfiler`].
     pub fn on_main_tick(&self) {
-        let budget = FrameBudget::start_frame();
+        let mut budget = FrameBudget::start_frame();
+        let now = Instant::now();
+
+        // SAFETY: `on_main_tick` is invoked exclusively from HookHub's `MainTick` trampoline on
+        // the game's main simulation thread.
+        let game = unsafe { GameThread::assert_current_thread() };
+
+        if let Ok(mut driver) = self.driver.try_lock() {
+            driver.sync_from_bridge(self.bridge, Some(self.profiler));
+            driver.tick(
+                Some(&game),
+                self.title_base,
+                &self.rvas,
+                &mut budget,
+                Some(self.profiler),
+                now,
+            );
+            driver.publish_if_changed(self.bridge, now);
+        }
+
         let now_ms = self.epoch.elapsed().as_millis() as u64;
         let last = self.last_pos_read_ms.load(Ordering::Relaxed);
 
         let mut local_us = 0u32;
         let mut reads = 0u64;
 
-        // Gate 1: read local player position once per second (~1 Hz) to prove fast reads work.
+        // Gate 1: read local player position once per second (~1 Hz) for About page diagnostics.
         if (last == 0 || now_ms.saturating_sub(last) >= 1000) && budget.allow_p1() {
             self.last_pos_read_ms.store(now_ms.max(1), Ordering::Relaxed);
             let t_local = Instant::now();

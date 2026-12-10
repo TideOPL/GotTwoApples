@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-Rust Gate 1 MP menu, HUD, settings, and About page wiring on top of `gottwoapples-mp-ui`.
+//! Pure-Rust MP menu, live HUD, Host/Join/Leave pages, settings, and About page wiring on top of
+//! `gottwoapples-mp-ui`.
 //!
-//! Zero Win32 or D3D12 dependencies so every interaction (F11 open/close, Join paste & save,
-//! Public+Tunnel privacy confirm dialog, Preview HUD, Profiler toggle, About fields) can be
-//! verified deterministically in unit tests.
+//! Zero Win32 or D3D12 dependencies so every interaction (F11 open/close, Host/Join/Leave,
+//! Public+Tunnel privacy confirm dialog, Connected HUD, Preview HUD, Profiler toggle, About fields)
+//! can be verified deterministically in unit tests.
 
 use gottwoapples_mp_proto::MP_VERSION;
 use gottwoapples_mp_ui::{
@@ -12,6 +13,8 @@ use gottwoapples_mp_ui::{
 };
 
 use crate::config::{MpConfig, sanitize_player_name, sanitize_server_address};
+use crate::host::HostStatusSnapshot;
+use crate::session::{SessionSnapshot, SessionState, parse_join_target};
 
 /// Confirm dialog ID shown when turning `Public` on while `Cloudflare Tunnel` is off.
 pub const CONFIRM_PUBLIC_NO_TUNNEL_ID: &str = "confirm_public_no_tunnel";
@@ -19,6 +22,8 @@ pub const CONFIRM_PUBLIC_NO_TUNNEL_ID: &str = "confirm_public_no_tunnel";
 /// Exact privacy warning text required when turning Public on without Cloudflare Tunnel.
 pub const PUBLIC_NO_TUNNEL_MESSAGE: &str =
     "Your IP address will be visible to everyone in the server browser. Turn on Cloudflare Tunnel to hide it.";
+
+const MAX_PLAYERS_CHOICES: &[u8] = &[2, 4, 8, 12, 16, 32];
 
 /// Live diagnostics shown on the About page.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +45,16 @@ impl Default for AboutSnapshot {
     }
 }
 
+/// High-level session action requested by the user through the MP menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuSessionAction {
+    StartHosting,
+    StopHosting,
+    CopyHostLink(String),
+    Join(String),
+    Leave,
+}
+
 /// Side effects requested by [`MpMenuController`] after processing input events.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuSideEffects {
@@ -51,21 +66,28 @@ pub struct MenuSideEffects {
     pub menu_closed: bool,
     /// Active text input finished/cancelled on this step (arm brief Enter/Esc release latch).
     pub text_edit_ended: bool,
+    /// Session or hosting action requested by the user.
+    pub session_action: Option<MenuSessionAction>,
 }
 
-/// Pure-Rust controller owning `UiState`, `PressTimer`, `MpConfig`, and Gate 1 menu rules.
+/// Pure-Rust controller owning `UiState`, `PressTimer`, `MpConfig`, and MP menu/HUD rules.
 pub struct MpMenuController {
     pub ui: UiState,
     pub timer: PressTimer,
     pub config: MpConfig,
     pub preview_hud: bool,
     about: AboutSnapshot,
+    session: SessionSnapshot,
+    host: HostStatusSnapshot,
+    hud_notice: Option<String>,
+    host_copy_feedback: Option<String>,
 }
 
 impl MpMenuController {
     pub fn new(config: MpConfig, about: AboutSnapshot) -> Self {
+        let host = HostStatusSnapshot::idle(config.use_tunnel);
         let mut ui = UiState::new();
-        ui.menu = build_gate1_menu(&config, false, &about);
+        ui.menu = build_mp_menu(&config, false, &about, &host);
         ui.set_hud_visible(true);
         let mut ctrl = Self {
             ui,
@@ -73,6 +95,10 @@ impl MpMenuController {
             config,
             preview_hud: false,
             about,
+            session: SessionSnapshot::default(),
+            host,
+            hud_notice: None,
+            host_copy_feedback: None,
         };
         ctrl.refresh_hud();
         ctrl
@@ -89,12 +115,101 @@ impl MpMenuController {
         format!("\u{2014} ms \u{00B7} 1/8 \u{00B7} Host: {player_name}")
     }
 
+    /// Formats the live connected HUD top-left string:
+    /// `46 ms · 3/8 · Host: Tide` (with optional ` · <notice>` suffix while a presence notice is active).
+    pub fn format_connected_top_left(
+        rtt_ms: Option<u32>,
+        players: usize,
+        max_players: u8,
+        host_name: &str,
+        notice: Option<&str>,
+    ) -> String {
+        let players_u16 = players.min(usize::from(u16::MAX)) as u16;
+        let max_u16 = u16::from(max_players.max(1));
+        let mut line = match rtt_ms {
+            Some(rtt) => Hud::format_status(rtt, players_u16, max_u16, host_name),
+            None => format!("\u{2014} ms \u{00B7} {players_u16}/{max_u16} \u{00B7} Host: {host_name}"),
+        };
+        if let Some(n) = notice
+            && !n.is_empty()
+        {
+            line.push_str(" \u{00B7} ");
+            line.push_str(n);
+        }
+        line
+    }
+
     /// Formats a local player position for the About page (`"pos x, y, z"`).
     pub fn format_player_pos(pos: Option<[f32; 3]>) -> String {
         match pos {
             Some([x, y, z]) => format!("pos {x:.1}, {y:.1}, {z:.1}"),
             None => "pos \u{2014} (waiting)".into(),
         }
+    }
+
+    /// Updates live session state, host server status, and optional HUD presence notice.
+    pub fn sync_session(
+        &mut self,
+        session: &SessionSnapshot,
+        host: &HostStatusSnapshot,
+        hud_notice: Option<&str>,
+    ) {
+        let session_changed = self.session != *session;
+        let host_changed = self.host != *host;
+        let notice_changed = self.hud_notice.as_deref() != hud_notice;
+
+        if !session_changed && !host_changed && !notice_changed {
+            return;
+        }
+
+        let prev_connected = self.session.is_connected();
+        let prev_state = self.session.state.clone();
+        self.session = session.clone();
+        if host_changed {
+            self.host_copy_feedback = None;
+            self.host = host.clone();
+        }
+        self.hud_notice = hud_notice.map(str::to_owned);
+
+        let now_connected = self.session.is_connected();
+        if prev_connected != now_connected {
+            self.sync_root_leave_item(now_connected);
+        }
+
+        if host_changed {
+            self.sync_host_page();
+        }
+
+        if prev_state != self.session.state {
+            let status_text = match &self.session.state {
+                SessionState::Idle => "Ready".to_owned(),
+                SessionState::Connecting { target } => format!("Connecting to {target}..."),
+                SessionState::Connected => {
+                    let srv = if self.session.server_name.is_empty() {
+                        "server"
+                    } else {
+                        self.session.server_name.as_str()
+                    };
+                    format!("Connected to {srv}")
+                }
+                SessionState::Disconnected { reason } => reason.clone(),
+            };
+            self.set_label_value("join", "join_status", &status_text);
+        }
+
+        self.refresh_hud();
+    }
+
+    /// Shows temporary feedback on the Host page after pressing "Copy Link".
+    pub fn set_host_copy_feedback(&mut self, msg: impl Into<String>) {
+        let text = msg.into();
+        self.host_copy_feedback = Some(text.clone());
+        self.set_label_value("host", "host_note", &text);
+    }
+
+    /// Shows a plain-text error on the Join page status line.
+    pub fn set_join_status(&mut self, msg: &str) {
+        self.set_label_value("join", "join_status", msg);
     }
 
     /// Steps held digital input (`PressTimer`) and applies all resulting actions.
@@ -140,7 +255,7 @@ impl MpMenuController {
             if self.config.last_server != clean {
                 self.config.last_server = clean;
                 fx.save_config = true;
-                self.set_label_value("join", "join_status", "Saved to mp.ini (connect coming soon)");
+                self.set_label_value("join", "join_status", "Ready (press Connect to join)");
             }
         }
 
@@ -160,20 +275,33 @@ impl MpMenuController {
             return;
         }
         self.about = snapshot;
-        // Only mutate UI items when the menu is open so an idle closed state never bumps
-        // `ui.generation()`. When the menu opens (`UiAction::Opened` / `PageChanged("about")`),
-        // `sync_about_labels` pushes the latest snapshot immediately.
         if self.ui.menu.is_open() {
             self.sync_about_labels();
         }
     }
 
-    /// Recomputes corner HUD text according to Gate 1 rules:
-    /// - Bottom-right `MP 1.0.0` while menu is open OR Preview HUD is on.
-    /// - Top-left `— ms · 1/8 · Host: <player name>` when Preview HUD is on.
-    /// - Empty (0 quads, 0.000 ms Present) when closed and Preview HUD is off.
+    /// Recomputes corner HUD text:
+    /// - While connected: always shows top-left `<rtt> ms · <n>/<max> · Host: <host>` (plus any
+    ///   short presence notice) and bottom-right `MP 1.0.0`.
+    /// - While disconnected: preserves Gate 1 rules (Preview HUD toggle, bottom-right version
+    ///   while menu is open and `show_hud` is on, 0 quads when closed and Preview HUD is off).
     pub fn refresh_hud(&mut self) {
-        if self.preview_hud {
+        if self.session.is_connected() {
+            let host_display = if self.session.host_name.is_empty() {
+                self.config.player_name.as_str()
+            } else {
+                self.session.host_name.as_str()
+            };
+            let top_left = Self::format_connected_top_left(
+                self.session.rtt_ms,
+                self.session.player_count,
+                self.session.max_players,
+                host_display,
+                self.hud_notice.as_deref(),
+            );
+            let hud = Hud::new(top_left, Self::version_badge());
+            self.ui.set_hud(hud);
+        } else if self.preview_hud {
             let hud = Hud::new(
                 Self::format_preview_top_left(&self.config.player_name),
                 Self::version_badge(),
@@ -191,6 +319,7 @@ impl MpMenuController {
         match action {
             UiAction::Opened => {
                 self.sync_about_labels();
+                self.sync_host_page();
             }
             UiAction::Closed => {
                 fx.menu_closed = true;
@@ -198,27 +327,54 @@ impl MpMenuController {
             UiAction::PageChanged(page_id) => {
                 if page_id == "about" {
                     self.sync_about_labels();
+                } else if page_id == "host" {
+                    self.sync_host_page();
                 }
             }
-            UiAction::Triggered(id) => {
-                if id == "join_connect" {
+            UiAction::Triggered(id) => match id.as_str() {
+                "join_connect" => {
                     let raw = self
                         .read_text_field("join", "join_address")
                         .unwrap_or_default();
                     let clean = sanitize_server_address(&raw);
-                    if clean.is_empty() {
-                        self.set_label_value("join", "join_status", "Enter a link or address first");
-                    } else {
-                        self.config.last_server = clean;
-                        fx.save_config = true;
-                        self.set_label_value(
-                            "join",
-                            "join_status",
-                            "Saved to mp.ini (connect coming soon)",
-                        );
+                    match parse_join_target(&clean) {
+                        Ok(target) => {
+                            if self.config.last_server != clean {
+                                self.config.last_server = clean.clone();
+                                fx.save_config = true;
+                            }
+                            self.set_label_value(
+                                "join",
+                                "join_status",
+                                &format!("Connecting to {}...", target.display()),
+                            );
+                            fx.session_action = Some(MenuSessionAction::Join(clean));
+                        }
+                        Err(err) => {
+                            self.set_label_value("join", "join_status", &err);
+                        }
                     }
                 }
-            }
+                "host_start" => {
+                    self.host_copy_feedback = None;
+                    fx.session_action = Some(MenuSessionAction::StartHosting);
+                }
+                "host_stop" => {
+                    self.host_copy_feedback = None;
+                    fx.session_action = Some(MenuSessionAction::StopHosting);
+                }
+                "host_copy_link" => {
+                    if let Some(link) = self.host.share_link.clone() {
+                        fx.session_action = Some(MenuSessionAction::CopyHostLink(link));
+                    } else {
+                        self.set_host_copy_feedback("No share link ready yet");
+                    }
+                }
+                "leave" => {
+                    fx.session_action = Some(MenuSessionAction::Leave);
+                }
+                _ => {}
+            },
             UiAction::TextSubmitted { id, value } => match id.as_str() {
                 "join_address" => {
                     let clean = sanitize_server_address(&value);
@@ -228,7 +384,7 @@ impl MpMenuController {
                     let msg = if clean.is_empty() {
                         "Cleared saved address"
                     } else {
-                        "Saved to mp.ini (connect coming soon)"
+                        "Ready (press Connect to join)"
                     };
                     self.set_label_value("join", "join_status", msg);
                 }
@@ -238,6 +394,21 @@ impl MpMenuController {
                     if self.config.player_name != clean {
                         self.config.player_name = clean;
                         fx.save_config = true;
+                    }
+                }
+                "settings_port" => {
+                    if let Ok(port) = value.trim().parse::<u16>()
+                        && port != 0
+                    {
+                        if self.config.server_port != port {
+                            self.config.server_port = port;
+                            fx.save_config = true;
+                        }
+                        self.set_text_field("settings", "settings_port", &port.to_string());
+                    } else {
+                        // Revert invalid port input to current valid value.
+                        let cur = self.config.server_port.to_string();
+                        self.set_text_field("settings", "settings_port", &cur);
                     }
                 }
                 _ => {}
@@ -265,6 +436,10 @@ impl MpMenuController {
                 "settings_tunnel" => {
                     self.config.use_tunnel = value;
                     fx.save_config = true;
+                    if !self.host.active {
+                        self.host = HostStatusSnapshot::idle(value);
+                        self.sync_host_page();
+                    }
                 }
                 "settings_preview_hud" => {
                     self.preview_hud = value;
@@ -276,6 +451,15 @@ impl MpMenuController {
                 }
                 _ => {}
             },
+            UiAction::ChoiceChanged { id, index, .. } => {
+                if id == "settings_max_players"
+                    && let Some(&n) = MAX_PLAYERS_CHOICES.get(index)
+                    && self.config.max_players != n
+                {
+                    self.config.max_players = n;
+                    fx.save_config = true;
+                }
+            }
             UiAction::Confirmed(id) => {
                 if id == CONFIRM_PUBLIC_NO_TUNNEL_ID {
                     self.config.public = true;
@@ -289,8 +473,70 @@ impl MpMenuController {
                     self.set_toggle_value("settings", "settings_public", false);
                 }
             }
-            UiAction::ChoiceChanged { .. } | UiAction::ServerSelected(_) => {}
+            UiAction::ServerSelected(_) => {}
         }
+    }
+
+    fn sync_root_leave_item(&mut self, connected: bool) {
+        self.ui.with_menu_mut(|m| {
+            if let Some(root) = m.page_mut("root") {
+                let has_leave = root.items.iter().any(|i| i.id == "leave");
+                if connected && !has_leave {
+                    root.items.push(MenuItem::action("leave", "Leave"));
+                } else if !connected && has_leave {
+                    root.items.retain(|i| i.id != "leave");
+                    if root.selected >= root.items.len()
+                        || !root
+                            .items
+                            .get(root.selected)
+                            .is_some_and(MenuItem::is_selectable)
+                    {
+                        root.select_first_selectable();
+                    }
+                }
+                root.sync_scroll();
+            }
+        });
+    }
+
+    fn sync_host_page(&mut self) {
+        let active = self.host.active;
+        let can_copy = active && self.host.share_link.is_some();
+        let status = self.host.status_line.clone();
+        let note = self
+            .host_copy_feedback
+            .clone()
+            .unwrap_or_else(|| self.host.note_line.clone());
+
+        self.ui.with_menu_mut(|m| {
+            if let Some(page) = m.page_mut("host") {
+                for item in &mut page.items {
+                    match item.id.as_str() {
+                        "host_start" => item.enabled = !active,
+                        "host_copy_link" => item.enabled = can_copy,
+                        "host_stop" => item.enabled = active,
+                        "host_status" => {
+                            if let MenuItemKind::Label { value } = &mut item.kind {
+                                *value = status.clone();
+                            }
+                        }
+                        "host_note" => {
+                            if let MenuItemKind::Label { value } = &mut item.kind {
+                                *value = note.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !page
+                    .items
+                    .get(page.selected)
+                    .is_some_and(MenuItem::is_selectable)
+                {
+                    page.select_first_selectable();
+                }
+            }
+        });
     }
 
     fn sync_about_labels(&mut self) {
@@ -354,7 +600,19 @@ impl MpMenuController {
     }
 }
 
-fn build_gate1_menu(config: &MpConfig, preview_hud: bool, about: &AboutSnapshot) -> Menu {
+fn max_players_choice_index(max_players: u8) -> usize {
+    MAX_PLAYERS_CHOICES
+        .iter()
+        .position(|&v| v == max_players)
+        .unwrap_or(2) // default index 2 => 8 players
+}
+
+fn build_mp_menu(
+    config: &MpConfig,
+    preview_hud: bool,
+    about: &AboutSnapshot,
+    host_status: &HostStatusSnapshot,
+) -> Menu {
     let root = MenuPage::new(
         "root",
         "GotTwoApples MP",
@@ -376,8 +634,16 @@ fn build_gate1_menu(config: &MpConfig, preview_hud: bool, about: &AboutSnapshot)
     let host = MenuPage::new(
         "host",
         "Host",
-        vec![MenuItem::label("host_placeholder", "Coming soon", "")],
-    );
+        vec![
+            MenuItem::action("host_start", "Start Hosting").with_enabled(!host_status.active),
+            MenuItem::action("host_copy_link", "Copy Link")
+                .with_enabled(host_status.active && host_status.share_link.is_some()),
+            MenuItem::action("host_stop", "Stop Hosting").with_enabled(host_status.active),
+            MenuItem::label("host_status", "Status", &host_status.status_line),
+            MenuItem::label("host_note", "Network", &host_status.note_line),
+        ],
+    )
+    .with_wide(true);
 
     let join = MenuPage::new(
         "join",
@@ -390,11 +656,12 @@ fn build_gate1_menu(config: &MpConfig, preview_hud: bool, about: &AboutSnapshot)
                     .with_value(&config.last_server),
             ),
             MenuItem::action("join_connect", "Connect"),
-            MenuItem::label("join_status", "Status", "Connect coming soon"),
+            MenuItem::label("join_status", "Status", "Ready"),
         ],
     )
     .with_wide(true);
 
+    let max_player_labels: Vec<String> = MAX_PLAYERS_CHOICES.iter().map(u8::to_string).collect();
     let settings = MenuPage::new(
         "settings",
         "Settings",
@@ -408,6 +675,17 @@ fn build_gate1_menu(config: &MpConfig, preview_hud: bool, about: &AboutSnapshot)
             MenuItem::toggle("settings_tunnel", "Cloudflare Tunnel", config.use_tunnel),
             MenuItem::toggle("settings_preview_hud", "Preview HUD", preview_hud),
             MenuItem::toggle("settings_profiler", "Profiler", config.profile),
+            MenuItem::choice(
+                "settings_max_players",
+                "Max Players",
+                max_player_labels,
+                max_players_choice_index(config.max_players),
+            ),
+            MenuItem::text_input(
+                "settings_port",
+                "Host Port",
+                TextInputField::new("27460", 5).with_value(config.server_port.to_string()),
+            ),
         ],
     )
     .with_wide(true);
@@ -440,6 +718,7 @@ fn build_gate1_menu(config: &MpConfig, preview_hud: bool, about: &AboutSnapshot)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::DIRECT_HOST_NOTE;
     use gottwoapples_mp_ui::{FontAtlas, build_layout};
 
     fn test_controller() -> MpMenuController {
@@ -494,10 +773,99 @@ mod tests {
         // Verify layout renders the em-dash and middle dot without falling back to '?' and emits
         // zero background rectangles when menu is closed.
         let atlas = FontAtlas::builtin();
-        assert!(atlas.glyph_in_tier(gottwoapples_mp_ui::FontTier::Small, '—').is_some());
+        assert!(atlas
+            .glyph_in_tier(gottwoapples_mp_ui::FontTier::Small, '—')
+            .is_some());
         let layout = build_layout(&ctrl.ui, &atlas, 1920, 1080);
         assert!(!layout.quads.is_empty());
         assert!(layout.quads.iter().all(|q| q.is_shadowed_text()));
+    }
+
+    #[test]
+    fn connected_hud_shows_live_rtt_players_host_notice_and_leave_item() {
+        let mut ctrl = test_controller();
+        assert!(!ctrl.ui.is_visible());
+
+        // Not connected -> no Leave item on root page.
+        assert!(
+            !ctrl
+                .ui
+                .menu
+                .page("root")
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.id == "leave")
+        );
+
+        let connected_snap = SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: 1,
+            local_player_name: "Tide".into(),
+            server_name: "Tide's game".into(),
+            host_name: "Tide".into(),
+            max_players: 8,
+            player_count: 3,
+            rtt_ms: Some(46),
+            clock_offset_ms: 0,
+            is_hosting: true,
+            target_display: "127.0.0.1:27460".into(),
+            roster: vec![],
+        };
+        let host_snap = HostStatusSnapshot {
+            active: true,
+            use_tunnel: true,
+            port: 27460,
+            status_line: "Hosting · share link: https://vice-demo.trycloudflare.com".into(),
+            note_line: "Public IP hidden via Cloudflare Tunnel".into(),
+            share_link: Some("https://vice-demo.trycloudflare.com".into()),
+        };
+
+        ctrl.sync_session(&connected_snap, &host_snap, None);
+        // Live HUD is always shown while connected, even when menu is closed.
+        assert!(ctrl.ui.is_visible());
+        assert_eq!(ctrl.ui.hud.top_left, "46 ms · 3/8 · Host: Tide");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.0");
+
+        // With presence notice active.
+        ctrl.sync_session(&connected_snap, &host_snap, Some("Alex joined"));
+        assert_eq!(ctrl.ui.hud.top_left, "46 ms · 3/8 · Host: Tide · Alex joined");
+
+        // Leave item is visible on root page while connected.
+        assert!(
+            ctrl.ui
+                .menu
+                .page("root")
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.id == "leave")
+        );
+
+        // Open menu -> trigger Leave -> emits MenuSessionAction::Leave.
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        ctrl.ui.menu.page_mut("root").unwrap().selected = 5;
+        let fx = ctrl.handle_event(InputEvent::Select);
+        assert_eq!(fx.session_action, Some(MenuSessionAction::Leave));
+
+        // Disconnect returns to Gate 1 behavior (empty HUD when menu closed and preview off).
+        ctrl.handle_event(InputEvent::ToggleOpen); // close menu
+        ctrl.sync_session(
+            &SessionSnapshot::default(),
+            &HostStatusSnapshot::idle(false),
+            None,
+        );
+        assert!(!ctrl.ui.is_visible());
+        assert!(
+            !ctrl
+                .ui
+                .menu
+                .page("root")
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.id == "leave")
+        );
     }
 
     #[test]
@@ -512,7 +880,13 @@ mod tests {
         // Move to "Public" row and turn it on while Tunnel is off.
         ctrl.handle_event(InputEvent::Down);
         assert_eq!(
-            ctrl.ui.menu.current_page().unwrap().selected_item().unwrap().id,
+            ctrl.ui
+                .menu
+                .current_page()
+                .unwrap()
+                .selected_item()
+                .unwrap()
+                .id,
             "settings_public"
         );
         let fx = ctrl.handle_event(InputEvent::Select);
@@ -568,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn join_paste_and_submit_saves_last_server_and_profiler_toggle_fires_side_effect() {
+    fn join_paste_submit_connect_and_profiler_toggle_work() {
         let mut ctrl = test_controller();
         ctrl.handle_event(InputEvent::ToggleOpen);
         assert!(ctrl.ui.menu.push_page("join"));
@@ -580,16 +954,14 @@ mod tests {
         assert!(fx_paste.save_config);
         assert_eq!(ctrl.config.last_server, "https://vice-demo.trycloudflare.com");
 
-        // Edit and submit a new address.
-        ctrl.handle_event(InputEvent::Select); // begin edit
-        assert!(ctrl.ui.is_typing_text());
-        ctrl.handle_event(InputEvent::Paste(":7777".into()));
-        let fx_sub = ctrl.handle_event(InputEvent::Select); // commit edit
-        assert!(fx_sub.save_config);
-        assert!(fx_sub.text_edit_ended);
+        // Move to Connect and trigger -> emits Join action.
+        ctrl.handle_event(InputEvent::Down);
+        let fx_conn = ctrl.handle_event(InputEvent::Select);
         assert_eq!(
-            ctrl.config.last_server,
-            "https://vice-demo.trycloudflare.com:7777"
+            fx_conn.session_action,
+            Some(MenuSessionAction::Join(
+                "https://vice-demo.trycloudflare.com".into()
+            ))
         );
 
         // Toggle Profiler in Settings -> emits profiler_changed = Some(true) + save_config.
@@ -638,11 +1010,14 @@ mod tests {
             val("about_hub_owner").as_deref(),
             Some("GotTwoApplesMP (Standalone)")
         );
-        assert_eq!(val("about_player_pos").as_deref(), Some("pos 10.2, 20.5, 30.8"));
+        assert_eq!(
+            val("about_player_pos").as_deref(),
+            Some("pos 10.2, 20.5, 30.8")
+        );
     }
 
     #[test]
-    fn placeholder_pages_and_player_name_live_hud_update() {
+    fn host_page_actions_direct_note_and_player_name_live_hud_update() {
         let mut ctrl = test_controller();
         ctrl.handle_event(InputEvent::ToggleOpen);
 
@@ -655,14 +1030,23 @@ mod tests {
         );
         ctrl.handle_event(InputEvent::Back);
 
-        // Host placeholder: "Coming soon".
+        // Host page: Start Hosting action + direct UPnP note when tunnel is off.
         ctrl.handle_event(InputEvent::Down);
         ctrl.handle_event(InputEvent::Select);
         assert_eq!(ctrl.ui.menu.current_page_id(), "host");
+        let host_page = ctrl.ui.menu.current_page().unwrap();
+        assert_eq!(host_page.items[0].id, "host_start");
         assert_eq!(
-            ctrl.ui.menu.current_page().unwrap().items[0].label,
-            "Coming soon"
+            host_page
+                .items
+                .iter()
+                .find(|i| i.id == "host_note")
+                .and_then(MenuItem::right_text)
+                .as_deref(),
+            Some(DIRECT_HOST_NOTE)
         );
+        let fx_host = ctrl.handle_event(InputEvent::Select);
+        assert_eq!(fx_host.session_action, Some(MenuSessionAction::StartHosting));
         ctrl.handle_event(InputEvent::Back);
 
         // Settings -> enable Preview HUD, then edit Player Name -> HUD updates immediately.

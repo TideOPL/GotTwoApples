@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use gottwoapples_game::budget::FrameBudget;
 use gottwoapples_game::mem::VehGuard;
 use gottwoapples_game::rva::RvaTable;
 use gottwoapples_hookhub::{
@@ -25,15 +26,20 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::config::MpConfig;
+use crate::driver::{SessionDriver, SharedSessionBridge};
 use crate::game_bridge::{
     GameTickContext, find_and_publish_title_base, install_veh, interruptible_sleep,
     register_main_tick,
 };
+use crate::host::{HostManager, HostStatusSnapshot};
 use crate::input::{self, InputPoller, arm_close_latch, monotonic_ms, sync_suppression_flags};
 use crate::logger::LogHandle;
-use crate::menu::{AboutSnapshot, MpMenuController};
+use crate::menu::{AboutSnapshot, MenuSessionAction, MpMenuController};
+use crate::net::{NetClient, NetConfig, ws_client::copy_to_clipboard};
 use crate::paths::MpPaths;
 use crate::profiler::MpProfiler;
+use crate::session::{JoinTarget, parse_join_target};
+use crate::sync::SyncRegistry;
 
 /// Stored `HMODULE` saved during `DllMain(DLL_PROCESS_ATTACH)`.
 pub static DLL_HMODULE: AtomicUsize = AtomicUsize::new(0);
@@ -41,6 +47,7 @@ pub static DLL_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RENDERER: OnceLock<OverlayRenderer> = OnceLock::new();
 static PROFILER: OnceLock<MpProfiler> = OnceLock::new();
+static SESSION_BRIDGE: OnceLock<SharedSessionBridge> = OnceLock::new();
 static RUNTIME: OnceLock<Mutex<RuntimeHandles>> = OnceLock::new();
 
 fn renderer() -> &'static OverlayRenderer {
@@ -49,6 +56,10 @@ fn renderer() -> &'static OverlayRenderer {
 
 fn profiler() -> &'static MpProfiler {
     PROFILER.get_or_init(|| MpProfiler::new(false))
+}
+
+fn session_bridge() -> &'static SharedSessionBridge {
+    SESSION_BRIDGE.get_or_init(SharedSessionBridge::new)
 }
 
 struct RuntimeHandles {
@@ -344,7 +355,13 @@ fn run_base_scan_and_hook(hub: &'static HookHub, rvas: RvaTable, logger: LogHand
                 start.elapsed().as_secs_f32()
             ));
 
-            let ctx = Box::new(GameTickContext::new(base, rvas, profiler()));
+            let ctx = Box::new(GameTickContext::new(
+                base,
+                rvas,
+                profiler(),
+                session_bridge(),
+                Some(logger.clone()),
+            ));
             let reg_res = register_main_tick(hub, &ctx);
             match reg_res {
                 Ok(tok) => {
@@ -352,6 +369,7 @@ fn run_base_scan_and_hook(hub: &'static HookHub, rvas: RvaTable, logger: LogHand
                         g.tick_ctx = Some(ctx);
                         g.tick_token = Some(tok);
                     }
+                    session_bridge().set_main_tick_active(true);
                     logger.important("Registered HookHub MainTick callback (PRIORITY_MP = 200)");
                 }
                 Err(e) => {
@@ -400,6 +418,18 @@ fn run_ui_input_loop(
     let our_menu_detected = initial_about.our_menu_detected;
     let mut last_about_refresh = Instant::now() - Duration::from_secs(1);
 
+    let mut host_mgr = HostManager::new();
+    let mut active_net: Option<NetClient> = None;
+    let mut host_error: Option<String> = None;
+    let empty_rvas = RvaTable::default();
+    let mut headless_driver = SessionDriver::new(
+        SyncRegistry::with_defaults(Some(logger.clone())),
+        Some(logger.clone()),
+    );
+    headless_driver.register_profiler_sections(profiler());
+
+    let bridge = session_bridge();
+
     // Poll at ~125 Hz (8 ms) for responsive toggle, key repeat, and larp_hold heartbeat.
     let poll_interval = Duration::from_millis(8);
 
@@ -419,6 +449,9 @@ fn run_ui_input_loop(
                 combined.save_config |= step_fx.save_config;
                 if step_fx.profiler_changed.is_some() {
                     combined.profiler_changed = step_fx.profiler_changed;
+                }
+                if step_fx.session_action.is_some() {
+                    combined.session_action = step_fx.session_action;
                 }
                 combined.menu_closed |= step_fx.menu_closed;
                 combined.text_edit_ended |= step_fx.text_edit_ended;
@@ -441,6 +474,9 @@ fn run_ui_input_loop(
             {
                 let pfx = ctrl.handle_event(paste_ev);
                 step_fx.save_config |= pfx.save_config;
+                if pfx.session_action.is_some() {
+                    step_fx.session_action = pfx.session_action;
+                }
             }
             step_fx
         };
@@ -463,6 +499,135 @@ fn run_ui_input_loop(
             }
         }
 
+        // Handle Host / Join / Leave / Copy Link actions requested from the menu.
+        if let Some(action) = fx.session_action {
+            match action {
+                MenuSessionAction::StartHosting => {
+                    host_error = None;
+                    if let Some(prev) = active_net.take() {
+                        prev.leave();
+                    }
+                    bridge.clear_connection();
+                    host_mgr.stop();
+
+                    match host_mgr.start(&ctrl.config, &paths, Some(logger.clone())) {
+                        Ok(bound_port) => {
+                            let target = JoinTarget::Udp {
+                                host: "127.0.0.1".into(),
+                                port: bound_port,
+                                display: format!("127.0.0.1:{bound_port}"),
+                            };
+                            let display = target.display().to_owned();
+                            match NetClient::connect(
+                                target,
+                                ctrl.config.player_name.clone(),
+                                NetConfig::default(),
+                                Some(logger.clone()),
+                                Some(profiler()),
+                            ) {
+                                Ok(net) => {
+                                    bridge.publish_connection(
+                                        net.queues().clone(),
+                                        display,
+                                        ctrl.config.player_name.clone(),
+                                        true,
+                                    );
+                                    active_net = Some(net);
+                                }
+                                Err(e) => {
+                                    logger.error(format!("Local host join failed: {e}"));
+                                    host_mgr.stop();
+                                    host_error = Some(e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            logger.error(format!("Host start failed: {e}"));
+                            host_error = Some(e);
+                        }
+                    }
+                }
+                MenuSessionAction::StopHosting | MenuSessionAction::Leave => {
+                    host_error = None;
+                    if let Some(prev) = active_net.take() {
+                        prev.leave();
+                    }
+                    bridge.clear_connection();
+                    if host_mgr.is_hosting() {
+                        host_mgr.stop();
+                        logger.important("Stopped in-process mp-server");
+                    }
+                }
+                MenuSessionAction::CopyHostLink(link) => match copy_to_clipboard(&link) {
+                    Ok(()) => {
+                        logger.info(format!("Copied host share link to clipboard: {link}"));
+                        ctrl.set_host_copy_feedback("Copied link to clipboard");
+                    }
+                    Err(e) => {
+                        logger.warn(format!("Copy to clipboard failed: {e}"));
+                        ctrl.set_host_copy_feedback(e);
+                    }
+                },
+                MenuSessionAction::Join(raw) => {
+                    host_error = None;
+                    match parse_join_target(&raw) {
+                        Ok(target) => {
+                            if let Some(prev) = active_net.take() {
+                                prev.leave();
+                            }
+                            bridge.clear_connection();
+                            host_mgr.stop();
+
+                            let display = target.display().to_owned();
+                            match NetClient::connect(
+                                target,
+                                ctrl.config.player_name.clone(),
+                                NetConfig::default(),
+                                Some(logger.clone()),
+                                Some(profiler()),
+                            ) {
+                                Ok(net) => {
+                                    bridge.publish_connection(
+                                        net.queues().clone(),
+                                        display,
+                                        ctrl.config.player_name.clone(),
+                                        false,
+                                    );
+                                    active_net = Some(net);
+                                }
+                                Err(e) => {
+                                    logger.error(format!("Join failed: {e}"));
+                                    ctrl.set_join_status(&e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            logger.warn(format!("Invalid join address '{raw}': {e}"));
+                            ctrl.set_join_status(&e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // If `MainTick` has not attached yet (e.g. `rvas.json` absent or title still loading),
+        // pump the headless fallback driver so Host/Join/Leave/HUD stay responsive.
+        if !bridge.is_main_tick_active() {
+            let mut budget = FrameBudget::start_frame();
+            headless_driver.sync_from_bridge(bridge, Some(profiler()));
+            headless_driver.tick(None, 0, &empty_rvas, &mut budget, Some(profiler()), now);
+            headless_driver.publish_if_changed(bridge, now);
+        }
+
+        // Sync live session + Host page status + HUD into the menu controller.
+        let ui_snap = bridge.read_ui_snapshot();
+        let host_snap = if let Some(ref err) = host_error {
+            HostStatusSnapshot::error(ctrl.config.use_tunnel, err.clone())
+        } else {
+            host_mgr.status_snapshot(ctrl.config.use_tunnel)
+        };
+        ctrl.sync_session(&ui_snap.session, &host_snap, ui_snap.hud_notice.as_deref());
+
         // Refresh About page live fields at ~2 Hz while the menu is open.
         if ctrl.ui.menu.is_open() && now.duration_since(last_about_refresh) >= Duration::from_millis(500) {
             last_about_refresh = now;
@@ -483,6 +648,13 @@ fn run_ui_input_loop(
 
         std::thread::sleep(poll_interval);
     }
+
+    // Cleanly tear down active session and in-process server on exit.
+    if let Some(net) = active_net.take() {
+        net.leave();
+    }
+    bridge.clear_connection();
+    host_mgr.stop();
 
     // Clear suppression and overlay on clean shutdown.
     sync_suppression_flags(false, false);
@@ -512,6 +684,10 @@ pub fn shutdown() {
 fn shutdown_inner(join_threads: bool) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
     sync_suppression_flags(false, false);
+    if let Some(bridge) = SESSION_BRIDGE.get() {
+        bridge.set_main_tick_active(false);
+        bridge.clear_connection();
+    }
 
     let (ui_thread, base_scan_thread, logger) = {
         let Ok(mut g) = handles().lock() else {

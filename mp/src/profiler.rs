@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! MP profiler writing 5-second `mp_total` and `mp_overlay` p50/p95/p99/max summaries to
-//! `profile.log` (S5 §5.3 format) via the off-thread `mp-log` writer.
+//! MP profiler writing 5-second `mp_total`, `mp_overlay`, `sync_<name>`, and `net` (queue depth +
+//! bytes in/out) summaries to `profile.log` (S5 §5.3 format) via the off-thread `mp-log` writer.
 //!
 //! When disabled, every recording entry point exits after a single relaxed `AtomicBool` load.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gottwoapples_game::budget::{
@@ -14,6 +14,7 @@ use gottwoapples_game::budget::{
 use gottwoapples_game::mem::veh_total_faults;
 
 use crate::logger::{LogHandle, format_local_hms};
+use crate::net::{NetQueues, NetStatsSnapshot};
 
 /// Interval between `profile.log` summary blocks (5 seconds per S5 §5.3).
 pub const PROFILE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -21,6 +22,7 @@ const HITCH_THRESHOLD_MS: f64 = 50.0;
 
 struct ProfilerInner {
     sections: SectionTimers,
+    sync_sections: Vec<(&'static str, TimingRing)>,
     frame_us: TimingRing,
     last_frame_at: Option<Instant>,
     window_start: Instant,
@@ -33,6 +35,13 @@ struct ProfilerInner {
     last_mp_total_us: u32,
     last_local_us: u32,
     last_mp_overlay_us: u32,
+    net_queues: Option<Arc<NetQueues>>,
+    last_net_bytes_in: u64,
+    last_net_bytes_out: u64,
+    last_net_in_drops: u64,
+    last_net_out_drops: u64,
+    scene_role: &'static str,
+    scene_peers: usize,
     scratch: Vec<u32>,
 }
 
@@ -40,6 +49,7 @@ impl ProfilerInner {
     fn new(now: Instant) -> Self {
         Self {
             sections: SectionTimers::new(DEFAULT_RING_CAPACITY),
+            sync_sections: Vec::new(),
             frame_us: TimingRing::new(DEFAULT_RING_CAPACITY),
             last_frame_at: None,
             window_start: now,
@@ -52,12 +62,28 @@ impl ProfilerInner {
             last_mp_total_us: 0,
             last_local_us: 0,
             last_mp_overlay_us: 0,
+            net_queues: None,
+            last_net_bytes_in: 0,
+            last_net_bytes_out: 0,
+            last_net_in_drops: 0,
+            last_net_out_drops: 0,
+            scene_role: "idle",
+            scene_peers: 0,
             scratch: Vec::with_capacity(DEFAULT_RING_CAPACITY),
         }
     }
 
-    fn reset_window(&mut self, now: Instant, veh_faults_now: u64, log_drops_now: u64) {
+    fn reset_window(
+        &mut self,
+        now: Instant,
+        veh_faults_now: u64,
+        log_drops_now: u64,
+        net_now: Option<NetStatsSnapshot>,
+    ) {
         self.sections.clear();
+        for (_, ring) in &mut self.sync_sections {
+            ring.clear();
+        }
         self.frame_us.clear();
         self.window_start = now;
         self.hitches = 0;
@@ -66,7 +92,33 @@ impl ProfilerInner {
         self.deferred = 0;
         self.last_veh_faults = veh_faults_now;
         self.last_log_drops = log_drops_now;
+        if let Some(ns) = net_now {
+            self.last_net_bytes_in = ns.bytes_in;
+            self.last_net_bytes_out = ns.bytes_out;
+            self.last_net_in_drops = ns.inbound_drops;
+            self.last_net_out_drops = ns.outbound_drops;
+        } else {
+            self.last_net_bytes_in = 0;
+            self.last_net_bytes_out = 0;
+            self.last_net_in_drops = 0;
+            self.last_net_out_drops = 0;
+        }
     }
+}
+
+/// 5-second network traffic and queue-depth delta reported in `profile.log`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetWindowSummary {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub inbound_event_depth: usize,
+    pub inbound_state_depth: usize,
+    pub outbound_event_depth: usize,
+    pub outbound_state_depth: usize,
+    pub inbound_state_high_water: usize,
+    pub outbound_state_high_water: usize,
+    pub inbound_drops: u64,
+    pub outbound_drops: u64,
 }
 
 /// Snapshot of a 5-second profiling window formatted into S5 §5.3 `profile.log` output.
@@ -87,6 +139,8 @@ pub struct ProfileSummary {
     pub net_xfer: Percentiles,
     pub mp_net: Percentiles,
     pub mp_overlay: Percentiles,
+    pub sync_sections: Vec<(&'static str, Percentiles)>,
+    pub net_window: NetWindowSummary,
     pub reads: u64,
     pub veh_faults: u64,
     pub mem_syscalls: u64,
@@ -95,20 +149,22 @@ pub struct ProfileSummary {
     pub despawns: u64,
     pub deferred: u64,
     pub log_drops: u64,
+    pub scene_role: &'static str,
+    pub scene_peers: usize,
 }
 
 impl ProfileSummary {
     /// Formats the summary block following `docs/research/mp2/s5-perf.md` §5.3, including
-    /// full p50/p95/p99/max stats for both `mp_total` and `mp_overlay`.
+    /// full p50/p95/p99/max stats for `mp_total` and `mp_overlay`, per-module `sync_<name>`
+    /// timings, and 5-second `net` queue depth + bytes in/out.
     pub fn format_s5(&self) -> String {
-        format!(
+        let mut out = format!(
             "{ts} | {fps:.0} fps, frame p50 {fp50:.1} / p99 {fp99:.1} / max {fmax:.1} ms, hitches {h} (mp_caused {mh})\r\n\
              \x20 | mp_total p50 {tp50:.2} / p95 {tp95:.2} / p99 {tp99:.2} / max {tmax:.2} ms\r\n\
              \x20 | mp_overlay p50 {op50:.2} / p95 {op95:.2} / p99 {op99:.2} / max {omax:.2} ms\r\n\
              \x20 | breakdown(p50 ms): local {loc:.2}, scan {scn:.2}, peers {prs:.2}, cars {crs:.2}, peds {pds:.2}, queue {que:.2}, net_xfer {nx:.2}\r\n\
              \x20 | off_thread(p50/max ms): mp_net {np50:.2}/{nmax:.2}, mp_overlay {op50:.2}/{omax:.2}\r\n\
-             \x20 | counts(5s): reads {reads}, veh_faults {vf}, mem_syscalls {msys}, natives {nat}, spawns {sp}, despawns {dsp}, deferred {def}, log_drops {ld}\r\n\
-             \x20 | scene: role=idle peers=0 cars=0 peds=0\r\n",
+             \x20 | net(5s): bytes_in {bin}, bytes_out {bout}, q_depth in_ev={iev} in_st={ist}(max {ist_max}) out_ev={oev} out_st={ost}(max {ost_max}), drops in={idrop} out={odrop}\r\n",
             ts = self.timestamp_hms,
             fps = self.fps,
             fp50 = self.frame.p50_ms(),
@@ -133,6 +189,36 @@ impl ProfileSummary {
             nx = self.net_xfer.p50_ms(),
             np50 = self.mp_net.p50_ms(),
             nmax = self.mp_net.max_ms(),
+            bin = self.net_window.bytes_in,
+            bout = self.net_window.bytes_out,
+            iev = self.net_window.inbound_event_depth,
+            ist = self.net_window.inbound_state_depth,
+            ist_max = self.net_window.inbound_state_high_water,
+            oev = self.net_window.outbound_event_depth,
+            ost = self.net_window.outbound_state_depth,
+            ost_max = self.net_window.outbound_state_high_water,
+            idrop = self.net_window.inbound_drops,
+            odrop = self.net_window.outbound_drops,
+        );
+
+        if !self.sync_sections.is_empty() {
+            out.push_str("  | sync(p50/max ms): ");
+            for (i, (name, pct)) in self.sync_sections.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!(
+                    "sync_{name} {:.2}/{:.2}",
+                    pct.p50_ms(),
+                    pct.max_ms()
+                ));
+            }
+            out.push_str("\r\n");
+        }
+
+        out.push_str(&format!(
+            "  | counts(5s): reads {reads}, veh_faults {vf}, mem_syscalls {msys}, natives {nat}, spawns {sp}, despawns {dsp}, deferred {def}, log_drops {ld}\r\n\
+             \x20 | scene: role={role} peers={peers} cars=0 peds=0\r\n",
             reads = self.reads,
             vf = self.veh_faults,
             msys = self.mem_syscalls,
@@ -141,11 +227,14 @@ impl ProfileSummary {
             dsp = self.despawns,
             def = self.deferred,
             ld = self.log_drops,
-        )
+            role = self.scene_role,
+            peers = self.scene_peers,
+        ));
+        out
     }
 }
 
-/// Thread-safe profiler shared between `main_tick`, `Present`, and the background UI thread.
+/// Thread-safe profiler shared between `main_tick`, `Present`, `mp-net`, and the UI thread.
 pub struct MpProfiler {
     enabled: AtomicBool,
     inner: Mutex<ProfilerInner>,
@@ -166,15 +255,90 @@ impl MpProfiler {
 
     pub fn set_enabled(&self, enabled: bool) {
         let prev = self.enabled.swap(enabled, Ordering::AcqRel);
-        if enabled && !prev
+        if enabled
+            && !prev
             && let Ok(mut guard) = self.inner.lock()
         {
             let now = Instant::now();
             guard.last_frame_at = None;
             let vf = veh_total_faults();
             let ld = guard.last_log_drops;
-            guard.reset_window(now, vf, ld);
+            let net_now = guard.net_queues.as_ref().map(|q| q.stats_snapshot());
+            guard.reset_window(now, vf, ld, net_now);
         }
+    }
+
+    /// Pre-registers a `sync_<name>` timing ring so per-frame recording never allocates.
+    pub fn register_sync_module(&self, name: &'static str) {
+        if let Ok(mut g) = self.inner.lock()
+            && !g.sync_sections.iter().any(|(n, _)| *n == name)
+        {
+            g.sync_sections
+                .push((name, TimingRing::new(DEFAULT_RING_CAPACITY)));
+        }
+    }
+
+    /// Attaches or clears the active session's [`NetQueues`] so 5-second summaries report queue
+    /// depths and bytes in/out.
+    pub fn set_net_queues(&self, queues: Option<Arc<NetQueues>>) {
+        if let Ok(mut g) = self.inner.lock() {
+            let snap = queues.as_ref().map(|q| q.stats_snapshot());
+            g.net_queues = queues;
+            if let Some(ns) = snap {
+                g.last_net_bytes_in = ns.bytes_in;
+                g.last_net_bytes_out = ns.bytes_out;
+                g.last_net_in_drops = ns.inbound_drops;
+                g.last_net_out_drops = ns.outbound_drops;
+            } else {
+                g.last_net_bytes_in = 0;
+                g.last_net_bytes_out = 0;
+                g.last_net_in_drops = 0;
+                g.last_net_out_drops = 0;
+            }
+        }
+    }
+
+    /// Updates the `scene:` role and remote peer count shown in `profile.log`.
+    pub fn set_scene_meta(&self, role: &'static str, peers: usize) {
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.scene_role = role;
+            g.scene_peers = peers;
+        }
+    }
+
+    /// Records one `sync_<name>` module tick duration in microseconds (non-blocking `try_lock`).
+    pub fn record_sync_section(&self, name: &'static str, us: u32) {
+        if !self.is_enabled() {
+            return;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return;
+        };
+        if let Some((_, ring)) = g.sync_sections.iter_mut().find(|(n, _)| *n == name) {
+            ring.push(us);
+        }
+    }
+
+    /// Records one `mp-net` worker iteration duration in microseconds (non-blocking `try_lock`).
+    pub fn record_net_worker_us(&self, us: u32) {
+        if !self.is_enabled() {
+            return;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return;
+        };
+        g.sections.record_us(MpSection::NetWorker, us);
+    }
+
+    /// Records one game-thread queue handoff duration (`net_xfer`) in microseconds.
+    pub fn record_net_xfer_us(&self, us: u32) {
+        if !self.is_enabled() {
+            return;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return;
+        };
+        g.sections.record_us(MpSection::NetXfer, us);
     }
 
     /// Records one main-tick sample (non-blocking `try_lock` so the game thread never stalls).
@@ -321,6 +485,11 @@ impl MpProfiler {
             .sections
             .ring(MpSection::Overlay)
             .percentiles_with_scratch(&mut scratch);
+        let sync_sections: Vec<(&'static str, Percentiles)> = g
+            .sync_sections
+            .iter()
+            .map(|(name, ring)| (*name, ring.percentiles_with_scratch(&mut scratch)))
+            .collect();
         g.scratch = scratch;
 
         let fps = if frame.mean_us > 1.0 {
@@ -331,6 +500,24 @@ impl MpProfiler {
         let vf_now = veh_total_faults();
         let vf_delta = vf_now.saturating_sub(g.last_veh_faults);
         let drops_delta = log_drops_now.saturating_sub(g.last_log_drops);
+
+        let net_snap = g.net_queues.as_ref().map(|q| q.stats_snapshot());
+        let net_window = if let Some(ns) = net_snap {
+            NetWindowSummary {
+                bytes_in: ns.bytes_in.saturating_sub(g.last_net_bytes_in),
+                bytes_out: ns.bytes_out.saturating_sub(g.last_net_bytes_out),
+                inbound_event_depth: ns.inbound_event_depth,
+                inbound_state_depth: ns.inbound_state_depth,
+                outbound_event_depth: ns.outbound_event_depth,
+                outbound_state_depth: ns.outbound_state_depth,
+                inbound_state_high_water: ns.inbound_state_high_water,
+                outbound_state_high_water: ns.outbound_state_high_water,
+                inbound_drops: ns.inbound_drops.saturating_sub(g.last_net_in_drops),
+                outbound_drops: ns.outbound_drops.saturating_sub(g.last_net_out_drops),
+            }
+        } else {
+            NetWindowSummary::default()
+        };
 
         let summary = ProfileSummary {
             timestamp_hms: format_local_hms(),
@@ -348,6 +535,8 @@ impl MpProfiler {
             net_xfer,
             mp_net,
             mp_overlay,
+            sync_sections,
+            net_window,
             reads: g.reads,
             veh_faults: vf_delta,
             mem_syscalls: 0,
@@ -356,9 +545,11 @@ impl MpProfiler {
             despawns: 0,
             deferred: g.deferred,
             log_drops: drops_delta,
+            scene_role: g.scene_role,
+            scene_peers: g.scene_peers,
         };
 
-        g.reset_window(now, vf_now, log_drops_now);
+        g.reset_window(now, vf_now, log_drops_now, net_snap);
         summary
     }
 }
@@ -366,6 +557,8 @@ impl MpProfiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::OutboundState;
+    use gottwoapples_mp_proto::PlayerState;
     use tempfile::tempdir;
 
     #[test]
@@ -387,9 +580,47 @@ mod tests {
         log.shutdown();
 
         let text = std::fs::read_to_string(dir.path().join("profile.log")).expect("profile.log");
-        assert!(text.contains("mp_total p50 0.50 / p95 0.95 / p99 0.99 / max 1.00 ms"), "{text}");
-        assert!(text.contains("mp_overlay p50 0.10 / p95 0.19 / p99 0.20 / max 0.20 ms"), "{text}");
+        assert!(
+            text.contains("mp_total p50 0.50 / p95 0.95 / p99 0.99 / max 1.00 ms"),
+            "{text}"
+        );
+        assert!(
+            text.contains("mp_overlay p50 0.10 / p95 0.19 / p99 0.20 / max 0.20 ms"),
+            "{text}"
+        );
         assert!(text.contains("mem_syscalls 0"), "{text}");
         assert!(text.contains("reads 200"), "{text}");
+    }
+
+    #[test]
+    fn profiler_reports_sync_module_sections_and_net_queue_depth_and_bytes() {
+        let dir = tempdir().expect("tempdir");
+        let log = LogHandle::start(dir.path().join("mp.log"), dir.path().join("profile.log"));
+        let prof = MpProfiler::new(true);
+        prof.register_sync_module("presence");
+
+        let queues = Arc::new(NetQueues::with_capacities(16, 16, 16, 4));
+        prof.set_net_queues(Some(Arc::clone(&queues)));
+        prof.set_scene_meta("host", 2);
+
+        // Queue 3 outbound states so queue depth & high-water show up.
+        for _ in 0..3 {
+            queues
+                .outbound_states
+                .push_drop_oldest(OutboundState::PlayerState(PlayerState::default()));
+        }
+        prof.record_sync_section("presence", 40);
+        prof.record_sync_section("presence", 80);
+        prof.record_net_worker_us(120);
+
+        let t0 = Instant::now();
+        prof.maybe_flush(t0 + Duration::from_secs(6), &log);
+        log.shutdown();
+
+        let text = std::fs::read_to_string(dir.path().join("profile.log")).expect("profile.log");
+        assert!(text.contains("net(5s): bytes_in 0, bytes_out 0"), "{text}");
+        assert!(text.contains("out_st=3(max 3)"), "{text}");
+        assert!(text.contains("sync_presence 0.04/0.08"), "{text}");
+        assert!(text.contains("scene: role=host peers=2"), "{text}");
     }
 }

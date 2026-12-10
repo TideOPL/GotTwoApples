@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use gottwoapples_mp_proto::MAX_NAME_BYTES;
+use gottwoapples_mp_server::{DEFAULT_MAX_PLAYERS, DEFAULT_PORT, config::MAX_PLAYERS_LIMIT};
 
 /// Default menu toggle virtual-key code: `VK_F11` (`0x7A`), free in LarpCity v1.2.4 and Trainer.
 pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
@@ -108,10 +109,14 @@ pub struct MpConfig {
     pub show_hud: bool,
     /// Enable 5-second `profile.log` telemetry (default `false`).
     pub profile: bool,
-    /// Server placeholder: list hosted session in public server browser.
+    /// List hosted session in public server browser.
     pub public: bool,
-    /// Server placeholder: route hosted session through Cloudflare Tunnel to hide host IP.
+    /// Route hosted session through Cloudflare Tunnel to hide host IP.
     pub use_tunnel: bool,
+    /// UDP port used when hosting an in-process server (default `27460`).
+    pub server_port: u16,
+    /// Maximum simultaneous players when hosting (default `8`).
+    pub max_players: u8,
     /// Last address/link entered in "Join by Link or Address".
     pub last_server: String,
 }
@@ -126,6 +131,8 @@ impl Default for MpConfig {
             profile: false,
             public: false,
             use_tunnel: false,
+            server_port: DEFAULT_PORT,
+            max_players: DEFAULT_MAX_PLAYERS,
             last_server: String::new(),
         }
     }
@@ -183,6 +190,20 @@ impl MpConfig {
                         cfg.use_tunnel = b;
                     }
                 }
+                "port" | "server_port" => {
+                    if let Ok(p) = val.parse::<u16>()
+                        && p != 0
+                    {
+                        cfg.server_port = p;
+                    }
+                }
+                "max_players" => {
+                    if let Ok(n) = val.parse::<u8>()
+                        && n >= 1
+                    {
+                        cfg.max_players = n.clamp(1, MAX_PLAYERS_LIMIT);
+                    }
+                }
                 "last_server" => {
                     cfg.last_server = sanitize_server_address(val);
                 }
@@ -210,6 +231,8 @@ impl MpConfig {
         out.push_str("\r\n[server]\r\n");
         out.push_str(&format!("public = {}\r\n", self.public));
         out.push_str(&format!("use_tunnel = {}\r\n", self.use_tunnel));
+        out.push_str(&format!("port = {}\r\n", self.server_port));
+        out.push_str(&format!("max_players = {}\r\n", self.max_players));
         out
     }
 
@@ -364,6 +387,8 @@ mod tests {
             profile: true,
             public: true,
             use_tunnel: true,
+            server_port: 27477,
+            max_players: 16,
             last_server: "https://demo-123.trycloudflare.com".into(),
         };
         edited.save(&ini_path).expect("save mp.ini");

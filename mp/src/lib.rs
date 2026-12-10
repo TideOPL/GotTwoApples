@@ -15,13 +15,21 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 pub mod config;
+pub mod driver;
 pub mod game_bridge;
+pub mod host;
 pub mod input;
 pub mod logger;
 pub mod menu;
+pub mod net;
 pub mod paths;
 pub mod profiler;
 pub mod runtime;
+pub mod session;
+pub mod sync;
+
+#[cfg(test)]
+mod e2e_tests;
 
 use core::ffi::c_void;
 use std::sync::atomic::Ordering;
