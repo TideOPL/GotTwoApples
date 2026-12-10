@@ -12,7 +12,9 @@ use gottwoapples_mp_ui::{
     TextInputField, UiAction, UiState, handle_ui_input,
 };
 
-use crate::config::{MpConfig, sanitize_player_name, sanitize_server_address};
+use crate::config::{
+    MpConfig, sanitize_player_name, sanitize_server_address, set_live_empty_world,
+};
 use crate::host::HostStatusSnapshot;
 use crate::session::{SessionSnapshot, SessionState, parse_join_target};
 
@@ -62,6 +64,8 @@ pub struct MenuSideEffects {
     pub save_config: bool,
     /// Profiler toggle changed to `Some(enabled)`.
     pub profiler_changed: Option<bool>,
+    /// Empty World toggle changed to `Some(enabled)`.
+    pub empty_world_changed: Option<bool>,
     /// Menu closed on this step (caller should arm brief Esc/Backspace release latch).
     pub menu_closed: bool,
     /// Active text input finished/cancelled on this step (arm brief Enter/Esc release latch).
@@ -85,6 +89,7 @@ pub struct MpMenuController {
 
 impl MpMenuController {
     pub fn new(config: MpConfig, about: AboutSnapshot) -> Self {
+        set_live_empty_world(config.empty_world);
         let host = HostStatusSnapshot::idle(config.use_tunnel);
         let mut ui = UiState::new();
         ui.menu = build_mp_menu(&config, false, &about, &host);
@@ -449,6 +454,12 @@ impl MpMenuController {
                     fx.save_config = true;
                     fx.profiler_changed = Some(value);
                 }
+                "settings_empty_world" => {
+                    self.config.empty_world = value;
+                    set_live_empty_world(value);
+                    fx.save_config = true;
+                    fx.empty_world_changed = Some(value);
+                }
                 _ => {}
             },
             UiAction::ChoiceChanged { id, index, .. } => {
@@ -675,6 +686,11 @@ fn build_mp_menu(
             MenuItem::toggle("settings_tunnel", "Cloudflare Tunnel", config.use_tunnel),
             MenuItem::toggle("settings_preview_hud", "Preview HUD", preview_hud),
             MenuItem::toggle("settings_profiler", "Profiler", config.profile),
+            MenuItem::toggle(
+                "settings_empty_world",
+                "Empty World (no traffic / NPCs)",
+                config.empty_world,
+            ),
             MenuItem::choice(
                 "settings_max_players",
                 "Max Players",
@@ -721,9 +737,10 @@ mod tests {
     use crate::host::DIRECT_HOST_NOTE;
     use gottwoapples_mp_ui::{FontAtlas, build_layout};
 
-    fn test_controller() -> MpMenuController {
+    fn test_controller_with_tunnel(use_tunnel: bool) -> MpMenuController {
         let mut cfg = MpConfig::default();
         cfg.player_name = "Tide".into();
+        cfg.use_tunnel = use_tunnel;
         let about = AboutSnapshot {
             load_path: r"G:\GTA 6 Xbox\LarpCity\mods\GotTwoApplesMP.dll".into(),
             our_menu_detected: true,
@@ -731,6 +748,10 @@ mod tests {
             player_pos: Some([120.5, -340.2, 18.0]),
         };
         MpMenuController::new(cfg, about)
+    }
+
+    fn test_controller() -> MpMenuController {
+        test_controller_with_tunnel(MpConfig::default().use_tunnel)
     }
 
     #[test]
@@ -870,7 +891,7 @@ mod tests {
 
     #[test]
     fn public_toggle_without_tunnel_shows_exact_confirm_dialog() {
-        let mut ctrl = test_controller();
+        let mut ctrl = test_controller_with_tunnel(false);
         assert!(!ctrl.config.public);
         assert!(!ctrl.config.use_tunnel);
 
@@ -1018,7 +1039,7 @@ mod tests {
 
     #[test]
     fn host_page_actions_direct_note_and_player_name_live_hud_update() {
-        let mut ctrl = test_controller();
+        let mut ctrl = test_controller_with_tunnel(false);
         ctrl.handle_event(InputEvent::ToggleOpen);
 
         // Server Browser placeholder: "Coming soon".
@@ -1068,5 +1089,42 @@ mod tests {
         assert!(fx.save_config);
         assert_eq!(ctrl.config.player_name, "Lucia");
         assert_eq!(ctrl.ui.hud.top_left, "— ms · 1/8 · Host: Lucia");
+    }
+
+    #[test]
+    fn empty_world_toggle_defaults_on_saves_and_updates_live_flag() {
+        let mut ctrl = test_controller();
+        assert!(ctrl.config.empty_world);
+        assert!(crate::config::live_empty_world());
+
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        assert!(ctrl.ui.menu.push_page("settings"));
+
+        let page = ctrl.ui.menu.page("settings").expect("settings page");
+        let idx = page
+            .items
+            .iter()
+            .position(|i| i.id == "settings_empty_world")
+            .expect("settings_empty_world item");
+        assert_eq!(page.items[idx].label, "Empty World (no traffic / NPCs)");
+        assert_eq!(page.items[idx].right_text().as_deref(), Some("On"));
+
+        for _ in 0..idx {
+            ctrl.handle_event(InputEvent::Down);
+        }
+
+        // Toggle Off -> updates config, requests save, and flips live flag immediately.
+        let fx_off = ctrl.handle_event(InputEvent::Select);
+        assert!(fx_off.save_config);
+        assert_eq!(fx_off.empty_world_changed, Some(false));
+        assert!(!ctrl.config.empty_world);
+        assert!(!crate::config::live_empty_world());
+
+        // Toggle On -> restores config and live flag.
+        let fx_on = ctrl.handle_event(InputEvent::Select);
+        assert!(fx_on.save_config);
+        assert_eq!(fx_on.empty_world_changed, Some(true));
+        assert!(ctrl.config.empty_world);
+        assert!(crate::config::live_empty_world());
     }
 }

@@ -26,5 +26,6 @@ pub mod mem;
 pub mod missions;
 pub mod ped;
 pub mod pools;
+pub mod population;
 pub mod rva;
 pub mod vehicle;

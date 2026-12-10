@@ -7,6 +7,7 @@
 //! to `&GameThread`, `&RvaTable`, and `&OutboundSender`, each timed under its own `sync_<name>`
 //! profiler section.
 
+pub mod empty_world;
 pub mod mission_lock;
 pub mod players;
 pub mod presence;
@@ -125,6 +126,7 @@ pub fn modules() -> Vec<Box<dyn SyncModule>> {
         Box::new(protect::ProtectCopiesModule::new(None)),
         Box::new(mission_lock::MissionLockModule::new(None)),
         Box::new(world_env::WorldEnvModule::new(None)),
+        Box::new(empty_world::EmptyWorldModule::new(None)),
     ]
 }
 
