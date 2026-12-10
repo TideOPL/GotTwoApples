@@ -581,3 +581,49 @@ fn bounded_queue_backpressure_drops_oldest_state_and_never_blocks_game_thread() 
         .collect();
     assert_eq!(seqs, vec![16, 17, 18, 19]);
 }
+
+/// A sync module can end the session itself (`OutboundSender::send_leave`, used by the mission
+/// lock to refuse a session started mid-mission): the session must reach `Disconnected` on the
+/// game thread and the `mp-net` worker must exit so the control thread can release it.
+#[test]
+fn module_initiated_leave_disconnects_session_and_finishes_net_thread() {
+    let port = alloc_test_port();
+    let server = start_server(ServerConfig {
+        name: "Leave Lab".into(),
+        host_name: Some("Alice".into()),
+        port,
+        max_players: 8,
+        ..ServerConfig::default()
+    })
+    .expect("start in-process mp-server");
+    let addr = format!("127.0.0.1:{}", server.port());
+    let mut alice = HeadlessClient::connect(&addr, "Alice", NetConfig::default(), true, None);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !alice.driver.session().is_connected() {
+        alice.tick(None);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(alice.driver.session().state, SessionState::Connected);
+
+    assert!(alice.driver.outbound().expect("outbound sender while connected").send_leave());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !matches!(alice.driver.session().state, SessionState::Disconnected { .. })
+    {
+        alice.tick(None);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        matches!(alice.driver.session().state, SessionState::Disconnected { .. }),
+        "session should end after a module-initiated leave, got {:?}",
+        alice.driver.session().state
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !alice.net.as_ref().unwrap().is_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(alice.net.as_ref().unwrap().is_finished(), "mp-net thread should have exited");
+}

@@ -621,6 +621,21 @@ fn run_ui_input_loop(
 
         // Sync live session + Host page status + HUD into the menu controller.
         let ui_snap = bridge.read_ui_snapshot();
+
+        // The session ended without a menu action (lost connection, server shut down, or a sync
+        // module left, e.g. the mission lock refusing a mid-mission join): release the finished
+        // net client and stop our in-process server so nothing keeps running with nobody in it.
+        // Keyed on the worker thread having exited (not on the UI snapshot, which can still show
+        // the previous session's "Disconnected" right after a new Join).
+        if active_net.as_ref().is_some_and(|n| n.is_finished()) {
+            if let Some(prev) = active_net.take() {
+                prev.leave();
+            }
+            if host_mgr.is_hosting() {
+                host_mgr.stop();
+                logger.important("Session ended: stopped in-process mp-server");
+            }
+        }
         let host_snap = if let Some(ref err) = host_error {
             HostStatusSnapshot::error(ctrl.config.use_tunnel, err.clone())
         } else {

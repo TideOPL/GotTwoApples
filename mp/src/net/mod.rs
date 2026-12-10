@@ -321,6 +321,19 @@ impl OutboundSender {
         ok
     }
 
+    /// Asks `mp-net` to leave the session (sends `Bye(Leaving)`), for sync modules that must end
+    /// the session themselves (e.g. the mission lock refusing a session started mid-mission).
+    /// `mp-net` then reports `NetEvent::Disconnected`, so the session and the registry end
+    /// normally and the control thread stops the in-process server if we were hosting.
+    /// Returns `false` only if the outbound event queue is saturated.
+    pub fn send_leave(&self) -> bool {
+        let ok = self.queues.outbound_events.try_push(OutboundEvent::Leave).is_ok();
+        if ok {
+            self.queues.wake_net();
+        }
+        ok
+    }
+
     /// Queues an `EntityAdmitRequest`. Returns `false` if the outbound event queue is full.
     pub fn send_entity_admit_request(&self, req: EntityAdmitRequest) -> bool {
         let ok = self
@@ -381,6 +394,12 @@ pub struct NetClient {
 }
 
 impl NetClient {
+    /// True once the `mp-net` worker thread has exited (disconnect, timeout, server gone, or a
+    /// leave requested by a sync module). The control thread then releases this client.
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
     /// Spawns the `mp-net` worker thread to connect to `target` as `player_name`.
     pub fn connect(
         target: JoinTarget,
@@ -717,6 +736,13 @@ fn run_net_thread(
             }
             if let Some(ref log) = logger {
                 log.info("mp-net clean leave complete");
+            }
+            // A leave asked for by a sync module (not by the user / control thread) must still end
+            // the session on the game thread, so report it like any other disconnect.
+            if !leave_requested.load(Ordering::Acquire) {
+                queues
+                    .inbound_events
+                    .push_drop_oldest(NetEvent::Disconnected("Left the session".into()));
             }
             break;
         }
