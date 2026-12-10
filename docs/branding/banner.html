@@ -9,127 +9,41 @@
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { width: 1280px; height: 720px; overflow: hidden; }
   body {
+    background: #f4f1ea;
+    color: #1b1b1b;
     font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
-    color: #fff;
-    background:
-      radial-gradient(circle at 78% 42%, rgba(255, 92, 130, .38), transparent 42%),
-      radial-gradient(circle at 92% 95%, rgba(120, 220, 90, .30), transparent 40%),
-      radial-gradient(circle at 8% 0%, rgba(110, 80, 255, .45), transparent 45%),
-      linear-gradient(135deg, #12081f 0%, #1a0b2e 45%, #0b1a24 100%);
-    position: relative;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
   }
-  .grid {
-    position: absolute; inset: 0;
-    background-image:
-      linear-gradient(rgba(255,255,255,.045) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(255,255,255,.045) 1px, transparent 1px);
-    background-size: 40px 40px;
-    mask-image: linear-gradient(90deg, #000 0%, rgba(0,0,0,.35) 60%, transparent 100%);
-  }
-  .left { position: absolute; left: 88px; top: 112px; width: 760px; }
-  .tag {
-    display: inline-flex; align-items: center; gap: 10px;
-    padding: 8px 18px; border-radius: 999px;
-    background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.18);
-    font-size: 19px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
-    color: #ffd2dc;
-  }
-  .tag .dot { width: 9px; height: 9px; border-radius: 50%; background: #7dff8a; box-shadow: 0 0 12px #7dff8a; }
+  svg { width: 212px; height: 140px; }
   h1 {
-    margin-top: 26px;
-    font-size: 100px; line-height: 1; white-space: nowrap; padding-bottom: 6px; font-weight: 800; letter-spacing: -.035em;
-    background: linear-gradient(90deg, #ffffff 0%, #ffc3d1 55%, #ff6f91 100%);
-    -webkit-background-clip: text; background-clip: text; color: transparent;
-    filter: drop-shadow(0 6px 30px rgba(255, 80, 130, .35));
+    margin-top: 36px;
+    font-size: 88px; font-weight: 700; letter-spacing: -.03em; line-height: 1;
   }
-  .sub {
-    margin-top: 22px; font-size: 33px; font-weight: 600; color: #f2eaff; line-height: 1.25;
+  p {
+    margin-top: 20px;
+    font-size: 28px; font-weight: 400; color: #6b675f;
   }
-  .sub em { font-style: normal; color: #8dff9b; }
-  .chips { margin-top: 38px; display: flex; flex-wrap: wrap; gap: 12px; width: 600px; }
-  .chip {
-    padding: 10px 18px; border-radius: 12px;
-    background: rgba(12, 6, 24, .55); border: 1px solid rgba(255,255,255,.14);
-    font-size: 20px; font-weight: 600; color: #e9ddff;
-  }
-  .chip b { color: #ff8fab; font-weight: 700; }
-  .foot {
-    position: absolute; left: 88px; bottom: 54px;
-    font-size: 19px; color: rgba(255,255,255,.62); letter-spacing: .02em;
-  }
-  .foot strong { color: #fff; font-weight: 700; }
-  .apples { position: absolute; right: 70px; top: 120px; width: 470px; height: 470px; overflow: visible; }
-  .ring {
-    position: absolute; right: 60px; top: 100px; width: 500px; height: 500px; border-radius: 50%;
-    border: 2px dashed rgba(255,255,255,.12);
-  }
-  .version {
-    position: absolute; right: 88px; bottom: 54px;
-    font-size: 19px; font-weight: 700; padding: 8px 16px; border-radius: 10px;
-    background: linear-gradient(90deg, #ff4f7e, #ff8a5c); color: #fff;
-    box-shadow: 0 8px 30px rgba(255, 80, 120, .45);
+  .url {
+    position: absolute; bottom: 44px;
+    font-size: 18px; color: #9a958b; letter-spacing: .01em;
   }
 </style>
 </head>
 <body>
-  <div class="grid"></div>
-  <div class="ring"></div>
-
-  <svg class="apples" viewBox="0 0 470 470" xmlns="http://www.w3.org/2000/svg">
-    <defs>
-      <radialGradient id="red" cx="38%" cy="32%" r="75%">
-        <stop offset="0" stop-color="#ff9aa8"/>
-        <stop offset=".35" stop-color="#ff3d5e"/>
-        <stop offset="1" stop-color="#9c0f33"/>
-      </radialGradient>
-      <radialGradient id="green" cx="38%" cy="32%" r="75%">
-        <stop offset="0" stop-color="#e4ffb0"/>
-        <stop offset=".38" stop-color="#7fdc3e"/>
-        <stop offset="1" stop-color="#2d7d1c"/>
-      </radialGradient>
-      <linearGradient id="leaf" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#9dff6b"/>
-        <stop offset="1" stop-color="#2f9a3a"/>
-      </linearGradient>
-      <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-        <feGaussianBlur stdDeviation="18" result="b"/>
-        <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-      </filter>
-    </defs>
-
-    <!-- shadow -->
-    <ellipse cx="240" cy="438" rx="190" ry="18" fill="rgba(0,0,0,.45)"/>
-
-    <!-- green apple (back) -->
-    <g transform="translate(215 72) rotate(10 110 150)" filter="url(#glow)">
-      <path d="M110 62 C 60 30, 0 60, 4 140 C 8 220, 60 300, 110 290 C 160 300, 212 220, 216 140 C 220 60, 160 30, 110 62 Z" fill="url(#green)"/>
-      <path d="M108 66 C 106 40, 112 18, 124 2" stroke="#5a3418" stroke-width="9" stroke-linecap="round" fill="none"/>
-      <path d="M122 22 C 150 -6, 196 0, 204 14 C 180 40, 142 44, 122 22 Z" fill="url(#leaf)"/>
-      <ellipse cx="62" cy="120" rx="20" ry="38" fill="rgba(255,255,255,.35)" transform="rotate(20 62 120)"/>
+  <svg viewBox="0 0 212 140" xmlns="http://www.w3.org/2000/svg">
+    <!-- red apple -->
+    <g transform="translate(4 18)">
+      <path d="M50 24 C 28 10, 0 22, 2 58 C 4 92, 28 122, 50 116 C 72 122, 96 92, 98 58 C 100 22, 72 10, 50 24 Z" fill="#d9443f"/>
+      <path d="M50 26 C 49 14, 52 6, 58 0" stroke="#1b1b1b" stroke-width="4" stroke-linecap="round" fill="none"/>
     </g>
-
-    <!-- red apple (front) -->
-    <g transform="translate(30 120) rotate(-8 130 160)" filter="url(#glow)">
-      <path d="M130 70 C 70 34, 0 70, 5 165 C 10 260, 72 350, 130 338 C 188 350, 250 260, 255 165 C 260 70, 190 34, 130 70 Z" fill="url(#red)"/>
-      <path d="M128 74 C 126 44, 132 20, 146 2" stroke="#5a3418" stroke-width="10" stroke-linecap="round" fill="none"/>
-      <path d="M143 26 C 108 -6, 58 2, 48 18 C 76 48, 120 50, 143 26 Z" fill="url(#leaf)"/>
-      <ellipse cx="72" cy="140" rx="24" ry="46" fill="rgba(255,255,255,.38)" transform="rotate(20 72 140)"/>
+    <!-- green apple -->
+    <g transform="translate(110 18)">
+      <path d="M50 24 C 28 10, 0 22, 2 58 C 4 92, 28 122, 50 116 C 72 122, 96 92, 98 58 C 100 22, 72 10, 50 24 Z" fill="#5a9e4b"/>
+      <path d="M50 26 C 49 14, 52 6, 58 0" stroke="#1b1b1b" stroke-width="4" stroke-linecap="round" fill="none"/>
     </g>
   </svg>
-
-  <div class="left">
-    <div class="tag"><span class="dot"></span>Open source · GPL-3.0</div>
-    <h1>GotTwoApples</h1>
-    <div class="sub">Trainer menu + <em>free-roam co-op</em><br>for LarpCity on PC</div>
-    <div class="chips">
-      <div class="chip"><b>F7</b> in-game menu</div>
-      <div class="chip">Vehicles &amp; customs</div>
-      <div class="chip">FreeCam &amp; spooner</div>
-      <div class="chip">IP-private co-op hosting</div>
-    </div>
-  </div>
-
-  <div class="foot"><strong>github.com/TideOPL/GotTwoApples</strong> · by TideOPL &amp; Andy</div>
-  <div class="version">v1.1.0</div>
+  <h1>GotTwoApples</h1>
+  <p>Trainer menu and free-roam co-op for LarpCity</p>
+  <div class="url">github.com/TideOPL/GotTwoApples</div>
 </body>
 </html>
