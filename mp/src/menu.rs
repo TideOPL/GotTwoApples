@@ -62,6 +62,8 @@ pub enum MenuSessionAction {
         player_id: u16,
         player_name: String,
     },
+    /// Send a chat message (already sanitized) to everyone in the session.
+    SendChat(String),
 }
 
 /// Side effects requested by [`MpMenuController`] after processing input events.
@@ -93,6 +95,9 @@ pub struct MpMenuController {
     hud_notice: Option<String>,
     host_copy_feedback: Option<String>,
     selected_player_id: Option<u16>,
+    /// Chat box opened with the chat key: close the menu again once the message is sent or
+    /// cancelled.
+    quick_chat: bool,
 }
 
 impl MpMenuController {
@@ -113,12 +118,13 @@ impl MpMenuController {
             hud_notice: None,
             host_copy_feedback: None,
             selected_player_id: None,
+            quick_chat: false,
         };
         ctrl.refresh_hud();
         ctrl
     }
 
-    /// Returns the formatted version badge (`"MP 1.0.0"`).
+    /// Returns the formatted version badge (`"MP 1.0.1"`).
     pub fn version_badge() -> String {
         format!("MP {MP_VERSION}")
     }
@@ -245,6 +251,7 @@ impl MpMenuController {
         for act in actions {
             self.apply_action(act, &mut fx);
         }
+        self.finish_quick_chat_if_done(was_typing);
         if was_open && !self.ui.menu.is_open() {
             fx.menu_closed = true;
         }
@@ -266,6 +273,7 @@ impl MpMenuController {
         if let Some(act) = action {
             self.apply_action(act, &mut fx);
         }
+        self.finish_quick_chat_if_done(was_typing);
 
         // If the user pasted directly into the highlighted Join address field while not in edit
         // mode, persist `last_server` right away so Ctrl+V alone already updates `mp.ini`.
@@ -293,6 +301,55 @@ impl MpMenuController {
         fx
     }
 
+    /// Opens the menu straight onto the Chat box, ready to type (the chat key). Only while
+    /// connected and when the menu is closed; returns whether it opened.
+    pub fn open_chat(&mut self) -> bool {
+        if !self.session.is_connected() || self.ui.menu.is_open() {
+            return false;
+        }
+        let opened = self.ui.with_menu_mut(|m| {
+            if m.page("chat").is_none() {
+                return false;
+            }
+            m.page_stack = vec!["root".to_owned()];
+            if !m.push_page("chat") {
+                return false;
+            }
+            m.open_menu();
+            if let Some(page) = m.page_mut("chat")
+                && let Some(idx) = page.items.iter().position(|i| i.id == "chat_input")
+            {
+                page.selected = idx;
+                if let MenuItemKind::TextInput(field) = &mut page.items[idx].kind {
+                    field.clear();
+                    field.begin_edit();
+                }
+            }
+            true
+        });
+        self.quick_chat = opened;
+        self.refresh_hud();
+        opened
+    }
+
+    /// After a quick-chat message is sent or cancelled, close the menu and go back to root.
+    fn finish_quick_chat_if_done(&mut self, was_typing: bool) {
+        if !self.quick_chat {
+            return;
+        }
+        let still_in_chat = self.ui.menu.is_open()
+            && self.ui.menu.current_page_id() == "chat"
+            && (self.ui.is_typing_text() || !was_typing);
+        if still_in_chat {
+            return;
+        }
+        self.quick_chat = false;
+        self.ui.with_menu_mut(|m| {
+            m.close_menu();
+            m.page_stack = vec!["root".to_owned()];
+        });
+    }
+
     /// Updates the About page fields only when values change (avoids unnecessary UI rebuilds).
     pub fn update_about(&mut self, snapshot: AboutSnapshot) {
         if self.about == snapshot {
@@ -306,7 +363,7 @@ impl MpMenuController {
 
     /// Recomputes corner HUD text:
     /// - While connected: always shows top-left `<rtt> ms · <n>/<max> · Host: <host>` (plus any
-    ///   short presence notice) and bottom-right `MP 1.0.0`.
+    ///   short presence notice) and bottom-right `MP 1.0.1`.
     /// - While disconnected: preserves Gate 1 rules (Preview HUD toggle, bottom-right version
     ///   while menu is open and `show_hud` is on, 0 quads when closed and Preview HUD is off).
     pub fn refresh_hud(&mut self) {
@@ -323,7 +380,9 @@ impl MpMenuController {
                 host_display,
                 self.hud_notice.as_deref(),
             );
-            let hud = Hud::new(top_left, Self::version_badge());
+            let chat_open = self.ui.menu.is_open() && self.ui.menu.current_page_id() == "chat";
+            let chat = crate::chat::visible_lines(std::time::Instant::now(), chat_open);
+            let hud = Hud::new(top_left, Self::version_badge()).with_chat(chat);
             self.ui.set_hud(hud);
         } else if let Some(notice) = self.hud_notice.as_deref().filter(|s| !s.is_empty()) {
             let hud = Hud::new(notice, Self::version_badge());
@@ -463,6 +522,14 @@ impl MpMenuController {
                         fx.save_config = true;
                     }
                 }
+                "chat_input" => {
+                    if let Some(text) = crate::chat::sanitize_message(&value)
+                        && self.session.is_connected()
+                    {
+                        fx.session_action = Some(MenuSessionAction::SendChat(text));
+                    }
+                    self.set_text_field("chat", "chat_input", "");
+                }
                 "settings_port" => {
                     if let Ok(port) = value.trim().parse::<u16>()
                         && port != 0
@@ -577,6 +644,7 @@ impl MpMenuController {
                 let prev_selected_id = root.selected_item().map(|i| i.id.clone());
                 let has_players = root.items.iter().any(|i| i.id == "players");
                 let has_leave = root.items.iter().any(|i| i.id == "leave");
+                let has_chat = root.items.iter().any(|i| i.id == "chat");
 
                 if connected {
                     if !has_players {
@@ -590,12 +658,22 @@ impl MpMenuController {
                             MenuItem::submenu("players", "Players", "players"),
                         );
                     }
+                    if !has_chat {
+                        let insert_at = root
+                            .items
+                            .iter()
+                            .position(|i| i.id == "settings")
+                            .unwrap_or(root.items.len());
+                        root.items
+                            .insert(insert_at, MenuItem::submenu("chat", "Chat", "chat"));
+                    }
                     if !has_leave {
                         root.items.push(MenuItem::action("leave", "Leave"));
                     }
                 } else {
-                    if has_players || has_leave {
-                        root.items.retain(|i| i.id != "players" && i.id != "leave");
+                    if has_players || has_leave || has_chat {
+                        root.items
+                            .retain(|i| i.id != "players" && i.id != "leave" && i.id != "chat");
                     }
                 }
 
@@ -619,7 +697,7 @@ impl MpMenuController {
 
             if !connected {
                 while m.page_stack.len() > 1
-                    && matches!(m.current_page_id(), "players" | "player_action")
+                    && matches!(m.current_page_id(), "players" | "player_action" | "chat")
                 {
                     m.pop_page();
                 }
@@ -929,6 +1007,17 @@ fn build_mp_menu(
     .with_max_visible_rows(12)
     .with_wide(true);
 
+    let chat = MenuPage::new(
+        "chat",
+        "Chat",
+        vec![MenuItem::text_input(
+            "chat_input",
+            "Message",
+            TextInputField::new("Type a message, Enter to send", crate::chat::MAX_CHAT_INPUT_CHARS),
+        )],
+    )
+    .with_wide(true);
+
     let player_action = MenuPage::new(
         "player_action",
         "Player",
@@ -1001,6 +1090,7 @@ fn build_mp_menu(
         join,
         players,
         player_action,
+        chat,
         settings,
         about_page,
     ])
@@ -1025,6 +1115,48 @@ mod tests {
         MpMenuController::new(cfg, about)
     }
 
+    #[test]
+    fn chat_key_opens_box_enter_sends_and_closes_esc_cancels() {
+        let mut ctrl = test_controller();
+        assert!(!ctrl.open_chat(), "no chat box outside a session");
+
+        let connected = SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: 1,
+            local_player_name: "Tide".into(),
+            host_name: "Tide".into(),
+            max_players: 8,
+            player_count: 1,
+            ..SessionSnapshot::default()
+        };
+        ctrl.sync_session(&connected, &HostStatusSnapshot::idle(true), None);
+        assert!(ctrl.ui.menu.page("root").unwrap().items.iter().any(|i| i.id == "chat"));
+
+        assert!(ctrl.open_chat());
+        assert!(ctrl.ui.menu.is_open());
+        assert_eq!(ctrl.ui.menu.current_page_id(), "chat");
+        assert!(ctrl.ui.is_typing_text());
+
+        for ch in "hi all".chars() {
+            ctrl.handle_event(InputEvent::Char(ch));
+        }
+        let fx = ctrl.handle_event(InputEvent::Select);
+        assert_eq!(fx.session_action, Some(MenuSessionAction::SendChat("hi all".into())));
+        assert!(!ctrl.ui.menu.is_open(), "quick chat closes after sending");
+        assert_eq!(ctrl.ui.menu.current_page_id(), "root");
+
+        // Esc cancels without sending and closes too; the box is empty next time.
+        assert!(ctrl.open_chat());
+        ctrl.handle_event(InputEvent::Char('x'));
+        let fx = ctrl.handle_event(InputEvent::Back);
+        assert_eq!(fx.session_action, None);
+        assert!(!ctrl.ui.menu.is_open());
+        assert!(ctrl.open_chat());
+        assert_eq!(ctrl.read_text_field("chat", "chat_input").as_deref(), Some(""));
+        let fx = ctrl.handle_event(InputEvent::Select);
+        assert_eq!(fx.session_action, None, "empty message is not sent");
+    }
+
     fn test_controller() -> MpMenuController {
         test_controller_with_tunnel(MpConfig::default().use_tunnel)
     }
@@ -1037,11 +1169,11 @@ mod tests {
         assert!(!ctrl.ui.is_visible());
         assert!(ctrl.ui.hud.is_empty());
 
-        // Open menu -> bottom-right shows "MP 1.0.0", top-left stays empty.
+        // Open menu -> bottom-right shows "MP 1.0.1", top-left stays empty.
         ctrl.handle_event(InputEvent::ToggleOpen);
         assert!(ctrl.ui.menu.is_open());
         assert_eq!(ctrl.ui.hud.top_left, "");
-        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.0");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.1");
 
         // Navigate to Settings -> Preview HUD -> turn On.
         ctrl.handle_event(InputEvent::Down); // Host
@@ -1056,7 +1188,7 @@ mod tests {
         ctrl.handle_event(InputEvent::Select);
         assert!(ctrl.preview_hud);
         assert_eq!(ctrl.ui.hud.top_left, "— ms · 1/8 · Host: Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.0");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.1");
 
         // Close menu -> Preview HUD stays visible with both corners.
         let fx = ctrl.handle_event(InputEvent::ToggleOpen);
@@ -1064,7 +1196,7 @@ mod tests {
         assert!(!ctrl.ui.menu.is_open());
         assert!(ctrl.ui.is_visible());
         assert_eq!(ctrl.ui.hud.top_left, "— ms · 1/8 · Host: Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.0");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.1");
 
         // Verify layout renders the em-dash and middle dot without falling back to '?' and emits
         // zero background rectangles when menu is closed.
@@ -1121,7 +1253,7 @@ mod tests {
         // Live HUD is always shown while connected, even when menu is closed.
         assert!(ctrl.ui.is_visible());
         assert_eq!(ctrl.ui.hud.top_left, "46 ms · 3/8 · Host: Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.0");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.1");
 
         // With presence notice active.
         ctrl.sync_session(&connected_snap, &host_snap, Some("Alex joined"));
@@ -1302,7 +1434,7 @@ mod tests {
                 .find(|i| i.id == id)
                 .and_then(MenuItem::right_text)
         };
-        assert_eq!(val("about_version").as_deref(), Some("MP 1.0.0"));
+        assert_eq!(val("about_version").as_deref(), Some("MP 1.0.1"));
         assert_eq!(
             val("about_load_path").as_deref(),
             Some(r"C:\LarpCity\mods\GotTwoApplesMP.dll")
@@ -1475,6 +1607,7 @@ mod tests {
                 "host",
                 "join",
                 "players",
+                "chat",
                 "settings",
                 "about",
                 "leave"

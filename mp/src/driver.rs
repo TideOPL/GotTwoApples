@@ -119,6 +119,26 @@ impl SharedSessionBridge {
         next_gen
     }
 
+    /// Queues a reliable event on the active connection from any thread (chat from the UI
+    /// thread). Returns `false` when not connected or the queue is full.
+    pub fn send_reliable_event(&self, payload: gottwoapples_mp_proto::EventPayload) -> bool {
+        let queues = {
+            let guard = self.active_conn.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(c) => c.queues.clone(),
+                None => return false,
+            }
+        };
+        let ok = queues
+            .outbound_events
+            .try_push(crate::net::OutboundEvent::Reliable(payload))
+            .is_ok();
+        if ok {
+            queues.wake_net();
+        }
+        ok
+    }
+
     /// Reads the latest published session & HUD notice snapshot for the UI thread.
     pub fn read_ui_snapshot(&self) -> UiSessionSnapshot {
         self.ui_snap
@@ -328,6 +348,7 @@ impl SessionDriver {
                 NetEvent::Connected(welcome) => {
                     if self.session.on_connected(&welcome) {
                         self.disconnect_notice = None;
+                        crate::chat::clear();
                         let start_info = SessionStartInfo::from_welcome(
                             &welcome,
                             self.session.local_player_name.clone(),
@@ -407,6 +428,19 @@ impl SessionDriver {
                     }
                 }
                 NetEvent::Message(msg) => {
+                    if let InboundMsg::ReliableEvent(ev) = &msg
+                        && let gottwoapples_mp_proto::EventPayload::Chat { text } = &ev.payload
+                        && ev.sender_id != 0
+                        && ev.sender_id != self.session.local_player_id
+                    {
+                        let name = self
+                            .session
+                            .roster
+                            .iter()
+                            .find(|p| p.id == ev.sender_id)
+                            .map_or_else(|| format!("Player {}", ev.sender_id), |p| p.name.clone());
+                        crate::chat::push_line(&name, text, now);
+                    }
                     self.registry.on_message(&msg);
                 }
             }

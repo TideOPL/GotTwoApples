@@ -9,6 +9,8 @@ use gottwoapples_mp_server::{DEFAULT_MAX_PLAYERS, DEFAULT_PORT, config::MAX_PLAY
 
 /// Default menu toggle virtual-key code: `VK_F11` (`0x7A`), free in LarpCity v1.2.4 and Trainer.
 pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
+/// Default chat key: `T`.
+pub const DEFAULT_CHAT_KEY_VK: u32 = 0x54;
 /// Default player display name.
 pub const DEFAULT_PLAYER_NAME: &str = "Player";
 
@@ -129,6 +131,8 @@ pub struct MpConfig {
     pub profile: bool,
     /// Force Empty World (no ambient traffic or pedestrians) while in an MP session (default `true`).
     pub empty_world: bool,
+    /// Key that opens the chat box while in a session (default `T`).
+    pub chat_key: u32,
     /// Show other players' names above their heads (default `true`).
     pub nameplates: bool,
     /// Show other players on the map and radar at any distance (default `true`).
@@ -154,6 +158,7 @@ impl Default for MpConfig {
             show_hud: true,
             profile: false,
             empty_world: true,
+            chat_key: DEFAULT_CHAT_KEY_VK,
             nameplates: true,
             player_blips: true,
             public: false,
@@ -210,6 +215,11 @@ impl MpConfig {
                 "empty_world" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.empty_world = b;
+                    }
+                }
+                "chat_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.chat_key = vk;
                     }
                 }
                 "nameplates" => {
@@ -270,6 +280,7 @@ impl MpConfig {
         out.push_str(&format!("show_hud = {}\r\n", self.show_hud));
         out.push_str(&format!("profile = {}\r\n", self.profile));
         out.push_str(&format!("empty_world = {}\r\n", self.empty_world));
+        out.push_str(&format!("chat_key = {}\r\n", vk_display_name(self.chat_key)));
         out.push_str(&format!("nameplates = {}\r\n", self.nameplates));
         out.push_str(&format!("player_blips = {}\r\n", self.player_blips));
         out.push_str(&format!("last_server = {}\r\n", self.last_server));
@@ -399,6 +410,10 @@ pub fn parse_vk(raw: &str) -> Option<u32> {
     if s.is_empty() {
         return None;
     }
+    // A single letter or digit is that key (`T`, `y`, `7`).
+    if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() {
+        return Some(u32::from(s.as_bytes()[0].to_ascii_uppercase()));
+    }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         let v = u32::from_str_radix(hex, 16).ok()?;
         return (1..=0xFE).contains(&v).then_some(v);
@@ -427,6 +442,9 @@ pub fn parse_vk(raw: &str) -> Option<u32> {
 pub fn vk_display_name(vk: u32) -> String {
     if (0x70..=0x87).contains(&vk) {
         return format!("F{}", vk - 0x70 + 1);
+    }
+    if (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk) {
+        return char::from(vk as u8).to_string();
     }
     match vk {
         0x2D => "Insert".into(),
@@ -484,6 +502,7 @@ mod tests {
             show_hud: false,
             profile: true,
             empty_world: false,
+            chat_key: 0x59,
             nameplates: false,
             player_blips: false,
             public: true,
@@ -499,6 +518,9 @@ mod tests {
         assert_eq!(reloaded, edited);
         assert!(!reloaded.empty_world);
         assert!(!reloaded.nameplates && !reloaded.player_blips);
+        assert_eq!(reloaded.chat_key, 0x59, "chat_key = Y round-trips");
+        assert_eq!(super::parse_vk("t"), Some(0x54));
+        assert_eq!(super::vk_display_name(0x54), "T");
         assert!(!live_empty_world());
         set_live_empty_world(true);
     }

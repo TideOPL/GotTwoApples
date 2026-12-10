@@ -58,6 +58,7 @@ const COLOR_INPUT_ACTIVE_BG: Rgba = Rgba::new(26, 32, 44, 215);
 const COLOR_CURSOR: Rgba = Rgba::new(240, 244, 250, 240);
 const COLOR_TEXT_PRIMARY: Rgba = Rgba::new(240, 244, 248, 240);
 const COLOR_TEXT_SECONDARY: Rgba = Rgba::new(205, 212, 222, 220);
+const COLOR_CHAT: Rgba = Rgba::new(245, 245, 245, 240);
 const COLOR_TEXT_MUTED: Rgba = Rgba::new(155, 162, 172, 165);
 
 /// Computes the resolution scale factor relative to 1080p (`1.0` at 1080p, `1.333` at 1440p, `2.0` at 4K).
@@ -132,6 +133,22 @@ pub fn build_layout(
         }
         if let Some(dlg) = &state.menu.confirm_dialog {
             out.confirm_panel = Some(layout_confirm_dialog(&mut builder, dlg, vw, vh, scale));
+        }
+    }
+
+    // 3. Chat lines: left side, a third of the way down (clear of the radar); beside the menu
+    //    panel while it is open.
+    if state.hud_visible && !state.hud.chat.is_empty() {
+        let font_px = (14.0 * scale).round();
+        let line_h = (19.0 * scale).round();
+        let gap = (14.0 * scale).round();
+        let (x, mut y) = match out.menu_panel {
+            Some(p) => (p.x + p.w + gap, p.y),
+            None => (gap, (vh * 0.30).round()),
+        };
+        for line in &state.hud.chat {
+            builder.push_text(x, y, font_px, line, COLOR_CHAT, true);
+            y += line_h;
         }
     }
 

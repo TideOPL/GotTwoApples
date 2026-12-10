@@ -82,7 +82,7 @@ pub const LEGACY_V2_MAGIC: [u8; 4] = *b"MYCP";
 /// Protocol version number for GotTwoApples MP 1.0.0.
 pub const PROTO_VERSION: u8 = 3;
 /// Human-readable MP release version string.
-pub const MP_VERSION: &str = "1.0.0";
+pub const MP_VERSION: &str = "1.0.1";
 /// Fixed header length in bytes (`magic[4] + ver[1] + type[1] + seq[2] + ack[2] + ack_bits[4] + ts[4]`).
 pub const HEADER_SIZE: usize = 18;
 /// Maximum UDP datagram size produced or accepted (MTU-safe).

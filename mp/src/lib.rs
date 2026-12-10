@@ -14,6 +14,7 @@
 #![allow(non_snake_case)]
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+pub mod chat;
 pub mod config;
 pub mod driver;
 pub mod game_bridge;

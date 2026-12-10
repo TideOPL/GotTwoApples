@@ -445,6 +445,7 @@ fn run_ui_input_loop(
     // subclassed, so the MP menu looks dead. Take over Present hosting ourselves.
     let mut silent_proxy_since: Option<Instant> = None;
     let mut silent_proxy_checked = !matches!(host_mode, Some(PresentHostMode::DeferredToDxgiProxy));
+    let mut chat_key_was_down = false;
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -476,6 +477,17 @@ fn run_ui_input_loop(
         // Keep HookHub's shared LarpCity pad-hold heartbeat & 1500 ms release latch ticking.
         let _ = hub.tick_shared_larp_hold(now_ms);
         poller.ensure_wndproc_subclassed(hub);
+
+        // Chat key (default T): opens the chat box while connected and the menu is closed.
+        let chat_key = ctrl.config.chat_key;
+        let chat_key_down = chat_key != 0
+            && !ctrl.ui.menu.is_open()
+            && crate::input::foreground_is_our_process()
+            && crate::input::key_down(chat_key as i32);
+        if chat_key_down && !chat_key_was_down && ctrl.open_chat() {
+            poller.clear_typing_state();
+        }
+        chat_key_was_down = chat_key_down;
 
         let typing = ctrl.ui.is_typing_text();
         let fx = if typing {
@@ -656,6 +668,22 @@ fn run_ui_input_loop(
                         logger.important(format!(
                             "Host kicked player '{player_name}' (id={player_id})"
                         ));
+                    }
+                }
+                MenuSessionAction::SendChat(text) => {
+                    let payload =
+                        gottwoapples_mp_proto::EventPayload::Chat { text: text.clone() };
+                    if bridge.send_reliable_event(payload) {
+                        let snap = bridge.read_ui_snapshot().session;
+                        let me = if snap.local_player_name.is_empty() {
+                            ctrl.config.player_name.clone()
+                        } else {
+                            snap.local_player_name
+                        };
+                        crate::chat::push_line(&me, &text, Instant::now());
+                        ctrl.refresh_hud();
+                    } else {
+                        logger.warn("Chat message not sent (not connected or queue full)");
                     }
                 }
             }

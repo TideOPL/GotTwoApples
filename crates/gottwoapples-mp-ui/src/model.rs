@@ -11,6 +11,8 @@
 pub struct Hud {
     pub top_left: String,
     pub bottom_right: String,
+    /// Recent chat lines (`"Name: message"`), oldest first, drawn on the left.
+    pub chat: Vec<String>,
 }
 
 impl Hud {
@@ -18,7 +20,14 @@ impl Hud {
         Self {
             top_left: top_left.into(),
             bottom_right: bottom_right.into(),
+            chat: Vec::new(),
         }
+    }
+
+    /// Same HUD with `chat` lines attached.
+    pub fn with_chat(mut self, chat: Vec<String>) -> Self {
+        self.chat = chat;
+        self
     }
 
     /// Formats the canonical top-left status string: `46 ms · 3/8 · Host: Tide`.
@@ -37,12 +46,13 @@ impl Hud {
         Self {
             top_left: Self::format_status(ping_ms, players, max_players, host_name),
             bottom_right: format!("MP {version}"),
+            chat: Vec::new(),
         }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.top_left.is_empty() && self.bottom_right.is_empty()
+        self.top_left.is_empty() && self.bottom_right.is_empty() && self.chat.is_empty()
     }
 }
 
