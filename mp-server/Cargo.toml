@@ -1,0 +1,19 @@
+[package]
+name = "gottwoapples-mp-server"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "GotTwoApples MP v3 session server (UDP + Cloudflare Tunnel WSS, immediate 30 Hz relay, reliable events, INFO query), usable in-process and standalone."
+
+[lib]
+name = "gottwoapples_mp_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gottwoapples-mp-server"
+path = "src/main.rs"
+
+[dependencies]
+gottwoapples-mp-proto = { path = "../crates/gottwoapples-mp-proto" }
+log = "0.4"

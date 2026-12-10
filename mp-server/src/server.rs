@@ -1,0 +1,1303 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Pure protocol v3 session state machine (`Server`) with zero socket dependencies.
+//!
+//! All state transitions take an explicit `now: Instant` and return outbound `(SocketAddr, Vec<u8>)`
+//! datagrams, making the core server logic deterministic and straightforward to test both in-memory
+//! and behind real UDP / WebSocket transports.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use gottwoapples_mp_proto::{
+    Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, Header, Hello, InfoRequest,
+    InfoResponse, MAX_REASON_BYTES, MP_VERSION, PROTO_VERSION, Packet, PacketType, Payload, Ping,
+    PlayerState, PlayerStateMsg, Pong, Refuse, RefuseReason, ReliableChannel, ReliableEventsMsg,
+    VehicleState, Welcome, seq_newer, version_mismatch_message,
+};
+
+use crate::config::{Config, sanitize_player_name, truncate_utf8};
+use crate::registry::EntityRegistry;
+use crate::session_events::{
+    RosterEntry, encode_player_joined, encode_player_left, encode_roster_events,
+};
+
+/// An outbound datagram addressed to either a real UDP peer or a synthetic `127.0.2.x` WS peer.
+pub type Datagram = (SocketAddr, Vec<u8>);
+
+/// Minimum interval between version-mismatch refusal packets to the same address.
+const REFUSAL_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Public server metadata snapshot returned by [`Server::info`] and [`crate::ServerHandle::info`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub name: String,
+    pub host_name: String,
+    pub players: u8,
+    pub max_players: u8,
+    pub mp_version: String,
+    pub proto_version: u8,
+    pub public: bool,
+    pub uses_tunnel: bool,
+    pub port: u16,
+    pub ws_port: Option<u16>,
+    pub tunnel_url: Option<String>,
+}
+
+/// Connected client state tracked by [`Server`].
+#[derive(Clone, Debug)]
+pub struct Client {
+    pub id: u16,
+    pub session_token: u32,
+    pub hello_nonce: u32,
+    pub name: String,
+    pub addr: SocketAddr,
+    pub caps: u32,
+    pub joined: Instant,
+    pub last_rx: Instant,
+    pub last_player_seq: Option<u16>,
+    pub last_vehicle_seq: HashMap<u32, u16>,
+    pub last_state: Option<PlayerState>,
+    pub reliable: ReliableChannel,
+    pub needs_reliable_ack: bool,
+    /// Smoothed round-trip time in milliseconds (`0` until first sample).
+    pub ping_ms: u16,
+    srtt_ms: Option<f64>,
+    pending_ping: Option<(u32, Instant)>,
+    next_ping_at: Instant,
+    pub packets_rx: u64,
+}
+
+impl Client {
+    pub fn pos(&self) -> Option<[f32; 3]> {
+        self.last_state.map(|s| s.pos)
+    }
+}
+
+/// Deterministic GotTwoApples MP v3 session server.
+pub struct Server {
+    pub cfg: Config,
+    pub clients: Vec<Client>,
+    pub registry: EntityRegistry,
+    pub started: Instant,
+    next_player_id: u16,
+    next_session_token: u32,
+    next_ping_nonce: u32,
+    roster_generation: u32,
+    next_roster_at: Instant,
+    refused_at: HashMap<SocketAddr, Instant>,
+    ws_port: Option<u16>,
+    tunnel_url: Option<String>,
+}
+
+impl Server {
+    /// Creates a new protocol v3 server instance using `cfg` and start clock `now`.
+    pub fn new(cfg: Config, now: Instant) -> Self {
+        let next_roster_at = now + cfg.roster_interval;
+        // Mix start address/time bits for non-predictable initial session tokens without extra crates.
+        let seed = (now.elapsed().as_nanos() as u32) ^ 0x5A3C_91E7;
+        Self {
+            cfg,
+            clients: Vec::new(),
+            registry: EntityRegistry::new(),
+            started: now,
+            next_player_id: 0,
+            next_session_token: seed.max(1),
+            next_ping_nonce: 1,
+            roster_generation: 0,
+            next_roster_at,
+            refused_at: HashMap::new(),
+            ws_port: None,
+            tunnel_url: None,
+        }
+    }
+
+    /// Updates transport runtime metadata (bound UDP port, loopback WS port, active tunnel URL).
+    pub fn set_transport_meta(&mut self, port: u16, ws_port: Option<u16>, tunnel_url: Option<String>) {
+        self.cfg.port = port;
+        self.ws_port = ws_port;
+        self.tunnel_url = tunnel_url;
+    }
+
+    /// Server monotonic clock in milliseconds (`u64` for [`ReliableChannel`]).
+    #[inline]
+    pub fn server_time_ms_u64(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_millis() as u64
+    }
+
+    /// Server monotonic clock in milliseconds (`u32`, wrapping, for wire headers).
+    #[inline]
+    pub fn server_time_ms(&self, now: Instant) -> u32 {
+        self.server_time_ms_u64(now) as u32
+    }
+
+    /// Effective host name: configured `cfg.host_name` if non-empty, else the first connected player.
+    pub fn host_name(&self) -> String {
+        if let Some(ref configured) = self.cfg.host_name {
+            let trimmed = configured.trim();
+            if !trimmed.is_empty() {
+                return truncate_utf8(trimmed, gottwoapples_mp_proto::MAX_NAME_BYTES);
+            }
+        }
+        self.clients
+            .iter()
+            .min_by_key(|c| c.joined)
+            .map(|c| c.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether this server is configured/running in Cloudflare Tunnel mode.
+    #[inline]
+    pub fn uses_tunnel(&self) -> bool {
+        self.cfg.tunnel || self.tunnel_url.is_some()
+    }
+
+    /// Returns a snapshot of the server's public metadata.
+    pub fn info(&self) -> ServerInfo {
+        ServerInfo {
+            name: self.cfg.name.clone(),
+            host_name: self.host_name(),
+            players: self.clients.len().min(255) as u8,
+            max_players: self.cfg.max_players,
+            mp_version: MP_VERSION.to_owned(),
+            proto_version: PROTO_VERSION,
+            public: self.cfg.public,
+            uses_tunnel: self.uses_tunnel(),
+            port: self.cfg.port,
+            ws_port: self.ws_port,
+            tunnel_url: self.tunnel_url.clone(),
+        }
+    }
+
+    /// Returns the current sorted roster `(id, name, ping_ms)`.
+    pub fn roster(&self) -> Vec<RosterEntry> {
+        let mut entries: Vec<RosterEntry> = self
+            .clients
+            .iter()
+            .map(|c| RosterEntry {
+                player_id: c.id,
+                name: c.name.clone(),
+                ping_ms: c.ping_ms,
+            })
+            .collect();
+        entries.sort_by_key(|e| e.player_id);
+        entries
+    }
+
+    pub fn client(&self, id: u16) -> Option<&Client> {
+        self.clients.iter().find(|c| c.id == id)
+    }
+
+    pub fn client_by_addr(&self, addr: SocketAddr) -> Option<usize> {
+        self.clients.iter().position(|c| c.addr == addr)
+    }
+
+    fn alloc_player_id(&mut self) -> u16 {
+        loop {
+            self.next_player_id = self.next_player_id.wrapping_add(1);
+            if self.next_player_id != 0 && !self.clients.iter().any(|c| c.id == self.next_player_id)
+            {
+                return self.next_player_id;
+            }
+        }
+    }
+
+    fn alloc_session_token(&mut self) -> u32 {
+        loop {
+            // Simple xorshift32 step so tokens vary cleanly without external RNG crates.
+            let mut x = self.next_session_token;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            if x == 0 {
+                x = 1;
+            }
+            self.next_session_token = x;
+            if !self.clients.iter().any(|c| c.session_token == x) {
+                return x;
+            }
+        }
+    }
+
+    fn alloc_ping_nonce(&mut self) -> u32 {
+        let n = self.next_ping_nonce;
+        self.next_ping_nonce = self.next_ping_nonce.wrapping_add(1).max(1);
+        n
+    }
+
+    fn unique_name(&self, raw: &str) -> String {
+        let base = sanitize_player_name(raw);
+        if !self.clients.iter().any(|c| c.name.eq_ignore_ascii_case(&base)) {
+            return base;
+        }
+        for n in 2u32..=9999 {
+            let suffix = format!(" ({n})");
+            let prefix = truncate_utf8(
+                &base,
+                gottwoapples_mp_proto::MAX_NAME_BYTES.saturating_sub(suffix.len()),
+            );
+            let candidate = format!("{prefix}{suffix}");
+            if !self
+                .clients
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&candidate))
+            {
+                return candidate;
+            }
+        }
+        base
+    }
+
+    /// Processes one incoming datagram from `src` and returns all outbound datagrams to send
+    /// immediately (never delaying `PlayerState` or `VehicleState` for a periodic tick).
+    pub fn on_datagram(&mut self, src: SocketAddr, buf: &[u8], now: Instant) -> Vec<Datagram> {
+        let pkt = match Packet::decode(buf) {
+            Ok(p) => p,
+            Err(DecodeError::VersionMismatch { found, expected }) => {
+                return self.refuse_wire_version(src, found, expected, now);
+            }
+            Err(err) => {
+                self.cfg.logger.debug(format!("Ignoring malformed packet from {src}: {err}"));
+                return Vec::new();
+            }
+        };
+
+        let header = pkt.header;
+        match pkt.payload {
+            Payload::InfoRequest(req) => self.on_info_request(src, req, now),
+            Payload::Hello(hello) => self.on_hello(src, header, hello, now),
+            Payload::Ping(ping) => self.on_ping(src, header, ping, now),
+            Payload::Pong(pong) => {
+                self.on_pong(src, header, pong, now);
+                Vec::new()
+            }
+            Payload::Bye(bye) => self.on_bye(src, header, bye, now),
+            Payload::PlayerState(msg) => self.on_player_state(src, header, msg, now),
+            Payload::VehicleState(vstate) => self.on_vehicle_state(src, header, vstate, now),
+            Payload::ReliableEvents(msg) => self.on_reliable_events(src, header, msg, now),
+            Payload::AckOnly => {
+                self.on_ack_only(src, header, now);
+                Vec::new()
+            }
+            Payload::EntityAdmitRequest(req) => self.on_entity_admit_request(src, header, req, now),
+            Payload::EntityState(msg) => self.on_entity_state(src, header, msg, now),
+            // Server-to-client packets ignored if received from a client.
+            Payload::Welcome(_)
+            | Payload::Refuse(_)
+            | Payload::InfoResponse(_)
+            | Payload::EntityAdmitted(_)
+            | Payload::EntityOwnerChange(_)
+            | Payload::EntityDespawn(_)
+            | Payload::EntityListDigest(_) => Vec::new(),
+        }
+    }
+
+    fn refuse_wire_version(
+        &mut self,
+        src: SocketAddr,
+        found: u8,
+        expected: u8,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        if let Some(&last) = self.refused_at.get(&src)
+            && now.saturating_duration_since(last) < REFUSAL_COOLDOWN
+        {
+            return Vec::new();
+        }
+        self.refused_at.insert(src, now);
+        let msg = truncate_utf8(&version_mismatch_message(expected, found), MAX_REASON_BYTES);
+        self.cfg
+            .logger
+            .warn(format!("Rejected {src} due to protocol version mismatch (found v{found}, expected v{expected})."));
+        let pkt = Packet::new(
+            0,
+            0,
+            0,
+            self.server_time_ms(now),
+            Payload::Refuse(Refuse { reason: RefuseReason::VersionMismatch, message: msg }),
+        );
+        match pkt.encode() {
+            Ok(bytes) => vec![(src, bytes)],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn refuse_simple(
+        &self,
+        src: SocketAddr,
+        reason: RefuseReason,
+        message: String,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let pkt = Packet::new(
+            0,
+            0,
+            0,
+            self.server_time_ms(now),
+            Payload::Refuse(Refuse {
+                reason,
+                message: truncate_utf8(&message, MAX_REASON_BYTES),
+            }),
+        );
+        match pkt.encode() {
+            Ok(bytes) => vec![(src, bytes)],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn on_info_request(&self, src: SocketAddr, req: InfoRequest, now: Instant) -> Vec<Datagram> {
+        let resp = InfoResponse {
+            nonce: req.nonce,
+            server_name: self.cfg.name.clone(),
+            host_name: self.host_name(),
+            players: self.clients.len().min(255) as u8,
+            max_players: self.cfg.max_players,
+            mp_version: MP_VERSION.to_owned(),
+            public: self.cfg.public,
+            uses_tunnel: self.uses_tunnel(),
+        };
+        let pkt = Packet::new(
+            0,
+            0,
+            0,
+            self.server_time_ms(now),
+            Payload::InfoResponse(resp),
+        );
+        match pkt.encode() {
+            Ok(bytes) => vec![(src, bytes)],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn mp_version_compatible(&self, client_ver: &str) -> bool {
+        if self.cfg.strict_mp_version {
+            return client_ver == MP_VERSION;
+        }
+        if client_ver.is_empty() || client_ver == MP_VERSION {
+            return true;
+        }
+        let our_major = MP_VERSION.split('.').next();
+        let their_major = client_ver.split('.').next();
+        our_major.is_some() && our_major == their_major
+    }
+
+    fn on_hello(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        hello: Hello,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        if !self.mp_version_compatible(&hello.mp_version) {
+            let msg = format!(
+                "MP version mismatch: client is {}, server requires {}.",
+                hello.mp_version, MP_VERSION
+            );
+            self.cfg.logger.warn(format!("Refused {src}: {msg}"));
+            return self.refuse_simple(src, RefuseReason::VersionMismatch, msg, now);
+        }
+
+        if (hello.caps & self.cfg.required_caps) != self.cfg.required_caps {
+            let msg = format!(
+                "Capability mismatch: client 0x{:08x} lacks required 0x{:08x}.",
+                hello.caps, self.cfg.required_caps
+            );
+            self.cfg.logger.warn(format!("Refused {src}: {msg}"));
+            return self.refuse_simple(src, RefuseReason::VersionMismatch, msg, now);
+        }
+
+        let now_ms = self.server_time_ms_u64(now);
+
+        // Idempotent resend of HELLO (e.g. WELCOME was dropped).
+        if let Some(idx) = self
+            .clients
+            .iter()
+            .position(|c| c.addr == src && c.hello_nonce == hello.nonce)
+        {
+            self.clients[idx].last_rx = now;
+            self.clients[idx].reliable.process_header(&header, now_ms);
+            return self.encode_welcome_for(idx, now).into_iter().collect();
+        }
+
+        let mut out = Vec::new();
+
+        // Same endpoint reconnecting with a new nonce: replace prior session cleanly.
+        if let Some(old_idx) = self.client_by_addr(src) {
+            out.extend(self.remove_client(old_idx, ByeReason::Leaving, now));
+        }
+
+        if self.clients.len() >= usize::from(self.cfg.max_players) {
+            self.cfg
+                .logger
+                .info(format!("Refused {src} ({}): server full.", hello.player_name));
+            out.extend(self.refuse_simple(src, RefuseReason::ServerFull, String::new(), now));
+            return out;
+        }
+
+        let id = self.alloc_player_id();
+        let session_token = self.alloc_session_token();
+        let name = self.unique_name(&hello.player_name);
+        let negotiated_caps = hello.caps & self.cfg.server_caps;
+
+        let mut reliable = ReliableChannel::new();
+        reliable.process_header(&header, now_ms);
+
+        let existing_players: Vec<(u16, String)> =
+            self.clients.iter().map(|c| (c.id, c.name.clone())).collect();
+
+        self.clients.push(Client {
+            id,
+            session_token,
+            hello_nonce: hello.nonce,
+            name: name.clone(),
+            addr: src,
+            caps: negotiated_caps,
+            joined: now,
+            last_rx: now,
+            last_player_seq: None,
+            last_vehicle_seq: HashMap::new(),
+            last_state: None,
+            reliable,
+            needs_reliable_ack: false,
+            ping_ms: 0,
+            srtt_ms: None,
+            pending_ping: None,
+            next_ping_at: now + self.cfg.ping_interval,
+            packets_rx: 1,
+        });
+        let new_idx = self.clients.len() - 1;
+
+        self.cfg.logger.info(format!(
+            "Player '{name}' (id={id}) joined from {src} ({}/{} players).",
+            self.clients.len(),
+            self.cfg.max_players
+        ));
+
+        if let Some(d) = self.encode_welcome_for(new_idx, now) {
+            out.push(d);
+        }
+
+        // Send an immediate RTT probe to the new client.
+        if let Some(d) = self.send_ping_to(new_idx, now) {
+            out.push(d);
+        }
+
+        // Broadcast PlayerJoined for the newcomer to every other connected client.
+        let join_ev = encode_player_joined(id, &name);
+        for i in 0..self.clients.len() {
+            if i == new_idx {
+                continue;
+            }
+            self.clients[i].reliable.enqueue(0, join_ev.clone());
+            out.extend(self.flush_reliable_for(i, now));
+        }
+
+        // Inform the newly joined client of players already in the session.
+        if !existing_players.is_empty() {
+            for (pid, pname) in existing_players {
+                self.clients[new_idx]
+                    .reliable
+                    .enqueue(0, encode_player_joined(pid, &pname));
+            }
+            out.extend(self.flush_reliable_for(new_idx, now));
+        }
+
+        out
+    }
+
+    fn encode_welcome_for(&mut self, idx: usize, now: Instant) -> Option<Datagram> {
+        let now_ms = self.server_time_ms_u64(now);
+        let host_name = self.host_name();
+        let c = &mut self.clients[idx];
+        let header = c.reliable.build_header(PacketType::Welcome, now_ms);
+        c.needs_reliable_ack = false;
+        let welcome = Welcome {
+            nonce: c.hello_nonce,
+            session_token: c.session_token,
+            player_id: c.id,
+            server_name: self.cfg.name.clone(),
+            host_player_name: host_name,
+            max_players: self.cfg.max_players,
+            player_tick_hz: self.cfg.player_tick_hz,
+            vehicle_tick_hz: self.cfg.vehicle_tick_hz,
+            traffic_tick_hz: self.cfg.traffic_tick_hz,
+            server_time_ms: now_ms as u32,
+            caps: c.caps,
+        };
+        let pkt = Packet { header, payload: Payload::Welcome(welcome) };
+        pkt.encode().ok().map(|b| (c.addr, b))
+    }
+
+    fn send_ping_to(&mut self, idx: usize, now: Instant) -> Option<Datagram> {
+        let nonce = self.alloc_ping_nonce();
+        let now_ms = self.server_time_ms_u64(now);
+        let ping_interval = self.cfg.ping_interval;
+        let c = &mut self.clients[idx];
+        c.pending_ping = Some((nonce, now));
+        c.next_ping_at = now + ping_interval;
+        let header = c.reliable.build_header(PacketType::Ping, now_ms);
+        c.needs_reliable_ack = false;
+        let pkt = Packet {
+            header,
+            payload: Payload::Ping(Ping { client_time_ms: now_ms as u32, nonce }),
+        };
+        pkt.encode().ok().map(|b| (c.addr, b))
+    }
+
+    fn on_ping(&mut self, src: SocketAddr, header: Header, ping: Ping, now: Instant) -> Vec<Datagram> {
+        let now_ms = self.server_time_ms_u64(now);
+        let rx_ts = now_ms as u32;
+        if let Some(idx) = self.client_by_addr(src) {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            let out_hdr = c.reliable.build_header(PacketType::Pong, now_ms);
+            c.needs_reliable_ack = false;
+            let pkt = Packet {
+                header: out_hdr,
+                payload: Payload::Pong(Pong {
+                    client_time_ms: ping.client_time_ms,
+                    server_rx_ms: rx_ts,
+                    server_tx_ms: rx_ts,
+                    nonce: ping.nonce,
+                }),
+            };
+            return pkt.encode().ok().map(|b| (src, b)).into_iter().collect();
+        }
+        // Unconnected ping probe: still answer cleanly so latency tools work.
+        let pkt = Packet::new(
+            0,
+            0,
+            0,
+            rx_ts,
+            Payload::Pong(Pong {
+                client_time_ms: ping.client_time_ms,
+                server_rx_ms: rx_ts,
+                server_tx_ms: rx_ts,
+                nonce: ping.nonce,
+            }),
+        );
+        pkt.encode().ok().map(|b| (src, b)).into_iter().collect()
+    }
+
+    fn on_pong(&mut self, src: SocketAddr, header: Header, pong: Pong, now: Instant) {
+        let Some(idx) = self.client_by_addr(src) else { return };
+        let now_ms = self.server_time_ms_u64(now);
+        let c = &mut self.clients[idx];
+        c.last_rx = now;
+        c.packets_rx += 1;
+        c.reliable.process_header(&header, now_ms);
+        if let Some((expected_nonce, sent_at)) = c.pending_ping
+            && expected_nonce == pong.nonce
+        {
+            c.pending_ping = None;
+            let sample_ms = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
+            let next_srtt = match c.srtt_ms {
+                None => sample_ms,
+                Some(prev) => 0.75 * prev + 0.25 * sample_ms,
+            };
+            c.srtt_ms = Some(next_srtt);
+            c.ping_ms = next_srtt.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        } else {
+            Self::sync_reliable_rtt(c);
+        }
+    }
+
+    fn sync_reliable_rtt(c: &mut Client) {
+        if c.srtt_ms.is_none()
+            && let Some(srtt) = c.reliable.srtt_ms()
+        {
+            c.ping_ms = srtt.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        }
+    }
+
+    fn on_bye(&mut self, src: SocketAddr, header: Header, bye: Bye, now: Instant) -> Vec<Datagram> {
+        let idx = self.client_by_addr(src).or_else(|| {
+            (bye.session_token != 0)
+                .then(|| self.clients.iter().position(|c| c.session_token == bye.session_token))
+                .flatten()
+        });
+        let Some(idx) = idx else { return Vec::new() };
+        if bye.session_token != 0 && self.clients[idx].session_token != bye.session_token {
+            return Vec::new();
+        }
+        let now_ms = self.server_time_ms_u64(now);
+        self.clients[idx].reliable.process_header(&header, now_ms);
+        self.remove_client(idx, bye.reason, now)
+    }
+
+    fn on_ack_only(&mut self, src: SocketAddr, header: Header, now: Instant) {
+        let Some(idx) = self.client_by_addr(src) else { return };
+        let now_ms = self.server_time_ms_u64(now);
+        let c = &mut self.clients[idx];
+        c.last_rx = now;
+        c.packets_rx += 1;
+        c.reliable.process_header(&header, now_ms);
+        Self::sync_reliable_rtt(c);
+    }
+
+    /// Immediately relays a `PlayerState` to every other permitted client, preserving the
+    /// sender's `header.seq` and `header.timestamp_ms` verbatim.
+    fn on_player_state(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        mut msg: PlayerStateMsg,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let sender_id = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            if c.last_player_seq.is_some_and(|last| !seq_newer(header.seq, last)) {
+                return Vec::new();
+            }
+            c.last_player_seq = Some(header.seq);
+            c.last_state = Some(msg.state);
+            c.id
+        };
+
+        msg.player_id = sender_id;
+        let relay_pkt = Packet {
+            header: Header::new(
+                PacketType::PlayerState,
+                header.seq,
+                0,
+                0,
+                header.timestamp_ms,
+            ),
+            payload: Payload::PlayerState(msg),
+        };
+        let Ok(base_bytes) = relay_pkt.encode() else {
+            return Vec::new();
+        };
+
+        self.relay_state_bytes(sender_id, msg.state.pos, &base_bytes)
+    }
+
+    /// Immediately relays a `VehicleState` to every other permitted client, preserving the
+    /// sender's `header.seq` and `header.timestamp_ms` verbatim.
+    fn on_vehicle_state(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        mut vstate: VehicleState,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let sender_id = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            if c.last_vehicle_seq
+                .get(&vstate.net_id)
+                .is_some_and(|&last| !seq_newer(header.seq, last))
+            {
+                return Vec::new();
+            }
+            c.last_vehicle_seq.insert(vstate.net_id, header.seq);
+            c.id
+        };
+
+        vstate.owner_id = sender_id;
+        let relay_pkt = Packet {
+            header: Header::new(
+                PacketType::VehicleState,
+                header.seq,
+                0,
+                0,
+                header.timestamp_ms,
+            ),
+            payload: Payload::VehicleState(vstate),
+        };
+        let Ok(base_bytes) = relay_pkt.encode() else {
+            return Vec::new();
+        };
+
+        self.relay_state_bytes(sender_id, vstate.pos, &base_bytes)
+    }
+
+    /// Fans out an already-encoded state datagram to all other clients that pass the optional
+    /// distance culling hook, patching each recipient's `(ack, ack_bits)` into header bytes `8..14`.
+    fn relay_state_bytes(
+        &self,
+        sender_id: u16,
+        subject_pos: [f32; 3],
+        base_bytes: &[u8],
+    ) -> Vec<Datagram> {
+        let mut out = Vec::with_capacity(self.clients.len().saturating_sub(1));
+        for other in &self.clients {
+            if other.id == sender_id {
+                continue;
+            }
+            if !self
+                .cfg
+                .should_relay(sender_id, other.id, subject_pos, other.pos())
+            {
+                continue;
+            }
+            let mut bytes = base_bytes.to_vec();
+            let (ack, ack_bits) = other.reliable.ack_state();
+            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
+            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            out.push((other.addr, bytes));
+        }
+        out
+    }
+
+    fn on_reliable_events(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        msg: ReliableEventsMsg,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+
+        let (sender_id, delivered) = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.needs_reliable_ack = true;
+            let evs = c.reliable.on_receive(&header, &msg.events, now_ms);
+            Self::sync_reliable_rtt(c);
+            (c.id, evs)
+        };
+
+        let mut out = Vec::new();
+
+        if !delivered.is_empty() {
+            for i in 0..self.clients.len() {
+                if self.clients[i].id == sender_id {
+                    continue;
+                }
+                for ev in &delivered {
+                    // Stamp authoritative non-zero sender_id; per-recipient ReliableChannel
+                    // assigns monotonic per-sender event_seq starting at 0 for each recipient.
+                    self.clients[i].reliable.enqueue(sender_id, ev.payload.clone());
+                }
+                out.extend(self.flush_reliable_for(i, now));
+            }
+        }
+
+        // Flush any due reliable packets for the sender; if none were sent, emit an immediate AckOnly.
+        out.extend(self.flush_reliable_for(idx, now));
+        if self.clients[idx].needs_reliable_ack {
+            if let Some(pkt) = self.clients[idx].reliable.poll_ack_packet(now_ms)
+                && let Ok(bytes) = pkt.encode()
+            {
+                out.push((self.clients[idx].addr, bytes));
+            }
+            self.clients[idx].needs_reliable_ack = false;
+        }
+
+        out
+    }
+
+    fn on_entity_admit_request(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        req: gottwoapples_mp_proto::EntityAdmitRequest,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let sender_id = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            c.id
+        };
+
+        let Some(admitted) = self.registry.admit(sender_id, req, now) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::with_capacity(self.clients.len());
+        for c in &mut self.clients {
+            let payload = if c.id == sender_id {
+                admitted
+            } else {
+                EntityAdmitted { local_token: 0, ..admitted }
+            };
+            let hdr = c.reliable.build_header(PacketType::EntityAdmitted, now_ms);
+            c.needs_reliable_ack = false;
+            let pkt = Packet { header: hdr, payload: Payload::EntityAdmitted(payload) };
+            if let Ok(bytes) = pkt.encode() {
+                out.push((c.addr, bytes));
+            }
+        }
+        out
+    }
+
+    fn on_entity_state(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        msg: EntityStateMsg,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let sender_id = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            c.id
+        };
+
+        let accepted = self.registry.update_states(sender_id, &msg, now);
+        if accepted.is_empty() {
+            return Vec::new();
+        }
+        let relay = EntityStateMsg { entries: accepted };
+        let base_pkt = Packet {
+            header: Header::new(PacketType::EntityState, header.seq, 0, 0, header.timestamp_ms),
+            payload: Payload::EntityState(relay),
+        };
+        let Ok(base_bytes) = base_pkt.encode() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(self.clients.len().saturating_sub(1));
+        for other in &self.clients {
+            if other.id == sender_id {
+                continue;
+            }
+            let mut bytes = base_bytes.clone();
+            let (ack, ack_bits) = other.reliable.ack_state();
+            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
+            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            out.push((other.addr, bytes));
+        }
+        out
+    }
+
+    fn flush_reliable_for(&mut self, idx: usize, now: Instant) -> Vec<Datagram> {
+        let now_ms = self.server_time_ms_u64(now);
+        let c = &mut self.clients[idx];
+        let pkts = c.reliable.poll_send(now_ms);
+        if !pkts.is_empty() {
+            c.needs_reliable_ack = false;
+        }
+        let addr = c.addr;
+        pkts.into_iter()
+            .filter_map(|p| p.encode().ok().map(|b| (addr, b)))
+            .collect()
+    }
+
+    /// Removes client `idx`, broadcasts a reliable `PlayerLeft` event, and transfers/despawns
+    /// any traffic entities owned by that player.
+    fn remove_client(&mut self, idx: usize, reason: ByeReason, now: Instant) -> Vec<Datagram> {
+        let leaving = self.clients.remove(idx);
+        let now_ms = self.server_time_ms_u64(now);
+
+        self.cfg.logger.info(format!(
+            "Player '{}' (id={}) left ({reason:?}). {}/{} players.",
+            leaving.name,
+            leaving.id,
+            self.clients.len(),
+            self.cfg.max_players
+        ));
+
+        let mut out = Vec::new();
+        let leave_ev = encode_player_left(leaving.id, &leaving.name, reason);
+        for i in 0..self.clients.len() {
+            self.clients[i].reliable.forget_sender(leaving.id);
+            self.clients[i].reliable.enqueue(0, leave_ev.clone());
+            out.extend(self.flush_reliable_for(i, now));
+        }
+
+        // Transfer or despawn traffic entities owned by the departing player.
+        let remaining: Vec<(u16, Option<[f32; 3]>)> =
+            self.clients.iter().map(|c| (c.id, c.pos())).collect();
+        let outcome = self.registry.on_player_leave(leaving.id, &remaining);
+        for change in outcome.owner_changes {
+            for c in &mut self.clients {
+                let hdr = c
+                    .reliable
+                    .build_header(PacketType::EntityOwnerChange, now_ms);
+                c.needs_reliable_ack = false;
+                let pkt = Packet { header: hdr, payload: Payload::EntityOwnerChange(change) };
+                if let Ok(bytes) = pkt.encode() {
+                    out.push((c.addr, bytes));
+                }
+            }
+        }
+        for despawn in outcome.despawns {
+            for c in &mut self.clients {
+                let hdr = c.reliable.build_header(PacketType::EntityDespawn, now_ms);
+                c.needs_reliable_ack = false;
+                let pkt = Packet { header: hdr, payload: Payload::EntityDespawn(despawn) };
+                if let Ok(bytes) = pkt.encode() {
+                    out.push((c.addr, bytes));
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Kicks a connected player by `player_id` with an optional message.
+    /// Returns outbound datagrams (Refuse + Bye to the kicked client, plus leave/ownership updates
+    /// to remaining clients).
+    pub fn kick(
+        &mut self,
+        player_id: u16,
+        reason: Option<&str>,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.clients.iter().position(|c| c.id == player_id) else {
+            return Vec::new();
+        };
+        let now_ms = self.server_time_ms_u64(now);
+        let addr = self.clients[idx].addr;
+        let msg = truncate_utf8(reason.unwrap_or(""), MAX_REASON_BYTES);
+
+        let mut out = Vec::new();
+        let refuse_hdr = self.clients[idx]
+            .reliable
+            .build_header(PacketType::Refuse, now_ms);
+        if let Ok(bytes) = (Packet {
+            header: refuse_hdr,
+            payload: Payload::Refuse(Refuse { reason: RefuseReason::Kicked, message: msg }),
+        })
+        .encode()
+        {
+            out.push((addr, bytes));
+        }
+
+        let bye_hdr = self.clients[idx]
+            .reliable
+            .build_header(PacketType::Bye, now_ms);
+        if let Ok(bytes) = (Packet {
+            header: bye_hdr,
+            payload: Payload::Bye(Bye { reason: ByeReason::Kicked, session_token: 0 }),
+        })
+        .encode()
+        {
+            out.push((addr, bytes));
+        }
+
+        out.extend(self.remove_client(idx, ByeReason::Kicked, now));
+        out
+    }
+
+    /// Kicks a connected player by case-insensitive display name.
+    pub fn kick_by_name(
+        &mut self,
+        name: &str,
+        reason: Option<&str>,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(id) = self
+            .clients
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .map(|c| c.id)
+        else {
+            return Vec::new();
+        };
+        self.kick(id, reason, now)
+    }
+
+    /// Runs periodic maintenance:
+    /// - disconnects clients silent for `>= cfg.timeout` (default 10 s);
+    /// - resends unacknowledged reliable events whose RTO expired;
+    /// - sends periodic `PING` probes for server-side RTT measurement;
+    /// - broadcasts the compact roster `(id, name, ping_ms)` about once a second.
+    ///
+    /// Note: `PlayerState` and `VehicleState` are NEVER queued or held for `tick()`.
+    pub fn tick(&mut self, now: Instant) -> Vec<Datagram> {
+        let mut out = Vec::new();
+        let now_ms = self.server_time_ms_u64(now);
+
+        // 1. Check client timeouts.
+        let timed_out_ids: Vec<u16> = self
+            .clients
+            .iter()
+            .filter(|c| now.saturating_duration_since(c.last_rx) >= self.cfg.timeout)
+            .map(|c| c.id)
+            .collect();
+        for pid in timed_out_ids {
+            if let Some(idx) = self.clients.iter().position(|c| c.id == pid) {
+                let addr = self.clients[idx].addr;
+                let hdr = self.clients[idx]
+                    .reliable
+                    .build_header(PacketType::Bye, now_ms);
+                if let Ok(bytes) = (Packet {
+                    header: hdr,
+                    payload: Payload::Bye(Bye { reason: ByeReason::Timeout, session_token: 0 }),
+                })
+                .encode()
+                {
+                    out.push((addr, bytes));
+                }
+                out.extend(self.remove_client(idx, ByeReason::Timeout, now));
+            }
+        }
+
+        // 2. Send periodic PING probes to measure per-client RTT.
+        for i in 0..self.clients.len() {
+            if now >= self.clients[i].next_ping_at
+                && let Some(d) = self.send_ping_to(i, now)
+            {
+                out.push(d);
+            }
+        }
+
+        // 3. Broadcast compact roster roughly once per second.
+        if !self.clients.is_empty() && now >= self.next_roster_at {
+            self.next_roster_at = now + self.cfg.roster_interval;
+            self.roster_generation = self.roster_generation.wrapping_add(1);
+            let roster = self.roster();
+            let payloads = encode_roster_events(self.roster_generation, &roster);
+            for i in 0..self.clients.len() {
+                for p in &payloads {
+                    self.clients[i].reliable.enqueue(0, p.clone());
+                }
+            }
+        }
+
+        // 4. Flush due reliable events (new roster entries + retransmissions under packet loss).
+        for i in 0..self.clients.len() {
+            out.extend(self.flush_reliable_for(i, now));
+        }
+
+        // 5. Prune stale refusal timestamps occasionally.
+        if self.refused_at.len() > 256 {
+            self.refused_at
+                .retain(|_, &mut t| now.saturating_duration_since(t) < Duration::from_secs(60));
+        }
+
+        out
+    }
+
+    /// Notifies all connected clients of server shutdown and clears session state.
+    pub fn stop_all(&mut self, now: Instant) -> Vec<Datagram> {
+        let now_ms = self.server_time_ms_u64(now);
+        let mut out = Vec::with_capacity(self.clients.len());
+        for c in &mut self.clients {
+            let hdr = c.reliable.build_header(PacketType::Bye, now_ms);
+            let pkt = Packet {
+                header: hdr,
+                payload: Payload::Bye(Bye {
+                    reason: ByeReason::ServerShutdown,
+                    session_token: 0,
+                }),
+            };
+            if let Ok(bytes) = pkt.encode() {
+                out.push((c.addr, bytes));
+            }
+        }
+        self.clients.clear();
+        self.registry.clear();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_events::{SessionEvent, decode_session_event};
+    use gottwoapples_mp_proto::{EventPayload, caps};
+
+    fn addr(n: u8) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 30_000 + u16::from(n)))
+    }
+
+    fn decode_for(out: &[Datagram], target: SocketAddr) -> Vec<Packet> {
+        out.iter()
+            .filter(|(a, _)| *a == target)
+            .filter_map(|(_, b)| Packet::decode(b).ok())
+            .collect()
+    }
+
+    fn hello_bytes(nonce: u32, name: &str) -> Vec<u8> {
+        Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce,
+                mp_version: MP_VERSION.into(),
+                player_name: name.into(),
+                caps: caps::ALL_V3,
+            }),
+        )
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn duplicate_names_are_uniquified_and_first_player_becomes_host() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        let _ = srv.on_datagram(addr(1), &hello_bytes(10, "Alice"), t0);
+        let out2 = srv.on_datagram(addr(2), &hello_bytes(20, "Alice"), t0 + Duration::from_millis(5));
+        let _ = srv.on_datagram(addr(3), &hello_bytes(30, "alice"), t0 + Duration::from_millis(10));
+
+        assert_eq!(srv.clients.len(), 3);
+        assert_eq!(srv.clients[0].name, "Alice");
+        assert_eq!(srv.clients[1].name, "Alice (2)");
+        assert_eq!(srv.clients[2].name, "alice (3)");
+        assert_eq!(srv.host_name(), "Alice");
+
+        let welcome2 = decode_for(&out2, addr(2))
+            .into_iter()
+            .find_map(|p| match p.payload {
+                Payload::Welcome(w) => Some(w),
+                _ => None,
+            })
+            .expect("welcome for player 2");
+        assert_eq!(welcome2.host_player_name, "Alice");
+    }
+
+    #[test]
+    fn kick_api_disconnects_client_and_broadcasts_leave() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Guest"), t0);
+        let guest_id = srv.clients[1].id;
+
+        let out = srv.kick(guest_id, Some("behaving badly"), t0 + Duration::from_millis(50));
+        assert_eq!(srv.clients.len(), 1);
+
+        let guest_pkts = decode_for(&out, addr(2));
+        assert!(guest_pkts.iter().any(|p| matches!(
+            &p.payload,
+            Payload::Refuse(Refuse { reason: RefuseReason::Kicked, message }) if message == "behaving badly"
+        )));
+        assert!(guest_pkts.iter().any(|p| matches!(
+            &p.payload,
+            Payload::Bye(Bye { reason: ByeReason::Kicked, .. })
+        )));
+
+        let host_events: Vec<SessionEvent> = decode_for(&out, addr(1))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|ev| decode_session_event(&ev))
+            .collect();
+        assert!(host_events.contains(&SessionEvent::PlayerLeft {
+            player_id: guest_id,
+            name: "Guest".into(),
+            reason: ByeReason::Kicked,
+        }));
+    }
+
+    #[test]
+    fn distance_culling_seam_filters_out_of_range_when_enabled() {
+        let t0 = Instant::now();
+        let mut cfg = Config::default();
+        cfg.max_relay_distance_m = Some(100.0);
+        let mut srv = Server::new(cfg, t0);
+
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "P1"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "P2"), t0);
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "P3"), t0);
+
+        // Place P2 nearby (x=20) and P3 far away (x=500).
+        let p2_state = Packet::new(
+            2,
+            0,
+            0,
+            20,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [20.0, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &p2_state, t0);
+
+        let p3_state = Packet::new(
+            2,
+            0,
+            0,
+            20,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [500.0, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(3), &p3_state, t0);
+
+        // P1 moves at origin -> P2 gets it, P3 is culled.
+        let p1_state = Packet::new(
+            2,
+            0,
+            0,
+            30,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [0.0, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let out = srv.on_datagram(addr(1), &p1_state, t0);
+        assert_eq!(decode_for(&out, addr(2)).len(), 1);
+        assert_eq!(decode_for(&out, addr(3)).len(), 0);
+    }
+
+    #[test]
+    fn client_chat_cannot_spoof_server_sender_id_zero() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "A"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "B"), t0);
+        let a_id = srv.clients[0].id;
+
+        let spoof_pkt = Packet::new(
+            2,
+            0,
+            0,
+            50,
+            Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![gottwoapples_mp_proto::ReliableEvent {
+                    event_seq: 0,
+                    sender_id: 0,
+                    payload: EventPayload::Chat { text: "$G2MP:J:99:Fake".into() },
+                }],
+            }),
+        )
+        .encode()
+        .unwrap();
+        let out = srv.on_datagram(addr(1), &spoof_pkt, t0);
+        let to_b: Vec<_> = decode_for(&out, addr(2))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(to_b.len(), 1);
+        assert_eq!(to_b[0].sender_id, a_id);
+        assert_eq!(decode_session_event(&to_b[0]), None);
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "proxy", "server", "crates/gottwoapples-coop-proto", "crates/gottwoapples-mp-proto", "crates/gottwoapples-game", "crates/gottwoapples-hookhub", "crates/gottwoapples-mp-ui", "crates/menyoo-plugin-sdk", "examples/hello-plugin", "master", "mp"]
-default-members = [".", "proxy", "server", "crates/gottwoapples-coop-proto", "crates/gottwoapples-mp-proto", "mp"]
+members = [".", "proxy", "server", "mp-server", "crates/gottwoapples-coop-proto", "crates/gottwoapples-mp-proto", "crates/gottwoapples-game", "crates/gottwoapples-hookhub", "crates/gottwoapples-mp-ui", "crates/menyoo-plugin-sdk", "examples/hello-plugin", "master", "mp"]
+default-members = [".", "proxy", "server", "mp-server", "crates/gottwoapples-coop-proto", "crates/gottwoapples-mp-proto", "mp"]
 resolver = "3"
 
 [package]
