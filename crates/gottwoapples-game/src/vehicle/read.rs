@@ -24,12 +24,12 @@ use crate::vehicle::{
     RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP, RVA_GET_VEH_FUEL_COMP,
     RVA_GET_VEH_MOD_COMP, RVA_GET_VEH_SEAT_MGR, RVA_PED_IS_PRESSING_HORN, RVA_VEH_CI_DEF_OF,
     RVA_VEH_CI_FETCH, RVA_VEH_GET_BODY_HEALTH_H, RVA_VEH_GET_BRAKE_FROM_COMP,
-    RVA_VEH_GET_ENGINE_HEALTH_H, RVA_VEH_GET_HANDBRAKE_FROM_COMP,
+    RVA_VEH_GET_DOOR_ANGLE_RATIO_H, RVA_VEH_GET_ENGINE_HEALTH_H, RVA_VEH_GET_HANDBRAKE_FROM_COMP,
     RVA_VEH_GET_PETROL_TANK_HEALTH_H, RVA_VEH_GET_STEERING_FROM_COMP,
     RVA_VEH_GET_THROTTLE_FROM_COMP, RVA_VEH_PARKED_COMP, RVA_VEH_STEER_COMP, RemoteVehicleTarget,
     SeatOccupancy, VEH_ENGINE_RUNNING_BIT, VEH_SIREN_BITS, VehicleClass, VehicleControls,
     VehicleLooks, VehicleSnapshot, WireVehicleState, ci_key64, classify, ecs_comp, read_entity_id,
-    read_model_hash64, resolve_rva, vflag,
+    read_model_hash64, resolve_rva, vdoor, vflag,
 };
 
 /// Options controlling optional fields sampled by [`read_vehicle`].
@@ -56,6 +56,12 @@ pub struct ReadVehicleOptions {
     pub read_looks: bool,
     /// Whether to sample per-part damage health (`engine`, `body`, `petrol`).
     pub read_damage: bool,
+    /// Optional fallback open-door bitmask (`vdoor::STANDARD_MASK`) used when live door-angle
+    /// reading (`veh_get_door_angle_ratio_h`) is not populated in `rvas.json` (e.g. recorded
+    /// trainer door commands).
+    pub doors_open_override: Option<u8>,
+    /// Optional `(left, right)` indicator override when no live indicator reader RVA is available.
+    pub indicators_override: Option<(bool, bool)>,
 }
 
 impl ReadVehicleOptions {
@@ -68,8 +74,82 @@ impl ReadVehicleOptions {
             aircraft_controls_verified: false,
             read_looks: false,
             read_damage: true,
+            doors_open_override: None,
+            indicators_override: None,
         }
     }
+}
+
+/// Decodes `(headlights_on, high_beams_on)` by combining the game's live 3-bit headlight state
+/// (`get_veh_door_lock_comp + 0x60 & 0x07`, backing `VEHICLE::_GET_HEADLIGHT_STATE`) with the
+/// engine-component light request bytes (`get_veh_engine_comp + 0x278`: `[headlights, high_beams]`).
+///
+/// Previously `read_vehicle` only checked `light_req`, leaving `vflag::LIGHTS` / `vflag::HIGH_BEAMS`
+/// unset whenever the player toggled headlights via the game's own button instead of the trainer.
+/// - `light_state`: `0` = off, `1` = low beams on, `>= 2` = high beams on.
+/// - `light_req`: `[headlights_req != 0, high_beams_req != 0]`.
+#[inline]
+pub const fn decode_headlights(
+    light_state: Option<u8>,
+    light_req: Option<[u8; 2]>,
+) -> (Option<bool>, Option<bool>) {
+    if light_state.is_none() && light_req.is_none() {
+        return (None, None);
+    }
+    let req_low = match light_req {
+        Some([h, _]) => h != 0,
+        None => false,
+    };
+    let req_high = match light_req {
+        Some([_, hb]) => hb != 0,
+        None => false,
+    };
+    let state_bits = match light_state {
+        Some(s) => s & 0x07,
+        None => 0,
+    };
+    let state_low = state_bits != 0;
+    let state_high = state_bits >= 2;
+    let high_beams = req_high || state_high;
+    let headlights = req_low || state_low || high_beams;
+    (Some(headlights), Some(high_beams))
+}
+
+/// Minimum door open ratio (`0.0..=1.0`) reported by `GET_VEHICLE_DOOR_ANGLE_RATIO`
+/// considered "open" for the wire `doors_open` bitmask.
+pub const DOOR_OPEN_ANGLE_THRESHOLD: f32 = 0.05;
+
+/// Reads a vehicle's open-door bitmask (`0..=5`: FL, FR, RL, RR, Hood, Trunk) via
+/// `veh_get_door_angle_ratio_h` when populated in `rvas.json`.
+///
+/// Returns `None` when the RVA is `0` (not yet extracted in `config/rvas.json`) or the handle
+/// is invalid.
+pub fn read_vehicle_doors_with_handle(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    handle: ScriptHandle,
+) -> Option<u8> {
+    let fn_ratio = resolve_rva(
+        rvas,
+        "veh_get_door_angle_ratio_h",
+        RVA_VEH_GET_DOOR_ANGLE_RATIO_H,
+    );
+    if base == 0 || fn_ratio == 0 || !handle.is_valid() {
+        return None;
+    }
+    // SAFETY: `VEHICLE::GET_VEHICLE_DOOR_ANGLE_RATIO(*const ScriptHandle, i32 door_idx) -> f32`,
+    // defaulted to RVA `0` until extracted and verified in `rvas.json`.
+    let f: extern "system" fn(*const ScriptHandle, i32) -> f32 =
+        unsafe { core::mem::transmute((base + fn_ratio) as usize) };
+    let mut mask = 0u8;
+    for door in 0..6u8 {
+        let ratio = f(&handle, i32::from(door));
+        if ratio.is_finite() && ratio > DOOR_OPEN_ANGLE_THRESHOLD {
+            mask |= vdoor::bit(door);
+        }
+    }
+    Some(mask)
 }
 
 /// Decodes the emergency siren state (`0..=5`) from door-lock component byte
@@ -701,8 +781,14 @@ pub fn read_vehicle(
         veh,
     )
     .and_then(|c| veh_read::<[u8; 2]>((c + OFF_VEH_LIGHT_REQUEST) as usize));
-    let headlights = light_req.map(|[h, _]| h != 0);
-    let high_beams = light_req.map(|[_, hb]| hb != 0);
+    let (headlights, high_beams) = decode_headlights(light_state, light_req);
+
+    // Doors open bitmask (`0..=5` incl. bonnet/boot): live angle reader when RVA is available,
+    // otherwise caller-supplied fallback (e.g. tracked trainer door open/shut commands).
+    let doors_open = handle
+        .and_then(|h| read_vehicle_doors_with_handle(gt, base, rvas, h))
+        .unwrap_or_else(|| opts.doors_open_override.unwrap_or(0))
+        & vdoor::STANDARD_MASK;
 
     // Horn (`ped_is_pressing_horn`, only when local driver ped is provided).
     let horn = opts.horn_ped.and_then(|ped| {
@@ -794,6 +880,14 @@ pub fn read_vehicle(
     {
         flags |= vflag::BRAKE_LIGHTS;
     }
+    if let Some((left, right)) = opts.indicators_override {
+        if left {
+            flags |= vflag::INDICATOR_LEFT;
+        }
+        if right {
+            flags |= vflag::INDICATOR_RIGHT;
+        }
+    }
     let health = if let Some([eng, _, _]) = damage_parts {
         if eng <= 0.0 {
             flags |= vflag::DESTROYED;
@@ -823,6 +917,7 @@ pub fn read_vehicle(
         siren_state: siren_state.unwrap_or(0),
         horn,
         door_lock_flags: door_lock_word,
+        doors_open,
         parked,
         health,
         damage_parts,
@@ -889,6 +984,7 @@ impl VehicleSnapshot {
             health: self.health,
             controls,
             radio: None,
+            doors_open: self.doors_open,
         }
     }
 }
@@ -921,6 +1017,7 @@ impl RemoteVehicleTarget {
             health: wire.health,
             damage_parts: Some([eng_health_norm, eng_health_norm, eng_health_norm]),
             controls,
+            doors_open: wire.doors_open,
             send_timestamp_ms,
             now_ms,
             snapped,
@@ -942,6 +1039,25 @@ mod tests {
         }
         assert_eq!(siren_state_of(6 << 3), 0);
         assert_eq!(siren_state_of(7 << 3), 0);
+    }
+
+    #[test]
+    fn decode_headlights_combines_door_lock_state_and_engine_request() {
+        // Neither component readable -> (None, None)
+        assert_eq!(decode_headlights(None, None), (None, None));
+        // Both off -> (Some(false), Some(false))
+        assert_eq!(decode_headlights(Some(0), Some([0, 0])), (Some(false), Some(false)));
+        // Normal gameplay: door_lock light_state = 1 (low beams) even when engine light_req = [0, 0]!
+        assert_eq!(decode_headlights(Some(1), Some([0, 0])), (Some(true), Some(false)));
+        // Normal gameplay: door_lock light_state = 2 (high beams) -> both headlights and high beams true!
+        assert_eq!(decode_headlights(Some(2), Some([0, 0])), (Some(true), Some(true)));
+        assert_eq!(decode_headlights(Some(3), None), (Some(true), Some(true)));
+        // Trainer override: light_req = [1, 0] or [0, 1] or [1, 1]
+        assert_eq!(decode_headlights(Some(0), Some([1, 0])), (Some(true), Some(false)));
+        assert_eq!(decode_headlights(Some(0), Some([0, 1])), (Some(true), Some(true)));
+        assert_eq!(decode_headlights(None, Some([1, 1])), (Some(true), Some(true)));
+        // High bits above 0x07 (e.g. siren bits) in light_state are ignored
+        assert_eq!(decode_headlights(Some(0x38), Some([0, 0])), (Some(false), Some(false)));
     }
 
     #[test]
@@ -984,8 +1100,15 @@ mod tests {
             lin_vel_valid: true,
             ang_vel: [0.01, -0.02, 0.5],
             ang_vel_valid: true,
-            flags: vflag::ENGINE_ON | vflag::LIGHTS | vflag::SIREN | vflag::HORN,
+            flags: vflag::ENGINE_ON
+                | vflag::LIGHTS
+                | vflag::HIGH_BEAMS
+                | vflag::BRAKE_LIGHTS
+                | vflag::INDICATOR_LEFT
+                | vflag::SIREN
+                | vflag::HORN,
             siren_state: 3,
+            doors_open: vdoor::FRONT_LEFT | vdoor::HOOD | vdoor::TRUNK,
             health: 850,
             controls: VehicleControls::Driver(DriverInputs {
                 steer: -0.45,
@@ -1000,7 +1123,9 @@ mod tests {
         assert_eq!(wire.net_id, 42);
         assert_eq!(wire.owner_id, 7);
         assert_eq!(wire.class, 0); // proto VehicleClass::Wheeled = 0
+        assert_eq!(wire.flags, road_snap.flags);
         assert_eq!(wire.siren_state, 3);
+        assert_eq!(wire.doors_open, vdoor::FRONT_LEFT | vdoor::HOOD | vdoor::TRUNK);
         assert_eq!(wire.health, 850);
         assert_eq!(wire.lin_vel, [30.0, 40.0, 0.2]);
         assert_eq!(wire.ang_vel, [0.01, -0.02, 0.5]);
@@ -1012,7 +1137,9 @@ mod tests {
         assert_eq!(target.lin_vel, road_snap.lin_vel);
         assert_eq!(target.ang_vel, road_snap.ang_vel);
         assert_eq!(target.controls, wire.controls);
+        assert_eq!(target.flags, road_snap.flags);
         assert_eq!(target.siren_state, 3);
+        assert_eq!(target.doors_open, vdoor::FRONT_LEFT | vdoor::HOOD | vdoor::TRUNK);
 
         // 2. Plane with mismatched DriverInputs MUST have them stripped on BOTH encode and decode!
         let bad_plane = VehicleSnapshot {

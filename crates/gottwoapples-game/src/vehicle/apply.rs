@@ -25,20 +25,27 @@ use crate::rva::RvaTable;
 use crate::vehicle::math::{
     BlendConfig, MotionCommand, basis_from_quat, compute_vehicle_blend, quat_from_basis,
 };
-use crate::vehicle::read::{fetch_ci_float, read_ci_key_def, read_vehicle_looks, siren_state_of};
+use crate::vehicle::read::{
+    decode_headlights, fetch_ci_float, read_ci_key_def, read_vehicle_doors_with_handle,
+    read_vehicle_looks, siren_state_of,
+};
 use crate::vehicle::{
     AircraftControls, CI_FORCED, CI_KEY_BRAKE, CI_KEY_HANDBRAKE, CI_KEY_PITCH, CI_KEY_ROLL,
     CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, MAX_SIREN_STATE,
-    OFF_VEH_LIGHT_STATE, ROAD_CI_KEYS, RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_MOD_COMP,
-    RVA_SET_ENTITY_ANGULAR_VELOCITY_H, RVA_VEH_ADD_MOD_ITEM_NATIVE, RVA_VEH_APPLY_PRESET_NATIVE,
-    RVA_VEH_CI_STORE, RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_PLAY_HORN_FOR_DURATION_H,
-    RVA_VEH_REMOVE_MOD_ITEM_NATIVE, RVA_VEH_SET_BODY_HEALTH_H, RVA_VEH_SET_CI_ENABLED_H,
-    RVA_VEH_SET_CI_FLOAT_H, RVA_VEH_SET_EMERGENCY_SIREN_STATE_H, RVA_VEH_SET_ENGINE_HEALTH_H,
+    OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_REQUEST, OFF_VEH_LIGHT_STATE, ROAD_CI_KEYS,
+    RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP, RVA_GET_VEH_FUEL_COMP,
+    RVA_GET_VEH_MOD_COMP, RVA_SET_ENTITY_ANGULAR_VELOCITY_H, RVA_VEH_ADD_MOD_ITEM_NATIVE,
+    RVA_VEH_APPLY_PRESET_NATIVE, RVA_VEH_CI_STORE, RVA_VEH_DOOR_OPEN, RVA_VEH_DOOR_SHUT,
+    RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_PLAY_HORN_FOR_DURATION_H,
+    RVA_VEH_REMOVE_MOD_ITEM_NATIVE, RVA_VEH_SET_BODY_HEALTH_H, RVA_VEH_SET_BRAKE_H,
+    RVA_VEH_SET_BRAKE_LIGHTS_H, RVA_VEH_SET_CI_ENABLED_H, RVA_VEH_SET_CI_FLOAT_H,
+    RVA_VEH_SET_DOOR_CONTROL, RVA_VEH_SET_EMERGENCY_SIREN_STATE_H, RVA_VEH_SET_ENGINE_HEALTH_H,
     RVA_VEH_SET_ENGINE_ON_H, RVA_VEH_SET_HEADLIGHTS_NATIVE, RVA_VEH_SET_HIGHBEAMS_NATIVE,
+    RVA_VEH_SET_INDICATOR_LIGHTS_H, RVA_VEH_SET_LIGHTS_H, RVA_VEH_SET_NEON_FLAGS,
     RVA_VEH_SET_PETROL_TANK_HEALTH_H, RVA_VEH_SET_SIREN_H, RVA_VEH_SET_SIREN_NO_DRIVER_H,
     RVA_VEH_SET_STEER_BIAS_H, RVA_VEH_STEER_COMP, RVA_VEH_STOP_HORN_H, RemoteVehicleTarget,
-    VehicleClass, VehicleControls, VehicleLooks, ci_key64, classify, ecs_comp, read_entity_id,
-    resolve_rva, vflag,
+    VEH_ENGINE_RUNNING_BIT, VehicleClass, VehicleControls, VehicleLooks, ci_key64, classify,
+    ecs_comp, read_entity_id, resolve_rva, vdoor, vflag,
 };
 
 /// Read-back tolerance for `carinput` write confirmation (`docs/research/carinput/NOTES.md` §11.3).
@@ -55,6 +62,11 @@ pub const HORN_REPEAT_MS: f64 = 250.0;
 pub const DAMAGE_STEP: f32 = 0.02;
 /// Minimum interval (ms) between damage setter calls.
 pub const DAMAGE_EVERY_MS: f64 = 500.0;
+/// Periodic readback interval (ms) to check if the game reset a discrete status (engine/lights/doors).
+pub const STATUS_REASSERT_MS: f64 = 1000.0;
+/// Maximum consecutive re-assert retries for an unchanged target when live readback still disagrees
+/// (reset to `0` whenever live readback matches or the target value changes).
+pub const STATUS_REASSERT_MAX_TRIES: u8 = 5;
 
 /// Options governing [`apply_vehicle`] behavior.
 #[derive(Clone, Copy, Debug)]
@@ -100,9 +112,151 @@ impl Edge {
     }
 }
 
+/// Edge-triggered boolean applier with periodic readback re-assertion (at most once per
+/// [`STATUS_REASSERT_MS`], ONLY if live readback disagrees with the wanted value).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ReassertEdge {
+    applied: Option<bool>,
+    last_check_ms: f64,
+    reassert_tries: u8,
+}
+
+impl ReassertEdge {
+    /// Returns `true` when it is due to perform a cheap live readback check (unchanged target,
+    /// `>= STATUS_REASSERT_MS` since last check, and retry cap not exhausted).
+    #[inline]
+    pub fn needs_readback(&self, want: bool, now_ms: f64) -> bool {
+        self.applied == Some(want)
+            && self.reassert_tries < STATUS_REASSERT_MAX_TRIES
+            && (now_ms - self.last_check_ms) >= STATUS_REASSERT_MS
+    }
+
+    /// Advances the tracker for one frame:
+    /// - Returns `Some(want)` immediately on first sight or whenever `want` changes.
+    /// - Returns `None` on every subsequent frame within [`STATUS_REASSERT_MS`].
+    /// - After [`STATUS_REASSERT_MS`], if `live` is `Some(cur)` and `cur != want`, re-asserts
+    ///   `Some(want)` up to [`STATUS_REASSERT_MAX_TRIES`] consecutive times (a matching readback
+    ///   resets the counter so later game resets are still detected).
+    pub fn step(&mut self, want: bool, live: Option<bool>, now_ms: f64) -> Option<bool> {
+        if self.applied != Some(want) {
+            self.applied = Some(want);
+            self.last_check_ms = now_ms;
+            self.reassert_tries = 0;
+            return Some(want);
+        }
+        if (now_ms - self.last_check_ms) < STATUS_REASSERT_MS {
+            return None;
+        }
+        self.last_check_ms = now_ms;
+        match live {
+            Some(cur) if cur == want => {
+                self.reassert_tries = 0;
+                None
+            }
+            Some(_) => {
+                if self.reassert_tries < STATUS_REASSERT_MAX_TRIES {
+                    self.reassert_tries += 1;
+                    Some(want)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+}
+
+/// Per-frame door open/shut changes returned by [`DoorApply::step`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DoorChanges {
+    /// Bitmask of doors (`0..=5`) to open this frame.
+    pub open_mask: u8,
+    /// Bitmask of doors (`0..=5`) to shut this frame.
+    pub shut_mask: u8,
+}
+
+impl DoorChanges {
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.open_mask == 0 && self.shut_mask == 0
+    }
+}
+
+/// Edge-triggered per-door open/shut tracker for standard doors `0..=5`
+/// (`FL, FR, RL, RR, Hood/Bonnet, Trunk/Boot`), with optional 1 s drift re-assertion
+/// when live door-angle readback is available.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DoorApply {
+    applied_mask: u8,
+    last_check_ms: f64,
+    reassert_tries: [u8; 6],
+}
+
+impl DoorApply {
+    /// Returns `true` when it is due to read back live door angles (no pending edge diff,
+    /// at least one door under retry cap, and `>= STATUS_REASSERT_MS` elapsed).
+    #[inline]
+    pub fn needs_readback(&self, want_mask: u8, now_ms: f64) -> bool {
+        let want = want_mask & vdoor::STANDARD_MASK;
+        want == self.applied_mask
+            && self
+                .reassert_tries
+                .iter()
+                .any(|&t| t < STATUS_REASSERT_MAX_TRIES)
+            && (now_ms - self.last_check_ms) >= STATUS_REASSERT_MS
+    }
+
+    /// Computes which doors to open/shut this frame.
+    ///
+    /// A fresh copy starts with `applied_mask = 0` (all closed), so a target with `want_mask = 0`
+    /// emits zero door calls on spawn.
+    pub fn step(&mut self, want_mask: u8, live_mask: Option<u8>, now_ms: f64) -> DoorChanges {
+        let want = want_mask & vdoor::STANDARD_MASK;
+        let diff = want ^ self.applied_mask;
+        let mut open_mask = diff & want;
+        let mut shut_mask = diff & !want;
+
+        if diff != 0 {
+            for (i, tries) in self.reassert_tries.iter_mut().enumerate() {
+                if (diff & (1u8 << i)) != 0 {
+                    *tries = 0;
+                }
+            }
+            self.applied_mask = want;
+            self.last_check_ms = now_ms;
+            return DoorChanges { open_mask, shut_mask };
+        }
+
+        if (now_ms - self.last_check_ms) < STATUS_REASSERT_MS {
+            return DoorChanges::default();
+        }
+        self.last_check_ms = now_ms;
+
+        if let Some(live_raw) = live_mask {
+            let live = live_raw & vdoor::STANDARD_MASK;
+            for (i, tries) in self.reassert_tries.iter_mut().enumerate() {
+                let bit = 1u8 << i;
+                if (live & bit) == (want & bit) {
+                    *tries = 0;
+                } else if *tries < STATUS_REASSERT_MAX_TRIES {
+                    *tries += 1;
+                    if (want & bit) != 0 {
+                        open_mask |= bit;
+                    } else {
+                        shut_mask |= bit;
+                    }
+                }
+            }
+        }
+
+        DoorChanges { open_mask, shut_mask }
+    }
+}
+
 /// Horn action for this frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HornAction {
+    #[default]
     None,
     Play(i32),
     Stop,
@@ -170,17 +324,84 @@ impl SirenApply {
             self.set = Some(state);
         }
     }
+
+    /// Returns `true` when a previously confirmed active siren should be read back to check
+    /// whether the game reset it (at most once per [`Self::RETRY_MS`]).
+    #[inline]
+    pub fn needs_drift_check(&self, want: u8, now_ms: f64) -> bool {
+        let want = want.min(MAX_SIREN_STATE);
+        want > 0
+            && self.want == Some(want)
+            && self.set == Some(want)
+            && (now_ms - self.at_ms) >= Self::RETRY_MS
+    }
+
+    /// Re-arms siren application if the game reset the live siren state while `want > 0`.
+    pub fn check_drift(&mut self, live_state: u8, now_ms: f64) {
+        if let Some(want) = self.want
+            && want > 0
+            && self.set == Some(want)
+            && (now_ms - self.at_ms) >= Self::RETRY_MS
+        {
+            if live_state != want {
+                self.set = None;
+                self.tries = 0;
+            } else {
+                self.at_ms = now_ms;
+            }
+        }
+    }
+}
+
+/// Summary of discrete status actions applied during one [`apply_vehicle_status`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusApplyReport {
+    pub engine_applied: Option<bool>,
+    pub lights_applied: Option<bool>,
+    pub high_beams_applied: Option<bool>,
+    pub brake_lights_applied: Option<bool>,
+    pub indicator_left_applied: Option<bool>,
+    pub indicator_right_applied: Option<bool>,
+    pub siren_applied: Option<bool>,
+    pub siren_state_applied: Option<u8>,
+    pub horn_action: HornAction,
+    pub doors_opened: u8,
+    pub doors_shut: u8,
+}
+
+impl StatusApplyReport {
+    /// Returns `true` if any light/siren switch was applied this frame.
+    #[inline]
+    pub const fn any_lights_applied(&self) -> bool {
+        self.lights_applied.is_some()
+            || self.high_beams_applied.is_some()
+            || self.brake_lights_applied.is_some()
+            || self.indicator_left_applied.is_some()
+            || self.indicator_right_applied.is_some()
+            || self.siren_applied.is_some()
+            || self.siren_state_applied.is_some()
+    }
+
+    /// Returns `true` if any door was opened or shut this frame.
+    #[inline]
+    pub const fn any_doors_applied(&self) -> bool {
+        self.doors_opened != 0 || self.doors_shut != 0
+    }
 }
 
 /// Per-copy discrete status cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CarStatusApplied {
-    pub engine: Edge,
-    pub lights: Edge,
-    pub high_beams: Edge,
+    pub engine: ReassertEdge,
+    pub lights: ReassertEdge,
+    pub high_beams: ReassertEdge,
+    pub brake_lights: Edge,
+    pub indicator_left: Edge,
+    pub indicator_right: Edge,
     pub siren: Edge,
     pub siren_state: SirenApply,
     pub horn: HornRelay,
+    pub doors: DoorApply,
     pub damage: Option<[f32; 3]>,
     pub damage_at_ms: Option<f64>,
 }
@@ -254,6 +475,7 @@ pub struct ApplyVehicleReport {
     pub used_aircraft_controls: bool,
     pub ci_enable_triggered: bool,
     pub motion: MotionCommand,
+    pub status: StatusApplyReport,
 }
 
 // ---------------------------------------------------------------------------
@@ -769,8 +991,8 @@ pub fn apply_vehicle(
         }
     }
 
-    // 3. Discrete vehicle status (engine, lights, high beams, siren, horn, damage).
-    if let Some(h) = handle {
+    // 3. Discrete vehicle status (engine, lights, high beams, brake lights, indicators, siren, horn, doors, damage).
+    let status = if let Some(h) = handle {
         apply_vehicle_status(
             gt,
             base,
@@ -783,8 +1005,10 @@ pub fn apply_vehicle(
             state.car_input.active,
             target,
             opts.siren_no_driver,
-        );
-    }
+        )
+    } else {
+        StatusApplyReport::default()
+    };
 
     Some(ApplyVehicleReport {
         live_class,
@@ -792,11 +1016,147 @@ pub fn apply_vehicle(
         used_aircraft_controls: use_aircraft_controls,
         ci_enable_triggered,
         motion,
+        status,
     })
 }
 
-/// Applies discrete switches (engine, headlights, high beams, siren, siren state
-/// `0..=5`, horn, part damage) to a copy vehicle when they change.
+/// Updates the headlights (`byte 0`) and high-beams (`byte 1`) channels in the 36-byte
+/// `CVehicleEngineComp + 0x278` lighting state buffer and commits them via `veh_set_neon_flags`
+/// (`0x00FB00B0`), preserving neon bytes `8..11` and all other channels (ported from
+/// `src/hook.rs:20607` `apply_vehicle_light_channel`).
+pub fn apply_vehicle_light_channels(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    veh: u64,
+    headlights: bool,
+    high_beams: bool,
+) -> bool {
+    let fn_neon = resolve_rva(rvas, "veh_set_neon_flags", RVA_VEH_SET_NEON_FLAGS);
+    if base == 0 || fn_neon == 0 || (veh as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    let Some(comp) = ecs_comp(
+        gt,
+        base,
+        rvas,
+        resolve_rva(rvas, "get_veh_engine_comp", RVA_GET_VEH_ENGINE_COMP),
+        veh_slab,
+        veh,
+    ) else {
+        return false;
+    };
+    let (Some(head32), Some(tail4)) = (
+        veh_read::<[u8; 32]>((comp + OFF_VEH_LIGHT_REQUEST) as usize),
+        veh_read::<[u8; 4]>((comp + OFF_VEH_LIGHT_REQUEST + 0x20) as usize),
+    ) else {
+        return false;
+    };
+    #[repr(C, align(16))]
+    struct LightStateBuf([u8; 48]);
+    let mut buf = LightStateBuf([0u8; 48]);
+    buf.0[0..32].copy_from_slice(&head32);
+    buf.0[32..36].copy_from_slice(&tail4);
+    buf.0[0] = u8::from(headlights);
+    buf.0[1] = u8::from(high_beams);
+    // SAFETY: verified 2-arg `veh_set_neon_flags(engine_comp, *const u8 /*16-aligned 36B+*/)`
+    // (`src/hook.rs:20651`, `docs/research/sync-state/NOTES.md` §7).
+    let set_flags: extern "system" fn(u64, *const u8) =
+        unsafe { core::mem::transmute((base + fn_neon) as usize) };
+    set_flags(comp, buf.0.as_ptr());
+    true
+}
+
+/// Optional door-latch control helper ported from `src/hook.rs:23680` (`apply_vehicle_door_latch`).
+/// Resolves `veh_set_door_control` dynamically (default `0`, safe no-op unless populated in `rvas.json`).
+pub fn apply_vehicle_door_latch(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    handle: ScriptHandle,
+    door_idx: i32,
+    open: bool,
+) -> bool {
+    let fn_ctrl = resolve_rva(rvas, "veh_set_door_control", RVA_VEH_SET_DOOR_CONTROL);
+    if base == 0 || fn_ctrl == 0 || !handle.is_valid() {
+        return false;
+    }
+    // SAFETY: `veh_set_door_control(*const ScriptHandle, i32 door_idx, u8 open)` (gated to 0 by default).
+    let f: extern "system" fn(*const ScriptHandle, i32, u8) =
+        unsafe { core::mem::transmute((base + fn_ctrl) as usize) };
+    f(&handle, door_idx, u8::from(open));
+    true
+}
+
+/// Opens and shuts individual vehicle doors (`0..=5`: FL, FR, RL, RR, Hood/Bonnet, Trunk/Boot)
+/// using the trainer's verified `veh_door_open` (`0x04A9DB30`) and `veh_door_shut` (`0x04A9DE80`)
+/// functions (ported from `src/hook.rs:17417` `apply_vehicle_doors`).
+///
+/// Returns `(opened_mask, shut_mask)` of doors for which the native call was dispatched.
+pub fn apply_vehicle_doors_mask(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    handle: Option<ScriptHandle>,
+    open_mask: u8,
+    shut_mask: u8,
+) -> (u8, u8) {
+    if base == 0 || (veh as usize) < USER_MIN_ADDR {
+        return (0, 0);
+    }
+    let open_bits = open_mask & vdoor::STANDARD_MASK;
+    let shut_bits = shut_mask & vdoor::STANDARD_MASK;
+    let mut did_open = 0u8;
+    let mut did_shut = 0u8;
+
+    if open_bits != 0 {
+        let fn_open = resolve_rva(rvas, "veh_door_open", RVA_VEH_DOOR_OPEN);
+        if fn_open != 0 {
+            // SAFETY: verified `veh_door_open(CVehicle*, i32 door_idx, u8 open_instantly, u8 loose)`
+            // (`config/rvas.json:589`, `src/hook.rs:17438`).
+            let f: extern "system" fn(u64, i32, u8, u8) =
+                unsafe { core::mem::transmute((base + fn_open) as usize) };
+            for d in 0..6u8 {
+                let bit = vdoor::bit(d);
+                if (open_bits & bit) != 0 {
+                    if let Some(h) = handle {
+                        let _ = apply_vehicle_door_latch(gt, base, rvas, h, i32::from(d), true);
+                    }
+                    f(veh, i32::from(d), 1, 0);
+                    did_open |= bit;
+                }
+            }
+        }
+    }
+
+    if shut_bits != 0 {
+        let fn_shut = resolve_rva(rvas, "veh_door_shut", RVA_VEH_DOOR_SHUT);
+        if fn_shut != 0 {
+            // SAFETY: verified `veh_door_shut(CVehicle*, i32 door_idx, u8 close_instantly)`
+            // (`config/rvas.json:590`, `src/hook.rs:17452`).
+            let f: extern "system" fn(u64, i32, u8) =
+                unsafe { core::mem::transmute((base + fn_shut) as usize) };
+            for d in 0..6u8 {
+                let bit = vdoor::bit(d);
+                if (shut_bits & bit) != 0 {
+                    if let Some(h) = handle {
+                        let _ = apply_vehicle_door_latch(gt, base, rvas, h, i32::from(d), false);
+                    }
+                    f(veh, i32::from(d), 1);
+                    did_shut |= bit;
+                }
+            }
+        }
+    }
+
+    (did_open, did_shut)
+}
+
+/// Applies discrete switches (engine, headlights, high beams, brake lights, indicators,
+/// siren, siren state `0..=5`, horn, doors `0..=5`, part damage) to a copy vehicle on change
+/// and re-asserts at most once per [`STATUS_REASSERT_MS`] only if the game reset them.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_vehicle_status(
     gt: &GameThread,
@@ -810,13 +1170,39 @@ pub fn apply_vehicle_status(
     carinput_active: bool,
     target: &RemoteVehicleTarget,
     siren_no_driver: bool,
-) {
+) -> StatusApplyReport {
+    let mut report = StatusApplyReport::default();
     if base == 0 || !handle.is_valid() {
-        return;
+        return report;
     }
 
-    // Emergency siren state (0..=5) with retry until lightbar part streams in.
-    if let Some(want_state) = applied.siren_state.due(target.siren_state, target.now_ms) {
+    // Emergency siren state (0..=5) with retry until lightbar part streams in, plus 1 s drift check.
+    let want_siren_flag = (target.flags & vflag::SIREN) != 0;
+    let want_siren_state = if target.siren_state > 0 {
+        target.siren_state.min(MAX_SIREN_STATE)
+    } else if want_siren_flag {
+        1
+    } else {
+        0
+    };
+    if applied
+        .siren_state
+        .needs_drift_check(want_siren_state, target.now_ms)
+        && let Some(live_siren) = ecs_comp(
+            gt,
+            base,
+            rvas,
+            resolve_rva(rvas, "get_veh_door_lock_comp", RVA_GET_VEH_DOOR_LOCK_COMP),
+            veh_slab,
+            veh,
+        )
+        .and_then(|c| veh_read::<u8>((c + OFF_VEH_LIGHT_STATE) as usize))
+        .map(siren_state_of)
+    {
+        applied.siren_state.check_drift(live_siren, target.now_ms);
+    }
+
+    if let Some(want_state) = applied.siren_state.due(want_siren_state, target.now_ms) {
         let fn_siren_state = resolve_rva(
             rvas,
             "veh_set_emergency_siren_state_h",
@@ -826,6 +1212,7 @@ pub fn apply_vehicle_status(
             let f: extern "system" fn(*const ScriptHandle, u32, u32, u32) =
                 unsafe { core::mem::transmute((base + fn_siren_state) as usize) };
             f(&handle, u32::from(want_state), 0, 0);
+            report.siren_state_applied = Some(want_state);
             if siren_no_driver {
                 let fn_nd = resolve_rva(
                     rvas,
@@ -854,48 +1241,221 @@ pub fn apply_vehicle_status(
         }
     }
 
-    let call_u8 = |rva: u64, on: bool| {
+    let call_u8 = |rva: u64, on: bool| -> bool {
         if rva != 0 {
             let f: extern "system" fn(*const ScriptHandle, u8) =
                 unsafe { core::mem::transmute((base + rva) as usize) };
             f(&handle, u8::from(on));
+            true
+        } else {
+            false
         }
     };
 
-    if let Some(on) = applied.engine.step((target.flags & vflag::ENGINE_ON) != 0) {
+    // Engine running (on change, plus 1 s readback re-assert if the game turned it off).
+    let want_engine = (target.flags & vflag::ENGINE_ON) != 0;
+    let live_engine = if applied.engine.needs_readback(want_engine, target.now_ms) {
+        ecs_comp(
+            gt,
+            base,
+            rvas,
+            resolve_rva(rvas, "get_veh_fuel_comp", RVA_GET_VEH_FUEL_COMP),
+            veh_slab,
+            veh,
+        )
+        .and_then(|c| veh_read::<u8>((c + OFF_VEH_ENGINE_RUNNING) as usize))
+        .map(|b| (b & VEH_ENGINE_RUNNING_BIT) != 0)
+    } else {
+        None
+    };
+    if let Some(on) = applied.engine.step(want_engine, live_engine, target.now_ms) {
+        let fn_keep = resolve_rva(
+            rvas,
+            "veh_keep_engine_on_abandoned_h",
+            RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H,
+        );
+        if fn_keep != 0 {
+            let g: extern "system" fn(*const ScriptHandle, u8) =
+                unsafe { core::mem::transmute((base + fn_keep) as usize) };
+            g(&handle, u8::from(on));
+        }
         let fn_eng = resolve_rva(rvas, "veh_set_engine_on_h", RVA_VEH_SET_ENGINE_ON_H);
         if fn_eng != 0 {
             let f: extern "system" fn(*const ScriptHandle, u8, u8, u8) =
                 unsafe { core::mem::transmute((base + fn_eng) as usize) };
             f(&handle, u8::from(on), 1, 1);
+            report.engine_applied = Some(on);
         }
     }
 
-    if let Some(on) = applied.lights.step((target.flags & vflag::LIGHTS) != 0) {
-        call_u8(
-            resolve_rva(rvas, "veh_set_headlights_native", RVA_VEH_SET_HEADLIGHTS_NATIVE),
-            on,
-        );
-    }
+    // Headlights & high beams (on change, plus 1 s readback re-assert if the game reset them).
+    let want_high_beams = (target.flags & vflag::HIGH_BEAMS) != 0;
+    let want_lights = (target.flags & vflag::LIGHTS) != 0 || want_high_beams;
+    let (live_lights, live_high_beams) = if applied.lights.needs_readback(want_lights, target.now_ms)
+        || applied
+            .high_beams
+            .needs_readback(want_high_beams, target.now_ms)
+    {
+        let light_state = ecs_comp(
+            gt,
+            base,
+            rvas,
+            resolve_rva(rvas, "get_veh_door_lock_comp", RVA_GET_VEH_DOOR_LOCK_COMP),
+            veh_slab,
+            veh,
+        )
+        .and_then(|c| veh_read::<u8>((c + OFF_VEH_LIGHT_STATE) as usize))
+        .map(|b| b & 0x07);
+        let light_req = if live_class.is_road_or_bike() {
+            ecs_comp(
+                gt,
+                base,
+                rvas,
+                resolve_rva(rvas, "get_veh_engine_comp", RVA_GET_VEH_ENGINE_COMP),
+                veh_slab,
+                veh,
+            )
+            .and_then(|c| veh_read::<[u8; 2]>((c + OFF_VEH_LIGHT_REQUEST) as usize))
+        } else {
+            None
+        };
+        decode_headlights(light_state, light_req)
+    } else {
+        (None, None)
+    };
 
-    if let Some(on) = applied
+    let apply_lights = applied.lights.step(want_lights, live_lights, target.now_ms);
+    let apply_high = applied
         .high_beams
-        .step((target.flags & vflag::HIGH_BEAMS) != 0)
-    {
-        call_u8(
-            resolve_rva(rvas, "veh_set_highbeams_native", RVA_VEH_SET_HIGHBEAMS_NATIVE),
-            on,
+        .step(want_high_beams, live_high_beams, target.now_ms);
+    if apply_lights.is_some() || apply_high.is_some() {
+        let mut lights_dispatched = false;
+        let mut high_dispatched = false;
+
+        // 1. Verified `VEHICLE::SET_VEHICLE_LIGHTS(&h, mode)`: 2 = force on, 1 = force off.
+        let fn_set_lights = resolve_rva(rvas, "veh_set_lights_h", RVA_VEH_SET_LIGHTS_H);
+        if fn_set_lights != 0 {
+            // SAFETY: verified `veh_set_lights_h(*const ScriptHandle, i32 mode)`
+            // (`docs/research/sync-state/NOTES.md` §7 & Appendix).
+            let f: extern "system" fn(*const ScriptHandle, i32) =
+                unsafe { core::mem::transmute((base + fn_set_lights) as usize) };
+            f(&handle, if want_lights { 2 } else { 1 });
+            lights_dispatched = true;
+        }
+
+        // 2. Engine-component lighting buffer (`comp + 0x278` + `veh_set_neon_flags`, Road/Bike).
+        // Updates headlights (byte 0) and high beams (byte 1) in one commit while preserving neon bytes.
+        if live_class.is_road_or_bike()
+            && apply_vehicle_light_channels(
+                gt,
+                base,
+                rvas,
+                veh_slab,
+                veh,
+                want_lights,
+                want_high_beams,
+            )
+        {
+            lights_dispatched = true;
+            high_dispatched = true;
+        }
+
+        // 3. Optional explicit native overrides if populated in `rvas.json`.
+        if let Some(on) = apply_lights
+            && call_u8(
+                resolve_rva(
+                    rvas,
+                    "veh_set_headlights_native",
+                    RVA_VEH_SET_HEADLIGHTS_NATIVE,
+                ),
+                on,
+            )
+        {
+            lights_dispatched = true;
+        }
+        if let Some(on) = apply_high
+            && call_u8(
+                resolve_rva(
+                    rvas,
+                    "veh_set_highbeams_native",
+                    RVA_VEH_SET_HIGHBEAMS_NATIVE,
+                ),
+                on,
+            )
+        {
+            high_dispatched = true;
+        }
+
+        if apply_lights.is_some() && lights_dispatched {
+            report.lights_applied = apply_lights;
+        }
+        if apply_high.is_some() && high_dispatched {
+            report.high_beams_applied = apply_high;
+        }
+    }
+
+    // Brake lights (when `carinput` is active, `CI_KEY_BRAKE` drives real brakes/brake lights;
+    // otherwise fall back to optional `veh_set_brake_lights_h` or verified `veh_set_brake_h`).
+    let want_brake = (target.flags & vflag::BRAKE_LIGHTS) != 0;
+    if let Some(on) = applied.brake_lights.step(want_brake) {
+        let fn_brake_lights = resolve_rva(
+            rvas,
+            "veh_set_brake_lights_h",
+            RVA_VEH_SET_BRAKE_LIGHTS_H,
         );
+        if fn_brake_lights != 0 {
+            if call_u8(fn_brake_lights, on) {
+                report.brake_lights_applied = Some(on);
+            }
+        } else if !carinput_active && live_class.is_road_or_bike() {
+            let fn_brake = resolve_rva(rvas, "veh_set_brake_h", RVA_VEH_SET_BRAKE_H);
+            if call_u8(fn_brake, on) {
+                report.brake_lights_applied = Some(on);
+            }
+        }
     }
 
-    if let Some(on) = applied.siren.step((target.flags & vflag::SIREN) != 0) {
-        call_u8(resolve_rva(rvas, "veh_set_siren_h", RVA_VEH_SET_SIREN_H), on);
-    }
-
-    match applied
-        .horn
-        .step((target.flags & vflag::HORN) != 0, target.now_ms)
+    // Indicators / hazards (optional `veh_set_indicator_lights_h`, 1 = left, 0 = right).
+    let fn_ind = resolve_rva(
+        rvas,
+        "veh_set_indicator_lights_h",
+        RVA_VEH_SET_INDICATOR_LIGHTS_H,
+    );
+    if let Some(on) = applied
+        .indicator_left
+        .step((target.flags & vflag::INDICATOR_LEFT) != 0)
+        && fn_ind != 0
     {
+        let f: extern "system" fn(*const ScriptHandle, i32, u8) =
+            unsafe { core::mem::transmute((base + fn_ind) as usize) };
+        f(&handle, 1, u8::from(on));
+        report.indicator_left_applied = Some(on);
+    }
+    if let Some(on) = applied
+        .indicator_right
+        .step((target.flags & vflag::INDICATOR_RIGHT) != 0)
+        && fn_ind != 0
+    {
+        let f: extern "system" fn(*const ScriptHandle, i32, u8) =
+            unsafe { core::mem::transmute((base + fn_ind) as usize) };
+        f(&handle, 0, u8::from(on));
+        report.indicator_right_applied = Some(on);
+    }
+
+    // Siren boolean flag (`SET_VEHICLE_SIREN`).
+    if let Some(on) = applied
+        .siren
+        .step(want_siren_flag || want_siren_state > 0)
+        && call_u8(resolve_rva(rvas, "veh_set_siren_h", RVA_VEH_SET_SIREN_H), on)
+    {
+        report.siren_applied = Some(on);
+    }
+
+    // Horn relay (plays short slices while held, stops cleanly on release).
+    let horn_act = applied
+        .horn
+        .step((target.flags & vflag::HORN) != 0, target.now_ms);
+    match horn_act {
         HornAction::Play(dur) => {
             let fn_play = resolve_rva(
                 rvas,
@@ -906,6 +1466,7 @@ pub fn apply_vehicle_status(
                 let f: extern "system" fn(*const ScriptHandle, i32) =
                     unsafe { core::mem::transmute((base + fn_play) as usize) };
                 f(&handle, dur);
+                report.horn_action = HornAction::Play(dur);
             }
         }
         HornAction::Stop => {
@@ -914,9 +1475,38 @@ pub fn apply_vehicle_status(
                 let f: extern "system" fn(*const ScriptHandle) =
                     unsafe { core::mem::transmute((base + fn_stop) as usize) };
                 f(&handle);
+                report.horn_action = HornAction::Stop;
             }
         }
         HornAction::None => {}
+    }
+
+    // Doors open/shut (`0..=5`: FL, FR, RL, RR, Hood/Bonnet, Trunk/Boot — skipped on bikes).
+    if live_class != VehicleClass::Bike {
+        let live_doors = if applied
+            .doors
+            .needs_readback(target.doors_open, target.now_ms)
+        {
+            read_vehicle_doors_with_handle(gt, base, rvas, handle)
+        } else {
+            None
+        };
+        let door_changes = applied
+            .doors
+            .step(target.doors_open, live_doors, target.now_ms);
+        if !door_changes.is_empty() {
+            let (opened, shut) = apply_vehicle_doors_mask(
+                gt,
+                base,
+                rvas,
+                veh,
+                Some(handle),
+                door_changes.open_mask,
+                door_changes.shut_mask,
+            );
+            report.doors_opened = opened;
+            report.doors_shut = shut;
+        }
     }
 
     if let Some(want_parts) = target.damage_parts {
@@ -972,6 +1562,8 @@ pub fn apply_vehicle_status(
             f(&handle, drv.steer.clamp(-1.0, 1.0));
         }
     }
+
+    report
 }
 
 /// Applies mod-kit preset and parts (`VehicleLooks`) to a road vehicle copy.
@@ -1144,5 +1736,119 @@ mod tests {
         assert_eq!(siren.due(3, 1200.0), Some(3));
         siren.result(3, 3); // took!
         assert_eq!(siren.due(3, 5000.0), None);
+        // Periodic drift check: if game still reads 3 -> stays quiet; if game resets to 0 -> re-arms!
+        assert!(siren.needs_drift_check(3, 2500.0));
+        siren.check_drift(3, 2500.0);
+        assert_eq!(siren.due(3, 2600.0), None);
+        assert!(!siren.needs_drift_check(3, 3000.0));
+        assert!(siren.needs_drift_check(3, 3600.0));
+        siren.check_drift(0, 3600.0); // game reset siren!
+        assert_eq!(siren.due(3, 3600.0), Some(3));
+    }
+
+    #[test]
+    fn reassert_edge_applies_once_per_change_and_only_reasserts_when_game_resets() {
+        let mut edge = ReassertEdge::default();
+
+        // First frame: applies immediately once
+        assert_eq!(edge.step(true, None, 100.0), Some(true));
+        // Subsequent frames (< 1 s): NEVER applies every frame!
+        for t in [116.0, 200.0, 500.0, 1099.0] {
+            assert!(!edge.needs_readback(true, t));
+            assert_eq!(edge.step(true, Some(false), t), None);
+        }
+
+        // At 1 s: live readback matches (`true`) -> zero calls!
+        assert!(edge.needs_readback(true, 1100.0));
+        assert_eq!(edge.step(true, Some(true), 1100.0), None);
+        assert!(!edge.needs_readback(true, 1500.0));
+
+        // At 2.1 s: game reset it to `false` -> re-asserts ONCE!
+        assert!(edge.needs_readback(true, 2100.0));
+        assert_eq!(edge.step(true, Some(false), 2100.0), Some(true));
+        // Next frame: quiet again!
+        assert_eq!(edge.step(true, Some(false), 2116.0), None);
+
+        // If readback keeps disagreeing, retries cap at STATUS_REASSERT_MAX_TRIES (already did 1)
+        let mut t = 3100.0;
+        for _ in 1..STATUS_REASSERT_MAX_TRIES {
+            assert_eq!(edge.step(true, Some(false), t), Some(true));
+            t += STATUS_REASSERT_MS;
+        }
+        // Retry cap hit -> stops re-asserting until target changes!
+        assert!(!edge.needs_readback(true, t));
+        assert_eq!(edge.step(true, Some(false), t), None);
+
+        // Target changes to `false` -> applies immediately once and resets retry counter!
+        assert_eq!(edge.step(false, None, t + 16.0), Some(false));
+        assert_eq!(edge.step(false, None, t + 32.0), None);
+        // After 1 s if game turned it back on -> re-asserts `false`!
+        assert!(edge.needs_readback(false, t + 16.0 + STATUS_REASSERT_MS));
+        assert_eq!(edge.step(false, Some(true), t + 16.0 + STATUS_REASSERT_MS), Some(false));
+    }
+
+    #[test]
+    fn door_apply_edges_open_and_shut_once_not_every_frame() {
+        let mut doors = DoorApply::default();
+
+        // Fresh copy starts with all doors closed -> target 0 produces ZERO calls!
+        assert_eq!(doors.step(0, None, 0.0), DoorChanges::default());
+        assert_eq!(doors.step(0, None, 16.0), DoorChanges::default());
+
+        // Remote opens driver door + hood (bonnet) -> opens ONLY those two, ONCE!
+        let want1 = vdoor::FRONT_LEFT | vdoor::HOOD;
+        assert_eq!(
+            doors.step(want1, None, 100.0),
+            DoorChanges {
+                open_mask: want1,
+                shut_mask: 0,
+            }
+        );
+        // Next 60 frames with same target -> ZERO calls!
+        for frame in 1..=60 {
+            assert_eq!(
+                doors.step(want1, None, 100.0 + f64::from(frame) * 16.0),
+                DoorChanges::default()
+            );
+        }
+
+        // Remote shuts driver door and opens trunk (boot) in same update -> exact diff!
+        let want2 = vdoor::HOOD | vdoor::TRUNK;
+        assert_eq!(
+            doors.step(want2, None, 2000.0),
+            DoorChanges {
+                open_mask: vdoor::TRUNK,
+                shut_mask: vdoor::FRONT_LEFT,
+            }
+        );
+        assert_eq!(doors.step(want2, None, 2016.0), DoorChanges::default());
+
+        // Periodic readback (1 s later): game slammed trunk shut (`live = HOOD` only) -> re-opens ONLY trunk!
+        assert!(doors.needs_readback(want2, 3000.0));
+        assert_eq!(
+            doors.step(want2, Some(vdoor::HOOD), 3000.0),
+            DoorChanges {
+                open_mask: vdoor::TRUNK,
+                shut_mask: 0,
+            }
+        );
+        // Next check (4000 ms) with matching readback -> ZERO calls!
+        assert_eq!(doors.step(want2, Some(want2), 4000.0), DoorChanges::default());
+
+        // Extra bits above door 5 are safely masked off
+        assert_eq!(
+            doors.step(want2 | vdoor::EXTRA_1 | vdoor::EXTRA_2, None, 4016.0),
+            DoorChanges::default()
+        );
+
+        // Shut all remaining open doors
+        assert_eq!(
+            doors.step(0, None, 4100.0),
+            DoorChanges {
+                open_mask: 0,
+                shut_mask: want2,
+            }
+        );
+        assert_eq!(doors.step(0, None, 4116.0), DoorChanges::default());
     }
 }

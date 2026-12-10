@@ -39,10 +39,10 @@ use gottwoapples_game::vehicle::{
     AircraftControls as GameAircraftControls, ApplyVehicleOptions, DriverInputs as GameDriverInputs,
     LandingGearState as GameLandingGearState, MotionCommand, ReadVehicleOptions, ReleaseOptions,
     RemoteVehicleTarget, SpawnCompletion, SpawnDiagnostics, SpawnPath, SpawnPurpose, SpawnResult,
-    VehicleClass as GameVehicleClass, VehicleControls as GameVehicleControls, VehicleCopyState,
-    VehicleRadio as GameVehicleRadio, VehicleSnapshot, VehicleSpawner, WireVehicleState,
-    apply_vehicle, classify, read_car_parts_with_handle, read_vehicle, read_vehicle_seats,
-    release_vehicle_copy, spawn_vehicle_copy, write_neutral_car_inputs,
+    StatusApplyReport, VehicleClass as GameVehicleClass, VehicleControls as GameVehicleControls,
+    VehicleCopyState, VehicleRadio as GameVehicleRadio, VehicleSnapshot, VehicleSpawner,
+    WireVehicleState, apply_vehicle, classify, read_car_parts_with_handle, read_vehicle,
+    read_vehicle_seats, release_vehicle_copy, spawn_vehicle_copy, vdoor, write_neutral_car_inputs,
 };
 use gottwoapples_mp_proto::{
     AircraftControls, DEFAULT_VEHICLE_TICK_HZ, DriverInputs, LandingGearState, VehicleClass,
@@ -86,6 +86,10 @@ const COPY_STABLE_DURATION: Duration = Duration::from_secs(10);
 
 /// Maximum cached local entity -> net_id bindings remembered across brief exit/re-entry.
 const MAX_LOCAL_ENTITY_CACHE: usize = 32;
+
+/// Minimum interval between repeated lights/doors apply log lines for the same remote copy
+/// (the very first lights apply and very first doors apply on each copy are always logged).
+const STATUS_LOG_COOLDOWN: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // Diagnostics counters
@@ -292,6 +296,7 @@ pub fn snapshot_to_proto_state(
         health: wire.health,
         controls,
         radio,
+        doors_open: wire.doors_open,
     }
 }
 
@@ -325,6 +330,7 @@ pub fn proto_state_to_remote_target(
             track_time_ms: r.track_time_ms,
             sent_server_ms: r.sent_server_ms,
         }),
+        doors_open: state.doors_open,
     };
     RemoteVehicleTarget::from_wire_state(&wire, send_timestamp_ms, now_ms, snapped)
 }
@@ -477,6 +483,86 @@ impl CopyLifecycle {
     }
 }
 
+/// Per-copy rate-limited logging tracker for lights and door state applications.
+/// Always logs the very first lights apply and the very first doors apply on a copy,
+/// then rate-limits subsequent log lines to at most once per [`STATUS_LOG_COOLDOWN`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatusLogState {
+    lights_logged: bool,
+    last_lights_log: Option<Instant>,
+    doors_logged: bool,
+    last_doors_log: Option<Instant>,
+}
+
+impl StatusLogState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Formats a lights-apply log line for `net_id` if lights/siren were applied and logging is due.
+    pub fn maybe_format_lights(
+        &mut self,
+        net_id: u32,
+        status: &StatusApplyReport,
+        target: &RemoteVehicleTarget,
+        now: Instant,
+    ) -> Option<String> {
+        if !status.any_lights_applied() {
+            return None;
+        }
+        let allow = !self.lights_logged
+            || self
+                .last_lights_log
+                .is_none_or(|t| now.saturating_duration_since(t) >= STATUS_LOG_COOLDOWN);
+        if !allow {
+            return None;
+        }
+        let first_tag = if !self.lights_logged { " (first)" } else { "" };
+        self.lights_logged = true;
+        self.last_lights_log = Some(now);
+        Some(format!(
+            "[sync_vehicles] copy net_id={net_id:#x} lights applied{first_tag}: lights={} high_beams={} brake={} ind=({},{}) siren={}/{} engine={}",
+            u8::from((target.flags & vflag::LIGHTS) != 0),
+            u8::from((target.flags & vflag::HIGH_BEAMS) != 0),
+            u8::from((target.flags & vflag::BRAKE_LIGHTS) != 0),
+            u8::from((target.flags & vflag::INDICATOR_LEFT) != 0),
+            u8::from((target.flags & vflag::INDICATOR_RIGHT) != 0),
+            u8::from((target.flags & vflag::SIREN) != 0),
+            target.siren_state,
+            u8::from((target.flags & vflag::ENGINE_ON) != 0),
+        ))
+    }
+
+    /// Formats a doors-apply log line for `net_id` if doors were opened/shut and logging is due.
+    pub fn maybe_format_doors(
+        &mut self,
+        net_id: u32,
+        status: &StatusApplyReport,
+        target_doors: u8,
+        now: Instant,
+    ) -> Option<String> {
+        if !status.any_doors_applied() {
+            return None;
+        }
+        let allow = !self.doors_logged
+            || self
+                .last_doors_log
+                .is_none_or(|t| now.saturating_duration_since(t) >= STATUS_LOG_COOLDOWN);
+        if !allow {
+            return None;
+        }
+        let first_tag = if !self.doors_logged { " (first)" } else { "" };
+        self.doors_logged = true;
+        self.last_doors_log = Some(now);
+        Some(format!(
+            "[sync_vehicles] copy net_id={net_id:#x} doors applied{first_tag}: opened={:#04x} shut={:#04x} mask={:#04x}",
+            status.doors_opened,
+            status.doors_shut,
+            target_doors & vdoor::STANDARD_MASK,
+        ))
+    }
+}
+
 struct RemoteVehicle {
     net_id: u32,
     owner_id: u16,
@@ -486,6 +572,7 @@ struct RemoteVehicle {
     last_rx_at: Instant,
     lifecycle: CopyLifecycle,
     copy_state: VehicleCopyState,
+    status_log: StatusLogState,
     latest_radio: Option<VehicleRadio>,
     radio_apply: RadioApply,
     vanish_streak: u32,
@@ -503,6 +590,7 @@ impl RemoteVehicle {
             last_rx_at: now,
             lifecycle: CopyLifecycle::NeedsSpawn,
             copy_state: VehicleCopyState::default(),
+            status_log: StatusLogState::default(),
             latest_radio: None,
             radio_apply: RadioApply::default(),
             vanish_streak: 0,
@@ -558,6 +646,9 @@ pub struct VehiclesModule {
 
     /// Stable mapping from local vehicle `CVehicle*` -> assigned `net_id` while we reuse it.
     local_entity_ids: HashMap<u64, LocalVehicleRecord>,
+    /// Tracked local open-door bitmask per vehicle `CVehicle*` (used as fallback when live
+    /// `veh_get_door_angle_ratio_h` is not populated in `rvas.json`).
+    local_doors_open: HashMap<u64, u8>,
     /// `net_id` of the vehicle the local player is actively driving right now (`None` when not driver).
     active_driver_net_id: Option<u32>,
     last_send_at: Option<Instant>,
@@ -602,6 +693,7 @@ impl VehiclesModule {
             session_epoch: Instant::now(),
             next_counter: 1,
             local_entity_ids: HashMap::new(),
+            local_doors_open: HashMap::new(),
             active_driver_net_id: None,
             last_send_at: None,
             local_cached_veh: 0,
@@ -661,6 +753,42 @@ impl VehiclesModule {
     /// Latest received `VehicleRadio` for a tracked remote `net_id`.
     pub fn remote_radio(&self, net_id: u32) -> Option<VehicleRadio> {
         self.remotes.get(&net_id)?.latest_radio
+    }
+
+    /// Records a local vehicle door open/shut action (`door_idx < 0` affects all standard doors
+    /// `0..=5`, matching `apply_vehicle_doors` in `src/hook.rs`), used as fallback when no live
+    /// door-angle reader RVA is available in `rvas.json`.
+    pub fn record_local_door_action(&mut self, vehicle_entity: u64, door_idx: i32, open: bool) {
+        if vehicle_entity == 0 {
+            return;
+        }
+        let mask = if door_idx < 0 {
+            vdoor::STANDARD_MASK
+        } else if (0..6).contains(&door_idx) {
+            vdoor::bit(door_idx as u8)
+        } else {
+            return;
+        };
+        if self.local_doors_open.len() >= MAX_LOCAL_ENTITY_CACHE
+            && !self.local_doors_open.contains_key(&vehicle_entity)
+        {
+            self.local_doors_open.clear();
+        }
+        let entry = self.local_doors_open.entry(vehicle_entity).or_insert(0);
+        if open {
+            *entry |= mask;
+        } else {
+            *entry &= !mask;
+        }
+    }
+
+    /// Returns the tracked local open-door bitmask (`0..=5`) for `vehicle_entity`.
+    pub fn local_doors_open(&self, vehicle_entity: u64) -> u8 {
+        self.local_doors_open
+            .get(&vehicle_entity)
+            .copied()
+            .unwrap_or(0)
+            & vdoor::STANDARD_MASK
     }
 
     fn log_info(&self, ctx_logger: Option<&LogHandle>, msg: impl Into<String>) {
@@ -767,6 +895,7 @@ impl VehiclesModule {
                 entry.owner_id = new_owner;
                 entry.buffer.clear();
                 entry.clock.reset();
+                entry.status_log.reset();
                 entry.latest_radio = None;
                 entry.radio_apply.reset();
                 self.counters.takeovers += 1;
@@ -1151,6 +1280,7 @@ impl VehiclesModule {
             spawned_at: now,
         };
         rv.copy_state = VehicleCopyState::default();
+        rv.status_log.reset();
         rv.radio_apply.reset();
         rv.last_destroy_check = None;
         self.counters.spawns += 1;
@@ -1203,6 +1333,7 @@ impl VehiclesModule {
             }
         }
         rv.copy_state = VehicleCopyState::default();
+        rv.status_log.reset();
         rv.radio_apply.reset();
         rv.last_destroy_check = None;
 
@@ -1395,7 +1526,11 @@ impl VehiclesModule {
                 || !self.local_entity_ids.contains_key(&cur_veh)
                 || self.active_driver_net_id.is_none());
         if need_snapshot {
-            let opts = ReadVehicleOptions::local_driver(local_ped, self.local_cached_handle);
+            let mut opts = ReadVehicleOptions::local_driver(local_ped, self.local_cached_handle);
+            let tracked_doors = self.local_doors_open(cur_veh);
+            if tracked_doors != 0 {
+                opts.doors_open_override = Some(tracked_doors);
+            }
             let veh_slab = self.pools.vehicles.as_ref().map(|p| &p.slab);
             let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
             out.snapshot = read_vehicle(gt, base, rvas, veh_slab, ped_slab, cur_veh, &opts);
@@ -1631,9 +1766,25 @@ impl VehiclesModule {
                 &target,
                 dt_s,
                 &apply_opts,
-            ) && matches!(report.motion, MotionCommand::Snap { .. })
-            {
-                self.counters.snaps += 1;
+            ) {
+                if matches!(report.motion, MotionCommand::Snap { .. }) {
+                    self.counters.snaps += 1;
+                }
+                let lights_line = rv
+                    .status_log
+                    .maybe_format_lights(net_id, &report.status, &target, now);
+                let doors_line = rv.status_log.maybe_format_doors(
+                    net_id,
+                    &report.status,
+                    target.doors_open,
+                    now,
+                );
+                if let Some(line) = lights_line {
+                    self.log_info(ctx.logger, line);
+                }
+                if let Some(line) = doors_line {
+                    self.log_info(ctx.logger, line);
+                }
             }
         }
 
@@ -1912,6 +2063,7 @@ impl SyncModule for VehiclesModule {
         self.session_epoch = Instant::now();
         self.next_counter = 1;
         self.local_entity_ids.clear();
+        self.local_doors_open.clear();
         self.active_driver_net_id = None;
         self.last_send_at = None;
         self.local_cached_veh = 0;
@@ -1971,6 +2123,7 @@ impl SyncModule for VehiclesModule {
         self.local_player_id = 0;
         self.next_counter = 1;
         self.local_entity_ids.clear();
+        self.local_doors_open.clear();
         self.active_driver_net_id = None;
         self.last_send_at = None;
         self.local_cached_veh = 0;
@@ -2209,6 +2362,7 @@ mod tests {
                 handbrake: false,
             }),
             radio: None,
+            doors_open: 0,
         }
     }
 
@@ -2881,5 +3035,102 @@ mod tests {
         net_b.leave();
         bob_driver.detach_direct("Left");
         server.stop().expect("stop server cleanly");
+    }
+
+    #[test]
+    fn lights_indicators_doors_wire_roundtrip_and_rate_limited_copy_logging() {
+        let mut snap = sample_snapshot(0x4000_0000, 0x9861_6824_B640_027A, GameVehicleClass::Road);
+        snap.flags = vflag::ENGINE_ON
+            | vflag::LIGHTS
+            | vflag::HIGH_BEAMS
+            | vflag::BRAKE_LIGHTS
+            | vflag::INDICATOR_LEFT
+            | vflag::INDICATOR_RIGHT
+            | vflag::SIREN
+            | vflag::HORN;
+        snap.siren_state = 4;
+        snap.doors_open = vdoor::FRONT_LEFT | vdoor::HOOD | vdoor::TRUNK;
+
+        let proto = snapshot_to_proto_state(&snap, 0x0001_0002, 1, None);
+        assert_eq!(proto.flags, snap.flags);
+        assert_eq!(proto.siren_state, 4);
+        assert_eq!(proto.doors_open, vdoor::FRONT_LEFT | vdoor::HOOD | vdoor::TRUNK);
+        assert!(proto.hazards());
+        assert!(proto.is_valid());
+
+        let target = proto_state_to_remote_target(&proto, 1000.0, 1020.0, false);
+        assert_eq!(target.flags, snap.flags);
+        assert_eq!(target.siren_state, 4);
+        assert_eq!(target.doors_open, vdoor::FRONT_LEFT | vdoor::HOOD | vdoor::TRUNK);
+
+        // Local door action tracking (single doors + all doors via -1)
+        let mut module = VehiclesModule::new(None);
+        let veh = 0x5555_0000u64;
+        assert_eq!(module.local_doors_open(veh), 0);
+        module.record_local_door_action(veh, 4, true); // open hood
+        module.record_local_door_action(veh, 5, true); // open trunk
+        assert_eq!(module.local_doors_open(veh), vdoor::HOOD | vdoor::TRUNK);
+        module.record_local_door_action(veh, 4, false); // shut hood
+        assert_eq!(module.local_doors_open(veh), vdoor::TRUNK);
+        module.record_local_door_action(veh, -1, true); // open all
+        assert_eq!(module.local_doors_open(veh), vdoor::STANDARD_MASK);
+        module.record_local_door_action(veh, -1, false); // shut all
+        assert_eq!(module.local_doors_open(veh), 0);
+
+        // Per-copy status logging: logs first lights apply and first doors apply, then rate-limits!
+        let mut log_state = StatusLogState::default();
+        let t0 = Instant::now();
+        let status_lights = StatusApplyReport {
+            lights_applied: Some(true),
+            high_beams_applied: Some(true),
+            ..StatusApplyReport::default()
+        };
+        let status_doors = StatusApplyReport {
+            doors_opened: vdoor::HOOD,
+            ..StatusApplyReport::default()
+        };
+
+        let first_lights = log_state
+            .maybe_format_lights(0x0001_0002, &status_lights, &target, t0)
+            .expect("first lights apply must log");
+        assert!(first_lights.contains("lights applied (first)"), "{first_lights}");
+        // Within cooldown -> suppressed
+        assert!(
+            log_state
+                .maybe_format_lights(
+                    0x0001_0002,
+                    &status_lights,
+                    &target,
+                    t0 + Duration::from_millis(500),
+                )
+                .is_none()
+        );
+        // After cooldown -> allowed without `(first)` tag
+        let second_lights = log_state
+            .maybe_format_lights(
+                0x0001_0002,
+                &status_lights,
+                &target,
+                t0 + STATUS_LOG_COOLDOWN,
+            )
+            .expect("lights apply after cooldown must log");
+        assert!(!second_lights.contains("(first)"), "{second_lights}");
+
+        let first_doors = log_state
+            .maybe_format_doors(0x0001_0002, &status_doors, target.doors_open, t0)
+            .expect("first doors apply must log");
+        assert!(first_doors.contains("doors applied (first)"), "{first_doors}");
+        assert!(first_doors.contains("opened=0x10"), "{first_doors}");
+        // Within cooldown -> suppressed
+        assert!(
+            log_state
+                .maybe_format_doors(
+                    0x0001_0002,
+                    &status_doors,
+                    target.doors_open,
+                    t0 + Duration::from_millis(500),
+                )
+                .is_none()
+        );
     }
 }

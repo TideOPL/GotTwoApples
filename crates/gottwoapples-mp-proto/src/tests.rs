@@ -248,6 +248,7 @@ fn vehicle_state_all_classes_controls_and_radio_roundtrip() {
         health: 850,
         controls: VehicleControls::None,
         radio: None,
+        doors_open: 0,
     };
 
     // Wheeled & Bike with DriverInputs (and with radio)
@@ -323,6 +324,107 @@ fn vehicle_state_all_classes_controls_and_radio_roundtrip() {
     assert_eq!(RADIO_TIME_JUMP_MS, 1500);
     assert!(sample_radio().enabled());
     assert!(sample_radio().has_track());
+}
+
+#[test]
+fn vehicle_state_flags_indicators_and_doors_roundtrip_and_v3_compat() {
+    use crate::vehicle::vdoor;
+
+    // 1. All vehicle status flags (lights, high beams, brake lights, indicators/hazards, siren, horn, engine)
+    let all_flags = vflag::ENGINE_ON
+        | vflag::LIGHTS
+        | vflag::HIGH_BEAMS
+        | vflag::SIREN
+        | vflag::HORN
+        | vflag::DESTROYED
+        | vflag::ON_FIRE
+        | vflag::BRAKE_LIGHTS
+        | vflag::INDICATOR_LEFT
+        | vflag::INDICATOR_RIGHT;
+
+    // When doors_open == 0, wire size stays exact BASE_SIZE (byte-for-byte v3 compatible!)
+    let mut closed = VehicleState {
+        net_id: 77,
+        owner_id: 4,
+        model: 0xDEAD_BEEF_CAFE_BABE,
+        class: VehicleClass::Wheeled,
+        pos: [10.0, 20.0, 30.0],
+        rot: quat_from_heading(90.0),
+        lin_vel: [5.0, 0.0, 0.0],
+        ang_vel: [0.0, 0.0, 0.0],
+        flags: all_flags,
+        siren_state: 5,
+        health: 500,
+        controls: VehicleControls::None,
+        radio: None,
+        doors_open: 0,
+    };
+    assert!(closed.hazards());
+    let raw_closed = roundtrip(Payload::VehicleState(closed));
+    assert_eq!(raw_closed.len(), HEADER_SIZE + VehicleState::BASE_SIZE);
+
+    // Individual indicator bits (left only, right only)
+    for (flags, is_haz) in [
+        (vflag::INDICATOR_LEFT, false),
+        (vflag::INDICATOR_RIGHT, false),
+        (vflag::INDICATOR_LEFT | vflag::INDICATOR_RIGHT, true),
+        (vflag::BRAKE_LIGHTS | vflag::LIGHTS, false),
+    ] {
+        let mut st = closed;
+        st.flags = flags;
+        assert_eq!(st.hazards(), is_haz);
+        roundtrip(Payload::VehicleState(st));
+    }
+
+    // 2. Doors open bitmask (single doors 0..=5 incl. bonnet & boot, all open, and with controls + radio)
+    for door_idx in 0..8u8 {
+        let mut st = closed;
+        st.set_door_open(door_idx, true);
+        assert!(st.door_open(door_idx));
+        assert_eq!(st.doors_open, 1u8 << door_idx);
+        let raw = roundtrip(Payload::VehicleState(st));
+        assert_eq!(raw.len(), HEADER_SIZE + VehicleState::BASE_SIZE + 1);
+        st.set_door_open(door_idx, false);
+        assert!(!st.door_open(door_idx));
+        assert_eq!(st.doors_open, 0);
+    }
+
+    // Combined standard doors (FL + FR + Hood + Trunk) alongside DriverInputs and Radio
+    closed.controls = VehicleControls::Driver(DriverInputs {
+        steer: 0.25,
+        throttle: 0.0,
+        brake: 0.8,
+        handbrake: false,
+    });
+    closed.radio = Some(sample_radio());
+    closed.doors_open = vdoor::FRONT_LEFT | vdoor::FRONT_RIGHT | vdoor::HOOD | vdoor::TRUNK;
+    let raw_combo = roundtrip(Payload::VehicleState(closed));
+    assert_eq!(
+        raw_combo.len(),
+        HEADER_SIZE + VehicleState::BASE_SIZE + DriverInputs::SIZE + VehicleRadio::SIZE + 1
+    );
+
+    // 3. Wire-managed bits (13..=15) passed in `flags` are stripped and never leak back
+    let mut dirty = VehicleState {
+        flags: vflag::LIGHTS | (1 << 13) | (1 << 14) | (1 << 15),
+        doors_open: 0,
+        ..VehicleState::default()
+    };
+    let raw_dirty = Packet::new(1, 0, 0, 0, Payload::VehicleState(dirty)).encode().unwrap();
+    let decoded = match Packet::decode(&raw_dirty).unwrap().payload {
+        Payload::VehicleState(v) => v,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(decoded.flags, vflag::LIGHTS);
+    assert_eq!(decoded.doors_open, 0);
+
+    // 4. Truncated packet with HAS_DOORS (bit 13) forced without trailing byte must error cleanly
+    dirty.flags = vflag::LIGHTS;
+    let mut trunc_doors = Packet::new(1, 0, 0, 0, Payload::VehicleState(dirty)).encode().unwrap();
+    let flags_off = HEADER_SIZE + 67;
+    let f = u16::from_le_bytes([trunc_doors[flags_off], trunc_doors[flags_off + 1]]) | (1 << 13);
+    trunc_doors[flags_off..flags_off + 2].copy_from_slice(&f.to_le_bytes());
+    assert_eq!(Packet::decode(&trunc_doors).unwrap_err(), DecodeError::Truncated);
 }
 
 #[test]
@@ -507,7 +609,7 @@ fn max_packet_sizes_never_exceed_1200_bytes() {
     }));
     assert!(raw.len() <= MAX_PACKET_SIZE);
 
-    // Worst-case VehicleState (Aircraft + Radio)
+    // Worst-case VehicleState (Aircraft + Radio + Doors)
     let raw = roundtrip(Payload::VehicleState(VehicleState {
         net_id: u32::MAX,
         owner_id: u16::MAX,
@@ -517,7 +619,14 @@ fn max_packet_sizes_never_exceed_1200_bytes() {
         rot: [0.0, 0.0, 0.0, 1.0],
         lin_vel: [300.0, -300.0, 50.0],
         ang_vel: [5.0, -5.0, 5.0],
-        flags: vflag::ENGINE_ON | vflag::LIGHTS | vflag::SIREN | vflag::HORN,
+        flags: vflag::ENGINE_ON
+            | vflag::LIGHTS
+            | vflag::HIGH_BEAMS
+            | vflag::SIREN
+            | vflag::HORN
+            | vflag::BRAKE_LIGHTS
+            | vflag::INDICATOR_LEFT
+            | vflag::INDICATOR_RIGHT,
         siren_state: MAX_SIREN_STATE,
         health: 1000,
         controls: VehicleControls::Aircraft(AircraftControls {
@@ -528,6 +637,7 @@ fn max_packet_sizes_never_exceed_1200_bytes() {
             landing_gear: LandingGearState::Retracted,
         }),
         radio: Some(sample_radio()),
+        doors_open: crate::vehicle::vdoor::STANDARD_MASK,
     }));
     assert_eq!(raw.len(), HEADER_SIZE + VehicleState::MAX_SIZE);
     assert!(raw.len() <= MAX_PACKET_SIZE);

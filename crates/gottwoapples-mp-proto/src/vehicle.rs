@@ -39,12 +39,46 @@ pub mod vflag {
     pub const ON_FIRE: u16 = 1 << 6;
     /// Brake lights are lit.
     pub const BRAKE_LIGHTS: u16 = 1 << 7;
+    /// Left turn indicator is active (set with [`INDICATOR_RIGHT`] for hazards).
+    pub const INDICATOR_LEFT: u16 = 1 << 8;
+    /// Right turn indicator is active (set with [`INDICATOR_LEFT`] for hazards).
+    pub const INDICATOR_RIGHT: u16 = 1 << 9;
+    /// Wire-only bit: 1-byte [`crate::VehicleState::doors_open`] bitmask follows.
+    pub(crate) const HAS_DOORS: u16 = 1 << 13;
     /// Wire-only bit: class-specific control sub-record follows.
     pub(crate) const HAS_CONTROLS: u16 = 1 << 14;
     /// Wire-only bit: optional [`crate::VehicleRadio`] sub-record follows.
     pub(crate) const HAS_RADIO: u16 = 1 << 15;
     /// Mask of wire-managed presence bits stripped from [`crate::VehicleState::flags`].
-    pub(crate) const WIRE_MASK: u16 = HAS_CONTROLS | HAS_RADIO;
+    pub(crate) const WIRE_MASK: u16 = HAS_DOORS | HAS_CONTROLS | HAS_RADIO;
+}
+
+/// Bitmask constants for [`VehicleState::doors_open`] (doors `0..=5` plus 2 extra slots).
+pub mod vdoor {
+    /// Door 0: Front Left (driver).
+    pub const FRONT_LEFT: u8 = 1 << 0;
+    /// Door 1: Front Right (passenger).
+    pub const FRONT_RIGHT: u8 = 1 << 1;
+    /// Door 2: Rear Left.
+    pub const REAR_LEFT: u8 = 1 << 2;
+    /// Door 3: Rear Right.
+    pub const REAR_RIGHT: u8 = 1 << 3;
+    /// Door 4: Hood / Bonnet.
+    pub const HOOD: u8 = 1 << 4;
+    /// Door 5: Trunk / Boot.
+    pub const TRUNK: u8 = 1 << 5;
+    /// Door 6: Extra rear / tailgate door if present.
+    pub const EXTRA_1: u8 = 1 << 6;
+    /// Door 7: Second extra door if present.
+    pub const EXTRA_2: u8 = 1 << 7;
+    /// Mask covering the 6 standard doors (`0..=5`, including hood/bonnet and trunk/boot).
+    pub const STANDARD_MASK: u8 = FRONT_LEFT | FRONT_RIGHT | REAR_LEFT | REAR_RIGHT | HOOD | TRUNK;
+
+    /// Returns the bit for door index `0..=7`, or `0` if out of range.
+    #[inline]
+    pub const fn bit(door_idx: u8) -> u8 {
+        if door_idx < 8 { 1u8 << door_idx } else { 0 }
+    }
 }
 
 /// High-level vehicle locomotion class determining which control sub-record may be carried.
@@ -319,6 +353,9 @@ pub struct VehicleState {
     pub controls: VehicleControls,
     /// Optional radio sync sub-record.
     pub radio: Option<VehicleRadio>,
+    /// Bitmask of open doors (`vdoor`: bit `i` = door `i` open, `0..=5` incl. bonnet/boot).
+    /// Wire-compatible within protocol v3: omitted when `0`, carried as 1 trailing byte when non-zero.
+    pub doors_open: u8,
 }
 
 impl Default for VehicleState {
@@ -337,15 +374,16 @@ impl Default for VehicleState {
             health: 1000,
             controls: VehicleControls::None,
             radio: None,
+            doors_open: 0,
         }
     }
 }
 
 impl VehicleState {
-    /// Fixed wire size without controls or radio.
+    /// Fixed wire size without controls, radio, or doors sub-record.
     pub const BASE_SIZE: usize = 72;
-    /// Maximum possible wire size (aircraft controls + radio).
-    pub const MAX_SIZE: usize = Self::BASE_SIZE + AircraftControls::SIZE + VehicleRadio::SIZE;
+    /// Maximum possible wire size (aircraft controls + radio + doors bitmask byte).
+    pub const MAX_SIZE: usize = Self::BASE_SIZE + AircraftControls::SIZE + VehicleRadio::SIZE + 1;
 
     /// Returns `true` if all numeric fields are finite/in-bounds and `controls` matches `class`.
     pub fn is_valid(&self) -> bool {
@@ -368,6 +406,29 @@ impl VehicleState {
         self.flags & bit != 0
     }
 
+    /// Returns `true` if door `door_idx` (`0..=7`) is marked open in [`Self::doors_open`].
+    #[inline]
+    pub fn door_open(&self, door_idx: u8) -> bool {
+        self.doors_open & vdoor::bit(door_idx) != 0
+    }
+
+    /// Sets or clears door `door_idx` (`0..=7`) in [`Self::doors_open`].
+    #[inline]
+    pub fn set_door_open(&mut self, door_idx: u8, open: bool) {
+        let mask = vdoor::bit(door_idx);
+        if open {
+            self.doors_open |= mask;
+        } else {
+            self.doors_open &= !mask;
+        }
+    }
+
+    /// Returns `true` when both left and right indicators are active (hazard flashers).
+    #[inline]
+    pub fn hazards(&self) -> bool {
+        self.has_flag(vflag::INDICATOR_LEFT) && self.has_flag(vflag::INDICATOR_RIGHT)
+    }
+
     pub(crate) fn write(&self, w: &mut Writer) -> Result<(), EncodeError> {
         if !self.controls.matches_class(self.class) {
             return Err(EncodeError::InvalidValue("vehicle controls do not match vehicle class"));
@@ -381,6 +442,9 @@ impl VehicleState {
         }
         if self.radio.is_some() {
             wire_flags |= vflag::HAS_RADIO;
+        }
+        if self.doors_open != 0 {
+            wire_flags |= vflag::HAS_DOORS;
         }
         w.u32(self.net_id)
             .u16(self.owner_id)
@@ -398,6 +462,9 @@ impl VehicleState {
         }
         if let Some(radio) = &self.radio {
             radio.write(w);
+        }
+        if self.doors_open != 0 {
+            w.u8(self.doors_open);
         }
         Ok(())
     }
@@ -424,6 +491,7 @@ impl VehicleState {
         let health = r.i16()?;
         let has_controls = raw_flags & vflag::HAS_CONTROLS != 0;
         let has_radio = raw_flags & vflag::HAS_RADIO != 0;
+        let has_doors = raw_flags & vflag::HAS_DOORS != 0;
         let controls = if has_controls {
             if class.is_ground_wheeled() {
                 VehicleControls::Driver(DriverInputs::read(r)?)
@@ -440,6 +508,11 @@ impl VehicleState {
         } else {
             None
         };
+        let doors_open = if has_doors {
+            r.u8()?
+        } else {
+            0
+        };
         Ok(Self {
             net_id,
             owner_id,
@@ -454,6 +527,7 @@ impl VehicleState {
             health,
             controls,
             radio,
+            doors_open,
         })
     }
 }

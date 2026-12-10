@@ -40,10 +40,12 @@ pub use ai::{
 };
 pub use apply::{
     ApplyVehicleOptions, ApplyVehicleReport, CI_ENABLE_FALLBACK_FRAMES, CI_READBACK_TOLERANCE,
-    CarInputState, CarStatusApplied, Edge, HornAction, HornRelay, SirenApply, VehicleCopyState,
-    apply_vehicle, apply_vehicle_looks, apply_vehicle_status, should_apply_aircraft_controls,
-    should_apply_driver_inputs, should_run_ci_readback_enable, write_aircraft_controls,
-    write_driver_inputs, write_neutral_car_inputs,
+    CarInputState, CarStatusApplied, DoorApply, DoorChanges, Edge, HornAction, HornRelay,
+    ReassertEdge, STATUS_REASSERT_MAX_TRIES, STATUS_REASSERT_MS, SirenApply, StatusApplyReport,
+    VehicleCopyState, apply_vehicle, apply_vehicle_door_latch, apply_vehicle_doors_mask,
+    apply_vehicle_light_channels, apply_vehicle_looks, apply_vehicle_status,
+    should_apply_aircraft_controls, should_apply_driver_inputs, should_run_ci_readback_enable,
+    write_aircraft_controls, write_driver_inputs, write_neutral_car_inputs,
 };
 pub use math::{
     BlendConfig, BlendedMotion, MAX_EXTRAPOLATE_S, MIN_SNAP_THRESHOLD_M, MotionCommand,
@@ -54,10 +56,11 @@ pub use math::{
     vec3_len, yaw_diff_deg,
 };
 pub use read::{
-    CiKeyDefInfo, ReadVehicleOptions, fetch_ci_float, normalize_seat_occupancy,
+    CiKeyDefInfo, ReadVehicleOptions, decode_headlights, fetch_ci_float, normalize_seat_occupancy,
     probe_aircraft_ci_defs, read_aircraft_controls_from_comp, read_angular_velocity_with_handle,
     read_car_parts_with_handle, read_ci_key_def, read_driver_inputs_from_comp, read_vehicle,
-    read_vehicle_looks, read_vehicle_seats, resolve_ped_handle_in_slab, siren_state_of,
+    read_vehicle_doors_with_handle, read_vehicle_looks, read_vehicle_seats,
+    resolve_ped_handle_in_slab, siren_state_of,
 };
 pub use spawn::{
     ASYNC_VEH_MAX_INFLIGHT, ASYNC_VEH_TIMEOUT, AsyncSubmitOutcome, DestroyVerdict, ReleaseOptions,
@@ -206,6 +209,29 @@ pub const RVA_VEH_SET_PETROL_TANK_HEALTH_H: u64 = 0x04A9_CA40;
 pub const RVA_VEH_SET_HEADLIGHTS_NATIVE: u64 = 0;
 /// `veh_set_highbeams_native` (`config/rvas.json:833` — currently `0x0`, read dynamically if populated).
 pub const RVA_VEH_SET_HIGHBEAMS_NATIVE: u64 = 0;
+/// `veh_set_lights_h` (`VEHICLE::SET_VEHICLE_LIGHTS(&ScriptHandle, i32 mode)`: 0=normal, 1=off, 2=on;
+/// `docs/research/sync-state/NOTES.md` §7 & Appendix, `rvas-proposed.json:30`).
+pub const RVA_VEH_SET_LIGHTS_H: u64 = 0x058E_01F0;
+/// `veh_set_neon_flags` (`config/rvas.json:597`, `src/hook.rs:20652`: commits 36-byte
+/// `CVehicleEngineComp + 0x278` lighting state buffer — byte 0 headlights, byte 1 high beams, bytes 8..11 neon).
+pub const RVA_VEH_SET_NEON_FLAGS: u64 = 0x00FB_00B0;
+/// `veh_set_brake_h` (`VEHICLE::SET_VEHICLE_BRAKE(&ScriptHandle, u8)`, `config/rvas.json:986`, `carinput/NOTES.md` §9).
+pub const RVA_VEH_SET_BRAKE_H: u64 = 0x04A9_EDB0;
+/// `veh_door_open` (`(CVehicle*, i32 door_idx, u8 open_instantly, u8 loose)`, `config/rvas.json:589`, `src/hook.rs:17439`).
+pub const RVA_VEH_DOOR_OPEN: u64 = 0x04A9_DB30;
+/// `veh_door_shut` (`(CVehicle*, i32 door_idx, u8 close_instantly)`, `config/rvas.json:590`, `src/hook.rs:17453`).
+pub const RVA_VEH_DOOR_SHUT: u64 = 0x04A9_DE80;
+/// `veh_set_door_control` (`config/rvas.json:666` — currently `0x0`, read dynamically if populated).
+pub const RVA_VEH_SET_DOOR_CONTROL: u64 = 0;
+/// `veh_set_brake_lights_h` (`VEHICLE::SET_VEHICLE_BRAKE_LIGHTS`, handler `0x04A92030` — impl not yet extracted;
+/// defaulted to `0`, read dynamically from `rvas.json` if populated).
+pub const RVA_VEH_SET_BRAKE_LIGHTS_H: u64 = 0;
+/// `veh_set_indicator_lights_h` (`VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS`, handler `0x04A938A0` — impl not yet extracted;
+/// defaulted to `0`, read dynamically from `rvas.json` if populated).
+pub const RVA_VEH_SET_INDICATOR_LIGHTS_H: u64 = 0;
+/// `veh_get_door_angle_ratio_h` (`VEHICLE::GET_VEHICLE_DOOR_ANGLE_RATIO` — impl not yet extracted;
+/// defaulted to `0`, read dynamically from `rvas.json` if populated).
+pub const RVA_VEH_GET_DOOR_ANGLE_RATIO_H: u64 = 0;
 /// `veh_set_doors_locked_direct` (`config/rvas.json:951`).
 pub const RVA_VEH_SET_DOORS_LOCKED_DIRECT: u64 = 0x04A9_D2E0;
 /// `veh_door_lock_set_state` (`config/rvas.json:952`).
@@ -346,7 +372,27 @@ pub mod vflag {
     pub const DESTROYED: u16 = 1 << 5;
     pub const ON_FIRE: u16 = 1 << 6;
     pub const BRAKE_LIGHTS: u16 = 1 << 7;
-    pub const WIRE_MASK: u16 = (1 << 14) | (1 << 15);
+    pub const INDICATOR_LEFT: u16 = 1 << 8;
+    pub const INDICATOR_RIGHT: u16 = 1 << 9;
+    pub const WIRE_MASK: u16 = (1 << 13) | (1 << 14) | (1 << 15);
+}
+
+/// Door-open bitmask constants matching `gottwoapples_mp_proto::vehicle::vdoor` bit-for-bit.
+pub mod vdoor {
+    pub const FRONT_LEFT: u8 = 1 << 0;
+    pub const FRONT_RIGHT: u8 = 1 << 1;
+    pub const REAR_LEFT: u8 = 1 << 2;
+    pub const REAR_RIGHT: u8 = 1 << 3;
+    pub const HOOD: u8 = 1 << 4;
+    pub const TRUNK: u8 = 1 << 5;
+    pub const EXTRA_1: u8 = 1 << 6;
+    pub const EXTRA_2: u8 = 1 << 7;
+    pub const STANDARD_MASK: u8 = FRONT_LEFT | FRONT_RIGHT | REAR_LEFT | REAR_RIGHT | HOOD | TRUNK;
+
+    #[inline]
+    pub const fn bit(door_idx: u8) -> u8 {
+        if door_idx < 8 { 1u8 << door_idx } else { 0 }
+    }
 }
 
 /// High-level vehicle locomotion class with safe default [`VehicleClass::Other`].
@@ -566,6 +612,7 @@ pub struct WireVehicleState {
     pub health: i16,
     pub controls: VehicleControls,
     pub radio: Option<VehicleRadio>,
+    pub doors_open: u8,
 }
 
 impl Default for WireVehicleState {
@@ -584,6 +631,7 @@ impl Default for WireVehicleState {
             health: 1000,
             controls: VehicleControls::None,
             radio: None,
+            doors_open: 0,
         }
     }
 }
@@ -651,6 +699,8 @@ pub struct VehicleSnapshot {
     pub siren_state: u8,
     pub horn: Option<bool>,
     pub door_lock_flags: Option<u32>,
+    /// Bitmask of open doors (`vdoor`: bits `0..=5` = FL, FR, RL, RR, Hood, Trunk).
+    pub doors_open: u8,
     pub parked: bool,
     pub health: i16,
     pub damage_parts: Option<[f32; 3]>,
@@ -681,6 +731,7 @@ impl Default for VehicleSnapshot {
             siren_state: 0,
             horn: None,
             door_lock_flags: None,
+            doors_open: 0,
             parked: false,
             health: 1000,
             damage_parts: None,
@@ -704,6 +755,8 @@ pub struct RemoteVehicleTarget {
     pub health: i16,
     pub damage_parts: Option<[f32; 3]>,
     pub controls: VehicleControls,
+    /// Bitmask of open doors (`vdoor`: bits `0..=5` = FL, FR, RL, RR, Hood, Trunk).
+    pub doors_open: u8,
     /// Remote/server timestamp (ms) when `pos`/`rot`/`lin_vel`/`ang_vel` were sampled.
     pub send_timestamp_ms: f64,
     /// Current estimated remote/server clock (ms) for projective extrapolation.
@@ -725,6 +778,7 @@ impl Default for RemoteVehicleTarget {
             health: 1000,
             damage_parts: None,
             controls: VehicleControls::None,
+            doors_open: 0,
             send_timestamp_ms: 0.0,
             now_ms: 0.0,
             snapped: false,
