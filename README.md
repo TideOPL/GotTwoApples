@@ -1,6 +1,6 @@
 # GotTwoApples `v1.1.0`
 
-An open-source DirectX 12 trainer menu and experimental free-roam co-op mod for the Xbox Series game build `1.0.2.1` running on PC under **LarpCity** (`larp.exe`).
+An open-source DirectX 12 trainer menu and experimental free-roam co-op mod for the Xbox Series game build `1.1.0` running on PC under **LarpCity** (`larp.exe`).
 
 GotTwoApples loads as a drop-in `dxgi.dll` proxy next to `larp.exe`, renders its in-game overlay directly over DX12, and includes an optional standalone UDP co-op server (`gottwoapples-server.exe`).
 
@@ -34,7 +34,7 @@ Available under **Testing > Online (P2P Co-Op)**. One player hosts a server (eit
 ## Requirements
 
 - **OS:** Windows 10/11 (64-bit)
-- **Game environment:** LarpCity (`larp.exe`) running the Xbox game build `1.0.2.1`
+- **Game environment:** LarpCity (`larp.exe`) running the Xbox game build `1.1.0`
 - **Building from source (optional):** Rust `1.88+` with the **MSVC** target toolchain (`stable-x86_64-pc-windows-msvc`) — the GNU toolchain will not link.
 
 ---
@@ -116,7 +116,7 @@ Build outputs are placed in `target\release\dxgi.dll` and `target\release\gottwo
 | `server/` | Dedicated UDP co-op server (`gottwoapples-server`) |
 | `crates/gottwoapples-coop-proto/` | Shared co-op wire protocol (`gottwoapples-coop-proto`) |
 | `crates/menyoo-plugin-sdk/` | Native plugin SDK (`menyoo-plugin-sdk`) |
-| `config/rvas.json` | Verified RVAs for game build `1.0.2.1` |
+| `config/rvas.json` | Verified RVAs for game build `1.1.0` |
 | `config/rvas.example.json` | Blank RVA template listing every recognized key |
 | `docs/` | Install guide, known issues, co-op test checklist, and static research notes |
 
@@ -127,7 +127,7 @@ Build outputs are placed in `target\release\dxgi.dll` and `target\release\gottwo
 Check `<LarpCity folder>\bin\GotTwoApples\GotTwoApples.log` first — every runtime line is prefixed with `[GotTwoApples]`:
 
 - **No `GotTwoApples.log` created:** `dxgi.dll` was not loaded from `<LarpCity folder>\bin\`, or antivirus quarantined it.
-- **Menu opens, features inactive:** confirm `bin\GotTwoApples\rvas.json` is up to date for game build `1.0.2.1` and matches your build.
+- **Menu opens, features inactive:** confirm `bin\GotTwoApples\rvas.json` is up to date for game build `1.1.0` and matches your build.
 - **Controller does not navigate the menu:** verify `$env:LARP_TRAINER = '1'` is still present in `<LarpCity folder>\bin\launch.ps1`.
 - **Co-op issues:** check `[GotTwoApples] Co-op:` lines in `GotTwoApples.log` on **both** host and client PCs.
 - **Game crash (`0x887A0005` / device removed):** inspect `<LarpCity folder>\logs\play.log.err`; GPU device-removed crashes are usually caused by the emulator/driver rather than GotTwoApples.
