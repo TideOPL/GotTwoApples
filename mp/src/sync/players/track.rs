@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use gottwoapples_game::ped::{
-    LocalPedState, PedDiscreteState, RemotePedTarget, TakeoffEvent, TakeoffKind, WirePlayerState,
-    dist_3d, heading_delta_deg, hermite, lerp_heading_deg,
+    INFERRED_JUMP_MIN_VZ_MPS, LocalPedState, PedDiscreteState, RemotePedTarget, TakeoffEvent,
+    TakeoffKind, WirePlayerState, dist_3d, heading_delta_deg, hermite, lerp_heading_deg,
 };
 use gottwoapples_mp_proto::{
     DEFAULT_PLAYER_TICK_HZ, PlayerDiscreteState, PlayerState, pflag, seq_newer,
@@ -705,6 +705,30 @@ fn detect_raw_takeoff(prev: &PlayerState, next: &PlayerState, ts_ms: f64) -> Opt
                 timestamp_ms: ts_ms,
             })
         }
-        _ => None,
+        _ => {
+            // Standing-jump fallback: if a sender reports `IN_AIR` + strong upward velocity
+            // (`vel[2] > INFERRED_JUMP_MIN_VZ_MPS`) without setting `PlayerDiscreteState::Jumping`,
+            // still capture a one-shot jump takeoff edge without double-firing.
+            let prev_jump = prev.state_id == PlayerDiscreteState::Jumping;
+            let prev_fall = prev.state_id == PlayerDiscreteState::Falling;
+            let prev_upward_air = prev.has_flag(pflag::IN_AIR)
+                && prev.vel[2].is_finite()
+                && prev.vel[2] > INFERRED_JUMP_MIN_VZ_MPS;
+            let next_upward_air = !next.has_flag(pflag::SWIMMING)
+                && !next.has_flag(pflag::UNDER_WATER)
+                && next.has_flag(pflag::IN_AIR)
+                && next.vel[2].is_finite()
+                && next.vel[2] > INFERRED_JUMP_MIN_VZ_MPS;
+            if next_upward_air && !prev_upward_air && !prev_jump && !prev_climb && !prev_fall {
+                Some(TakeoffEvent {
+                    kind: TakeoffKind::Jump,
+                    pos: next.pos,
+                    heading_deg: next.heading_deg,
+                    timestamp_ms: ts_ms,
+                })
+            } else {
+                None
+            }
+        }
     }
 }

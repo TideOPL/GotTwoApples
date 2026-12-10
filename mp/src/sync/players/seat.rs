@@ -33,6 +33,8 @@ pub struct SeatInput {
     pub vehicle_is_live: bool,
     /// Entity pointer of the vehicle this ped copy is currently seated in (`0` = none).
     pub currently_seated_veh: u64,
+    /// Network id of the vehicle this ped copy was seated into (`None` if not seated / unknown).
+    pub currently_seated_net_id: Option<u32>,
     /// Seat index this ped copy is currently seated in.
     pub currently_seated_seat: Option<u8>,
     /// Whether this ped copy is currently hidden (alpha 0, no collision, frozen) waiting for a car.
@@ -47,14 +49,19 @@ pub struct SeatInput {
     /// Whether the vehicle this copy is seated in (`currently_seated_veh`) is still live.
     pub seated_vehicle_live: bool,
     /// True while the remote's vehicle has been unresolved/not live for less than
-    /// [`SEAT_LOST_GRACE`]: a seated copy stays put instead of being pulled out and hidden.
-    /// (Gate 2: one-tick lookup gaps pulled copies out of cars ~2k times a session, making
-    /// them invisible and re-seated over and over.)
+    /// [`SEAT_LOST_GRACE`]: keeps a seated copy in its live car during a switch to another
+    /// vehicle whose copy has not spawned yet.
     pub seat_lost_grace: bool,
+    /// True while `!remote_in_vehicle` has lasted for less than [`SEAT_EXIT_GRACE`]:
+    /// ignores brief packet/flag flickers while the seated vehicle is still live so the
+    /// copy only detaches when the remote really left the car.
+    pub seat_exit_grace: bool,
 }
 
-/// How long a seated copy stays in its car while the remote's vehicle copy cannot be resolved.
+/// How long a seated copy stays in its car while switching to another unresolved vehicle copy.
 pub const SEAT_LOST_GRACE: Duration = Duration::from_millis(2_000);
+/// Brief debounce before pulling a copy out of a live vehicle when `remote_in_vehicle` drops.
+pub const SEAT_EXIT_GRACE: Duration = Duration::from_millis(400);
 
 /// Action returned by [`decide_vehicle_seat`] for the game-thread executor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +108,16 @@ impl SeatDecision {
 pub fn decide_vehicle_seat(i: &SeatInput) -> SeatDecision {
     if !i.remote_in_vehicle {
         if i.currently_seated_veh != 0 {
+            if i.seated_vehicle_live
+                && i.seat_exit_grace
+                && !i.currently_hidden
+                && !i.local_occupies_same_seat
+            {
+                return SeatDecision::KeepInSeat {
+                    veh_entity: i.currently_seated_veh,
+                    seat: i.currently_seated_seat.unwrap_or(0),
+                };
+            }
             return SeatDecision::DetachToOnFoot {
                 unhide: i.currently_hidden,
             };
@@ -141,10 +158,25 @@ pub fn decide_vehicle_seat(i: &SeatInput) -> SeatDecision {
             }
         }
         None => {
+            if i.local_occupies_same_seat {
+                if i.currently_seated_veh != 0 {
+                    return SeatDecision::DetachAndHide { pos: i.target_pos };
+                }
+                return SeatDecision::HideNearPosition {
+                    pos: i.target_pos,
+                    apply_hide_flags: !i.currently_hidden,
+                };
+            }
+            // While the vehicle we are ALREADY seated in is live and the remote is still in
+            // the same vehicle (or temporarily reports `net_id == 0`), keep the copy seated
+            // even if the `SyncWorld.vehicle_copies` lookup misses past `SEAT_LOST_GRACE`.
+            // Only detach after `SEAT_LOST_GRACE` if the remote moved to a different `net_id`.
+            let same_or_unknown_net_id = i.vehicle_net_id == 0
+                || i.currently_seated_net_id == Some(i.vehicle_net_id);
             if i.currently_seated_veh != 0
                 && i.seated_vehicle_live
-                && i.seat_lost_grace
                 && !i.currently_hidden
+                && (same_or_unknown_net_id || i.seat_lost_grace)
             {
                 SeatDecision::KeepInSeat {
                     veh_entity: i.currently_seated_veh,

@@ -5,11 +5,12 @@
 //! other's: a remote player sitting in a remote car must be seated in that car's copy, and the
 //! local player's `PlayerState.vehicle_net_id` must name the id the vehicle module gave our car.
 //!
-//! Everything here lives on the game thread only (thread-local), so access is lock-free and
-//! cannot be touched from `mp-net`. Modules must clear what they own in `on_session_end`
-//! ([`clear`] wipes everything, for the registry's own session teardown).
+//! One process-wide table behind a mutex. It used to be thread-local, but `on_session_end` runs on
+//! the `mp-net` thread, so its clears never reached the game thread's copy and stale entries
+//! survived a reconnect. Modules must clear what they own in `on_session_end` ([`clear`] wipes
+//! everything, for the registry's own session teardown). Tests keep a per-thread table so
+//! parallel test threads don't share state.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// A remote vehicle's copy in our game.
@@ -72,13 +73,26 @@ impl SyncWorld {
     }
 }
 
+#[cfg(not(test))]
+static WORLD: std::sync::LazyLock<std::sync::Mutex<SyncWorld>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(SyncWorld::default()));
+
+#[cfg(test)]
 thread_local! {
-    static WORLD: RefCell<SyncWorld> = RefCell::new(SyncWorld::default());
+    static WORLD: std::cell::RefCell<SyncWorld> = std::cell::RefCell::new(SyncWorld::default());
 }
 
-/// Runs `f` with shared access to the game-thread [`SyncWorld`].
+/// Runs `f` with shared access to the [`SyncWorld`].
 ///
-/// Do not call `with_world` again from inside `f` (it would panic on the re-borrow).
+/// Do not call `with_world` again from inside `f` (it would deadlock, or panic in tests).
+#[cfg(not(test))]
+pub fn with_world<R>(f: impl FnOnce(&mut SyncWorld) -> R) -> R {
+    let mut w = WORLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut w)
+}
+
+/// Runs `f` with shared access to the [`SyncWorld`] (per test thread).
+#[cfg(test)]
 pub fn with_world<R>(f: impl FnOnce(&mut SyncWorld) -> R) -> R {
     WORLD.with(|w| f(&mut w.borrow_mut()))
 }

@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 use gottwoapples_game::entity::{GameThread, read_position_in_slab, read_position_veh};
 use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
 use gottwoapples_game::ped::{
-    CopyHandle, CopySpawnOptions, DiscreteApplyOptions, LocalPlayerReader, ModelRequestBook,
-    PedContext, PedOrderBudget, PedOrderTier, RemotePedTarget, SpawnError, WalkHold,
-    apply_copy_movement, apply_discrete_state, despawn_player_copy, dist_3d,
-    reap_model_requests, release_all_model_requests, rvas as ped_rvas, spawn_player_copy,
+    CopyHandle, CopySpawnOptions, DiscreteApplyOptions, DiscreteFlags, JumpEdgeStatus,
+    LocalPlayerReader, ModelRequestBook, PedContext, PedOrderBudget, PedOrderTier, RemotePedTarget,
+    SpawnError, WalkHold, apply_copy_movement, apply_discrete_state, despawn_player_copy, dist_3d,
+    reap_model_requests, release_all_model_requests, rvas as ped_rvas, spawn_player_copy, speed_xy,
 };
 use gottwoapples_game::pools::WorldPools;
 use gottwoapples_game::rva::RvaTable;
@@ -43,9 +43,9 @@ use crate::net::InboundMsg;
 use crate::session::{RosterChange, RosterPlayer};
 use crate::sync::players::blips::{PlayerBlipManager, PlayerBlipTarget};
 use crate::sync::players::seat::{
-    SEAT_LOST_GRACE, SEAT_RETRY_INTERVAL, SeatDecision, SeatInput, decide_vehicle_seat, detach_ped_from_vehicle,
-    hide_ped_copy, is_vehicle_live, park_hidden_ped_near, unhide_ped_copy,
-    warp_ped_into_vehicle_seat,
+    SEAT_EXIT_GRACE, SEAT_LOST_GRACE, SEAT_RETRY_INTERVAL, SeatDecision, SeatInput,
+    decide_vehicle_seat, detach_ped_from_vehicle, hide_ped_copy, is_vehicle_live,
+    park_hidden_ped_near, unhide_ped_copy, warp_ped_into_vehicle_seat,
 };
 use crate::sync::players::track::{
     PlayerTrack, PushOutcome, SampledPlayerState, SendCadence, build_outbound_player_state,
@@ -61,6 +61,44 @@ pub const MODEL_FALLBACK_AFTER: Duration = Duration::from_secs(5);
 pub const SPAWN_FAILURE_BACKOFF: Duration = Duration::from_millis(500);
 /// Interval between 5-second `sync_players` counter flushes to `profile.log`.
 pub const DIAG_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Minimum interval between jump-edge diagnostic log lines per remote player.
+const JUMP_EDGE_LOG_COOLDOWN: Duration = Duration::from_millis(400);
+/// Minimum interval between vehicle-lookup-miss diagnostic log lines per remote player.
+const VEH_LOOKUP_MISS_LOG_COOLDOWN: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalJumpFlagsSnapshot {
+    on_foot: bool,
+    native_jumping: bool,
+    inferred_jumping: bool,
+    in_air: bool,
+    falling: bool,
+    climbing: bool,
+    vaulting: bool,
+}
+
+impl LocalJumpFlagsSnapshot {
+    fn from_local(local: &gottwoapples_game::ped::LocalPedState) -> Self {
+        Self {
+            on_foot: local.on_foot,
+            native_jumping: local.native_jumping,
+            inferred_jumping: local.inferred_jumping,
+            in_air: local.discrete_flags.contains(DiscreteFlags::IN_AIR),
+            falling: local.discrete_flags.contains(DiscreteFlags::FALLING),
+            climbing: local.discrete_flags.contains(DiscreteFlags::CLIMBING),
+            vaulting: local.discrete_flags.contains(DiscreteFlags::VAULTING),
+        }
+    }
+
+    const fn any_air_flag(self) -> bool {
+        self.native_jumping
+            || self.inferred_jumping
+            || self.in_air
+            || self.falling
+            || self.climbing
+            || self.vaulting
+    }
+}
 
 /// Per-5-second diagnostic counters for `sync_players`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,8 +148,16 @@ struct RemotePlayer {
     hidden_for_vehicle: bool,
     last_seat_try: Option<Instant>,
     last_seat_target: Option<(u64, u8)>,
+    /// Vehicle `net_id` this copy was last warped into (`None` when on foot).
+    seated_net_id: Option<u32>,
     /// Since when the remote's vehicle copy has been unresolved / not live while they drive.
     seat_lost_since: Option<Instant>,
+    /// Since when `!remote_in_vehicle` has held while this copy is still seated in a live vehicle.
+    seat_exit_since: Option<Instant>,
+    /// Rate-limit timestamp for `[players] jump edge` logs.
+    last_jump_edge_log: Option<Instant>,
+    /// Rate-limit timestamp for vehicle lookup miss logs while staying seated.
+    last_veh_miss_log: Option<Instant>,
     was_remote_dead: bool,
 }
 
@@ -132,7 +178,11 @@ impl RemotePlayer {
             hidden_for_vehicle: false,
             last_seat_try: None,
             last_seat_target: None,
+            seated_net_id: None,
             seat_lost_since: None,
+            seat_exit_since: None,
+            last_jump_edge_log: None,
+            last_veh_miss_log: None,
             was_remote_dead: false,
         }
     }
@@ -167,6 +217,7 @@ pub struct PlayerSyncModule {
     local_model_hash: u64,
     local_pos: [f32; 3],
     send_cadence: SendCadence,
+    last_local_jump_flags: Option<LocalJumpFlagsSnapshot>,
 
     // Remote players, async model book, per-frame order budget, pools, and blips
     remotes: HashMap<u16, RemotePlayer>,
@@ -201,6 +252,7 @@ impl PlayerSyncModule {
             local_model_hash: 0,
             local_pos: [0.0; 3],
             send_cadence: SendCadence::new(DEFAULT_PLAYER_TICK_HZ),
+            last_local_jump_flags: None,
             remotes: HashMap::new(),
             roster_names: HashMap::new(),
             pending_despawns: Vec::new(),
@@ -383,6 +435,7 @@ impl SyncModule for PlayerSyncModule {
         self.frame = 0;
         self.local_reader.invalidate();
         self.send_cadence.reset(info.player_tick_hz);
+        self.last_local_jump_flags = None;
         self.remotes.clear();
         self.roster_names.clear();
         self.pending_despawns.clear();
@@ -440,6 +493,7 @@ impl SyncModule for PlayerSyncModule {
         self.roster_names.clear();
         self.local_player_id = 0;
         self.last_tick_now = None;
+        self.last_local_jump_flags = None;
         self.log_info(None, format!("[players] session ended: {reason}"));
     }
 
@@ -577,6 +631,31 @@ impl SyncModule for PlayerSyncModule {
                 if local.model_hash != 0 {
                     self.local_model_hash = local.model_hash;
                 }
+                let jump_snap = LocalJumpFlagsSnapshot::from_local(&local);
+                let log_jump_change = match self.last_local_jump_flags {
+                    Some(prev) => prev != jump_snap && (prev.any_air_flag() || jump_snap.any_air_flag()),
+                    None => jump_snap.any_air_flag(),
+                };
+                self.last_local_jump_flags = Some(jump_snap);
+                if log_jump_change {
+                    self.log_info(
+                        ctx.logger,
+                        format!(
+                            "[players] local jump flags: on_foot={} native_jump={} inferred_jump={} in_air={} falling={} climb={} vault={} state={:?} speed={:.2} vz={:.2} mbr={:.2}",
+                            jump_snap.on_foot,
+                            jump_snap.native_jumping,
+                            jump_snap.inferred_jumping,
+                            jump_snap.in_air,
+                            jump_snap.falling,
+                            jump_snap.climbing,
+                            jump_snap.vaulting,
+                            local.state_id,
+                            speed_xy(local.vel),
+                            local.vel[2],
+                            local.move_blend_ratio,
+                        ),
+                    );
+                }
                 let world_local_veh = with_world(|w| w.local_vehicle);
                 let out_state = build_outbound_player_state(&local, world_local_veh);
                 if self.send_cadence.should_send(ctx.now, &out_state) {
@@ -712,6 +791,9 @@ impl SyncModule for PlayerSyncModule {
                     remote.hidden_for_vehicle = false;
                     remote.last_seat_try = None;
                     remote.last_seat_target = None;
+                    remote.seated_net_id = None;
+                    remote.seat_lost_since = None;
+                    remote.seat_exit_since = None;
                     let old_copy = match old_slot {
                         CopySlot::Live(h) => Some(h),
                         CopySlot::PendingSpawn { .. } => None,
@@ -811,6 +893,9 @@ impl SyncModule for PlayerSyncModule {
                         remote.hidden_for_vehicle = false;
                         remote.last_seat_try = None;
                         remote.last_seat_target = None;
+                        remote.seated_net_id = None;
+                        remote.seat_lost_since = None;
+                        remote.seat_exit_since = None;
                         with_world(|w| {
                             w.player_copies.insert(player_id, PlayerCopy { entity });
                         });
@@ -864,11 +949,11 @@ impl SyncModule for PlayerSyncModule {
                 target.snapped = false;
             }
             let remote_in_vehicle = !target.on_foot();
-            let (resolved_veh, local_veh) = with_world(|w| {
+            let (resolved_veh, local_veh, world_veh_count) = with_world(|w| {
                 let veh = (target.vehicle_net_id != 0)
                     .then(|| w.vehicle_entity(target.vehicle_net_id))
                     .flatten();
-                (veh, w.local_vehicle)
+                (veh, w.local_vehicle, w.vehicle_copies.len())
             });
             let veh_live = resolved_veh.is_some_and(|v| is_vehicle_live(veh_slab, v));
             let local_same_seat = target.vehicle_net_id != 0
@@ -876,6 +961,7 @@ impl SyncModule for PlayerSyncModule {
 
             let mut teleport_log: Option<String> = None;
             let mut seat_log: Option<String> = None;
+            let mut jump_log: Option<String> = None;
 
             if let Some(remote) = self.remotes.get_mut(&player_id)
                 && let CopySlot::Live(ref mut copy) = remote.copy
@@ -897,6 +983,16 @@ impl SyncModule for PlayerSyncModule {
                 let seat_lost_grace = remote
                     .seat_lost_since
                     .is_none_or(|t| ctx.now.saturating_duration_since(t) < SEAT_LOST_GRACE);
+
+                if remote_in_vehicle || copy.active_vehicle_ptr == 0 {
+                    remote.seat_exit_since = None;
+                } else if remote.seat_exit_since.is_none() {
+                    remote.seat_exit_since = Some(ctx.now);
+                }
+                let seat_exit_grace = remote
+                    .seat_exit_since
+                    .is_none_or(|t| ctx.now.saturating_duration_since(t) < SEAT_EXIT_GRACE);
+
                 let seated_vehicle_live = copy.active_vehicle_ptr != 0
                     && is_vehicle_live(veh_slab, copy.active_vehicle_ptr);
 
@@ -907,6 +1003,7 @@ impl SyncModule for PlayerSyncModule {
                     resolved_vehicle_entity: resolved_veh,
                     vehicle_is_live: veh_live,
                     currently_seated_veh: copy.active_vehicle_ptr,
+                    currently_seated_net_id: remote.seated_net_id,
                     currently_seated_seat: copy.active_seat,
                     currently_hidden: remote.hidden_for_vehicle,
                     local_occupies_same_seat: local_same_seat,
@@ -914,6 +1011,7 @@ impl SyncModule for PlayerSyncModule {
                     target_pos: target.pos,
                     seated_vehicle_live,
                     seat_lost_grace,
+                    seat_exit_grace,
                 });
 
                 match seat_decision {
@@ -926,6 +1024,8 @@ impl SyncModule for PlayerSyncModule {
                         }
                         copy.active_vehicle_ptr = 0;
                         copy.active_seat = None;
+                        remote.seated_net_id = None;
+                        remote.seat_exit_since = None;
                         copy.walk_hold = WalkHold::Normal;
                         copy.walker.reset_handback();
                         remote.last_seat_try = None;
@@ -937,6 +1037,8 @@ impl SyncModule for PlayerSyncModule {
                     SeatDecision::UnhideToOnFoot => {
                         unhide_ped_copy(gt, &ped_ctx, copy.entity);
                         remote.hidden_for_vehicle = false;
+                        remote.seated_net_id = None;
+                        remote.seat_exit_since = None;
                         copy.walk_hold = WalkHold::Normal;
                         copy.walker.reset_handback();
                         remote.last_seat_try = None;
@@ -954,6 +1056,9 @@ impl SyncModule for PlayerSyncModule {
                         if warp_ped_into_vehicle_seat(gt, &ped_ctx, copy.entity, veh_entity, seat) {
                             copy.active_vehicle_ptr = veh_entity;
                             copy.active_seat = Some(seat);
+                            remote.seated_net_id =
+                                (target.vehicle_net_id != 0).then_some(target.vehicle_net_id);
+                            remote.seat_exit_since = None;
                             copy.walk_hold = WalkHold::InVehicle;
                             copy.walker.forget();
                             seat_log = Some(format!(
@@ -973,16 +1078,37 @@ impl SyncModule for PlayerSyncModule {
                     SeatDecision::KeepInSeat { .. } => {
                         copy.walk_hold = WalkHold::InVehicle;
                         copy.walker.forget();
+                        if remote_in_vehicle
+                            && target.vehicle_net_id != 0
+                            && resolved_veh.is_none()
+                            && seated_vehicle_live
+                            && remote.last_veh_miss_log.is_none_or(|t| {
+                                ctx.now.saturating_duration_since(t) >= VEH_LOOKUP_MISS_LOG_COOLDOWN
+                            })
+                        {
+                            remote.last_veh_miss_log = Some(ctx.now);
+                            seat_log = Some(format!(
+                                "[players] vehicle lookup miss for '{}' (#{player_id}) while seated in live veh {:#x} (net_id={}, seated_net_id={:?}, world_vehs={}, tid={:?}) -> staying seated",
+                                remote.name,
+                                copy.active_vehicle_ptr,
+                                target.vehicle_net_id,
+                                remote.seated_net_id,
+                                world_veh_count,
+                                std::thread::current().id(),
+                            ));
+                        }
                     }
                     SeatDecision::DetachAndHide { pos } => {
                         seat_log = Some(format!(
-                            "[players] pulled copy {:#x} for '{}' (#{player_id}) out of veh {:#x} and hid it (net_id={}, resolved={}, live={veh_live}, seated_live={seated_vehicle_live})",
+                            "[players] pulled copy {:#x} for '{}' (#{player_id}) out of veh {:#x} and hid it (net_id={}, seated_net_id={:?}, resolved={}, live={veh_live}, seated_live={seated_vehicle_live}, world_vehs={world_veh_count})",
                             copy.entity, remote.name, copy.active_vehicle_ptr, target.vehicle_net_id,
-                            resolved_veh.is_some()
+                            remote.seated_net_id, resolved_veh.is_some()
                         ));
                         detach_ped_from_vehicle(gt, &ped_ctx, copy.entity);
                         copy.active_vehicle_ptr = 0;
                         copy.active_seat = None;
+                        remote.seated_net_id = None;
+                        remote.seat_exit_since = None;
                         if !remote.hidden_for_vehicle {
                             hide_ped_copy(gt, &ped_ctx, copy.entity);
                             remote.hidden_for_vehicle = true;
@@ -1022,7 +1148,33 @@ impl SyncModule for PlayerSyncModule {
                     enable_unverified_natives: false,
                     ..DiscreteApplyOptions::default()
                 };
-                let _disc_out = apply_discrete_state(gt, &ped_ctx, copy, &prev, &target, disc_opts);
+                let disc_out = apply_discrete_state(gt, &ped_ctx, copy, &prev, &target, disc_opts);
+                let jump_diag = disc_out.jump_edge_status.or_else(|| {
+                    disc_out
+                        .air_entered_fallback
+                        .then_some(JumpEdgeStatus::Fallback("did_not_engage_12f"))
+                });
+                if let Some(status) = jump_diag
+                    && remote.last_jump_edge_log.is_none_or(|t| {
+                        ctx.now.saturating_duration_since(t) >= JUMP_EDGE_LOG_COOLDOWN
+                    })
+                {
+                    remote.last_jump_edge_log = Some(ctx.now);
+                    let speed = speed_xy(target.vel);
+                    let dist = disc_out.jump_edge_dist_m.unwrap_or_else(|| {
+                        read_copy_pos(ped_slab, copy.entity, ctx.rvas)
+                            .map_or(-1.0, |h| dist_3d(h, target.pos))
+                    });
+                    let verdict = match status {
+                        JumpEdgeStatus::Triggered => "triggered".to_string(),
+                        JumpEdgeStatus::Fallback(reason) => format!("fallback({reason})"),
+                        JumpEdgeStatus::Blocked(reason) => format!("blocked({reason})"),
+                    };
+                    jump_log = Some(format!(
+                        "[players] jump edge for '{}' (speed={speed:.2} dist={dist:.2}) -> {verdict}",
+                        remote.name
+                    ));
+                }
 
                 // On-foot locomotion movement within dedicated friend order budget.
                 if seat_decision.run_on_foot_movement() && !remote_is_dead {
@@ -1048,6 +1200,9 @@ impl SyncModule for PlayerSyncModule {
             }
 
             if let Some(msg) = seat_log {
+                self.log_info(ctx.logger, msg);
+            }
+            if let Some(msg) = jump_log {
                 self.log_info(ctx.logger, msg);
             }
             if let Some(msg) = teleport_log {
@@ -1538,6 +1693,7 @@ mod tests {
             resolved_vehicle_entity: None,
             vehicle_is_live: false,
             currently_seated_veh: 0,
+            currently_seated_net_id: None,
             currently_seated_seat: None,
             currently_hidden: false,
             local_occupies_same_seat: false,
@@ -1545,6 +1701,7 @@ mod tests {
             target_pos: pos,
             seated_vehicle_live: false,
             seat_lost_grace: false,
+            seat_exit_grace: false,
         };
 
         // 1. Plain on foot.
@@ -1572,6 +1729,7 @@ mod tests {
         // 3. Already seated in same (veh, seat) -> KeepInSeat (skip on-foot walk).
         let keep = SeatInput {
             currently_seated_veh: 0x2000_5000,
+            currently_seated_net_id: Some(42),
             currently_seated_seat: Some(0),
             ..enter_live
         };
@@ -1652,7 +1810,9 @@ mod tests {
             SeatDecision::DetachAndHide { pos }
         );
 
-        // 7b. Brief lookup gap while the seated car is still live -> stay seated (grace).
+        // 7b. Lookup gap for the SAME live vehicle (even past 2 s SEAT_LOST_GRACE) -> stay seated!
+        //     Fixes Andy blinking out of 0x262d82240 when world.vehicle_entity(65537) misses while
+        //     the seated car itself is still live.
         let lookup_gap = SeatInput {
             seated_vehicle_live: true,
             seat_lost_grace: true,
@@ -1665,20 +1825,100 @@ mod tests {
                 seat: 0,
             }
         );
-        // ...but once the grace runs out the copy is pulled out and hidden.
-        let gap_expired = SeatInput {
+        let gap_past_grace_same_veh = SeatInput {
             seat_lost_grace: false,
             ..lookup_gap
         };
         assert_eq!(
-            decide_vehicle_seat(&gap_expired),
+            decide_vehicle_seat(&gap_past_grace_same_veh),
+            SeatDecision::KeepInSeat {
+                veh_entity: 0x2000_5000,
+                seat: 0,
+            }
+        );
+
+        // 7c. Remote still reports in_vehicle with net_id == 0 (briefly missing net_id) while
+        //     the seated car is live -> stay seated even past SEAT_LOST_GRACE.
+        let missing_net_id = SeatInput {
+            vehicle_net_id: 0,
+            seat_lost_grace: false,
+            ..lookup_gap
+        };
+        assert_eq!(
+            decide_vehicle_seat(&missing_net_id),
+            SeatDecision::KeepInSeat {
+                veh_entity: 0x2000_5000,
+                seat: 0,
+            }
+        );
+
+        // 7d. Remote switched to a DIFFERENT unresolved vehicle net_id -> stay seated during
+        //     SEAT_LOST_GRACE, then DetachAndHide once grace expires.
+        let switched_other_veh = SeatInput {
+            vehicle_net_id: 99,
+            currently_seated_net_id: Some(42),
+            seated_vehicle_live: true,
+            seat_lost_grace: true,
+            ..car_gone
+        };
+        assert_eq!(
+            decide_vehicle_seat(&switched_other_veh),
+            SeatDecision::KeepInSeat {
+                veh_entity: 0x2000_5000,
+                seat: 0,
+            }
+        );
+        let switched_other_expired = SeatInput {
+            seat_lost_grace: false,
+            ..switched_other_veh
+        };
+        assert_eq!(
+            decide_vehicle_seat(&switched_other_expired),
             SeatDecision::DetachAndHide { pos }
         );
 
-        // 8. Remote exits vehicle from seated -> DetachToOnFoot.
+        // 7e. Brief `!remote_in_vehicle` packet flicker while the seated car is live -> stay seated
+        //     during SEAT_EXIT_GRACE, then DetachToOnFoot once the remote really left the car.
+        let brief_exit_flicker = SeatInput {
+            remote_in_vehicle: false,
+            currently_seated_veh: 0x2000_5000,
+            currently_seated_net_id: Some(42),
+            currently_seated_seat: Some(0),
+            seated_vehicle_live: true,
+            seat_exit_grace: true,
+            ..base
+        };
+        assert_eq!(
+            decide_vehicle_seat(&brief_exit_flicker),
+            SeatDecision::KeepInSeat {
+                veh_entity: 0x2000_5000,
+                seat: 0,
+            }
+        );
+        let real_exit_after_grace = SeatInput {
+            seat_exit_grace: false,
+            ..brief_exit_flicker
+        };
+        assert_eq!(
+            decide_vehicle_seat(&real_exit_after_grace),
+            SeatDecision::DetachToOnFoot { unhide: false }
+        );
+
+        // 7f. Local player occupies same seat while seated in live car with lookup miss -> DetachAndHide.
+        let seated_conflict = SeatInput {
+            local_occupies_same_seat: true,
+            ..gap_past_grace_same_veh
+        };
+        assert_eq!(
+            decide_vehicle_seat(&seated_conflict),
+            SeatDecision::DetachAndHide { pos }
+        );
+
+        // 8. Remote exits vehicle from seated (no exit grace) -> DetachToOnFoot.
         let exit_car = SeatInput {
             remote_in_vehicle: false,
             currently_seated_veh: 0x2000_5000,
+            currently_seated_net_id: Some(42),
             currently_seated_seat: Some(0),
             ..base
         };
@@ -2450,5 +2690,231 @@ mod tests {
         assert_eq!(climb_count, 1, "recorded vault/climb track must fire TASK_CLIMB exactly once");
         assert_eq!(jump_count, 0, "trailing CTaskJump Jumping bit must not fire a second TASK_JUMP");
         assert_eq!(climb_snaps, 0, "recorded vault/climb track must produce zero snaps");
+    }
+
+    #[test]
+    fn standing_jump_through_player_track_fires_task_jump_once_and_holds_walker() {
+        use gottwoapples_game::ped::{
+            AirAction, AirInput, AirTracker, DEFAULT_DT_S, DiscreteEvent, JumpEdgeStatus,
+            LocoInput, LocoSettings, MovementDecision, PedOrderBudget, PedOrderTier,
+            RemotePedTarget, WalkHold, Walker, detect_discrete_transitions, plan_copy_movement,
+        };
+
+        let t0 = Instant::now();
+
+        // Test both native `Jumping` state and `IN_AIR + vz > 1.2` without `Jumping`
+        // after 5 Hz idle heartbeats (the exact standing-still cadence before a standing jump).
+        for inferred_only in [false, true] {
+            let mut cadence = SendCadence::new(30);
+            let mut track = PlayerTrack::new();
+            let mut seq = 1u16;
+
+            // 1. Stand still at speed 0 for 1.2 s (5 Hz idle heartbeats every 200 ms).
+            for beat in 0..=6u32 {
+                let ts_ms = beat * 200;
+                let st = PlayerState {
+                    pos: [10.0, 20.0, 5.0],
+                    vel: [0.0, 0.0, 0.0],
+                    heading_deg: 45.0,
+                    move_blend_ratio: 0.0,
+                    model_hash: 0x6b13_b6b4_3f95_9856,
+                    weapon_hash: 0,
+                    flags: pflag::ON_FOOT,
+                    vehicle_net_id: 0,
+                    seat: 0,
+                    state_id: PlayerDiscreteState::Idle,
+                    aim_target: None,
+                };
+                let now = t0 + Duration::from_millis(u64::from(ts_ms));
+                assert!(cadence.should_send(now, &st));
+                cadence.mark_sent(now, st);
+                assert_eq!(
+                    track.push(seq, 5000 + ts_ms, st, f64::from(ts_ms), now),
+                    PushOutcome::Added
+                );
+                seq += 1;
+            }
+
+            // 2. Standing jump take-off 16 ms after the last idle heartbeat (bypasses 30 Hz wait!).
+            //    Total air time ~460 ms (1216..=1678 ms), then standing idle again.
+            for step in 0..=26u32 {
+                let ts_ms = 1216 + step * 33;
+                let air_s = ((ts_ms - 1216) as f32) / 1000.0;
+                let (z, vz, state_id, flags) = if ts_ms <= 1480 {
+                    let z = 5.0 + 3.8 * air_s - 4.9 * air_s * air_s;
+                    let vz = 3.8 - 9.8 * air_s;
+                    let sid = if inferred_only {
+                        PlayerDiscreteState::Idle
+                    } else {
+                        PlayerDiscreteState::Jumping
+                    };
+                    (z, vz, sid, pflag::ON_FOOT | pflag::IN_AIR)
+                } else if ts_ms <= 1678 {
+                    let z = (5.0 + 3.8 * air_s - 4.9 * air_s * air_s).max(5.0);
+                    (
+                        z,
+                        -2.0,
+                        PlayerDiscreteState::Falling,
+                        pflag::ON_FOOT | pflag::IN_AIR,
+                    )
+                } else {
+                    (5.0, 0.0, PlayerDiscreteState::Idle, pflag::ON_FOOT)
+                };
+                let st = PlayerState {
+                    pos: [10.0, 20.0, z],
+                    vel: [0.0, 0.0, vz],
+                    heading_deg: 45.0,
+                    move_blend_ratio: 0.0,
+                    model_hash: 0x6b13_b6b4_3f95_9856,
+                    weapon_hash: 0,
+                    flags,
+                    vehicle_net_id: 0,
+                    seat: 0,
+                    state_id,
+                    aim_target: None,
+                };
+                let now = t0 + Duration::from_millis(u64::from(ts_ms));
+                if step == 0 {
+                    assert!(
+                        cadence.should_send(now, &st),
+                        "standing jump rising edge (inferred_only={inferred_only}) must bypass 30 Hz wait"
+                    );
+                }
+                cadence.mark_sent(now, st);
+                assert_eq!(
+                    track.push(seq, 5000 + ts_ms, st, f64::from(ts_ms), now),
+                    PushOutcome::Added
+                );
+                seq += 1;
+            }
+
+            // 3. Play back at 60 Hz across the standing jump and landing.
+            let settings = LocoSettings::DEFAULT;
+            let mut budget = PedOrderBudget::default();
+            let mut walker = Walker::default();
+            let mut air = AirTracker::default();
+            let here = [10.0f32, 20.0, 5.0];
+            let mut prev_target: Option<RemotePedTarget> = None;
+            let mut jump_triggers = 0u32;
+            let mut retasked_mid_jump = 0u32;
+            let mut landed = false;
+            let mut jump_engaged_until_ms = 0.0f64;
+
+            for frame in 1u64..=105 {
+                let local_ms = 900.0 + (frame as f64) * (1000.0 / 60.0);
+                let sampled = track.sample(local_ms).expect("sampled standing jump");
+                let mut target = sampled.to_remote_target();
+                if frame == 1 {
+                    target.snapped = false;
+                }
+                let prev = prev_target.unwrap_or_else(|| RemotePedTarget {
+                    takeoff: target.takeoff,
+                    state_id: target.state_id,
+                    discrete_flags: target.discrete_flags,
+                    ..RemotePedTarget::default()
+                });
+
+                let mut jump_edge = None;
+                for ev in detect_discrete_transitions(&prev, &target) {
+                    if let DiscreteEvent::Jump {
+                        pos, heading_deg, ..
+                    } = ev
+                    {
+                        jump_edge = Some((pos, heading_deg));
+                    }
+                }
+
+                let copy_air =
+                    jump_engaged_until_ms > 0.0 && target.timestamp_ms <= jump_engaged_until_ms;
+                let air_plan = air.step(&AirInput {
+                    frame,
+                    now_ms: target.timestamp_ms,
+                    enabled: true,
+                    on_foot: true,
+                    blocked: false,
+                    jump_edge,
+                    climb_edge: None,
+                    remote_discrete: target.discrete_flags,
+                    here,
+                    copy_jumping: copy_air,
+                    copy_climbing_or_vaulting: false,
+                    copy_falling: false,
+                    copy_in_air: copy_air,
+                    has_task_jump: true,
+                    has_task_climb: true,
+                });
+
+                match air_plan.action {
+                    AirAction::TriggerJump { .. } => {
+                        jump_triggers += 1;
+                        assert_eq!(air_plan.jump_edge_status, Some(JumpEdgeStatus::Triggered));
+                        jump_engaged_until_ms = target.timestamp_ms + 360.0;
+                        walker.forget();
+                    }
+                    AirAction::Landed => {
+                        landed = true;
+                        walker.reset_handback();
+                    }
+                    AirAction::TriggerClimb { .. } => panic!("unexpected climb"),
+                    AirAction::None | AirAction::TrackXyOnly | AirAction::FallbackXyz => {}
+                }
+
+                let walk_hold = if matches!(air_plan.action, AirAction::FallbackXyz) {
+                    WalkHold::AirFallbackXyz
+                } else if air_plan.active() {
+                    WalkHold::AirXyOnly
+                } else {
+                    WalkHold::Normal
+                };
+
+                let decision = plan_copy_movement(
+                    walk_hold,
+                    &settings,
+                    &LocoInput {
+                        frame,
+                        dt_s: DEFAULT_DT_S,
+                        pos: target.pos,
+                        vel: target.vel,
+                        heading_deg: target.heading_deg,
+                        remote_mbr: Some(0.0),
+                        here,
+                        here_heading_deg: 0.0, // 45 deg heading diff to stress standing turn escalation
+                        snapped: target.snapped,
+                        task_ended: false,
+                        actual_speed_mps: Some(0.0),
+                        actual_mbr: Some(0.0),
+                    },
+                    &mut walker,
+                    &mut budget,
+                    PedOrderTier::Friend,
+                );
+
+                if air.is_active() {
+                    if let MovementDecision::Walk(plan) = decision
+                        && (plan.go.is_some()
+                            || plan.turn.is_some()
+                            || plan.snap.is_some()
+                            || plan.speed == Some(0.0))
+                    {
+                        retasked_mid_jump += 1;
+                    }
+                }
+
+                prev_target = Some(target);
+            }
+
+            assert_eq!(
+                jump_triggers, 1,
+                "standing jump (inferred_only={inferred_only}) must fire TASK_JUMP exactly once"
+            );
+            assert_eq!(
+                retasked_mid_jump, 0,
+                "standing walker must never re-task copy during jump (inferred_only={inferred_only})"
+            );
+            assert!(
+                landed,
+                "standing jump (inferred_only={inferred_only}) must land cleanly"
+            );
+        }
     }
 }

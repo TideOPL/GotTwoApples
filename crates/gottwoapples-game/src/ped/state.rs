@@ -495,6 +495,26 @@ pub const fn build_wire_flags(
     f
 }
 
+/// Minimum upward vertical velocity (m/s) while `IN_AIR` on foot that proves a jump
+/// take-off even if `PED::IS_PED_JUMPING` stays false (e.g., standing jumps in-game).
+pub const INFERRED_JUMP_MIN_VZ_MPS: f32 = 1.2;
+
+/// Returns `true` when an on-foot ped is airborne with clear upward take-off velocity
+/// and is not climbing, vaulting, ragdolling, swimming, or dead.
+#[inline]
+pub fn is_upward_air_jump(on_foot: bool, discrete: DiscreteFlags, vel_z: f32) -> bool {
+    on_foot
+        && discrete.contains(DiscreteFlags::IN_AIR)
+        && vel_z.is_finite()
+        && vel_z > INFERRED_JUMP_MIN_VZ_MPS
+        && !discrete.contains(DiscreteFlags::CLIMBING)
+        && !discrete.contains(DiscreteFlags::VAULTING)
+        && !discrete.contains(DiscreteFlags::RAGDOLL)
+        && !discrete.contains(DiscreteFlags::SWIMMING)
+        && !discrete.contains(DiscreteFlags::UNDER_WATER)
+        && !discrete.contains(DiscreteFlags::DEAD)
+}
+
 /// Snapshot of the local player ped read by [`crate::ped::read_local_player`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LocalPedState {
@@ -531,6 +551,10 @@ pub struct LocalPedState {
     pub flags: u16,
     /// Full S4 B.3 P0/P1 discrete predicate bitmask.
     pub discrete_flags: DiscreteFlags,
+    /// Raw result of `PED::IS_PED_JUMPING` before upward-air inference (for diagnostics).
+    pub native_jumping: bool,
+    /// `true` when `DiscreteFlags::JUMPING` was inferred from `IN_AIR` + upward `vel[2]`.
+    pub inferred_jumping: bool,
     /// Highest-priority wire [`PedDiscreteState`].
     pub state_id: PedDiscreteState,
     /// 64-bit ped appearance model hash (`[[ped + 0x20] + 0x60]`).
@@ -907,9 +931,18 @@ pub fn detect_discrete_transitions(
                 || prev.state_id == PedDiscreteState::Jumping;
             let next_jump = next.discrete_flags.contains(DiscreteFlags::JUMPING)
                 || next.state_id == PedDiscreteState::Jumping;
+            let prev_fall = prev.discrete_flags.contains(DiscreteFlags::FALLING)
+                || prev.state_id == PedDiscreteState::Falling;
+            let prev_upward_air =
+                is_upward_air_jump(prev.on_foot(), prev.discrete_flags, prev.vel[2]);
+            let next_upward_air =
+                is_upward_air_jump(next.on_foot(), next.discrete_flags, next.vel[2]);
             // In RAGE, `TASK_CLIMB` shares `CTaskJump`, so `IS_PED_CLIMBING`/`IS_PED_VAULTING`
             // can clear a frame before `IS_PED_JUMPING`; ignore `Climb/Vault -> Jumping`.
-            if next_jump && !prev_jump && !prev_climb && !jump_owned_by_takeoff {
+            let explicit_jump_edge = next_jump && !prev_jump && !prev_climb;
+            let inferred_jump_edge =
+                next_upward_air && !prev_upward_air && !prev_jump && !prev_climb && !prev_fall;
+            if (explicit_jump_edge || inferred_jump_edge) && !jump_owned_by_takeoff {
                 events.push(DiscreteEvent::Jump {
                     pos: next.pos,
                     heading_deg: next.heading_deg,
@@ -1390,10 +1423,25 @@ pub enum AirAction {
     Landed,
 }
 
+/// Outcome recorded on a frame that carried a `jump_edge` (for receiver jump diagnostics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpEdgeStatus {
+    /// `TASK_JUMP` was selected (`AirAction::TriggerJump`).
+    Triggered,
+    /// Fell back to smooth XYZ air tracking instead of `TASK_JUMP` (with reason).
+    Fallback(&'static str),
+    /// Jump edge was blocked / ignored (with reason).
+    Blocked(&'static str),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AirPlan {
     pub action: AirAction,
     pub entered_fallback: bool,
+    /// Diagnostic disposition when `AirInput::jump_edge` was `Some(..)`.
+    pub jump_edge_status: Option<JumpEdgeStatus>,
+    /// Distance (m) between `here` and `align_pos` when `AirInput::jump_edge` was `Some(..)`.
+    pub jump_edge_dist_m: Option<f32>,
 }
 
 impl AirPlan {
@@ -1450,13 +1498,26 @@ impl AirTracker {
     }
 
     pub fn step(&mut self, i: &AirInput) -> AirPlan {
-        let none = AirPlan {
-            action: AirAction::None,
-            entered_fallback: false,
-        };
+        let jump_dist = i.jump_edge.map(|(p, _)| Self::dist3(i.here, p));
+        let mut jump_edge_status: Option<JumpEdgeStatus> = None;
         if !i.enabled || !i.on_foot || i.blocked {
             self.mode = AirMode::Grounded;
-            return none;
+            if i.jump_edge.is_some() {
+                let reason = if !i.on_foot {
+                    "not_on_foot"
+                } else if i.blocked {
+                    "ragdoll_or_busy"
+                } else {
+                    "disabled_or_swimming"
+                };
+                jump_edge_status = Some(JumpEdgeStatus::Blocked(reason));
+            }
+            return AirPlan {
+                action: AirAction::None,
+                entered_fallback: false,
+                jump_edge_status,
+                jump_edge_dist_m: jump_dist,
+            };
         }
 
         // 1. Climb / vault trigger takes priority over plain jump (can interrupt Jump/Fall,
@@ -1464,6 +1525,9 @@ impl AirTracker {
         if let Some((kind, align_pos, align_heading_deg)) = i.climb_edge
             && !matches!(self.mode, AirMode::Climb { .. })
         {
+            let climb_jump_status = i
+                .jump_edge
+                .map(|_| JumpEdgeStatus::Blocked("climb_priority"));
             let dist = Self::dist3(i.here, align_pos);
             if i.has_task_climb
                 && dist <= AIR_TRIGGER_MAX_DIST_M
@@ -1484,6 +1548,8 @@ impl AirTracker {
                         kind,
                     },
                     entered_fallback: false,
+                    jump_edge_status: climb_jump_status,
+                    jump_edge_dist_m: jump_dist,
                 };
             }
             self.mode = AirMode::Climb {
@@ -1496,46 +1562,75 @@ impl AirTracker {
             return AirPlan {
                 action: AirAction::FallbackXyz,
                 entered_fallback: true,
+                jump_edge_status: climb_jump_status,
+                jump_edge_dist_m: jump_dist,
             };
         }
 
         // 2. Jump trigger at take-off pos/heading (once per jump; never re-triggers mid-jump).
-        if let Some((align_pos, align_heading_deg)) = i.jump_edge
-            && !matches!(self.mode, AirMode::Climb { .. } | AirMode::Jump { .. })
-        {
-            let dist = Self::dist3(i.here, align_pos);
-            if i.has_task_jump
-                && dist <= AIR_TRIGGER_MAX_DIST_M
-                && align_pos.iter().all(|v| v.is_finite())
-                && align_heading_deg.is_finite()
-                && !i.copy_jumping
-                && !i.copy_in_air
-            {
-                self.mode = AirMode::Jump {
-                    started_frame: i.frame,
-                    started_ms: i.now_ms,
-                    engaged: false,
-                    fallback: false,
-                };
-                return AirPlan {
-                    action: AirAction::TriggerJump {
-                        align_pos,
-                        align_heading_deg,
-                    },
-                    entered_fallback: false,
-                };
-            }
-            if !i.has_task_jump || dist > AIR_TRIGGER_MAX_DIST_M {
-                self.mode = AirMode::Jump {
-                    started_frame: i.frame,
-                    started_ms: i.now_ms,
-                    engaged: false,
-                    fallback: true,
-                };
-                return AirPlan {
-                    action: AirAction::FallbackXyz,
-                    entered_fallback: !i.has_task_jump,
-                };
+        if let Some((align_pos, align_heading_deg)) = i.jump_edge {
+            match self.mode {
+                AirMode::Climb { .. } => {
+                    jump_edge_status = Some(JumpEdgeStatus::Blocked("in_climb_mode"));
+                }
+                AirMode::Jump { .. } => {
+                    jump_edge_status = Some(JumpEdgeStatus::Blocked("in_jump_mode"));
+                }
+                AirMode::Grounded | AirMode::Fall { .. } => {
+                    let dist = jump_dist.unwrap_or_else(|| Self::dist3(i.here, align_pos));
+                    let finite =
+                        align_pos.iter().all(|v| v.is_finite()) && align_heading_deg.is_finite();
+                    if !i.has_task_jump {
+                        self.mode = AirMode::Jump {
+                            started_frame: i.frame,
+                            started_ms: i.now_ms,
+                            engaged: false,
+                            fallback: true,
+                        };
+                        return AirPlan {
+                            action: AirAction::FallbackXyz,
+                            entered_fallback: true,
+                            jump_edge_status: Some(JumpEdgeStatus::Fallback("no_task_jump_rva")),
+                            jump_edge_dist_m: Some(dist),
+                        };
+                    }
+                    if !finite {
+                        jump_edge_status = Some(JumpEdgeStatus::Blocked("non_finite"));
+                    } else if dist > AIR_TRIGGER_MAX_DIST_M {
+                        self.mode = AirMode::Jump {
+                            started_frame: i.frame,
+                            started_ms: i.now_ms,
+                            engaged: false,
+                            fallback: true,
+                        };
+                        return AirPlan {
+                            action: AirAction::FallbackXyz,
+                            entered_fallback: false,
+                            jump_edge_status: Some(JumpEdgeStatus::Fallback("too_far")),
+                            jump_edge_dist_m: Some(dist),
+                        };
+                    } else if i.copy_jumping {
+                        jump_edge_status = Some(JumpEdgeStatus::Blocked("copy_jumping"));
+                    } else if i.copy_in_air {
+                        jump_edge_status = Some(JumpEdgeStatus::Blocked("copy_in_air"));
+                    } else {
+                        self.mode = AirMode::Jump {
+                            started_frame: i.frame,
+                            started_ms: i.now_ms,
+                            engaged: false,
+                            fallback: false,
+                        };
+                        return AirPlan {
+                            action: AirAction::TriggerJump {
+                                align_pos,
+                                align_heading_deg,
+                            },
+                            entered_fallback: false,
+                            jump_edge_status: Some(JumpEdgeStatus::Triggered),
+                            jump_edge_dist_m: Some(dist),
+                        };
+                    }
+                }
             }
         }
 
@@ -1556,7 +1651,12 @@ impl AirTracker {
 
         // 4. Monitor active air mode.
         match self.mode {
-            AirMode::Grounded => none,
+            AirMode::Grounded => AirPlan {
+                action: AirAction::None,
+                entered_fallback: false,
+                jump_edge_status,
+                jump_edge_dist_m: jump_dist,
+            },
             AirMode::Jump {
                 started_frame,
                 started_ms,
@@ -1581,6 +1681,8 @@ impl AirTracker {
                     return AirPlan {
                         action: AirAction::Landed,
                         entered_fallback: false,
+                        jump_edge_status,
+                        jump_edge_dist_m: jump_dist,
                     };
                 }
                 let mut entered_fallback = false;
@@ -1601,6 +1703,8 @@ impl AirTracker {
                         AirAction::TrackXyOnly
                     },
                     entered_fallback,
+                    jump_edge_status,
+                    jump_edge_dist_m: jump_dist,
                 }
             }
             AirMode::Climb {
@@ -1628,6 +1732,8 @@ impl AirTracker {
                     return AirPlan {
                         action: AirAction::Landed,
                         entered_fallback: false,
+                        jump_edge_status,
+                        jump_edge_dist_m: jump_dist,
                     };
                 }
                 let mut entered_fallback = false;
@@ -1649,6 +1755,8 @@ impl AirTracker {
                         AirAction::TrackXyOnly
                     },
                     entered_fallback,
+                    jump_edge_status,
+                    jump_edge_dist_m: jump_dist,
                 }
             }
             AirMode::Fall {
@@ -1670,6 +1778,8 @@ impl AirTracker {
                     return AirPlan {
                         action: AirAction::Landed,
                         entered_fallback: false,
+                        jump_edge_status,
+                        jump_edge_dist_m: jump_dist,
                     };
                 }
                 let mut entered_fallback = false;
@@ -1690,6 +1800,8 @@ impl AirTracker {
                         AirAction::TrackXyOnly
                     },
                     entered_fallback,
+                    jump_edge_status,
+                    jump_edge_dist_m: jump_dist,
                 }
             }
         }
