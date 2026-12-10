@@ -2965,17 +2965,40 @@ fn warp_ped_into_vehicle_seat(
     false
 }
 
+/// Detaches a ped from its vehicle seat.
+///
+/// `ped_detach_from_vehicle` (`0x078D0C0`) takes the ped's SEAT COMPONENT
+/// (`get_ped_seat_warp_comp(ped)`), not the ped: it reads `[arg + 8] & !0xF` as the owning
+/// entity and `+0x9C` from that. Passing the ped crashed a player at Gate 2 (read of `0xffc`).
+/// Same call as the trainer's working `detach_ped_from_vehicle` (`src/hook.rs`), including the
+/// `0x4_0000_0000` flags. Safe on a ped that is not in a vehicle (the game looks the vehicle up
+/// and returns early).
 fn detach_ped_from_vehicle(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
+    if ctx.base == 0 || (ped as usize) < USER_MIN_ADDR {
+        return;
+    }
+    let fn_comp = resolve_rva(
+        ctx.rvas,
+        "get_ped_seat_warp_comp",
+        rvas::RVA_GET_PED_SEAT_WARP_COMP,
+    );
     let fn_detach = resolve_rva(
         ctx.rvas,
         "ped_detach_from_vehicle",
         rvas::RVA_PED_DETACH_FROM_VEHICLE,
     );
-    if ctx.base != 0 && fn_detach != 0 {
-        let f: extern "system" fn(u64, u32) =
-            unsafe { core::mem::transmute((ctx.base + fn_detach) as usize) };
-        f(ped, 0);
+    if fn_comp == 0 || fn_detach == 0 {
+        return;
     }
+    let get_comp: extern "system" fn(u64) -> u64 =
+        unsafe { core::mem::transmute((ctx.base + fn_comp) as usize) };
+    let comp = get_comp(ped);
+    if (comp as usize) < USER_MIN_ADDR {
+        return;
+    }
+    let detach: extern "system" fn(u64, u64) =
+        unsafe { core::mem::transmute((ctx.base + fn_detach) as usize) };
+    detach(comp, 0x0000_0004_0000_0000);
 }
 
 // ---------------------------------------------------------------------------

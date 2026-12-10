@@ -261,21 +261,40 @@ pub fn warp_ped_into_vehicle_seat(
 }
 
 /// Detaches a ped copy from its current vehicle on the game thread.
+///
+/// `ped_detach_from_vehicle` (`0x078D0C0`) takes the ped's SEAT COMPONENT
+/// (`get_ped_seat_warp_comp(ped)`), not the ped: passing the ped made the game read
+/// `[ped + 8] & !0xF` as an entity and crash on `+0x9C` (Gate 2 crash on join, read of `0xffc`).
+/// Same call as the trainer's working version (`src/hook.rs` `detach_ped_from_vehicle`), with
+/// its `0x4_0000_0000` flags. Safe on a ped that is not in a vehicle.
 pub fn detach_ped_from_vehicle(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
     if ctx.base == 0 || (ped as usize) < USER_MIN_ADDR {
         return;
     }
+    let fn_comp = ped_rvas::resolve_rva(
+        ctx.rvas,
+        "get_ped_seat_warp_comp",
+        ped_rvas::RVA_GET_PED_SEAT_WARP_COMP,
+    );
     let fn_detach = ped_rvas::resolve_rva(
         ctx.rvas,
         "ped_detach_from_vehicle",
         ped_rvas::RVA_PED_DETACH_FROM_VEHICLE,
     );
-    if fn_detach != 0 {
-        // SAFETY: verified 2-arg `ped_detach_from_vehicle(CPed*, u32)` on main thread.
-        let detach: extern "system" fn(u64, u32) =
-            unsafe { core::mem::transmute((ctx.base + fn_detach) as usize) };
-        detach(ped, 0);
+    if fn_comp == 0 || fn_detach == 0 {
+        return;
     }
+    // SAFETY: verified 1-arg `GetPedSeatWarpComp(CPed*) -> comp*` on the main thread.
+    let get_comp: extern "system" fn(u64) -> u64 =
+        unsafe { core::mem::transmute((ctx.base + fn_comp) as usize) };
+    let comp = get_comp(ped);
+    if (comp as usize) < USER_MIN_ADDR {
+        return;
+    }
+    // SAFETY: `ped_detach_from_vehicle(seat_comp*, u64 flags)` as the trainer calls it.
+    let detach: extern "system" fn(u64, u64) =
+        unsafe { core::mem::transmute((ctx.base + fn_detach) as usize) };
+    detach(comp, 0x0000_0004_0000_0000);
 }
 
 /// Hides a ped copy while its remote vehicle copy has not spawned yet: alpha 0, collision off,
