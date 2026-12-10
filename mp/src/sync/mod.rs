@@ -8,6 +8,7 @@
 //! profiler section.
 
 pub mod presence;
+pub mod world;
 
 use std::time::Instant;
 
@@ -179,6 +180,8 @@ impl SyncRegistry {
         for m in &mut self.modules {
             m.on_session_end(reason);
         }
+        // Modules have released their copies; drop any leftover cross-module lookups.
+        world::clear();
     }
 
     pub fn on_message(&mut self, msg: &InboundMsg) {
