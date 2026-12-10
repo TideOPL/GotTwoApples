@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! MP profiler writing 5-second `mp_total` and `mp_overlay` p50/p95/p99/max summaries to
+//! `profile.log` (S5 §5.3 format) via the off-thread `mp-log` writer.
+//!
+//! When disabled, every recording entry point exits after a single relaxed `AtomicBool` load.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gottwoapples_game::budget::{
+    DEFAULT_RING_CAPACITY, MpSection, Percentiles, SectionTimers, TimingRing, is_mp_caused_hitch,
+};
+use gottwoapples_game::mem::veh_total_faults;
+
+use crate::logger::{LogHandle, format_local_hms};
+
+/// Interval between `profile.log` summary blocks (5 seconds per S5 §5.3).
+pub const PROFILE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const HITCH_THRESHOLD_MS: f64 = 50.0;
+
+struct ProfilerInner {
+    sections: SectionTimers,
+    frame_us: TimingRing,
+    last_frame_at: Option<Instant>,
+    window_start: Instant,
+    hitches: u32,
+    mp_caused_hitches: u32,
+    reads: u64,
+    deferred: u64,
+    last_veh_faults: u64,
+    last_log_drops: u64,
+    last_mp_total_us: u32,
+    last_local_us: u32,
+    last_mp_overlay_us: u32,
+    scratch: Vec<u32>,
+}
+
+impl ProfilerInner {
+    fn new(now: Instant) -> Self {
+        Self {
+            sections: SectionTimers::new(DEFAULT_RING_CAPACITY),
+            frame_us: TimingRing::new(DEFAULT_RING_CAPACITY),
+            last_frame_at: None,
+            window_start: now,
+            hitches: 0,
+            mp_caused_hitches: 0,
+            reads: 0,
+            deferred: 0,
+            last_veh_faults: veh_total_faults(),
+            last_log_drops: 0,
+            last_mp_total_us: 0,
+            last_local_us: 0,
+            last_mp_overlay_us: 0,
+            scratch: Vec::with_capacity(DEFAULT_RING_CAPACITY),
+        }
+    }
+
+    fn reset_window(&mut self, now: Instant, veh_faults_now: u64, log_drops_now: u64) {
+        self.sections.clear();
+        self.frame_us.clear();
+        self.window_start = now;
+        self.hitches = 0;
+        self.mp_caused_hitches = 0;
+        self.reads = 0;
+        self.deferred = 0;
+        self.last_veh_faults = veh_faults_now;
+        self.last_log_drops = log_drops_now;
+    }
+}
+
+/// Snapshot of a 5-second profiling window formatted into S5 §5.3 `profile.log` output.
+#[derive(Clone, Debug)]
+pub struct ProfileSummary {
+    pub timestamp_hms: String,
+    pub fps: f64,
+    pub frame: Percentiles,
+    pub hitches: u32,
+    pub mp_caused_hitches: u32,
+    pub mp_total: Percentiles,
+    pub local: Percentiles,
+    pub scan: Percentiles,
+    pub peers: Percentiles,
+    pub cars: Percentiles,
+    pub peds: Percentiles,
+    pub queue: Percentiles,
+    pub net_xfer: Percentiles,
+    pub mp_net: Percentiles,
+    pub mp_overlay: Percentiles,
+    pub reads: u64,
+    pub veh_faults: u64,
+    pub mem_syscalls: u64,
+    pub natives: u64,
+    pub spawns: u64,
+    pub despawns: u64,
+    pub deferred: u64,
+    pub log_drops: u64,
+}
+
+impl ProfileSummary {
+    /// Formats the summary block following `docs/research/mp2/s5-perf.md` §5.3, including
+    /// full p50/p95/p99/max stats for both `mp_total` and `mp_overlay`.
+    pub fn format_s5(&self) -> String {
+        format!(
+            "{ts} | {fps:.0} fps, frame p50 {fp50:.1} / p99 {fp99:.1} / max {fmax:.1} ms, hitches {h} (mp_caused {mh})\r\n\
+             \x20 | mp_total p50 {tp50:.2} / p95 {tp95:.2} / p99 {tp99:.2} / max {tmax:.2} ms\r\n\
+             \x20 | mp_overlay p50 {op50:.2} / p95 {op95:.2} / p99 {op99:.2} / max {omax:.2} ms\r\n\
+             \x20 | breakdown(p50 ms): local {loc:.2}, scan {scn:.2}, peers {prs:.2}, cars {crs:.2}, peds {pds:.2}, queue {que:.2}, net_xfer {nx:.2}\r\n\
+             \x20 | off_thread(p50/max ms): mp_net {np50:.2}/{nmax:.2}, mp_overlay {op50:.2}/{omax:.2}\r\n\
+             \x20 | counts(5s): reads {reads}, veh_faults {vf}, mem_syscalls {msys}, natives {nat}, spawns {sp}, despawns {dsp}, deferred {def}, log_drops {ld}\r\n\
+             \x20 | scene: role=idle peers=0 cars=0 peds=0\r\n",
+            ts = self.timestamp_hms,
+            fps = self.fps,
+            fp50 = self.frame.p50_ms(),
+            fp99 = self.frame.p99_ms(),
+            fmax = self.frame.max_ms(),
+            h = self.hitches,
+            mh = self.mp_caused_hitches,
+            tp50 = self.mp_total.p50_ms(),
+            tp95 = self.mp_total.p95_ms(),
+            tp99 = self.mp_total.p99_ms(),
+            tmax = self.mp_total.max_ms(),
+            op50 = self.mp_overlay.p50_ms(),
+            op95 = self.mp_overlay.p95_ms(),
+            op99 = self.mp_overlay.p99_ms(),
+            omax = self.mp_overlay.max_ms(),
+            loc = self.local.p50_ms(),
+            scn = self.scan.p50_ms(),
+            prs = self.peers.p50_ms(),
+            crs = self.cars.p50_ms(),
+            pds = self.peds.p50_ms(),
+            que = self.queue.p50_ms(),
+            nx = self.net_xfer.p50_ms(),
+            np50 = self.mp_net.p50_ms(),
+            nmax = self.mp_net.max_ms(),
+            reads = self.reads,
+            vf = self.veh_faults,
+            msys = self.mem_syscalls,
+            nat = self.natives,
+            sp = self.spawns,
+            dsp = self.despawns,
+            def = self.deferred,
+            ld = self.log_drops,
+        )
+    }
+}
+
+/// Thread-safe profiler shared between `main_tick`, `Present`, and the background UI thread.
+pub struct MpProfiler {
+    enabled: AtomicBool,
+    inner: Mutex<ProfilerInner>,
+}
+
+impl MpProfiler {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            inner: Mutex::new(ProfilerInner::new(Instant::now())),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::AcqRel);
+        if enabled && !prev
+            && let Ok(mut guard) = self.inner.lock()
+        {
+            let now = Instant::now();
+            guard.last_frame_at = None;
+            let vf = veh_total_faults();
+            let ld = guard.last_log_drops;
+            guard.reset_window(now, vf, ld);
+        }
+    }
+
+    /// Records one main-tick sample (non-blocking `try_lock` so the game thread never stalls).
+    pub fn record_main_tick(&self, total_us: u32, local_us: u32, reads: u64, deferred: u32) {
+        if !self.is_enabled() {
+            return;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return;
+        };
+        g.sections.record_us(MpSection::Total, total_us);
+        if local_us > 0 {
+            g.sections.record_us(MpSection::Local, local_us);
+        }
+        g.reads = g.reads.saturating_add(reads);
+        g.deferred = g.deferred.saturating_add(u64::from(deferred));
+        g.last_mp_total_us = total_us;
+        g.last_local_us = local_us;
+    }
+
+    /// Records one Present frame interval and emits a hitch line if `frame_ms >= 50.0`.
+    pub fn record_present_frame(&self, now: Instant, logger: Option<&LogHandle>) {
+        if !self.is_enabled() {
+            return;
+        }
+        let hitch_line = {
+            let Ok(mut g) = self.inner.try_lock() else {
+                return;
+            };
+            let prev = g.last_frame_at.replace(now);
+            let Some(prev) = prev else {
+                return;
+            };
+            let dt_us = now
+                .saturating_duration_since(prev)
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+            g.frame_us.push(dt_us);
+            let frame_ms = f64::from(dt_us) * 0.001;
+            if frame_ms >= HITCH_THRESHOLD_MS {
+                g.hitches = g.hitches.saturating_add(1);
+                let mp_total_ms = f64::from(g.last_mp_total_us) * 0.001;
+                let local_ms = f64::from(g.last_local_us) * 0.001;
+                let mp_overlay_ms = f64::from(g.last_mp_overlay_us) * 0.001;
+                let mp_caused = is_mp_caused_hitch(frame_ms, mp_total_ms, mp_overlay_ms);
+                if mp_caused {
+                    g.mp_caused_hitches = g.mp_caused_hitches.saturating_add(1);
+                }
+                let pct = ((mp_total_ms + mp_overlay_ms) / frame_ms) * 100.0;
+                let cause = if mp_caused {
+                    "CAUSED by MP"
+                } else {
+                    "NOT caused by MP"
+                };
+                Some(format!(
+                    "{ts} hitch {frame_ms:.1} ms | mp_total {mp_total_ms:.2} ms (local {local_ms:.2}, scan 0.00, peers 0.00, cars 0.00, peds 0.00, queue 0.00, net_xfer 0.00) | mp_overlay {mp_overlay_ms:.2} ms | spawns 0, despawns 0 | {cause} ({pct:.1}% of frame)\r\n",
+                    ts = format_local_hms(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let (Some(line), Some(log)) = (hitch_line, logger) {
+            log.profile(line);
+        }
+    }
+
+    /// Records one Present overlay draw duration in microseconds (non-blocking `try_lock`).
+    pub fn record_overlay_us(&self, overlay_us: u32) {
+        if !self.is_enabled() {
+            return;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return;
+        };
+        g.sections.record_us(MpSection::Overlay, overlay_us);
+        g.last_mp_overlay_us = overlay_us;
+    }
+
+    /// Flushes a 5-second S5 §5.3 summary to `logger` if enabled and at least 5 seconds have
+    /// elapsed since the previous flush. Intended to be called from the background UI thread.
+    pub fn maybe_flush(&self, now: Instant, logger: &LogHandle) {
+        if !self.is_enabled() {
+            return;
+        }
+        let block = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
+            if now.saturating_duration_since(g.window_start) < PROFILE_FLUSH_INTERVAL {
+                return;
+            }
+            let summary = self.build_summary_locked(&mut g, now, logger.dropped_count());
+            summary.format_s5()
+        };
+        logger.profile(block);
+    }
+
+    fn build_summary_locked(
+        &self,
+        g: &mut ProfilerInner,
+        now: Instant,
+        log_drops_now: u64,
+    ) -> ProfileSummary {
+        let mut scratch = std::mem::take(&mut g.scratch);
+        let frame = g.frame_us.percentiles_with_scratch(&mut scratch);
+        let mp_total = g
+            .sections
+            .ring(MpSection::Total)
+            .percentiles_with_scratch(&mut scratch);
+        let local = g
+            .sections
+            .ring(MpSection::Local)
+            .percentiles_with_scratch(&mut scratch);
+        let scan = g
+            .sections
+            .ring(MpSection::Scan)
+            .percentiles_with_scratch(&mut scratch);
+        let peers = g
+            .sections
+            .ring(MpSection::Peers)
+            .percentiles_with_scratch(&mut scratch);
+        let cars = g
+            .sections
+            .ring(MpSection::Cars)
+            .percentiles_with_scratch(&mut scratch);
+        let peds = g
+            .sections
+            .ring(MpSection::Peds)
+            .percentiles_with_scratch(&mut scratch);
+        let queue = g
+            .sections
+            .ring(MpSection::Queue)
+            .percentiles_with_scratch(&mut scratch);
+        let net_xfer = g
+            .sections
+            .ring(MpSection::NetXfer)
+            .percentiles_with_scratch(&mut scratch);
+        let mp_net = g
+            .sections
+            .ring(MpSection::NetWorker)
+            .percentiles_with_scratch(&mut scratch);
+        let mp_overlay = g
+            .sections
+            .ring(MpSection::Overlay)
+            .percentiles_with_scratch(&mut scratch);
+        g.scratch = scratch;
+
+        let fps = if frame.mean_us > 1.0 {
+            1_000_000.0 / frame.mean_us
+        } else {
+            0.0
+        };
+        let vf_now = veh_total_faults();
+        let vf_delta = vf_now.saturating_sub(g.last_veh_faults);
+        let drops_delta = log_drops_now.saturating_sub(g.last_log_drops);
+
+        let summary = ProfileSummary {
+            timestamp_hms: format_local_hms(),
+            fps,
+            frame,
+            hitches: g.hitches,
+            mp_caused_hitches: g.mp_caused_hitches,
+            mp_total,
+            local,
+            scan,
+            peers,
+            cars,
+            peds,
+            queue,
+            net_xfer,
+            mp_net,
+            mp_overlay,
+            reads: g.reads,
+            veh_faults: vf_delta,
+            mem_syscalls: 0,
+            natives: 0,
+            spawns: 0,
+            despawns: 0,
+            deferred: g.deferred,
+            log_drops: drops_delta,
+        };
+
+        g.reset_window(now, vf_now, log_drops_now);
+        summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn profiler_formats_s5_summary_with_mp_total_and_mp_overlay_percentiles() {
+        let dir = tempdir().expect("tempdir");
+        let log = LogHandle::start(dir.path().join("mp.log"), dir.path().join("profile.log"));
+        let prof = MpProfiler::new(true);
+
+        let t0 = Instant::now();
+        for i in 1..=100u32 {
+            prof.record_main_tick(i * 10, 5, 2, 0);
+            prof.record_overlay_us(i * 2);
+        }
+        prof.record_present_frame(t0, Some(&log));
+        prof.record_present_frame(t0 + Duration::from_micros(16_667), Some(&log));
+
+        // Force 5s flush window elapsed.
+        prof.maybe_flush(t0 + Duration::from_secs(6), &log);
+        log.shutdown();
+
+        let text = std::fs::read_to_string(dir.path().join("profile.log")).expect("profile.log");
+        assert!(text.contains("mp_total p50 0.50 / p95 0.95 / p99 0.99 / max 1.00 ms"), "{text}");
+        assert!(text.contains("mp_overlay p50 0.10 / p95 0.19 / p99 0.20 / max 0.20 ms"), "{text}");
+        assert!(text.contains("mem_syscalls 0"), "{text}");
+        assert!(text.contains("reads 200"), "{text}");
+    }
+}

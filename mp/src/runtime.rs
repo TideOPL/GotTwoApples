@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! GotTwoApples MP runtime orchestration:
+//! - Init thread startup (paths, off-thread logger, `mp.ini`, `rvas.json`, HookHub, standalone
+//!   Present host when `bin\dxgi.dll` is absent, input registration, title-base discovery).
+//! - Present callback feeding `gottwoapples-mp-ui` with zero work when nothing is shown.
+//! - 125 Hz input + UI loop + 5 s profiler flush.
+//! - Clean unload unregistering all HookHub tokens, VEH, GPU resources, and background threads.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use gottwoapples_game::mem::VehGuard;
+use gottwoapples_game::rva::RvaTable;
+use gottwoapples_hookhub::{
+    HookHub, PRESENT_PRIORITY_MP_HUD, PresentCallbacks, PresentFrameCtx, PresentHostMode,
+    PresentToken, StandaloneHostOptions, TickToken,
+};
+use gottwoapples_mp_proto::{MP_VERSION, PROTO_VERSION};
+use gottwoapples_mp_ui::OverlayRenderer;
+use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use crate::config::MpConfig;
+use crate::game_bridge::{
+    GameTickContext, find_and_publish_title_base, install_veh, interruptible_sleep,
+    register_main_tick,
+};
+use crate::input::{self, InputPoller, arm_close_latch, monotonic_ms, sync_suppression_flags};
+use crate::logger::LogHandle;
+use crate::menu::{AboutSnapshot, MpMenuController};
+use crate::paths::MpPaths;
+use crate::profiler::MpProfiler;
+
+/// Stored `HMODULE` saved during `DllMain(DLL_PROCESS_ATTACH)`.
+pub static DLL_HMODULE: AtomicUsize = AtomicUsize::new(0);
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static RENDERER: OnceLock<OverlayRenderer> = OnceLock::new();
+static PROFILER: OnceLock<MpProfiler> = OnceLock::new();
+static RUNTIME: OnceLock<Mutex<RuntimeHandles>> = OnceLock::new();
+
+fn renderer() -> &'static OverlayRenderer {
+    RENDERER.get_or_init(OverlayRenderer::new)
+}
+
+fn profiler() -> &'static MpProfiler {
+    PROFILER.get_or_init(|| MpProfiler::new(false))
+}
+
+struct RuntimeHandles {
+    logger: Option<LogHandle>,
+    tick_token: Option<TickToken>,
+    tick_ctx: Option<Box<GameTickContext>>,
+    present_token: Option<PresentToken>,
+    input_token: Option<gottwoapples_hookhub::InputToken>,
+    veh_guard: Option<VehGuard>,
+    base_scan_thread: Option<JoinHandle<()>>,
+    ui_thread: Option<JoinHandle<()>>,
+}
+
+impl RuntimeHandles {
+    fn empty() -> Self {
+        Self {
+            logger: None,
+            tick_token: None,
+            tick_ctx: None,
+            present_token: None,
+            input_token: None,
+            veh_guard: None,
+            base_scan_thread: None,
+            ui_thread: None,
+        }
+    }
+}
+
+fn handles() -> &'static Mutex<RuntimeHandles> {
+    RUNTIME.get_or_init(|| Mutex::new(RuntimeHandles::empty()))
+}
+
+// ---------------------------------------------------------------------------
+// Present Callbacks (zero work when nothing is shown)
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn mp_present_on_frame(_user_data: usize) {
+    let prof = profiler();
+    if !prof.is_enabled() {
+        return;
+    }
+    let logger_opt = handles()
+        .try_lock()
+        .ok()
+        .and_then(|g| g.logger.clone());
+    prof.record_present_frame(Instant::now(), logger_opt.as_ref());
+}
+
+unsafe extern "system" fn mp_present_record(ctx: *const PresentFrameCtx, _user_data: usize) -> u8 {
+    let r = renderer();
+    if !r.wants_draw_flag().load(Ordering::Acquire) || ctx.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*ctx };
+    if ctx.cmd_list.is_null() || ctx.backbuffer.is_null() || ctx.width == 0 || ctx.height == 0 {
+        return 0;
+    }
+
+    let prof = profiler();
+    let t0 = prof.is_enabled().then(Instant::now);
+
+    let drew = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Borrow COM interfaces without taking ownership of the host's refcount.
+        let cmd_list = unsafe {
+            core::mem::ManuallyDrop::new(ID3D12GraphicsCommandList::from_raw(ctx.cmd_list))
+        };
+        let backbuffer = unsafe {
+            core::mem::ManuallyDrop::new(ID3D12Resource::from_raw(ctx.backbuffer))
+        };
+        let fmt = DXGI_FORMAT(ctx.dxgi_format as i32);
+        matches!(
+            r.record_for_backbuffer(&cmd_list, &backbuffer, ctx.width, ctx.height, fmt),
+            Ok(true)
+        )
+    }))
+    .unwrap_or(false);
+
+    if let Some(start) = t0 {
+        let us = start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
+        prof.record_overlay_us(us);
+    }
+
+    u8::from(drew)
+}
+
+unsafe extern "system" fn mp_present_on_resize(_swapchain: *mut c_void, _user_data: usize) {
+    renderer().on_resize();
+}
+
+// ---------------------------------------------------------------------------
+// Init Thread Entry (spawned from DllMain, runs strictly outside loader lock)
+// ---------------------------------------------------------------------------
+
+/// Entry point for the single Win32 init thread spawned by `DllMain`.
+pub extern "system" fn init_thread_entry(_param: *mut c_void) -> u32 {
+    let _ = std::panic::catch_unwind(init_main);
+    0
+}
+
+fn describe_hookhub_owner(hub: &HookHub, our_mode: Option<PresentHostMode>) -> String {
+    let ph = &hub.shared().present;
+    let claimed = ph.host_claimed.load(Ordering::Acquire) != 0;
+    let is_proxy = ph.host_is_dxgi_proxy.load(Ordering::Acquire) != 0;
+    if claimed {
+        if is_proxy {
+            "bin\\dxgi.dll (Our Menu)".into()
+        } else {
+            "GotTwoApplesMP (Standalone)".into()
+        }
+    } else if matches!(our_mode, Some(PresentHostMode::DeferredToDxgiProxy)) {
+        "Waiting for bin\\dxgi.dll".into()
+    } else {
+        "Pending".into()
+    }
+}
+
+fn init_main() {
+    if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        return;
+    }
+
+    // 1. Resolve paths from HMODULE (`GetModuleFileNameW`).
+    let hmod = DLL_HMODULE.load(Ordering::Acquire);
+    let paths = match MpPaths::resolve_from_hmodule(hmod) {
+        Some(p) => p,
+        None => return,
+    };
+    let _ = paths.ensure_data_dir();
+
+    // 2. Start off-thread bounded log writer (`GotTwoApplesMP.log` + `profile.log`).
+    let logger = LogHandle::start(paths.log_path.clone(), paths.profile_path.clone());
+    if let Ok(mut g) = handles().lock() {
+        g.logger = Some(logger.clone());
+    }
+    logger.important(format!(
+        "GotTwoApples MP {MP_VERSION} (proto v{PROTO_VERSION}) starting"
+    ));
+    logger.info(format!("DLL path: {}", paths.display_load_path()));
+    logger.info(format!("Data dir: {}", paths.data_dir.display()));
+    if let Some(root) = &paths.larp_root {
+        logger.info(format!("Detected LarpRoot: {}", root.display()));
+    }
+
+    // 3. Load or create `mp.ini`.
+    let (config, created_ini) = MpConfig::load_or_create(&paths.ini_path);
+    logger.info(format!(
+        "Config {} ({}): player='{}', menu_key=0x{:02X}, pad_combo={}, show_hud={}, profile={}",
+        if created_ini { "created" } else { "loaded" },
+        paths.ini_path.display(),
+        config.player_name,
+        config.menu_key,
+        config.pad_combo.as_ini_str(),
+        config.show_hud,
+        config.profile,
+    ));
+
+    // Configure profiler enabled state from `mp.ini`.
+    profiler().set_enabled(config.profile);
+
+    // 4. Load `rvas.json` via `gottwoapples-game`'s canonical lookup order.
+    let rvas = RvaTable::load_with_dirs(Some(&paths.dll_dir), paths.larp_root.as_deref());
+    if rvas.loaded {
+        logger.important(format!(
+            "Loaded rvas.json ({} keys) from {}",
+            rvas.populated_count(),
+            rvas.source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| rvas.source_label.clone())
+        ));
+    } else {
+        logger.warn(format!(
+            "rvas.json not found (searched: {:?}); player position / main_tick hook unavailable",
+            RvaTable::candidate_paths(Some(&paths.dll_dir), paths.larp_root.as_deref())
+        ));
+    }
+
+    // 5. Attach to HookHub.
+    let hub = match HookHub::attach_or_create() {
+        Ok(h) => h,
+        Err(e) => {
+            logger.error(format!("HookHub::attach_or_create failed: {e}"));
+            return;
+        }
+    };
+    let our_menu_detected = HookHub::our_dxgi_proxy_present();
+    logger.important(format!(
+        "Attached to HookHub (our menu dxgi.dll detected: {our_menu_detected})"
+    ));
+
+    // 6. Start standalone Present host when `bin\dxgi.dll` is absent.
+    let host_mode = if our_menu_detected {
+        logger.info("Our menu (bin\\dxgi.dll) present — deferring Present hosting to dxgi.dll");
+        Some(PresentHostMode::DeferredToDxgiProxy)
+    } else {
+        match hub.ensure_present_host(StandaloneHostOptions::default()) {
+            Ok(mode) => {
+                logger.important(format!("Standalone Present host mode: {mode:?}"));
+                Some(mode)
+            }
+            Err(e) => {
+                logger.error(format!("Failed to start standalone Present host: {e}"));
+                None
+            }
+        }
+    };
+
+    // 7. Register Present subscriber (`wants_draw` guarantees 0.000 ms when idle).
+    let r = renderer();
+    match hub.register_present(PresentCallbacks {
+        priority: PRESENT_PRIORITY_MP_HUD,
+        wants_draw: r.wants_draw_flag() as *const _,
+        on_frame: Some(mp_present_on_frame),
+        record: mp_present_record,
+        on_resize: Some(mp_present_on_resize),
+        user_data: 0,
+    }) {
+        Ok(tok) => {
+            if let Ok(mut g) = handles().lock() {
+                g.present_token = Some(tok);
+            }
+            logger.info("Registered HookHub Present subscriber (PRESENT_PRIORITY_MP_HUD)");
+        }
+        Err(e) => {
+            logger.error(format!("HookHub::register_present failed: {e}"));
+        }
+    }
+
+    // 8. Register input filter with HookHub (keyboard, XInput, LarpCity pad page).
+    match input::register_with_hookhub(hub, config.menu_key, config.pad_combo) {
+        Ok(tok) => {
+            if let Ok(mut g) = handles().lock() {
+                g.input_token = Some(tok);
+            }
+            logger.info("Registered HookHub input filter and host IAT hooks");
+        }
+        Err(e) => {
+            logger.error(format!("HookHub::register_input_filter failed: {e}"));
+        }
+    }
+
+    // 9. Install VEH guard and spawn background title-base discovery + MainTick registration.
+    if rvas.loaded {
+        let veh = install_veh();
+        if let Ok(mut g) = handles().lock() {
+            g.veh_guard = veh;
+        }
+        let rvas_scan = rvas.clone();
+        let log_scan = logger.clone();
+        let scan_thread = std::thread::Builder::new()
+            .name("mp-base-scan".into())
+            .spawn(move || run_base_scan_and_hook(hub, rvas_scan, log_scan))
+            .ok();
+        if let Ok(mut g) = handles().lock() {
+            g.base_scan_thread = scan_thread;
+        }
+    }
+
+    // 10. Start 125 Hz input/UI/profiler loop.
+    let initial_about = AboutSnapshot {
+        load_path: paths.display_load_path(),
+        our_menu_detected,
+        hookhub_owner: describe_hookhub_owner(hub, host_mode),
+        player_pos: None,
+    };
+    let ui_paths = paths.clone();
+    let ui_logger = logger.clone();
+    let ui_thread = std::thread::Builder::new()
+        .name("mp-ui-input".into())
+        .spawn(move || {
+            run_ui_input_loop(hub, config, initial_about, host_mode, ui_paths, ui_logger);
+        })
+        .ok();
+    if let Ok(mut g) = handles().lock() {
+        g.ui_thread = ui_thread;
+    }
+}
+
+fn run_base_scan_and_hook(hub: &'static HookHub, rvas: RvaTable, logger: LogHandle) {
+    // Poll for `game_scarlett_master.exe` up to 120 s (larp::mods runs before the title maps).
+    let start = Instant::now();
+    let max_wait = Duration::from_secs(120);
+    let mut attempt = 0u32;
+
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        attempt += 1;
+        if let Some(base) = find_and_publish_title_base(hub, &rvas) {
+            logger.important(format!(
+                "Resolved title_image_base = 0x{base:X} on attempt {attempt} ({:.1}s)",
+                start.elapsed().as_secs_f32()
+            ));
+
+            let ctx = Box::new(GameTickContext::new(base, rvas, profiler()));
+            let reg_res = register_main_tick(hub, &ctx);
+            match reg_res {
+                Ok(tok) => {
+                    if let Ok(mut g) = handles().lock() {
+                        g.tick_ctx = Some(ctx);
+                        g.tick_token = Some(tok);
+                    }
+                    logger.important("Registered HookHub MainTick callback (PRIORITY_MP = 200)");
+                }
+                Err(e) => {
+                    logger.error(format!("HookHub::register_callsite(MainTick) failed: {e}"));
+                }
+            }
+            return;
+        }
+
+        if start.elapsed() >= max_wait {
+            logger.warn("Timed out after 120s waiting for game_scarlett_master.exe image base");
+            return;
+        }
+        let delay = if attempt <= 20 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(500)
+        };
+        if !interruptible_sleep(delay, &SHUTDOWN_REQUESTED) {
+            return;
+        }
+    }
+}
+
+fn read_latest_player_pos() -> Option<[f32; 3]> {
+    handles()
+        .try_lock()
+        .ok()
+        .and_then(|g| g.tick_ctx.as_ref().and_then(|ctx| ctx.pos.load()))
+}
+
+fn run_ui_input_loop(
+    hub: &'static HookHub,
+    config: MpConfig,
+    initial_about: AboutSnapshot,
+    host_mode: Option<PresentHostMode>,
+    paths: MpPaths,
+    logger: LogHandle,
+) {
+    let mut ctrl = MpMenuController::new(config, initial_about.clone());
+    let mut poller = InputPoller::new();
+    let r = renderer();
+    r.sync_state(&ctrl.ui);
+
+    let load_path = initial_about.load_path;
+    let our_menu_detected = initial_about.our_menu_detected;
+    let mut last_about_refresh = Instant::now() - Duration::from_secs(1);
+
+    // Poll at ~125 Hz (8 ms) for responsive toggle, key repeat, and larp_hold heartbeat.
+    let poll_interval = Duration::from_millis(8);
+
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let now_ms = monotonic_ms();
+
+        // Keep HookHub's shared LarpCity pad-hold heartbeat & 1500 ms release latch ticking.
+        let _ = hub.tick_shared_larp_hold(now_ms);
+        poller.ensure_wndproc_subclassed(hub);
+
+        let typing = ctrl.ui.is_typing_text();
+        let fx = if typing {
+            let mut combined = crate::menu::MenuSideEffects::default();
+            for ev in poller.poll_typing_events() {
+                let step_fx = ctrl.handle_event(ev);
+                combined.save_config |= step_fx.save_config;
+                if step_fx.profiler_changed.is_some() {
+                    combined.profiler_changed = step_fx.profiler_changed;
+                }
+                combined.menu_closed |= step_fx.menu_closed;
+                combined.text_edit_ended |= step_fx.text_edit_ended;
+            }
+            combined
+        } else {
+            poller.clear_typing_state();
+            let digital = poller.poll_digital(
+                hub,
+                ctrl.config.menu_key,
+                ctrl.config.pad_combo,
+                ctrl.ui.menu.is_open(),
+            );
+            let mut step_fx = ctrl.step_held(digital, now_ms);
+
+            // Allow direct Ctrl+V paste when highlighting a TextInput row (e.g. Join by Link).
+            if ctrl.ui.menu.is_open()
+                && !ctrl.ui.is_typing_text()
+                && let Some(paste_ev) = poller.poll_direct_paste()
+            {
+                let pfx = ctrl.handle_event(paste_ev);
+                step_fx.save_config |= pfx.save_config;
+            }
+            step_fx
+        };
+
+        if fx.menu_closed {
+            arm_close_latch(0);
+        }
+        if fx.text_edit_ended {
+            poller.clear_typing_state();
+        }
+        if let Some(enabled) = fx.profiler_changed {
+            profiler().set_enabled(enabled);
+            logger.important(format!("Profiler {}", if enabled { "enabled" } else { "disabled" }));
+        }
+        if fx.save_config {
+            if let Err(e) = ctrl.config.save(&paths.ini_path) {
+                logger.warn(format!("Failed to save mp.ini: {e}"));
+            } else {
+                logger.info("Saved mp.ini");
+            }
+        }
+
+        // Refresh About page live fields at ~2 Hz while the menu is open.
+        if ctrl.ui.menu.is_open() && now.duration_since(last_about_refresh) >= Duration::from_millis(500) {
+            last_about_refresh = now;
+            ctrl.update_about(AboutSnapshot {
+                load_path: load_path.clone(),
+                our_menu_detected,
+                hookhub_owner: describe_hookhub_owner(hub, host_mode),
+                player_pos: read_latest_player_pos(),
+            });
+        }
+
+        // Sync HookHub input suppression flags & D3D12 overlay state (no-op if unchanged).
+        sync_suppression_flags(ctrl.ui.menu.is_open(), ctrl.ui.is_typing_text());
+        r.sync_state(&ctrl.ui);
+
+        // Flush 5-second profiler summary off the game/Present threads.
+        profiler().maybe_flush(now, &logger);
+
+        std::thread::sleep(poll_interval);
+    }
+
+    // Clear suppression and overlay on clean shutdown.
+    sync_suppression_flags(false, false);
+    let _ = hub.tick_shared_larp_hold(monotonic_ms());
+    ctrl.ui.menu.close_menu();
+    ctrl.ui.clear_hud();
+    r.sync_state(&ctrl.ui);
+}
+
+// ---------------------------------------------------------------------------
+// Clean Unload (called from DllMain DLL_PROCESS_DETACH when reserved == null)
+// ---------------------------------------------------------------------------
+
+/// Clean unload safe to invoke from `DllMain(DLL_PROCESS_DETACH)` when `reserved == null`
+/// (`FreeLibrary`). Unregisters all HookHub callbacks, drains in-flight ticks, drops VEH, resets
+/// GPU state, and signals background threads + logger to flush without joining threads under the
+/// OS loader lock.
+pub fn shutdown_from_dll_detach() {
+    shutdown_inner(false);
+}
+
+/// Full clean unload (including joining background threads). Safe to call outside `DllMain`.
+pub fn shutdown() {
+    shutdown_inner(true);
+}
+
+fn shutdown_inner(join_threads: bool) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    sync_suppression_flags(false, false);
+
+    let (ui_thread, base_scan_thread, logger) = {
+        let Ok(mut g) = handles().lock() else {
+            return;
+        };
+        // 1. Unregister all HookHub callbacks first (drops wait for in_flight == 0).
+        g.tick_token = None;
+        g.present_token = None;
+        g.input_token = None;
+
+        // 2. Drop tick context and VEH guard strictly AFTER `tick_token` has drained (S5 §2.5).
+        g.tick_ctx = None;
+        g.veh_guard = None;
+
+        (
+            g.ui_thread.take(),
+            g.base_scan_thread.take(),
+            g.logger.take(),
+        )
+    };
+
+    if join_threads {
+        if let Some(h) = base_scan_thread {
+            let _ = h.join();
+        }
+        if let Some(h) = ui_thread {
+            let _ = h.join();
+        }
+    }
+
+    if let Some(r) = RENDERER.get() {
+        r.reset_gpu();
+    }
+
+    if let Some(log) = logger {
+        log.important("GotTwoApples MP clean unload complete");
+        if join_threads {
+            log.shutdown();
+        } else {
+            log.flush();
+        }
+    }
+}

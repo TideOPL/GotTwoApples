@@ -16,13 +16,13 @@ pub const FONT_SIZE_SMALL_PX: f32 = 14.0;
 /// Large tier nominal pixel height (1080p headers & 1440p/4K scaling).
 pub const FONT_SIZE_LARGE_PX: f32 = 18.0;
 
-/// Common Latin-1 characters (beyond ASCII `0x20..=0x7E`) baked into the atlas.
-/// Includes middle dot `·` (`U+00B7`) required for `46 ms · 3/8 · Host: Tide`.
+/// Common Latin-1 and typographic characters (beyond ASCII `0x20..=0x7E`) baked into the atlas.
+/// Includes middle dot `·` (`U+00B7`) and em-dash `—` (`U+2014`) for `— ms · 1/8 · Host: Tide`.
 pub const COMMON_LATIN1: &[char] = &[
-    '·', '¡', '£', '¥', '§', '©', '«', '®', '°', '±', '»', '¿', 'À', 'Á', 'Â', 'Ä', 'Å', 'Æ',
-    'Ç', 'È', 'É', 'Ê', 'Ë', 'Ì', 'Í', 'Î', 'Ï', 'Ñ', 'Ò', 'Ó', 'Ô', 'Ö', 'Ø', 'Ù', 'Ú', 'Û',
-    'Ü', 'ß', 'à', 'á', 'â', 'ä', 'å', 'æ', 'ç', 'è', 'é', 'ê', 'ë', 'ì', 'í', 'î', 'ï', 'ñ',
-    'ò', 'ó', 'ô', 'ö', 'ø', 'ù', 'ú', 'û', 'ü', 'ÿ',
+    '·', '—', '¡', '£', '¥', '§', '©', '«', '®', '°', '±', '»', '¿', 'À', 'Á', 'Â', 'Ä', 'Å',
+    'Æ', 'Ç', 'È', 'É', 'Ê', 'Ë', 'Ì', 'Í', 'Î', 'Ï', 'Ñ', 'Ò', 'Ó', 'Ô', 'Ö', 'Ø', 'Ù', 'Ú',
+    'Û', 'Ü', 'ß', 'à', 'á', 'â', 'ä', 'å', 'æ', 'ç', 'è', 'é', 'ê', 'ë', 'ì', 'í', 'î', 'ï',
+    'ñ', 'ò', 'ó', 'ô', 'ö', 'ø', 'ù', 'ú', 'û', 'ü', 'ÿ',
 ];
 
 /// Returns the canonical glyph charset: printable ASCII `0x20..=0x7E` + [`COMMON_LATIN1`].
@@ -371,7 +371,7 @@ impl FontAtlas {
             raw_glyphs.push(rasterize_builtin_glyph(FontTier::Small, ch, 0));
         }
         for &ch in &chars {
-            let prio = if ch.is_ascii() || ch == '·' { 0 } else { 1 };
+            let prio = if ch.is_ascii() || ch == '·' || ch == '—' { 0 } else { 1 };
             raw_glyphs.push(rasterize_builtin_glyph(FontTier::Large, ch, prio));
         }
 
@@ -806,6 +806,7 @@ fn glyph_5x7_with_accent(ch: char) -> ([u8; 7], Accent) {
         'ü' => (ascii_5x7('u'), Accent::Diaeresis),
         'ÿ' => (ascii_5x7('y'), Accent::Diaeresis),
         '·' => ([0, 0, 0, 0b00100, 0, 0, 0], Accent::None),
+        '—' => ([0, 0, 0, 0b11111, 0, 0, 0], Accent::None),
         '°' => ([0b01100, 0b10010, 0b01100, 0, 0, 0, 0], Accent::None),
         '±' => (
             [0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0, 0b11111],
@@ -1056,7 +1057,7 @@ mod gdi_bake {
                     let prio = match tier {
                         FontTier::Small => 0,
                         FontTier::Large => {
-                            if ch.is_ascii() || ch == '·' {
+                            if ch.is_ascii() || ch == '·' || ch == '—' {
                                 0
                             } else {
                                 1

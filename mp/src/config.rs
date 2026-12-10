@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Persistent configuration (`mp.ini`) for GotTwoApples MP.
+
+use std::path::Path;
+
+use gottwoapples_mp_proto::MAX_NAME_BYTES;
+
+/// Default menu toggle virtual-key code: `VK_F11` (`0x7A`), free in LarpCity v1.2.4 and Trainer.
+pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
+/// Default player display name.
+pub const DEFAULT_PLAYER_NAME: &str = "Player";
+
+// LarpCity GameInput shared-page button bits (`0x5A52_4F58_0000`, S2 §4.2).
+pub const LARP_BTN_A: u32 = 0x0004;
+pub const LARP_BTN_B: u32 = 0x0008;
+pub const LARP_BTN_DPAD_UP: u32 = 0x0040;
+pub const LARP_BTN_DPAD_DOWN: u32 = 0x0080;
+pub const LARP_BTN_DPAD_LEFT: u32 = 0x0100;
+pub const LARP_BTN_DPAD_RIGHT: u32 = 0x0200;
+pub const LARP_BTN_LB: u32 = 0x0400;
+pub const LARP_BTN_RB: u32 = 0x0800;
+
+// XInput `wButtons` bits (fallback when LarpCity shared page is absent).
+pub const XINPUT_BTN_DPAD_UP: u16 = 0x0001;
+pub const XINPUT_BTN_DPAD_DOWN: u16 = 0x0002;
+pub const XINPUT_BTN_DPAD_LEFT: u16 = 0x0004;
+pub const XINPUT_BTN_DPAD_RIGHT: u16 = 0x0008;
+pub const XINPUT_BTN_LB: u16 = 0x0100;
+pub const XINPUT_BTN_RB: u16 = 0x0200;
+pub const XINPUT_BTN_A: u16 = 0x1000;
+pub const XINPUT_BTN_B: u16 = 0x2000;
+
+/// Controller chord used to toggle the MP menu (all supported chords sit inside `LARP_HELD_BUTTONS = 0x0FCC`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PadCombo {
+    /// Default: `RB + D-pad Right` (symmetric with Trainer's `RB + D-pad Left`).
+    #[default]
+    RbDpadRight,
+    /// Alternate: `LB + D-pad Right` (avoids ViceHook `ViceMenu.asi`).
+    LbDpadRight,
+    /// `RB + D-pad Left`.
+    RbDpadLeft,
+    /// `LB + D-pad Left`.
+    LbDpadLeft,
+    /// Controller toggle disabled.
+    None,
+}
+
+impl PadCombo {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "rbdpadright" | "r1dpadright" | "rbright" | "default" => Some(Self::RbDpadRight),
+            "lbdpadright" | "l1dpadright" | "lbright" => Some(Self::LbDpadRight),
+            "rbdpadleft" | "r1dpadleft" | "rbleft" => Some(Self::RbDpadLeft),
+            "lbdpadleft" | "l1dpadleft" | "lbleft" => Some(Self::LbDpadLeft),
+            "none" | "off" | "disabled" | "0" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::RbDpadRight => "RB+DpadRight",
+            Self::LbDpadRight => "LB+DpadRight",
+            Self::RbDpadLeft => "RB+DpadLeft",
+            Self::LbDpadLeft => "LB+DpadLeft",
+            Self::None => "None",
+        }
+    }
+
+    /// Button bitmask in LarpCity's unified GameInput layout (`page.buttons`).
+    pub const fn larp_mask(self) -> u32 {
+        match self {
+            Self::RbDpadRight => LARP_BTN_RB | LARP_BTN_DPAD_RIGHT,
+            Self::LbDpadRight => LARP_BTN_LB | LARP_BTN_DPAD_RIGHT,
+            Self::RbDpadLeft => LARP_BTN_RB | LARP_BTN_DPAD_LEFT,
+            Self::LbDpadLeft => LARP_BTN_LB | LARP_BTN_DPAD_LEFT,
+            Self::None => 0,
+        }
+    }
+
+    /// Button bitmask in XInput `wButtons` layout.
+    pub const fn xinput_mask(self) -> u16 {
+        match self {
+            Self::RbDpadRight => XINPUT_BTN_RB | XINPUT_BTN_DPAD_RIGHT,
+            Self::LbDpadRight => XINPUT_BTN_LB | XINPUT_BTN_DPAD_RIGHT,
+            Self::RbDpadLeft => XINPUT_BTN_RB | XINPUT_BTN_DPAD_LEFT,
+            Self::LbDpadLeft => XINPUT_BTN_LB | XINPUT_BTN_DPAD_LEFT,
+            Self::None => 0,
+        }
+    }
+}
+
+/// Persisted settings stored in `<dll dir>\GotTwoApplesMP\mp.ini`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MpConfig {
+    pub player_name: String,
+    /// Win32 virtual-key code for toggling the MP menu (default `0x7A` = `F11`).
+    pub menu_key: u32,
+    /// Controller toggle chord (default `RB+DpadRight`).
+    pub pad_combo: PadCombo,
+    /// Allow HUD rendering (default `true`).
+    pub show_hud: bool,
+    /// Enable 5-second `profile.log` telemetry (default `false`).
+    pub profile: bool,
+    /// Server placeholder: list hosted session in public server browser.
+    pub public: bool,
+    /// Server placeholder: route hosted session through Cloudflare Tunnel to hide host IP.
+    pub use_tunnel: bool,
+    /// Last address/link entered in "Join by Link or Address".
+    pub last_server: String,
+}
+
+impl Default for MpConfig {
+    fn default() -> Self {
+        Self {
+            player_name: DEFAULT_PLAYER_NAME.into(),
+            menu_key: DEFAULT_MENU_KEY_VK,
+            pad_combo: PadCombo::RbDpadRight,
+            show_hud: true,
+            profile: false,
+            public: false,
+            use_tunnel: false,
+            last_server: String::new(),
+        }
+    }
+}
+
+impl MpConfig {
+    /// Parses `mp.ini` contents, applying defaults for any missing or malformed keys.
+    pub fn parse_ini(text: &str) -> Self {
+        let mut cfg = Self::default();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || (line.starts_with('[') && line.ends_with(']'))
+            {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_k.trim().to_ascii_lowercase();
+            let val = strip_inline_comment(raw_v).trim();
+            match key.as_str() {
+                "player_name" | "name" => {
+                    cfg.player_name = sanitize_player_name(val);
+                }
+                "menu_key" | "open_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.menu_key = vk;
+                    }
+                }
+                "pad_combo" | "controller_combo" => {
+                    if let Some(combo) = PadCombo::parse(val) {
+                        cfg.pad_combo = combo;
+                    }
+                }
+                "show_hud" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.show_hud = b;
+                    }
+                }
+                "profile" | "profiler" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.profile = b;
+                    }
+                }
+                "public" | "public_server" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.public = b;
+                    }
+                }
+                "use_tunnel" | "cloudflare_tunnel" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.use_tunnel = b;
+                    }
+                }
+                "last_server" => {
+                    cfg.last_server = sanitize_server_address(val);
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    /// Formats this config as a clean, human-editable `mp.ini` file.
+    pub fn to_ini_string(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("# GotTwoApples MP configuration\r\n");
+        out.push_str("[mp]\r\n");
+        out.push_str(&format!("player_name = {}\r\n", self.player_name));
+        out.push_str(&format!(
+            "menu_key = 0x{:02X} ; {}\r\n",
+            self.menu_key,
+            vk_display_name(self.menu_key)
+        ));
+        out.push_str(&format!("pad_combo = {}\r\n", self.pad_combo.as_ini_str()));
+        out.push_str(&format!("show_hud = {}\r\n", self.show_hud));
+        out.push_str(&format!("profile = {}\r\n", self.profile));
+        out.push_str(&format!("last_server = {}\r\n", self.last_server));
+        out.push_str("\r\n[server]\r\n");
+        out.push_str(&format!("public = {}\r\n", self.public));
+        out.push_str(&format!("use_tunnel = {}\r\n", self.use_tunnel));
+        out
+    }
+
+    /// Loads `mp.ini` from `path`, creating it with defaults if missing.
+    /// Returns `(config, created_default)`.
+    pub fn load_or_create(path: &Path) -> (Self, bool) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return (Self::parse_ini(&text), false);
+        }
+        let cfg = Self::default();
+        let _ = cfg.save(path);
+        (cfg, true)
+    }
+
+    /// Persists this config to `path`, creating parent directories as needed.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_ini_string())
+    }
+}
+
+/// Sanitizes a player name: strips control characters, trims, clamps to `MAX_NAME_BYTES` UTF-8
+/// bytes, and falls back to `"Player"` when empty.
+pub fn sanitize_player_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        return DEFAULT_PLAYER_NAME.into();
+    }
+    truncate_utf8_bytes(&cleaned, MAX_NAME_BYTES)
+}
+
+/// Sanitizes a saved server link/address (single line, no control chars, max 128 chars).
+pub fn sanitize_server_address(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect()
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s[..end].to_string()
+}
+
+fn strip_inline_comment(raw: &str) -> &str {
+    // Only treat `;` or `#` preceded by whitespace (or at start) as inline comments so URLs
+    // containing `#` or `;` inside `last_server` are preserved intact.
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if (b == b';' || b == b'#') && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &raw[..i];
+        }
+    }
+    raw
+}
+
+pub fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses a Win32 virtual-key code from hex (`0x7A`), decimal (`122`), or key name (`F11`, `F3`).
+pub fn parse_vk(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        return (1..=0xFE).contains(&v).then_some(v);
+    }
+    if let Ok(v) = s.parse::<u32>() {
+        return (1..=0xFE).contains(&v).then_some(v);
+    }
+    let upper = s.to_ascii_uppercase();
+    if let Some(fnum) = upper.strip_prefix('F')
+        && let Ok(n) = fnum.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return Some(0x70 + (n - 1));
+    }
+    match upper.as_str() {
+        "INSERT" | "INS" => Some(0x2D),
+        "DELETE" | "DEL" => Some(0x2E),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        "PAGEUP" | "PGUP" => Some(0x21),
+        "PAGEDOWN" | "PGDN" => Some(0x22),
+        _ => None,
+    }
+}
+
+pub fn vk_display_name(vk: u32) -> String {
+    if (0x70..=0x87).contains(&vk) {
+        return format!("F{}", vk - 0x70 + 1);
+    }
+    match vk {
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn load_or_create_writes_defaults_and_roundtrips() {
+        let dir = tempdir().expect("tempdir");
+        let ini_path = dir.path().join("GotTwoApplesMP").join("mp.ini");
+        assert!(!ini_path.exists());
+
+        let (cfg, created) = MpConfig::load_or_create(&ini_path);
+        assert!(created);
+        assert!(ini_path.exists());
+        assert_eq!(cfg, MpConfig::default());
+        assert_eq!(cfg.menu_key, 0x7A);
+        assert_eq!(cfg.pad_combo, PadCombo::RbDpadRight);
+        assert_eq!(cfg.pad_combo.larp_mask(), LARP_BTN_RB | LARP_BTN_DPAD_RIGHT);
+
+        // Mutate every field, save, and reload.
+        let edited = MpConfig {
+            player_name: "Tide".into(),
+            menu_key: 0x72, // F3
+            pad_combo: PadCombo::LbDpadRight,
+            show_hud: false,
+            profile: true,
+            public: true,
+            use_tunnel: true,
+            last_server: "https://demo-123.trycloudflare.com".into(),
+        };
+        edited.save(&ini_path).expect("save mp.ini");
+
+        let (reloaded, created_again) = MpConfig::load_or_create(&ini_path);
+        assert!(!created_again);
+        assert_eq!(reloaded, edited);
+    }
+
+    #[test]
+    fn parse_ini_accepts_key_names_comments_and_handles_bad_values() {
+        let raw = r#"
+            # User edited file
+            [mp]
+            player_name =   ViceDriver   ; trailing comment
+            menu_key = F3
+            pad_combo = RB + D-pad Right
+            show_hud = yes
+            profile = 1
+            last_server = 192.168.1.50:7777
+            [server]
+            public = on
+            use_tunnel = false
+        "#;
+        let cfg = MpConfig::parse_ini(raw);
+        assert_eq!(cfg.player_name, "ViceDriver");
+        assert_eq!(cfg.menu_key, 0x72);
+        assert_eq!(cfg.pad_combo, PadCombo::RbDpadRight);
+        assert!(cfg.show_hud);
+        assert!(cfg.profile);
+        assert!(cfg.public);
+        assert!(!cfg.use_tunnel);
+        assert_eq!(cfg.last_server, "192.168.1.50:7777");
+
+        // Garbage values fall back cleanly to defaults without panicking.
+        let broken = "menu_key = not_a_key\npad_combo = bogus\nshow_hud = maybe\nplayer_name =   \n";
+        let fallback = MpConfig::parse_ini(broken);
+        assert_eq!(fallback, MpConfig::default());
+    }
+
+    #[test]
+    fn player_name_clamps_to_proto_max_utf8_bytes() {
+        let long = "A".repeat(80);
+        let sanitized = sanitize_player_name(&long);
+        assert_eq!(sanitized.len(), MAX_NAME_BYTES);
+
+        // Multi-byte UTF-8 characters must not split mid-codepoint.
+        let unicode = "é".repeat(40); // 2 bytes each
+        let u_sanitized = sanitize_player_name(&unicode);
+        assert!(u_sanitized.len() <= MAX_NAME_BYTES);
+        assert_eq!(u_sanitized.len(), 32);
+    }
+}

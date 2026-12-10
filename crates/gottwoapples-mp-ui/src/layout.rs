@@ -240,10 +240,15 @@ fn layout_menu_page(
                     COLOR_TEXT_SECONDARY
                 };
 
-                let right_text = item.right_text();
+                let gap = 10.0 * scale;
+                let min_label_w = b.atlas.measure_text(item_px, &item.label).width.min(inner_w * 0.45);
+                let right_max_w = (inner_w - min_label_w - gap).max(32.0);
+                let right_text = item
+                    .right_text()
+                    .map(|t| b.atlas.truncate_to_width(item_px, &t, right_max_w));
                 let right_w = right_text
                     .as_deref()
-                    .map(|t| b.atlas.measure_text(item_px, t).width + (10.0 * scale))
+                    .map(|t| b.atlas.measure_text(item_px, t).width + gap)
                     .unwrap_or(0.0);
                 let label_max_w = (inner_w - right_w).max(32.0);
                 let label = b.atlas.truncate_to_width(item_px, &item.label, label_max_w);
@@ -253,7 +258,7 @@ fn layout_menu_page(
 
                 if let Some(rt) = right_text {
                     let rt_ext = b.atlas.measure_text(item_px, &rt);
-                    let rx = (panel.right() - pad_x - rt_ext.width).floor();
+                    let rx = (panel.right() - pad_x - rt_ext.width).floor().max(panel.x + pad_x);
                     let r_col = if is_selected {
                         COLOR_TEXT_PRIMARY
                     } else {
