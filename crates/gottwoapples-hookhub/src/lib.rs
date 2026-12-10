@@ -19,6 +19,7 @@ pub mod present_host;
 
 mod callsite;
 mod present;
+mod protected;
 mod shared;
 
 use std::ffi::c_void;
@@ -36,7 +37,8 @@ pub use present_host::{PresentHostMode, StandaloneHostOptions};
 pub use shared::{
     CallbackSlot, CallsiteHub, HUB_ABI_MAJOR, HUB_ABI_MINOR, HUB_MAGIC, HUB_MAPPING_SIZE,
     HubShared, InputFilterSlot, InputHub, MAX_CALLSITE_SLOTS, MAX_INPUT_SLOTS, MAX_PRESENT_SLOTS,
-    NUM_CALLSITES, PresentHub, PresentSlot, default_mapping_name, default_mutex_name,
+    MAX_PROTECTED_ENTITIES, NUM_CALLSITES, PROTECTED_ENTITIES_MIN_STRUCT_SIZE, PresentHub,
+    PresentSlot, ProtectedEntitiesHub, default_mapping_name, default_mutex_name,
 };
 
 use shared::SharedMapping;
@@ -568,6 +570,58 @@ impl HookHub {
     pub fn larp_read_buttons(&self) -> Option<u32> {
         input::larp_read_buttons_at(&self.mapping, LARP_HOLD_ADDRESS)
     }
+
+    // -- Protected Entities (ABI v1.1+) -------------------------------------
+
+    /// Returns `true` if the attached shared mapping includes the protected entities table
+    /// (HookHub ABI v1.1+). Older v1.0 mappings return `false` and read as an empty set.
+    #[inline]
+    pub fn has_protected_entities(&self) -> bool {
+        protected::has_table(&self.mapping)
+    }
+
+    /// Replaces the entire protected entity set atomically for lock-free readers.
+    ///
+    /// Zero pointers are skipped and inputs beyond [`MAX_PROTECTED_ENTITIES`] are truncated safely.
+    /// Returns the number of entity pointers stored (`0` on older mappings without the table).
+    pub fn set_protected_entities(&self, entities: &[u64]) -> usize {
+        protected::replace_all(&self.mapping, entities)
+    }
+
+    /// Clears all protected entity pointers (e.g. on MP session teardown).
+    pub fn clear_protected_entities(&self) {
+        protected::clear(&self.mapping);
+    }
+
+    /// Returns a lock-free snapshot of all protected entity pointers (empty on older mappings).
+    pub fn protected_entities(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        protected::extend_snapshot(&self.mapping, &mut out);
+        out
+    }
+
+    /// Replaces `out` with a lock-free snapshot of all protected entity pointers.
+    pub fn snapshot_protected_entities(&self, out: &mut Vec<u64>) {
+        out.clear();
+        protected::extend_snapshot(&self.mapping, out);
+    }
+
+    /// Appends a lock-free snapshot of all protected entity pointers onto `out`.
+    pub fn extend_protected_entities(&self, out: &mut Vec<u64>) {
+        protected::extend_snapshot(&self.mapping, out);
+    }
+
+    /// Lock-free zero-allocation check: returns `true` if `entity` is currently protected.
+    #[inline]
+    pub fn is_entity_protected(&self, entity: u64) -> bool {
+        protected::contains(&self.mapping, entity)
+    }
+
+    /// Returns the monotonic generation counter incremented on each publish/clear (`0` if unsupported).
+    #[inline]
+    pub fn protected_entities_generation(&self) -> u64 {
+        protected::generation(&self.mapping)
+    }
 }
 
 #[cfg(test)]
@@ -1085,5 +1139,144 @@ mod tests {
             .expect("reused slot");
         drop(reused);
         drop(tokens);
+    }
+
+    #[test]
+    fn protected_entities_round_trip_overwrite_clear_and_overflow() {
+        let (hub_writer, map, mtx) = isolated_hub("protected_rt");
+        let hub_reader = HookHub::attach_or_create_named(&map, &mtx).expect("reader attach");
+
+        assert!(hub_writer.has_protected_entities());
+        assert!(hub_reader.has_protected_entities());
+        assert_eq!(hub_reader.protected_entities_generation(), 0);
+        assert!(hub_reader.protected_entities().is_empty());
+        assert!(!hub_reader.is_entity_protected(0x1000));
+
+        // 1. Write initial set (with embedded 0s filtered out) and read from second handle.
+        let stored = hub_writer.set_protected_entities(&[0x1000, 0, 0x2000, 0x3000, 0]);
+        assert_eq!(stored, 3);
+        assert_eq!(hub_reader.protected_entities_generation(), 1);
+        assert_eq!(hub_reader.protected_entities(), vec![0x1000, 0x2000, 0x3000]);
+        assert!(hub_reader.is_entity_protected(0x1000));
+        assert!(hub_reader.is_entity_protected(0x2000));
+        assert!(hub_reader.is_entity_protected(0x3000));
+        assert!(!hub_reader.is_entity_protected(0));
+        assert!(!hub_reader.is_entity_protected(0x4000));
+
+        // 2. Extend an existing exclude Vec without clobbering existing items.
+        let mut exclude = vec![0xDEAD];
+        hub_reader.extend_protected_entities(&mut exclude);
+        assert_eq!(exclude, vec![0xDEAD, 0x1000, 0x2000, 0x3000]);
+
+        // 3. Overwrite with a smaller set -> old tail entries must vanish.
+        let stored2 = hub_writer.set_protected_entities(&[0xAAAA, 0xBBBB]);
+        assert_eq!(stored2, 2);
+        assert_eq!(hub_reader.protected_entities_generation(), 2);
+        assert_eq!(hub_reader.protected_entities(), vec![0xAAAA, 0xBBBB]);
+        assert!(hub_reader.is_entity_protected(0xAAAA));
+        assert!(!hub_reader.is_entity_protected(0x1000));
+        assert!(!hub_reader.is_entity_protected(0x3000));
+
+        // 4. Clear -> empty set, generation advances.
+        hub_writer.clear_protected_entities();
+        assert_eq!(hub_reader.protected_entities_generation(), 3);
+        assert!(hub_reader.protected_entities().is_empty());
+        assert!(!hub_reader.is_entity_protected(0xAAAA));
+
+        // 5. Capacity overflow -> truncated cleanly at MAX_PROTECTED_ENTITIES, no UB/panic.
+        let oversized: Vec<u64> = (1..=(MAX_PROTECTED_ENTITIES as u64 + 64))
+            .map(|i| 0x7FF0_0000 + i * 0x10)
+            .collect();
+        let stored_cap = hub_writer.set_protected_entities(&oversized);
+        assert_eq!(stored_cap, MAX_PROTECTED_ENTITIES);
+        assert_eq!(hub_reader.protected_entities_generation(), 4);
+        let mut snap = vec![0x1111];
+        hub_reader.snapshot_protected_entities(&mut snap);
+        assert_eq!(snap.len(), MAX_PROTECTED_ENTITIES);
+        assert_eq!(snap.as_slice(), &oversized[..MAX_PROTECTED_ENTITIES]);
+        assert!(hub_reader.is_entity_protected(oversized[0]));
+        assert!(hub_reader.is_entity_protected(oversized[MAX_PROTECTED_ENTITIES - 1]));
+        assert!(!hub_reader.is_entity_protected(oversized[MAX_PROTECTED_ENTITIES]));
+    }
+
+    #[test]
+    fn protected_entities_older_smaller_abi_section_reads_as_empty() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, UnmapViewOfFile,
+        };
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let map_name = format!("Local\\G2A_HookHub_Test_OldAbi_{pid}_{id}");
+        let mtx_name = format!("Local\\G2A_HookHub_TestMtx_OldAbi_{pid}_{id}");
+        let map_w: Vec<u16> = map_name.encode_utf16().chain(std::iter::once(0)).collect();
+
+        // Simulate an older HookHub v1.0 DLL creating the 4 KiB mapping with the smaller
+        // pre-v1.1 `struct_size` (ending right before `protected_entities`).
+        let old_struct_size = std::mem::offset_of!(HubShared, protected_entities) as u32;
+        assert!(old_struct_size < PROTECTED_ENTITIES_MIN_STRUCT_SIZE as u32);
+
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                HUB_MAPPING_SIZE as u32,
+                map_w.as_ptr(),
+            )
+        };
+        assert!(!handle.is_null(), "CreateFileMappingW failed");
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, HUB_MAPPING_SIZE) };
+        assert!(!view.Value.is_null(), "MapViewOfFile failed");
+
+        let sentinel_entity = 0x55AA_1234_5678_9000u64;
+        unsafe {
+            let ptr = view.Value.cast::<HubShared>();
+            (*ptr).magic = HUB_MAGIC;
+            (*ptr).abi_major = HUB_ABI_MAJOR;
+            (*ptr).abi_minor = 0;
+            (*ptr).struct_size = old_struct_size;
+            (*ptr).init_state.store(shared::INIT_READY, Ordering::Release);
+            // Plant non-zero sentinel data past `old_struct_size` to prove v1.1 readers/writers
+            // never read or clobber memory outside the older mapping's declared struct_size.
+            (*ptr).protected_entities.count.store(1, Ordering::Relaxed);
+            (*ptr).protected_entities.generation.store(77, Ordering::Relaxed);
+            (*ptr).protected_entities.entities[0].store(sentinel_entity, Ordering::Relaxed);
+        }
+
+        // Attach via the normal v1.1 API: must succeed and treat the table as empty/unsupported.
+        let hub = HookHub::attach_or_create_named(&map_name, &mtx_name)
+            .expect("v1.1 must attach cleanly to v1.0 mapping");
+        assert!(!hub.has_protected_entities());
+        assert!(hub.protected_entities().is_empty());
+        assert!(!hub.is_entity_protected(sentinel_entity));
+        assert_eq!(hub.protected_entities_generation(), 0);
+
+        let mut exclude = vec![0xCAFE];
+        hub.extend_protected_entities(&mut exclude);
+        assert_eq!(exclude, vec![0xCAFE]);
+
+        // Writer on an older mapping must be a safe no-op and leave bytes past `old_struct_size` untouched.
+        assert_eq!(hub.set_protected_entities(&[0x1234, 0x5678]), 0);
+        hub.clear_protected_entities();
+        unsafe {
+            let ptr = view.Value.cast::<HubShared>();
+            assert_eq!(
+                (*ptr).protected_entities.entities[0].load(Ordering::Relaxed),
+                sentinel_entity
+            );
+            assert_eq!(
+                (*ptr).protected_entities.generation.load(Ordering::Relaxed),
+                77
+            );
+        }
+
+        drop(hub);
+        unsafe {
+            let _ = UnmapViewOfFile(view);
+            let _ = CloseHandle(handle);
+        }
     }
 }

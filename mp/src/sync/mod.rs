@@ -10,6 +10,7 @@
 pub mod mission_lock;
 pub mod players;
 pub mod presence;
+pub mod protect;
 pub mod vehicles;
 pub mod world;
 pub mod world_env;
@@ -121,6 +122,7 @@ pub fn modules() -> Vec<Box<dyn SyncModule>> {
         Box::new(PresenceModule::new(None)),
         Box::new(vehicles::VehiclesModule::new(None)),
         Box::new(players::PlayerSyncModule::new(None)),
+        Box::new(protect::ProtectCopiesModule::new(None)),
         Box::new(mission_lock::MissionLockModule::new(None)),
         Box::new(world_env::WorldEnvModule::new(None)),
     ]

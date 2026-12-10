@@ -12187,6 +12187,7 @@ fn step_extra_powers_and_photo_freeze(
             if let Some(cur_v) = read_current_vehicle(base, rvas) {
                 exclude.push(cur_v);
             }
+            extend_hookhub_protected_entities(&mut exclude);
             let vehs = trainer::find_nearby_entities_in_pool(
                 base,
                 rvas,
@@ -12259,6 +12260,7 @@ fn apply_looked_at_vehicle_action(base: u64, rvas: &RvaTable, explode: bool) {
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let target = trainer::find_entity_along_ray(base, rvas, rvas.vehicle_pool, cp, cf, 130.0, 5.5, &exclude)
         .map(|(_, v)| v)
         .or_else(|| {
@@ -17048,6 +17050,22 @@ fn apply_teleport_into_nearest_vehicle(base: u64, rvas: &RvaTable) {
     }
 }
 
+/// Appends any GotTwoApples MP protected entities (remote player & vehicle copies) published via
+/// HookHub into `exclude`. If HookHub cannot be attached, leaves `exclude` unchanged.
+fn extend_hookhub_protected_entities(exclude: &mut Vec<u64>) {
+    if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create() {
+        hub.extend_protected_entities(exclude);
+    }
+}
+
+/// Returns `true` if `entity` is listed in HookHub's protected entities table (e.g. a GotTwoApples
+/// MP remote player or vehicle copy). Returns `false` if HookHub cannot be attached.
+fn is_hookhub_protected_entity(entity: u64) -> bool {
+    entity != 0
+        && gottwoapples_hookhub::HookHub::attach_or_create()
+            .is_ok_and(|hub| hub.is_entity_protected(entity))
+}
+
 fn apply_clear_area(
     base: u64,
     rvas: &RvaTable,
@@ -17075,6 +17093,8 @@ fn apply_clear_area(
     // What co-op shows: other players and their walkers, the session's cars, traffic copies.
     exclude.extend(crate::coop::session_entities());
     exclude.extend(coop_peer_peds());
+    // GotTwoApples MP remote player and vehicle copies published via HookHub.
+    extend_hookhub_protected_entities(&mut exclude);
     let destroy: extern "system" fn(u64, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
     let mut deleted = 0u64;
@@ -17116,6 +17136,7 @@ fn apply_explode_nearby_vehicles(base: u64, rvas: &RvaTable, radius: f32) {
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let vehs =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, radius, &exclude, 10);
     for (_d, v) in vehs {
@@ -17136,6 +17157,7 @@ fn apply_launch_nearby_peds(base: u64, rvas: &RvaTable, radius: f32) {
     if let Ok(bgs) = BODYGUARDS.try_lock() {
         exclude.extend(bgs.iter().copied());
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let peds =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, radius, &exclude, 12);
     for (_d, p) in peds {
@@ -17179,6 +17201,9 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if is_hookhub_protected_entity(veh) {
+        return;
+    }
     // If local ped is seated inside `veh`, step ped out safely 2m to the side first!
     if read_current_vehicle(base, rvas) == Some(veh)
         && let Some(ped) = read_local_ped(base, rvas)
@@ -17647,23 +17672,25 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
             spawn_explosion_at(base, rvas, tag, aim_pt);
         }
         3 => {
-            // Delete Gun: checks free-aim / target entity first (never deletes player!), then ray scan!
+            // Delete Gun: checks free-aim / target entity first (never deletes player or MP copies!), then ray scan!
             if rvas.fn_destroy_entity != 0 {
                 let destroy: extern "system" fn(u64, u8) =
                     unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+                let mut exclude = vec![ped];
+                extend_hookhub_protected_entities(&mut exclude);
                 let mut target_ent = find_free_aim_entity_ptr(base, rvas, ped).unwrap_or(0);
-                if target_ent <= 0x10000 || target_ent == ped {
+                if target_ent <= 0x10000 || exclude.contains(&target_ent) {
                     target_ent = 0;
                     for pool_rva in [rvas.vehicle_pool, rvas.object_pool, rvas.ped_pool] {
                         if let Some((_, ent)) = trainer::find_entity_along_ray(
-                            base, rvas, pool_rva, ray_origin, ray_dir, 90.0, 2.0, &[ped],
+                            base, rvas, pool_rva, ray_origin, ray_dir, 90.0, 2.0, &exclude,
                         ) {
                             target_ent = ent;
                             break;
                         }
                     }
                 }
-                if target_ent > 0x10000 && target_ent != ped {
+                if target_ent > 0x10000 && !exclude.contains(&target_ent) {
                     destroy(target_ent, 0);
                 }
             }
@@ -21386,6 +21413,7 @@ fn apply_force_push_shockwave(base: u64, rvas: &RvaTable, radius: f32, strength:
     if let Ok(bgs) = BODYGUARDS.try_lock() {
         exclude.extend(bgs.iter().copied());
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let s = strength.clamp(8.0, 60.0);
     for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
         let ents =
@@ -21422,6 +21450,7 @@ fn step_black_hole_vortex(base: u64, rvas: &RvaTable, tick: u64) {
     if let Ok(bgs) = BODYGUARDS.try_lock() {
         exclude.extend(bgs.iter().copied());
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let spin = ((tick as f32) * 0.15).sin();
     for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
         let ents =
@@ -21461,6 +21490,7 @@ fn apply_freeze_nearby_vehicles(base: u64, rvas: &RvaTable, radius: f32, freeze:
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
     let vehs =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, radius, &exclude, 24);
@@ -21488,6 +21518,7 @@ fn apply_freeze_nearby_peds(base: u64, rvas: &RvaTable, radius: f32, freeze: boo
     if let Ok(bgs) = BODYGUARDS.try_lock() {
         exclude.extend(bgs.iter().copied());
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
     let peds =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, radius, &exclude, 24);
@@ -21507,6 +21538,7 @@ fn apply_launch_nearby_vehicles(base: u64, rvas: &RvaTable, radius: f32, upward:
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let vehs =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, radius, &exclude, 16);
     for (_d, v) in vehs {
@@ -22659,8 +22691,10 @@ fn apply_ignite_self_or_nearby(base: u64, rvas: &RvaTable, nearby: bool) {
     if !nearby {
         spawn_explosion_at(base, rvas, 9, [ppos[0], ppos[1], ppos[2] + 0.25]);
     } else {
+        let mut exclude = vec![ped];
+        extend_hookhub_protected_entities(&mut exclude);
         let peds =
-            trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 32.0, &[ped], 8);
+            trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 32.0, &exclude, 8);
         for (_d, target) in peds {
             if let Some((_, _, _, tpos)) = trainer::read_entity_basis_and_pos(target, rvas) {
                 spawn_explosion_at(base, rvas, 9, [tpos[0], tpos[1], tpos[2] + 0.3]);
@@ -24375,6 +24409,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         if let Ok(bgs) = BODYGUARDS.try_lock() {
             ex_list.extend(bgs.iter().copied());
         }
+        extend_hookhub_protected_entities(&mut ex_list);
         for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
             for (_, ent) in trainer::find_nearby_entities_in_pool(base, rvas, pool_rva, ppos, 11.0, &ex_list, 8) {
                 if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
@@ -30971,6 +31006,7 @@ fn eject_seated_npcs_from_vehicle(base: u64, rvas: &RvaTable, veh: u64) {
     if let Some(lp) = read_local_ped(base, rvas) {
         exclude.push(lp);
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let seat_peds = trainer::find_nearby_entities_in_pool(
         base,
         rvas,
@@ -31021,6 +31057,7 @@ fn apply_chaos_spawned_vehicle(base: u64, rvas: &RvaTable, veh: u64, spec: Chaos
     if spec.replace_old_veh > 0x10000
         && spec.replace_old_veh != veh
         && cur_v != Some(spec.replace_old_veh)
+        && !is_hookhub_protected_entity(spec.replace_old_veh)
         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, spec.replace_old_veh)
         && rvas.fn_destroy_entity != 0
     {
@@ -31163,6 +31200,7 @@ fn step_chaos_police_vehicles(base: u64, rvas: &RvaTable) {
     if let Some(cv) = cur_v {
         exclude.push(cv);
     }
+    extend_hookhub_protected_entities(&mut exclude);
     let nearby = trainer::find_nearby_entities_in_pool(
         base,
         rvas,
@@ -33506,6 +33544,7 @@ fn apply_rainbo_inplace_street_swap(
         if last_user_veh > 0x10000 {
             exclude_vehs.push(last_user_veh);
         }
+        extend_hookhub_protected_entities(&mut exclude_vehs);
         let nearby = trainer::find_nearby_entities_in_pool(
             base,
             rvas,
@@ -33571,6 +33610,7 @@ fn apply_rainbo_inplace_street_swap(
         if let Ok(att) = ATTACKERS.try_lock() {
             exclude_peds.extend_from_slice(&att);
         }
+        extend_hookhub_protected_entities(&mut exclude_peds);
         let nearby_peds = trainer::find_nearby_entities_in_pool(
             base,
             rvas,
@@ -34956,6 +34996,7 @@ fn report_removals() {
 fn traffic_exclusions(base: u64, rvas: &RvaTable, local_ped: u64, cur_veh: Option<u64>) -> Vec<u64> {
     let mut v = crate::coop::session_entities();
     v.extend(coop_peer_peds());
+    extend_hookhub_protected_entities(&mut v);
     v.push(local_ped);
     if let Some(car) = cur_veh {
         v.push(car);

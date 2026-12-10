@@ -21,7 +21,7 @@ use crate::HubError;
 /// `"G2AHUB01"` in ASCII big-endian hex.
 pub const HUB_MAGIC: u64 = 0x4732_4148_5542_3031;
 pub const HUB_ABI_MAJOR: u32 = 1;
-pub const HUB_ABI_MINOR: u32 = 0;
+pub const HUB_ABI_MINOR: u32 = 1;
 
 /// Mapping size: a single 4 KiB pagefile-backed page.
 pub const HUB_MAPPING_SIZE: usize = 4096;
@@ -34,6 +34,8 @@ pub const MAX_CALLSITE_SLOTS: usize = 16;
 pub const MAX_PRESENT_SLOTS: usize = 8;
 /// Number of InputFilter subscriber slots.
 pub const MAX_INPUT_SLOTS: usize = 8;
+/// Number of protected entity pointer slots shared across DLLs (ABI v1.1+).
+pub const MAX_PROTECTED_ENTITIES: usize = 128;
 
 /// `init_state` values in [`HubShared`].
 pub const INIT_FRESH: u32 = 0;
@@ -129,6 +131,23 @@ pub struct InputHub {
     pub slots: [InputFilterSlot; MAX_INPUT_SLOTS],
 }
 
+/// Shared lock-free (seqlock) table of entity pointers protected from menu clear/destroy loops
+/// (e.g. GotTwoApples MP remote player and vehicle copies).
+///
+/// Added in HookHub ABI v1.1 (`struct_size` grows while remaining inside the single 4 KiB
+/// [`HUB_MAPPING_SIZE`] page so v1.0 and v1.1 DLLs remain mutually ABI-compatible).
+#[repr(C)]
+pub struct ProtectedEntitiesHub {
+    /// Seqlock counter: even = stable, odd = writer updating table.
+    pub seq: AtomicU32,
+    /// Number of valid entries in `entities[..count]` (`<= MAX_PROTECTED_ENTITIES`).
+    pub count: AtomicU32,
+    /// Monotonic generation counter incremented on every publish/clear.
+    pub generation: AtomicU64,
+    /// Protected entity pointers (`0` entries ignored).
+    pub entities: [AtomicU64; MAX_PROTECTED_ENTITIES],
+}
+
 /// The single 4 KiB `#[repr(C)]` page mapped into every participating GotTwoApples DLL.
 #[repr(C)]
 pub struct HubShared {
@@ -141,7 +160,13 @@ pub struct HubShared {
     pub callsites: [CallsiteHub; NUM_CALLSITES],
     pub present: PresentHub,
     pub input: InputHub,
+    pub protected_entities: ProtectedEntitiesHub,
 }
+
+/// Minimum `HubShared::struct_size` required for `protected_entities` to be present (ABI v1.1+).
+pub const PROTECTED_ENTITIES_MIN_STRUCT_SIZE: usize =
+    std::mem::offset_of!(HubShared, protected_entities)
+        + std::mem::size_of::<ProtectedEntitiesHub>();
 
 // Compile-time ABI layout assertions (exact x64 stub offsets + 4 KiB page fit).
 const _: () = {
@@ -151,6 +176,11 @@ const _: () = {
     assert!(std::mem::offset_of!(CallbackSlot, in_flight) == 0x10);
     assert!(std::mem::offset_of!(CallbackSlot, priority) == 0x14);
     assert!(std::mem::offset_of!(CallbackSlot, active) == 0x18);
+    assert!(
+        std::mem::offset_of!(HubShared, protected_entities)
+            >= std::mem::offset_of!(HubShared, input) + std::mem::size_of::<InputHub>()
+    );
+    assert!(PROTECTED_ENTITIES_MIN_STRUCT_SIZE <= HUB_MAPPING_SIZE);
     assert!(std::mem::size_of::<HubShared>() <= HUB_MAPPING_SIZE);
 };
 
