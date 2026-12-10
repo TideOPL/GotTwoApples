@@ -1,0 +1,29 @@
+# Example Caddyfile for gottwoapples-master.
+#
+# Replace `master.example.com` with your real domain (pointing an A / AAAA record
+# to your VPS's public IP address). Caddy automatically obtains and renews a free
+# Let's Encrypt TLS certificate on ports 80 and 443.
+
+master.example.com {
+	encode zstd gzip
+
+	# Reject unexpectedly large request bodies at the proxy layer too.
+	request_body {
+		max_size 8KB
+	}
+
+	reverse_proxy 127.0.0.1:8080
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+
+	log {
+		output file /var/log/caddy/gottwoapples-master.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+	}
+}
