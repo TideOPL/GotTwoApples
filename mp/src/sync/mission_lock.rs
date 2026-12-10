@@ -405,6 +405,11 @@ pub struct MissionLockModule {
     dump_blips_override: Option<bool>,
     ini_path_override: Option<PathBuf>,
     dump_blips_on_enter: bool,
+    /// Leave sessions started mid-mission. OFF by default: the mid-mission check
+    /// (`g_bOnMission` flag + active mission hash, S3) is not verified in game yet and reported
+    /// "mid-mission" in free roam at Gate 2, which made hosting stop immediately. While off, a
+    /// positive check is only logged with its reason and the lock is entered as usual.
+    refuse_mid_mission: bool,
 }
 
 impl MissionLockModule {
@@ -422,6 +427,7 @@ impl MissionLockModule {
             logger,
             notice: None,
             notice_duration: MISSION_LOCK_NOTICE_DURATION,
+            refuse_mid_mission: false,
             dump_blips_override: None,
             ini_path_override: None,
             dump_blips_on_enter: false,
@@ -429,6 +435,12 @@ impl MissionLockModule {
     }
 
     /// Overrides the HUD notice duration (handy for deterministic unit tests).
+    /// Turns the mid-mission refusal on or off (see the `refuse_mid_mission` field).
+    pub fn with_refuse_mid_mission(mut self, refuse: bool) -> Self {
+        self.refuse_mid_mission = refuse;
+        self
+    }
+
     pub fn with_notice_duration(mut self, duration: Duration) -> Self {
         self.notice_duration = duration;
         self
@@ -532,7 +544,19 @@ impl MissionLockModule {
     }
 
     fn perform_enter(&mut self, ctx: &mut TickCtx<'_>) {
-        match self.engine.can_join(ctx.game, ctx.title_base, ctx.rvas) {
+        let check = self.engine.can_join(ctx.game, ctx.title_base, ctx.rvas);
+        if let Err(err_msg) = check
+            && !self.refuse_mid_mission
+        {
+            self.log_warn(
+                ctx.logger,
+                format!(
+                    "[mission_lock] mid-mission check says '{err_msg}' (unverified in game, not refusing); entering lock"
+                ),
+            );
+        }
+        let check = if self.refuse_mid_mission { check } else { Ok(()) };
+        match check {
             Err(err_msg) => {
                 let queued = ctx.outbound.send_leave();
                 self.notice = Some((
@@ -900,11 +924,31 @@ mod tests {
     }
 
     #[test]
+    fn unverified_mid_mission_check_is_logged_but_does_not_refuse_by_default() {
+        let (engine, stats) = FakeEngine::new(Err(ERR_MISSION_ACTIVE));
+        let mut m = MissionLockModule::with_engine(Box::new(engine), None).with_dump_blips(false);
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let rvas = RvaTable::default();
+        let snap = SessionSnapshot::default();
+        m.on_session_start(&sample_start_info());
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = make_tick_ctx(&rvas, &mut budget, &outbound, &snap, Instant::now(), None);
+        m.on_tick(&mut ctx);
+        assert_eq!(m.phase(), LockPhase::Active, "session must not be refused");
+        assert_eq!(stats.lock().unwrap().enter_calls, 1);
+        let mut drained = Vec::new();
+        queues.outbound_events.drain_into(&mut drained, 16);
+        assert!(drained.is_empty(), "no Leave may be queued");
+    }
+
+    #[test]
     fn mid_mission_refusal_sends_leave_and_shows_hud_notice() {
         let (engine, stats) = FakeEngine::new(Err(ERR_MISSION_ACTIVE));
         let mut m = MissionLockModule::with_engine(Box::new(engine), None)
             .with_notice_duration(Duration::from_secs(6))
-            .with_dump_blips(false);
+            .with_dump_blips(false)
+            .with_refuse_mid_mission(true);
 
         let queues = Arc::new(NetQueues::new());
         let outbound = queues.outbound_sender();
@@ -1371,7 +1415,8 @@ mod tests {
         let (engine, stats) = FakeEngine::new(Err(ERR_MISSION_ACTIVE));
         let mod_lock = MissionLockModule::with_engine(Box::new(engine), None)
             .with_notice_duration(Duration::from_secs(6))
-            .with_dump_blips(false);
+            .with_dump_blips(false)
+            .with_refuse_mid_mission(true);
         let reg = SyncRegistry::new(vec![Box::new(mod_lock)], None);
         let mut driver = SessionDriver::new(reg, None);
         let bridge = SharedSessionBridge::new();
