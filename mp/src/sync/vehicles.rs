@@ -92,6 +92,10 @@ const MAX_LOCAL_ENTITY_CACHE: usize = 32;
 /// (at most 1 line per second per car; the very first lights/doors event is always logged).
 const STATUS_LOG_COOLDOWN: Duration = Duration::from_secs(1);
 
+/// Hold duration suppressing brief `mask20 == 0` wipes while the local car remains in `AUTO`
+/// (`mode == 0`) at night without affecting instant manual toggle (`mode == 1 / 2`) latency.
+const AUTO_LIGHTS_DROP_HOLD: Duration = Duration::from_millis(600);
+
 // ---------------------------------------------------------------------------
 // Diagnostics counters
 // ---------------------------------------------------------------------------
@@ -484,6 +488,105 @@ impl CopyLifecycle {
     }
 }
 
+/// Stabilizes sender-side `(lights, high_beams)` in `AUTO` mode (`mode == 0`) against brief
+/// transient `mask20 == 0` drops (e.g. a 1-frame light flush or external wipe at night), while
+/// passing every manual switch transition (`mode = 1` OFF, `mode = 2` ON, high-beam toggle)
+/// through with zero delay so each button press flips the wire state exactly once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalLightsStabilizer {
+    last_net_id: Option<u32>,
+    last_lights: bool,
+    last_high: bool,
+    auto_drop_since: Option<Instant>,
+}
+
+impl LocalLightsStabilizer {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Stabilizes decoded `(raw_lights, raw_high)` for `net_id` at timestamp `now`.
+    pub fn step(
+        &mut self,
+        net_id: u32,
+        raw: VehicleLightsRaw,
+        raw_lights: bool,
+        raw_high: bool,
+        now: Instant,
+    ) -> (bool, bool) {
+        if self.last_net_id != Some(net_id) {
+            self.last_net_id = Some(net_id);
+            self.last_lights = raw_lights;
+            self.last_high = raw_high;
+            self.auto_drop_since = None;
+            return (raw_lights, raw_high);
+        }
+
+        if raw_lights {
+            self.last_lights = true;
+            self.last_high = raw_high;
+            self.auto_drop_since = None;
+            return (true, raw_high);
+        }
+
+        // Only hold across a brief drop when still in AUTO mode (`mode == 0`) with DRL off
+        // (i.e. `mask20 == 0` wipe at night); explicit manual OFF (`mode == 1`), special (`mode == 3`),
+        // or daytime DRL (`drl == Some(true)`) drop immediately with 0 ms latency.
+        if self.last_lights && raw.switch_mode() == Some(0) && raw.drl != Some(true) {
+            let since = *self.auto_drop_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < AUTO_LIGHTS_DROP_HOLD {
+                return (true, self.last_high);
+            }
+        }
+
+        self.last_lights = false;
+        self.last_high = false;
+        self.auto_drop_since = None;
+        (false, false)
+    }
+}
+
+/// Change-only, rate-limited (`<= 1 line/sec/car`) diagnostic tracker for the local
+/// player's open-door bitmask (`vdoor::STANDARD_MASK`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalDoorsLogState {
+    last_net_id: Option<u32>,
+    last_logged: Option<u8>,
+    last_log_at: Option<Instant>,
+}
+
+impl LocalDoorsLogState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Formats `[sync_vehicles] local doors: net_id=... mask=0x..` on change, rate-limited
+    /// to at most once per [`STATUS_LOG_COOLDOWN`] (1 s) per car. Initial all-closed (`0`)
+    /// state stays silent until a door opens so idle driving produces zero extra log lines.
+    pub fn maybe_format(&mut self, net_id: u32, doors_open: u8, now: Instant) -> Option<String> {
+        let mask = doors_open & vdoor::STANDARD_MASK;
+        if self.last_net_id != Some(net_id) {
+            self.last_net_id = Some(net_id);
+            self.last_logged = Some(0);
+            self.last_log_at = None;
+        }
+        if self.last_logged == Some(mask) {
+            return None;
+        }
+        if self
+            .last_log_at
+            .is_some_and(|t| now.saturating_duration_since(t) < STATUS_LOG_COOLDOWN)
+        {
+            return None;
+        }
+        self.last_logged = Some(mask);
+        self.last_log_at = Some(now);
+        Some(format!(
+            "[sync_vehicles] local doors: net_id={net_id:#x} mask={mask:#04x}"
+        ))
+    }
+}
+
 /// Change-only, rate-limited (`<= 1 line/sec/car`) diagnostic tracker for the local
 /// player's raw vehicle light bytes/channels and decoded `(lights, high_beams)` flags.
 #[derive(Clone, Copy, Debug, Default)]
@@ -711,7 +814,9 @@ pub struct VehiclesModule {
     local_cached_veh: u64,
     local_cached_handle: Option<ScriptHandle>,
     local_radio_tracker: RadioSendTracker,
+    local_lights_stabilizer: LocalLightsStabilizer,
     local_lights_log: LocalLightsLogState,
+    local_doors_log: LocalDoorsLogState,
 
     /// Remote vehicles tracked by `net_id` (strictly one copy per `net_id`).
     remotes: HashMap<u32, RemoteVehicle>,
@@ -756,7 +861,9 @@ impl VehiclesModule {
             local_cached_veh: 0,
             local_cached_handle: None,
             local_radio_tracker: RadioSendTracker::default(),
+            local_lights_stabilizer: LocalLightsStabilizer::default(),
             local_lights_log: LocalLightsLogState::default(),
+            local_doors_log: LocalDoorsLogState::default(),
             remotes: HashMap::new(),
             remote_player_driving: HashMap::new(),
             pending_releases: Vec::new(),
@@ -1038,7 +1145,9 @@ impl VehiclesModule {
         if cur_veh == 0 {
             if let Some(prev_id) = self.active_driver_net_id.take() {
                 self.local_radio_tracker.reset();
+                self.local_lights_stabilizer.reset();
                 self.local_lights_log.reset();
+                self.local_doors_log.reset();
                 self.log_info(
                     logger,
                     format!("[sync_vehicles] left driver seat of net_id={prev_id:#x}"),
@@ -1066,7 +1175,9 @@ impl VehiclesModule {
             if seat_idx != 0 {
                 if let Some(prev_id) = self.active_driver_net_id.take() {
                     self.local_radio_tracker.reset();
+                    self.local_lights_stabilizer.reset();
                     self.local_lights_log.reset();
+                    self.local_doors_log.reset();
                     self.log_info(
                         logger,
                         format!(
@@ -1103,7 +1214,9 @@ impl VehiclesModule {
             // assigned one to this vehicle.
             if let Some(prev_id) = self.active_driver_net_id.take() {
                 self.local_radio_tracker.reset();
+                self.local_lights_stabilizer.reset();
                 self.local_lights_log.reset();
+                self.local_doors_log.reset();
                 self.log_info(
                     logger,
                     format!("[sync_vehicles] left driver seat of net_id={prev_id:#x}"),
@@ -1133,17 +1246,47 @@ impl VehiclesModule {
             w.local_vehicle_entity = cur_veh;
         });
 
-        // Log sender-side raw light bytes & decoded flags on change (<= 1 line/sec/car).
-        if let Some(ref snap) = input.snapshot
-            && let Some(line) = self.local_lights_log.maybe_format(
+        // Stabilize local AUTO-mode headlights across brief transient `mask20 == 0` wipes
+        // without delaying manual presses, and log sender-side raw lights & doors on change.
+        let stabilized_lights = input.snapshot.as_ref().and_then(|snap| {
+            if snap.lights_raw.state_byte.is_none()
+                && snap.lights_raw.low_beam.is_none()
+                && snap.lights_raw.high_beam.is_none()
+            {
+                return None;
+            }
+            let raw_hl = snap
+                .headlights
+                .unwrap_or((snap.flags & vflag::LIGHTS) != 0);
+            let raw_hb = snap
+                .high_beams
+                .unwrap_or((snap.flags & vflag::HIGH_BEAMS) != 0);
+            Some(self.local_lights_stabilizer.step(
                 net_id,
                 snap.lights_raw,
-                snap.headlights,
-                snap.high_beams,
+                raw_hl,
+                raw_hb,
                 now,
-            )
-        {
-            self.log_info(logger, line);
+            ))
+        });
+
+        if let Some(ref snap) = input.snapshot {
+            let (diag_hl, diag_hb) = match stabilized_lights {
+                Some((hl, hb)) => (Some(hl), Some(hb)),
+                None => (snap.headlights, snap.high_beams),
+            };
+            if let Some(line) = self.local_lights_log.maybe_format(
+                net_id,
+                snap.lights_raw,
+                diag_hl,
+                diag_hb,
+                now,
+            ) {
+                self.log_info(logger, line);
+            }
+            if let Some(line) = self.local_doors_log.maybe_format(net_id, snap.doors_open, now) {
+                self.log_info(logger, line);
+            }
         }
 
         // 4. Send `VehicleState` at 30 Hz (or configured `vehicle_tick_hz`).
@@ -1165,7 +1308,20 @@ impl VehiclesModule {
             if radio_to_send.is_some() {
                 self.counters.radio_sent += 1;
             }
-            let state = snapshot_to_proto_state(snap, net_id, self.local_player_id, radio_to_send);
+            let mut state =
+                snapshot_to_proto_state(snap, net_id, self.local_player_id, radio_to_send);
+            if let Some((hl, hb)) = stabilized_lights {
+                if hl {
+                    state.flags |= vflag::LIGHTS;
+                } else {
+                    state.flags &= !vflag::LIGHTS;
+                }
+                if hb {
+                    state.flags |= vflag::HIGH_BEAMS;
+                } else {
+                    state.flags &= !vflag::HIGH_BEAMS;
+                }
+            }
             if state.is_valid() {
                 let _ = outbound.send_vehicle_state(state);
                 self.last_send_at = Some(now);
@@ -2143,7 +2299,9 @@ impl SyncModule for VehiclesModule {
         self.local_cached_veh = 0;
         self.local_cached_handle = None;
         self.local_radio_tracker.reset();
+        self.local_lights_stabilizer.reset();
         self.local_lights_log.reset();
+        self.local_doors_log.reset();
         self.remotes.clear();
         self.remote_player_driving.clear();
         self.pending_releases.clear();
@@ -2204,7 +2362,9 @@ impl SyncModule for VehiclesModule {
         self.local_cached_veh = 0;
         self.local_cached_handle = None;
         self.local_radio_tracker.reset();
+        self.local_lights_stabilizer.reset();
         self.local_lights_log.reset();
+        self.local_doors_log.reset();
         self.remote_player_driving.clear();
         self.radio.reset();
         self.last_local_vehicle_entity = 0;
@@ -3160,11 +3320,12 @@ mod tests {
             state_byte: Some(0x42),
             low_beam: Some(true),
             high_beam: Some(true),
-            active_mask: Some(0x30),
-            lock_mask: Some(0x30),
+            active_mask: Some(0x200c0),
+            lock_mask: Some(0x200e0),
             flags61: Some(0x10),
             flags63: Some(0x40),
-            entry_count: Some(10),
+            entry_count: Some(16),
+            ..VehicleLightsRaw::default()
         };
         let status_lights = StatusApplyReport {
             lights_applied: Some(true),
@@ -3182,7 +3343,8 @@ mod tests {
             .expect("first lights apply must log");
         assert!(first_lights.contains("lights applied (first)"), "{first_lights}");
         assert!(first_lights.contains("| readback:"), "{first_lights}");
-        assert!(first_lights.contains("state60=0x42 (mode=2)"), "{first_lights}");
+        assert!(first_lights.contains("state60=0x42 (mode=2 dirty=1)"), "{first_lights}");
+        assert!(first_lights.contains("reason=live_high_beam"), "{first_lights}");
         assert!(first_lights.contains("-> lights=1 high=1"), "{first_lights}");
         // Within cooldown -> suppressed
         assert!(
@@ -3218,22 +3380,25 @@ mod tests {
             flags61: Some(0x10),
             flags63: Some(0x40),
             entry_count: Some(8),
+            ..VehicleLightsRaw::default()
         };
         let raw_low = VehicleLightsRaw {
             state_byte: Some(0x02),
             low_beam: Some(true),
             high_beam: Some(false),
-            active_mask: Some(0x10),
+            active_mask: Some(0x20040),
             lock_mask: Some(0),
             flags61: Some(0x10),
             flags63: Some(0x40),
             entry_count: Some(8),
+            ..VehicleLightsRaw::default()
         };
         let l1 = local_log
             .maybe_format(0x10001, raw_off, Some(false), Some(false), t0)
             .expect("first local lights raw must log");
         assert!(l1.starts_with("[sync_vehicles] local lights raw:"), "{l1}");
-        assert!(l1.contains("state60=0x01 (mode=1)"), "{l1}");
+        assert!(l1.contains("state60=0x01 (mode=1 dirty=0)"), "{l1}");
+        assert!(l1.contains("reason=mode_off"), "{l1}");
         assert!(l1.contains("-> lights=0 high=0"), "{l1}");
         // Unchanged after cooldown -> does NOT log
         assert!(
@@ -3269,7 +3434,8 @@ mod tests {
                 t0 + STATUS_LOG_COOLDOWN,
             )
             .expect("pending local lights change must log once 1 s cooldown elapses");
-        assert!(l2.contains("state60=0x02 (mode=2)"), "{l2}");
+        assert!(l2.contains("state60=0x02 (mode=2 dirty=0)"), "{l2}");
+        assert!(l2.contains("reason=live_low_beam"), "{l2}");
         assert!(l2.contains("-> lights=1 high=0"), "{l2}");
         // Different car net_id logs immediately even inside cooldown
         let l3 = local_log
@@ -3282,6 +3448,27 @@ mod tests {
             )
             .expect("new local vehicle net_id must log immediately");
         assert!(l3.contains("net_id=0x10002"), "{l3}");
+
+        // Local doors diagnostics: silent while closed, logs on open/close, rate-limited <= 1/sec
+        let mut local_doors = LocalDoorsLogState::default();
+        assert!(local_doors.maybe_format(0x10001, 0, t0).is_none());
+        let d1 = local_doors
+            .maybe_format(0x10001, vdoor::FRONT_LEFT, t0 + Duration::from_millis(10))
+            .expect("first door open must log");
+        assert!(d1.contains("local doors: net_id=0x10001 mask=0x01"), "{d1}");
+        assert!(
+            local_doors
+                .maybe_format(0x10001, vdoor::FRONT_LEFT | vdoor::HOOD, t0 + Duration::from_millis(200))
+                .is_none()
+        );
+        let d2 = local_doors
+            .maybe_format(
+                0x10001,
+                vdoor::FRONT_LEFT | vdoor::HOOD,
+                t0 + Duration::from_millis(10) + STATUS_LOG_COOLDOWN,
+            )
+            .expect("door change after cooldown must log");
+        assert!(d2.contains("mask=0x11"), "{d2}");
 
         let first_doors = log_state
             .maybe_format_doors(0x0001_0002, &status_doors, target.doors_open, t0)
@@ -3298,6 +3485,95 @@ mod tests {
                     t0 + Duration::from_millis(500),
                 )
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn local_lights_stabilizer_suppresses_auto_night_wipe_without_delaying_manual_toggle() {
+        let mut stab = LocalLightsStabilizer::default();
+        let t0 = Instant::now();
+
+        let auto_night_on = VehicleLightsRaw {
+            state_byte: Some(0x00),
+            low_beam: Some(true),
+            high_beam: Some(false),
+            active_mask: Some(0x20040),
+            entry_count: Some(18),
+            ..VehicleLightsRaw::default()
+        };
+        let auto_night_wipe = VehicleLightsRaw {
+            state_byte: Some(0x40),
+            low_beam: Some(false),
+            high_beam: Some(false),
+            active_mask: Some(0),
+            entry_count: Some(18),
+            ..VehicleLightsRaw::default()
+        };
+        let manual_off = VehicleLightsRaw {
+            state_byte: Some(0x01),
+            low_beam: Some(false),
+            high_beam: Some(false),
+            active_mask: Some(0),
+            entry_count: Some(18),
+            ..VehicleLightsRaw::default()
+        };
+        let auto_day_drl = VehicleLightsRaw {
+            state_byte: Some(0x00),
+            low_beam: Some(false),
+            high_beam: Some(false),
+            drl: Some(true),
+            active_mask: Some(0x20),
+            entry_count: Some(18),
+            ..VehicleLightsRaw::default()
+        };
+
+        // 1. Nighttime AUTO lights ON (0x40001 @ 22:59:19)
+        assert_eq!(stab.step(0x40001, auto_night_on, true, false, t0), (true, false));
+        // Brief mask20=0 wipe in AUTO mode (15-tick sweep) -> HELD ON (no strobe!)
+        assert_eq!(
+            stab.step(0x40001, auto_night_wipe, false, false, t0 + Duration::from_millis(200)),
+            (true, false)
+        );
+        // Auto-lights recover on next frame -> stays ON cleanly
+        assert_eq!(
+            stab.step(0x40001, auto_night_on, true, false, t0 + Duration::from_millis(233)),
+            (true, false)
+        );
+
+        // 2. Sustained AUTO off (e.g. exiting tunnel) drops cleanly after AUTO_LIGHTS_DROP_HOLD
+        assert_eq!(
+            stab.step(0x40001, auto_night_wipe, false, false, t0 + Duration::from_millis(500)),
+            (true, false)
+        );
+        assert_eq!(
+            stab.step(
+                0x40001,
+                auto_night_wipe,
+                false,
+                false,
+                t0 + Duration::from_millis(500) + AUTO_LIGHTS_DROP_HOLD,
+            ),
+            (false, false)
+        );
+
+        // 3. Explicit manual OFF (`mode=1`) drops IMMEDIATELY (0 ms delay, one flip per press!)
+        assert_eq!(
+            stab.step(0x40001, auto_night_on, true, false, t0 + Duration::from_secs(2)),
+            (true, false)
+        );
+        assert_eq!(
+            stab.step(0x40001, manual_off, false, false, t0 + Duration::from_secs(2) + Duration::from_millis(16)),
+            (false, false)
+        );
+
+        // 4. Daytime DRL in AUTO mode (`drl=true`) drops IMMEDIATELY
+        assert_eq!(
+            stab.step(0x40001, auto_night_on, true, false, t0 + Duration::from_secs(3)),
+            (true, false)
+        );
+        assert_eq!(
+            stab.step(0x40001, auto_day_drl, false, false, t0 + Duration::from_secs(3) + Duration::from_millis(16)),
+            (false, false)
         );
     }
 }

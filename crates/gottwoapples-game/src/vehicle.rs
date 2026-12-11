@@ -41,7 +41,8 @@ pub use ai::{
 pub use apply::{
     ApplyVehicleOptions, ApplyVehicleReport, CI_ENABLE_FALLBACK_FRAMES, CI_READBACK_TOLERANCE,
     CarInputState, CarStatusApplied, DoorApply, DoorChanges, Edge, HornAction, HornRelay,
-    ReassertEdge, STATUS_REASSERT_MAX_TRIES, STATUS_REASSERT_MS, SirenApply, StatusApplyReport,
+    IndicatorApply, ReassertEdge, STATUS_DOOR_CHECK_MS, STATUS_HOLD_CHECK_MS,
+    STATUS_REASSERT_MAX_TRIES, STATUS_REASSERT_MS, SirenApply, StatusApplyReport,
     VehicleCopyState, apply_vehicle, apply_vehicle_door_latch, apply_vehicle_doors_mask,
     apply_vehicle_light_channels, apply_vehicle_looks, apply_vehicle_status,
     should_apply_aircraft_controls, should_apply_driver_inputs, should_run_ci_readback_enable,
@@ -56,7 +57,8 @@ pub use math::{
     vec3_len, yaw_diff_deg,
 };
 pub use read::{
-    CiKeyDefInfo, ReadVehicleOptions, decode_headlights, fetch_ci_float, normalize_seat_occupancy,
+    CiKeyDefInfo, ReadVehicleOptions, decode_doors_open, decode_headlights,
+    decode_headlights_with_reason, decode_indicators, fetch_ci_float, normalize_seat_occupancy,
     probe_aircraft_ci_defs, read_aircraft_controls_from_comp, read_angular_velocity_with_handle,
     read_car_parts_with_handle, read_ci_key_def, read_driver_inputs_from_comp,
     read_lights_state_channel, read_vehicle, read_vehicle_doors_with_handle,
@@ -97,11 +99,16 @@ pub const OFF_VEH_LIGHTS_MASK: u64 = 0x20;
 /// (read by `VEHICLE::_GET_LIGHTS_FLAG` `0x010DBDA0`; bits set here block non-override AI/auto writers).
 pub const OFF_VEH_LIGHTS_LOCK: u64 = 0x28;
 /// `CVehicleLightsComponent + 0x60`: bits `0..2` headlight switch mode (`0=auto, 1=off, 2=on, 3=special`),
-/// bits `3..5` siren (`0..=5`), bit `6` dirty flag.
+/// bits `3..5` siren (`0..=5`), bit `6` (`0x40`) light-dirty flush flag (set on channel write `0x0006CDFA`,
+/// cleared on flush `0x04EC1252`), bit `7` (`0x80`) stream-in init flag (`0x04EC1519`).
 pub const OFF_VEH_LIGHT_STATE: u64 = 0x60;
 /// `CVehicleLightsComponent + 0x6C`: streamed light-entry count (`0` until light entries finish streaming).
 pub const OFF_VEH_LIGHTS_ENTRY_COUNT: u64 = 0x6C;
 pub const VEH_SIREN_BITS: u8 = 0x38;
+/// Bit 6 (`0x40`) of `CVehicleLightsComponent + 0x60`: light-dirty flush flag (NOT a player toggle).
+pub const VEH_LIGHT_DIRTY_BIT: u8 = 0x40;
+/// Bit 7 (`0x80`) of `CVehicleLightsComponent + 0x60`: stream-in init flag (`or [comp+0x60], 0xC0`).
+pub const VEH_LIGHT_INIT_BIT: u8 = 0x80;
 /// `CVehicleEngineComp + 0x278`: 36-byte vehicle options/damage buffer (`_SET_VEHICLE_DAMAGE_ENABLED` `0x04A9E550`;
 /// NOT headlights — retained only for legacy `apply_vehicle_light_channels` API compatibility).
 pub const OFF_VEH_LIGHT_REQUEST: u64 = 0x278;
@@ -244,28 +251,47 @@ pub const RVA_VEH_SET_FULLBEAM_H: u64 = 0x04A9_D610;
 pub const RVA_VEH_SET_NEON_FLAGS: u64 = 0x00FB_00B0;
 /// `veh_set_brake_h` (`VEHICLE::SET_VEHICLE_BRAKE(&ScriptHandle, u8)`, `config/rvas.json:986`, `carinput/NOTES.md` §9).
 pub const RVA_VEH_SET_BRAKE_H: u64 = 0x04A9_EDB0;
-/// `veh_door_open` (`(CVehicle*, i32 door_idx, u8 open_instantly, u8 loose)`, `config/rvas.json:589`, `src/hook.rs:17439`).
+/// `veh_door_open` (`(CVehicle*, i32 door_idx, u8 loose, u8 open_instantly)`,
+/// verified from `VEHICLE::SET_VEHICLE_DOOR_OPEN` handler `0x04A92E20` -> `0x04A9DAD0` -> `0x04A9DB30`).
 pub const RVA_VEH_DOOR_OPEN: u64 = 0x04A9_DB30;
-/// `veh_door_shut` (`(CVehicle*, i32 door_idx, u8 close_instantly)`, `config/rvas.json:590`, `src/hook.rs:17453`).
+/// `veh_set_door_open_h` (`VEHICLE::SET_VEHICLE_DOOR_OPEN(&ScriptHandle, i32 door_idx, u8 loose, u8 open_instantly)`,
+/// handler `0x04A92E20`, hash `0x5B98DBEDAAF31C6D`, tail-calls `0x04A9DB30`).
+pub const RVA_VEH_SET_DOOR_OPEN_H: u64 = 0x04A9_DAD0;
+/// Legacy `veh_door_shut` key in `config/rvas.json:590` (`0x04A9DE80` -> `0x0380C8F0`, handler `0x04A92CE0`,
+/// hash `0x148D253A58F70D6A` — only flips bit `0x10` of `[door + 0x5C]`, does NOT shut doors!).
+/// Retained only as a constant; use [`RVA_VEH_SET_DOOR_SHUT_H`] / [`RVA_VEH_DOOR_SHUT_DIRECT`] instead.
 pub const RVA_VEH_DOOR_SHUT: u64 = 0x04A9_DE80;
+/// `veh_set_door_shut_h` (`VEHICLE::SET_VEHICLE_DOOR_SHUT(&ScriptHandle, i32 door_idx, u8 close_instantly)`,
+/// verified from handler `0x04A92E90`, hash `0xE02F15F695C3DB46`, tail-calls `0x04A9DA10`).
+pub const RVA_VEH_SET_DOOR_SHUT_H: u64 = 0x04A9_D9C0;
+/// `veh_door_shut_direct` (`(CVehicle*, i32 door_idx, u8 close_instantly)`, verified from `0x04A9D9C0` -> `0x04A9DA10`).
+pub const RVA_VEH_DOOR_SHUT_DIRECT: u64 = 0x04A9_DA10;
+/// `get_veh_door_comp` (`(u32 entity_id) -> CDoorComp*`, verified from `0x04AAC040` & `0x04A9DB30`).
+pub const RVA_GET_VEH_DOOR_COMP: u64 = 0x04F1_BF10;
 /// `veh_set_door_control` (`config/rvas.json:666` — currently `0x0`, read dynamically if populated).
 pub const RVA_VEH_SET_DOOR_CONTROL: u64 = 0;
-/// `veh_set_brake_lights_h` (`VEHICLE::SET_VEHICLE_BRAKE_LIGHTS`, handler `0x04A92030` — impl not yet extracted;
-/// defaulted to `0`, read dynamically from `rvas.json` if populated).
-pub const RVA_VEH_SET_BRAKE_LIGHTS_H: u64 = 0;
-/// `veh_set_indicator_lights_h` (`VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS`, handler `0x04A938A0` — impl not yet extracted;
-/// defaulted to `0`, read dynamically from `rvas.json` if populated).
-pub const RVA_VEH_SET_INDICATOR_LIGHTS_H: u64 = 0;
-/// `veh_get_door_angle_ratio_h` (`VEHICLE::GET_VEHICLE_DOOR_ANGLE_RATIO` — impl not yet extracted;
-/// defaulted to `0`, read dynamically from `rvas.json` if populated).
-pub const RVA_VEH_GET_DOOR_ANGLE_RATIO_H: u64 = 0;
-/// `veh_set_doors_locked_direct` (`config/rvas.json:951`).
+/// `veh_set_brake_lights_h` (`VEHICLE::SET_VEHICLE_BRAKE_LIGHTS(&ScriptHandle, u8 on)`,
+/// verified from handler `0x04A92030`, hash `0x50DA6AD7E0691AF6` -> impl `0x05A17BC0` -> `0x05A17C00`,
+/// sets/clears `LIGHT_HASH_BRAKE_LIGHTS` `0x6D5BC0DC` at priority 4).
+pub const RVA_VEH_SET_BRAKE_LIGHTS_H: u64 = 0x05A1_7BC0;
+/// `veh_set_indicator_lights_h` (`VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS(&ScriptHandle, u8 turn_signal_is_left, u8 on)`,
+/// verified from handler `0x04A938A0`, hash `0x1561A233A564614A` -> impl `0x04A9D340`:
+/// `1` = left `0xE91D4563`, `0` = right `0xF9C8D7FC`).
+pub const RVA_VEH_SET_INDICATOR_LIGHTS_H: u64 = 0x04A9_D340;
+/// `veh_get_door_angle_ratio_h` (`VEHICLE::GET_VEHICLE_DOOR_ANGLE_RATIO(&ScriptHandle, i32 door_idx) -> f32`,
+/// verified from handler `0x04A86410`, hash `0x098A5D55219FEBD4` -> impl `0x04AAC040`:
+/// clamps `[CDoor->state + 0x08]` to `0.0..=1.0`, lock-free and class-checked).
+pub const RVA_VEH_GET_DOOR_ANGLE_RATIO_H: u64 = 0x04AA_C040;
+/// Legacy `veh_set_doors_locked_direct` (`config/rvas.json:951` — actually `SET_VEHICLE_INTERIORLIGHT`
+/// `0x04A9D2E0`, hash `0xBD3F844B`! Real `SET_VEHICLE_DOORS_LOCKED` is [`RVA_VEH_SET_LOCK_FLAG`] `0x00FC4FD0`).
 pub const RVA_VEH_SET_DOORS_LOCKED_DIRECT: u64 = 0x04A9_D2E0;
-/// `veh_door_lock_set_state` (`config/rvas.json:952`).
+/// Legacy `veh_door_lock_set_state` (`config/rvas.json:952` — actually `CVehicleLightsComponent::SetSirenState`
+/// `0x019B8030`! Do NOT call to unlock doors).
 pub const RVA_VEH_DOOR_LOCK_SET_STATE: u64 = 0x019B_8030;
 /// `veh_clear_exclusive_drivers` (`config/rvas.json:953`).
 pub const RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS: u64 = 0x0411_9BC0;
-/// `veh_set_lock_flag` (`config/rvas.json:664`).
+/// `veh_set_lock_flag` — verified real `VEHICLE::SET_VEHICLE_DOORS_LOCKED(&ScriptHandle, u32 lock_state)`
+/// (`handler 0x04A92FE0`, hash `0xF8A2AA2669087595` -> impl `0x00FC4FD0` -> door-lock comp `0x000F7490`).
 pub const RVA_VEH_SET_LOCK_FLAG: u64 = 0x00FC_4FD0;
 /// `veh_add_mod_item_native` (`config/rvas.json:786`).
 pub const RVA_VEH_ADD_MOD_ITEM_NATIVE: u64 = 0x04AB_E000;
@@ -313,13 +339,27 @@ pub const POPTYPE_MISSION: u8 = 7;
 
 // Verified vehicle light channel JOAAT hashes (`game_scarlett_master.exe` 1.0.2.1:
 // `SET_VEHICLE_LIGHTS` `0x058E0240`, `SET_VEHICLE_FULLBEAM` `0x04A9D660`,
-// `headlight_set` `0x04EC4230`, player toggle `0x05D96801`, dashboard `0x04EC3DED`).
+// `SET_VEHICLE_INDICATOR_LIGHTS` `0x04A9D340`, `SET_VEHICLE_BRAKE_LIGHTS` `0x05A17C00`,
+// `headlight_set` `0x04EC4230`, player toggle `0x05D96801`, dashboard `0x04EC3DED`,
+// indicator/hazard mutual exclusion `0x0006C840`, auto-cancel `0x04EC3E40`).
 /// Headlights / low-beam channel hash (`0x06700B88`).
 pub const LIGHT_HASH_HEADLIGHTS: u32 = 0xC6A2_C4F2;
 /// High-beams / fullbeam channel hash (`0x06700B8C`).
 pub const LIGHT_HASH_HIGH_BEAMS: u32 = 0xE3A0_BAC9;
 /// Daytime running / parking lights channel hash (`0x066CEA34`, cleared by `SET_VEHICLE_LIGHTS`).
 pub const LIGHT_HASH_DRL: u32 = 0x3EDD_8F5C;
+/// Special / parking mode-3 channel hash (`0x06544B94`, `headlight_set` `0x04EC4603`).
+pub const LIGHT_HASH_SPECIAL: u32 = 0x82C2_0DEF;
+/// Left turn-signal indicator channel hash (`0x06700B84`, `SET_VEHICLE_INDICATOR_LIGHTS` `turnsignal=1`).
+pub const LIGHT_HASH_INDICATOR_LEFT: u32 = 0xE91D_4563;
+/// Right turn-signal indicator channel hash (`0x066CEA30`, `SET_VEHICLE_INDICATOR_LIGHTS` `turnsignal=0`).
+pub const LIGHT_HASH_INDICATOR_RIGHT: u32 = 0xF9C8_D7FC;
+/// Hazard lights (both sides flashing) channel hash (`0x06700B80`, mutually exclusive with left/right in `0x0006C840`).
+pub const LIGHT_HASH_HAZARD: u32 = 0x4549_7C0D;
+/// Brake lights channel hash (`0x06700B7C`, `SET_VEHICLE_BRAKE_LIGHTS` `0x05A17C2F`).
+pub const LIGHT_HASH_BRAKE_LIGHTS: u32 = 0x6D5B_C0DC;
+/// Interior cabin light channel hash (`0x06700B78`, `0x04A9D2E0`).
+pub const LIGHT_HASH_INTERIOR: u32 = 0xBD3F_844B;
 
 // Control-input constants (`docs/research/carinput/NOTES.md` §2 & §4)
 /// Forced write priority flag: beats every other writer (AI, player, modifiers, scripts).
@@ -714,16 +754,138 @@ pub struct VehicleLooks {
     pub parts: Vec<(u32, u32)>,
 }
 
+/// Unified 4-state turn-signal / hazard indicator mode matching both the game's three
+/// mutually-exclusive light channels (`INDICATOR_LEFT`, `INDICATOR_RIGHT`, `HAZARD`) and
+/// the 2-bit wire encoding (`vflag::INDICATOR_LEFT | vflag::INDICATOR_RIGHT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IndicatorMode {
+    #[default]
+    Off,
+    Left,
+    Right,
+    Hazard,
+}
+
+impl IndicatorMode {
+    /// Decodes `IndicatorMode` from wire `vflag` bits (`LEFT && RIGHT` => `Hazard`).
+    #[inline]
+    pub const fn from_flags(flags: u16) -> Self {
+        Self::from_left_right(
+            (flags & vflag::INDICATOR_LEFT) != 0,
+            (flags & vflag::INDICATOR_RIGHT) != 0,
+        )
+    }
+
+    /// Decodes `IndicatorMode` from `(left, right)` wire booleans.
+    #[inline]
+    pub const fn from_left_right(left: bool, right: bool) -> Self {
+        match (left, right) {
+            (false, false) => Self::Off,
+            (true, false) => Self::Left,
+            (false, true) => Self::Right,
+            (true, true) => Self::Hazard,
+        }
+    }
+
+    /// Encodes `IndicatorMode` into `(vflag::INDICATOR_LEFT, vflag::INDICATOR_RIGHT)` booleans.
+    #[inline]
+    pub const fn to_left_right(self) -> (bool, bool) {
+        match self {
+            Self::Off => (false, false),
+            Self::Left => (true, false),
+            Self::Right => (false, true),
+            Self::Hazard => (true, true),
+        }
+    }
+
+    /// Short diagnostic label for logs.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Hazard => "hazard",
+        }
+    }
+}
+
+/// Diagnostic explanation of why [`VehicleLightsRaw::decode_with_reason`] produced its
+/// `(headlights, high_beams)` result, included in rate-limited logs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LightsDecodeReason {
+    /// Live `_GET_LIGHTS_STATE(HIGH_BEAMS)` is ON in manual mode (`mode=2` or unknown mode).
+    LiveHighBeam,
+    /// Live `_GET_LIGHTS_STATE(HEADLIGHTS)` is ON in manual mode (`mode=2` or unknown mode).
+    LiveLowBeam,
+    /// Live `_GET_LIGHTS_STATE(HIGH_BEAMS)` is ON in auto mode (`mode=0`, e.g. night/tunnel).
+    AutoHighBeam,
+    /// Live `_GET_LIGHTS_STATE(HEADLIGHTS)` is ON in auto mode (`mode=0`, night/tunnel auto lights).
+    AutoLowBeam,
+    /// Auto mode (`mode=0`) in daytime: DRL (`0x3EDD8F5C`) active, low beams OFF.
+    AutoDayDrl,
+    /// Auto mode (`mode=0`) with headlights OFF.
+    AutoOff,
+    /// Switch mode is ON (`mode=2`) while light entries are still streaming (`entries=0`).
+    ModeOnStreaming,
+    /// Switch mode fallback (`mode=2`) when `_GET_LIGHTS_STATE` could not be queried.
+    ModeOnFallback,
+    /// Switch mode is explicit OFF (`mode=1`), dirty bit clear.
+    ModeOff,
+    /// Switch mode is explicit OFF (`mode=1`) with dirty flush bit `0x40` set (NOT a player toggle).
+    ModeOffDirty,
+    /// Switch mode is parking/special (`mode=3`), headlights OFF.
+    ModeSpecial,
+    /// Live `_GET_LIGHTS_STATE` reports both low and high beams OFF (e.g. engine off).
+    LiveOff,
+    /// Neither `_GET_LIGHTS_STATE` nor `comp + 0x60` was readable.
+    #[default]
+    Unavailable,
+}
+
+impl LightsDecodeReason {
+    /// Short snake_case label printed in rate-limited diagnostic logs.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LiveHighBeam => "live_high_beam",
+            Self::LiveLowBeam => "live_low_beam",
+            Self::AutoHighBeam => "auto_high_beam",
+            Self::AutoLowBeam => "auto_low_beam",
+            Self::AutoDayDrl => "auto_day_drl",
+            Self::AutoOff => "auto_off",
+            Self::ModeOnStreaming => "mode_on_streaming",
+            Self::ModeOnFallback => "mode_on_fallback",
+            Self::ModeOff => "mode_off",
+            Self::ModeOffDirty => "mode_off_dirty",
+            Self::ModeSpecial => "mode_special",
+            Self::LiveOff => "live_off",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// Raw diagnostic light state read from `CVehicleLightsComponent` (`get_veh_door_lock_comp`
 /// `0x04E9DBE0`) and `VEHICLE::_GET_LIGHTS_STATE` (`0x04AB14C0` / `0x0006BD00`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VehicleLightsRaw {
-    /// Raw byte at `comp + 0x60` (bits `0..=2`: switch mode `0=auto, 1=off, 2=on, 3=special`; bits `3..=5`: siren).
+    /// Raw byte at `comp + 0x60` (bits `0..=2`: switch mode `0=auto, 1=off, 2=on, 3=special`;
+    /// bits `3..=5`: siren; bit `6` (`0x40`): light-dirty flush flag; bit `7` (`0x80`): init flag).
     pub state_byte: Option<u8>,
     /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_HEADLIGHTS)` (`0xC6A2C4F2`) result.
     pub low_beam: Option<bool>,
     /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_HIGH_BEAMS)` (`0xE3A0BAC9`) result.
     pub high_beam: Option<bool>,
+    /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_DRL)` (`0x3EDD8F5C`) result.
+    pub drl: Option<bool>,
+    /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_BRAKE_LIGHTS)` (`0x6D5BC0DC`) result.
+    pub brake_light: Option<bool>,
+    /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_INDICATOR_LEFT)` (`0xE91D4563`) result.
+    pub indicator_left: Option<bool>,
+    /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_INDICATOR_RIGHT)` (`0xF9C8D7FC`) result.
+    pub indicator_right: Option<bool>,
+    /// Live `_GET_LIGHTS_STATE(veh, LIGHT_HASH_HAZARD)` (`0x45497C0D`) result.
+    pub hazard: Option<bool>,
     /// Live 64-bit active light-channel mask (`comp + 0x20`).
     pub active_mask: Option<u64>,
     /// Live 64-bit script/override locked light-channel mask (`comp + 0x28`).
@@ -737,22 +899,74 @@ pub struct VehicleLightsRaw {
 }
 
 impl VehicleLightsRaw {
-    /// Decodes `(headlights_on, high_beams_on)` using [`decode_headlights`].
+    /// Returns the headlight switch mode (`comp + 0x60 & 0x07`), if readable.
     #[inline]
-    pub const fn decode(&self) -> (Option<bool>, Option<bool>) {
-        decode_headlights(self.low_beam, self.high_beam, self.state_byte)
+    pub const fn switch_mode(&self) -> Option<u8> {
+        match self.state_byte {
+            Some(b) => Some(b & 0x07),
+            None => None,
+        }
     }
 
-    /// Formats the raw light fields and decoded `(lights, high)` booleans for diagnostics logs.
+    /// Returns bit 6 (`0x40`, light-dirty flush flag) of `comp + 0x60`, if readable.
+    #[inline]
+    pub const fn dirty_bit(&self) -> Option<bool> {
+        match self.state_byte {
+            Some(b) => Some((b & VEH_LIGHT_DIRTY_BIT) != 0),
+            None => None,
+        }
+    }
+
+    /// Returns `true` when light entries have finished streaming (`entry_count != Some(0)`).
+    #[inline]
+    pub const fn entries_ready(&self) -> bool {
+        !matches!(self.entry_count, Some(0))
+    }
+
+    /// Decodes `(headlights_on, high_beams_on, reason)` using [`decode_headlights_with_reason`].
+    #[inline]
+    pub const fn decode_with_reason(&self) -> (Option<bool>, Option<bool>, LightsDecodeReason) {
+        decode_headlights_with_reason(
+            self.low_beam,
+            self.high_beam,
+            self.drl,
+            self.state_byte,
+            self.entry_count,
+        )
+    }
+
+    /// Decodes `(headlights_on, high_beams_on)` using [`decode_headlights_with_reason`].
+    #[inline]
+    pub const fn decode(&self) -> (Option<bool>, Option<bool>) {
+        let (hl, hb, _) = self.decode_with_reason();
+        (hl, hb)
+    }
+
+    /// Decodes live indicator/hazard mode from `indicator_left`, `indicator_right`, and `hazard`.
+    #[inline]
+    pub const fn decode_indicators(&self) -> Option<IndicatorMode> {
+        decode_indicators(self.indicator_left, self.indicator_right, self.hazard)
+    }
+
+    /// Formats the raw light fields, decoded `(lights, high)` booleans, indicator/brake bits,
+    /// and decoded reason for rate-limited diagnostic logs.
     pub fn format_diag(&self, lights: Option<bool>, high: Option<bool>) -> String {
+        let (_, _, reason) = self.decode_with_reason();
         let opt_bool = |v: Option<bool>| match v {
             Some(true) => "1",
             Some(false) => "0",
             None => "?",
         };
-        let state60 = self
-            .state_byte
-            .map_or_else(|| "?".to_string(), |b| format!("{b:#04x} (mode={})", b & 0x07));
+        let state60 = self.state_byte.map_or_else(
+            || "?".to_string(),
+            |b| {
+                format!(
+                    "{b:#04x} (mode={} dirty={})",
+                    b & 0x07,
+                    u8::from((b & VEH_LIGHT_DIRTY_BIT) != 0),
+                )
+            },
+        );
         let mask20 = self
             .active_mask
             .map_or_else(|| "?".to_string(), |m| format!("{m:#x}"));
@@ -768,10 +982,18 @@ impl VehicleLightsRaw {
         let entries = self
             .entry_count
             .map_or_else(|| "?".to_string(), |n| n.to_string());
+        let ind = self
+            .decode_indicators()
+            .map_or("?", IndicatorMode::as_str);
         format!(
-            "state60={state60} low={} high={} mask20={mask20} lock28={lock28} f61={f61} f63={f63} entries={entries} -> lights={} high={}",
+            "state60={state60} low={} high={} ind={ind}({},{},{}) brk={} mask20={mask20} lock28={lock28} f61={f61} f63={f63} entries={entries} reason={} -> lights={} high={}",
             opt_bool(self.low_beam),
             opt_bool(self.high_beam),
+            opt_bool(self.indicator_left),
+            opt_bool(self.indicator_right),
+            opt_bool(self.hazard),
+            opt_bool(self.brake_light),
+            reason.as_str(),
             opt_bool(lights),
             opt_bool(high),
         )

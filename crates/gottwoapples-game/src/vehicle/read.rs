@@ -16,9 +16,11 @@ use crate::rva::RvaTable;
 use crate::vehicle::math::{normalize_quat, quat_from_basis};
 use crate::vehicle::{
     AIRCRAFT_CI_KEYS, AircraftControls, CI_KEY_BRAKE, CI_KEY_HANDBRAKE, CI_KEY_PITCH, CI_KEY_ROLL,
-    CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, LIGHT_HASH_HEADLIGHTS,
-    LIGHT_HASH_HIGH_BEAMS, LandingGearState, MAX_ANG_SPEED, MAX_SIREN_STATE, MAX_SPEED,
-    OFF_CI_VALUES_COUNT, OFF_CI_VALUES_PTR, OFF_VEH_DOOR_LOCK_FLAGS61, OFF_VEH_DOOR_LOCK_FLAGS63,
+    CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, IndicatorMode,
+    LIGHT_HASH_BRAKE_LIGHTS, LIGHT_HASH_DRL, LIGHT_HASH_HAZARD, LIGHT_HASH_HEADLIGHTS,
+    LIGHT_HASH_HIGH_BEAMS, LIGHT_HASH_INDICATOR_LEFT, LIGHT_HASH_INDICATOR_RIGHT, LandingGearState,
+    LightsDecodeReason, MAX_ANG_SPEED, MAX_SIREN_STATE, MAX_SPEED, OFF_CI_VALUES_COUNT,
+    OFF_CI_VALUES_PTR, OFF_VEH_DOOR_LOCK_FLAGS61, OFF_VEH_DOOR_LOCK_FLAGS63,
     OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_STATE, OFF_VEH_LIGHTS_ENTRY_COUNT, OFF_VEH_LIGHTS_LOCK,
     OFF_VEH_LIGHTS_MASK, OFF_VEH_MOD_COMP_ARR, OFF_VEH_MOD_COMP_COUNT, OFF_VEH_MOD_COMP_KIT,
     OFF_VEH_MOD_COMP_PRESET, OFF_VEH_MOD_DEF_SLOT, OFF_VEH_MOD_ITEM_DEF, OFF_VEH_MOD_ITEM_HASH,
@@ -28,10 +30,10 @@ use crate::vehicle::{
     RVA_VEH_GET_DOOR_ANGLE_RATIO_H, RVA_VEH_GET_ENGINE_HEALTH_H, RVA_VEH_GET_HANDBRAKE_FROM_COMP,
     RVA_VEH_GET_LIGHTS_STATE_COMP, RVA_VEH_GET_LIGHTS_STATE_H, RVA_VEH_GET_PETROL_TANK_HEALTH_H,
     RVA_VEH_GET_STEERING_FROM_COMP, RVA_VEH_GET_THROTTLE_FROM_COMP, RVA_VEH_PARKED_COMP,
-    RVA_VEH_STEER_COMP, RemoteVehicleTarget, SeatOccupancy, VEH_ENGINE_RUNNING_BIT, VEH_SIREN_BITS,
-    VehicleClass, VehicleControls, VehicleLightsRaw, VehicleLooks, VehicleSnapshot,
-    WireVehicleState, ci_key64, classify, ecs_comp, read_entity_id, read_model_hash64, resolve_rva,
-    vdoor, vflag,
+    RVA_VEH_STEER_COMP, RemoteVehicleTarget, SeatOccupancy, VEH_ENGINE_RUNNING_BIT,
+    VEH_LIGHT_DIRTY_BIT, VEH_SIREN_BITS, VehicleClass, VehicleControls, VehicleLightsRaw,
+    VehicleLooks, VehicleSnapshot, WireVehicleState, ci_key64, classify, ecs_comp, read_entity_id,
+    read_model_hash64, resolve_rva, vdoor, vflag,
 };
 
 /// Options controlling optional fields sampled by [`read_vehicle`].
@@ -82,48 +84,150 @@ impl ReadVehicleOptions {
     }
 }
 
-/// Decodes `(headlights_on, high_beams_on)` from the authoritative `VEHICLE::_GET_LIGHTS_STATE`
-/// live channel bits (`low_beam` = `0xC6A2C4F2`, `high_beam` = `0xE3A0BAC9`, verified against
-/// the game's own dashboard reader `0x04EC3DED`), falling back to the headlight switch mode byte
-/// (`CVehicleLightsComponent + 0x60 & 0x07`, backing `VEHICLE::_GET_HEADLIGHT_STATE`) ONLY when
-/// neither `_GET_LIGHTS_STATE` channel could be queried.
+/// Decodes `(headlights_on, high_beams_on, reason)` from the authoritative
+/// `VEHICLE::_GET_LIGHTS_STATE` live channel bits (`low_beam` = `0xC6A2C4F2`,
+/// `high_beam` = `0xE3A0BAC9`, `drl` = `0x3EDD8F5C`, verified against the game's own
+/// dashboard reader `0x04EC3DC0`), combined with `CVehicleLightsComponent + 0x60` and
+/// streamed entry count (`+0x6C`).
 ///
-/// Verified `comp + 0x60 & 0x07` switch modes (`headlight_set` `0x04EC4230`, player toggle `0x05D96801`):
-/// - `0` = AUTO (daytime off / night & tunnel on — actual on/off comes from `_GET_LIGHTS_STATE`).
-/// - `1` = OFF (explicitly off, NOT low beams!).
-/// - `2` = ON (used for BOTH low beams and high beams; high beams are controlled separately via
-///   `0xE3A0BAC9` / `SET_VEHICLE_FULLBEAM`).
-/// - `3` = parking / special (`0x82C20DEF`, headlights off).
+/// Verified `comp + 0x60` bit layout (`headlight_set` `0x04EC4230`, player toggle `0x05D96750`,
+/// light write `0x0006CDFA`, light flush `0x04EC1252`):
+/// - bits `0..=2` (`& 0x07`): switch mode:
+///   - `0` = AUTO (daytime DRL/off, night & tunnel low beams ON via `0x04EC469E..0x04EC474F`).
+///   - `1` = OFF (explicitly off, NOT low beams!).
+///   - `2` = ON (used for BOTH low beams and high beams; high beams are controlled separately via
+///     `0xE3A0BAC9` / `SET_VEHICLE_FULLBEAM`).
+///   - `3` = parking / special (`0x82C20DEF`, headlights off).
+/// - bits `3..=5` (`& 0x38`): siren state (`0..=5`).
+/// - bit `6` (`0x40`): **light-dirty flush flag** (`or [comp+0x60], 0x40` on channel change,
+///   cleared by `0x04EC1252` on render flush) — NEVER a player headlight toggle!
+/// - bit `7` (`0x80`): stream-in init flag (`0x04EC1519`).
+#[inline]
+pub const fn decode_headlights_with_reason(
+    low_beam: Option<bool>,
+    high_beam: Option<bool>,
+    drl: Option<bool>,
+    state_byte: Option<u8>,
+    entry_count: Option<u32>,
+) -> (Option<bool>, Option<bool>, LightsDecodeReason) {
+    let mode = match state_byte {
+        Some(b) => Some(b & 0x07),
+        None => None,
+    };
+    let dirty = match state_byte {
+        Some(b) => (b & VEH_LIGHT_DIRTY_BIT) != 0,
+        None => false,
+    };
+
+    if low_beam.is_some() || high_beam.is_some() {
+        let hb = matches!(high_beam, Some(true));
+        let lb = matches!(low_beam, Some(true));
+        if hb {
+            let reason = if matches!(mode, Some(0)) {
+                LightsDecodeReason::AutoHighBeam
+            } else {
+                LightsDecodeReason::LiveHighBeam
+            };
+            return (Some(true), Some(true), reason);
+        }
+        if lb {
+            let reason = if matches!(mode, Some(0)) {
+                LightsDecodeReason::AutoLowBeam
+            } else {
+                LightsDecodeReason::LiveLowBeam
+            };
+            return (Some(true), Some(false), reason);
+        }
+        // Light entries not yet streamed (`entries == 0`) while switch mode is explicitly ON (`2`).
+        if matches!(entry_count, Some(0)) && matches!(mode, Some(2)) {
+            return (Some(true), Some(false), LightsDecodeReason::ModeOnStreaming);
+        }
+        let reason = match mode {
+            Some(0) => {
+                if matches!(drl, Some(true)) {
+                    LightsDecodeReason::AutoDayDrl
+                } else {
+                    LightsDecodeReason::AutoOff
+                }
+            }
+            Some(1) => {
+                if dirty {
+                    LightsDecodeReason::ModeOffDirty
+                } else {
+                    LightsDecodeReason::ModeOff
+                }
+            }
+            Some(3) => LightsDecodeReason::ModeSpecial,
+            _ => LightsDecodeReason::LiveOff,
+        };
+        return (Some(false), Some(false), reason);
+    }
+
+    match mode {
+        Some(2) => (Some(true), Some(false), LightsDecodeReason::ModeOnFallback),
+        Some(1) => (
+            Some(false),
+            Some(false),
+            if dirty {
+                LightsDecodeReason::ModeOffDirty
+            } else {
+                LightsDecodeReason::ModeOff
+            },
+        ),
+        Some(0) => (
+            Some(false),
+            Some(false),
+            if matches!(drl, Some(true)) {
+                LightsDecodeReason::AutoDayDrl
+            } else {
+                LightsDecodeReason::AutoOff
+            },
+        ),
+        Some(3) => (Some(false), Some(false), LightsDecodeReason::ModeSpecial),
+        Some(_) => (Some(false), Some(false), LightsDecodeReason::LiveOff),
+        None => (None, None, LightsDecodeReason::Unavailable),
+    }
+}
+
+/// Decodes `(headlights_on, high_beams_on)` using [`decode_headlights_with_reason`].
 #[inline]
 pub const fn decode_headlights(
     low_beam: Option<bool>,
     high_beam: Option<bool>,
     headlight_mode: Option<u8>,
 ) -> (Option<bool>, Option<bool>) {
-    if low_beam.is_some() || high_beam.is_some() {
-        let hb = match high_beam {
-            Some(v) => v,
-            None => false,
-        };
-        let hl = match low_beam {
-            Some(v) => v || hb,
-            None => hb,
-        };
-        return (Some(hl), Some(hb));
+    let (hl, hb, _) = decode_headlights_with_reason(low_beam, high_beam, None, headlight_mode, None);
+    (hl, hb)
+}
+
+/// Decodes the unified 4-state [`IndicatorMode`] from the three mutually-exclusive
+/// `CVehicleLightsComponent` channels (`LIGHT_HASH_INDICATOR_LEFT` `0xE91D4563`,
+/// `LIGHT_HASH_INDICATOR_RIGHT` `0xF9C8D7FC`, and `LIGHT_HASH_HAZARD` `0x45497C0D`).
+///
+/// Returns `None` only if none of the three channels could be queried.
+#[inline]
+pub const fn decode_indicators(
+    indicator_left: Option<bool>,
+    indicator_right: Option<bool>,
+    hazard: Option<bool>,
+) -> Option<IndicatorMode> {
+    if indicator_left.is_none() && indicator_right.is_none() && hazard.is_none() {
+        return None;
     }
-    match headlight_mode {
-        Some(raw) => match raw & 0x07 {
-            2 => (Some(true), Some(false)),
-            _ => (Some(false), Some(false)),
-        },
-        None => (None, None),
+    if matches!(hazard, Some(true)) {
+        return Some(IndicatorMode::Hazard);
     }
+    let left = matches!(indicator_left, Some(true));
+    let right = matches!(indicator_right, Some(true));
+    Some(IndicatorMode::from_left_right(left, right))
 }
 
 /// Queries a single live vehicle light channel (`LIGHT_HASH_HEADLIGHTS` = `0xC6A2C4F2`,
-/// `LIGHT_HASH_HIGH_BEAMS` = `0xE3A0BAC9`) via `VEHICLE::_GET_LIGHTS_STATE`
-/// (`0x04AB14C0(&ScriptHandle, u32) -> u8`), falling back to the lock-free component helper
-/// `0x0006BD00(CVehicleLightsComp*, u32) -> u8` when no `ScriptHandle` is available.
+/// `LIGHT_HASH_HIGH_BEAMS` = `0xE3A0BAC9`, `LIGHT_HASH_INDICATOR_LEFT` = `0xE91D4563`,
+/// `LIGHT_HASH_INDICATOR_RIGHT` = `0xF9C8D7FC`, `LIGHT_HASH_HAZARD` = `0x45497C0D`,
+/// `LIGHT_HASH_BRAKE_LIGHTS` = `0x6D5BC0DC`, `LIGHT_HASH_DRL` = `0x3EDD8F5C`) via the
+/// lock-free component helper `0x0006BD00(CVehicleLightsComp*, u32) -> u8` when `lights_comp`
+/// is already resolved, falling back to `VEHICLE::_GET_LIGHTS_STATE` (`0x04AB14C0(&ScriptHandle, u32) -> u8`).
 pub fn read_lights_state_channel(
     _gt: &GameThread,
     base: u64,
@@ -134,16 +238,6 @@ pub fn read_lights_state_channel(
 ) -> Option<bool> {
     if base == 0 {
         return None;
-    }
-    let fn_get_h = resolve_rva(rvas, "veh_get_lights_state_h", RVA_VEH_GET_LIGHTS_STATE_H);
-    if fn_get_h != 0
-        && let Some(h) = handle.filter(|h| h.is_valid())
-    {
-        // SAFETY: verified `VEHICLE::_GET_LIGHTS_STATE` impl `0x04AB14C0(*const ScriptHandle, u32) -> u8`
-        // (handler `0x04A83F70`), lock-free and game-thread safe.
-        let f: extern "system" fn(*const ScriptHandle, u32) -> u8 =
-            unsafe { core::mem::transmute((base + fn_get_h) as usize) };
-        return Some(f(&h, light_hash) != 0);
     }
     let fn_get_comp = resolve_rva(
         rvas,
@@ -158,12 +252,23 @@ pub fn read_lights_state_channel(
             unsafe { core::mem::transmute((base + fn_get_comp) as usize) };
         return Some(f(comp, light_hash) != 0);
     }
+    let fn_get_h = resolve_rva(rvas, "veh_get_lights_state_h", RVA_VEH_GET_LIGHTS_STATE_H);
+    if fn_get_h != 0
+        && let Some(h) = handle.filter(|h| h.is_valid())
+    {
+        // SAFETY: verified `VEHICLE::_GET_LIGHTS_STATE` impl `0x04AB14C0(*const ScriptHandle, u32) -> u8`
+        // (handler `0x04A83F70`), lock-free and game-thread safe.
+        let f: extern "system" fn(*const ScriptHandle, u32) -> u8 =
+            unsafe { core::mem::transmute((base + fn_get_h) as usize) };
+        return Some(f(&h, light_hash) != 0);
+    }
     None
 }
 
-/// Reads live headlight/high-beam channel states (`VEHICLE::_GET_LIGHTS_STATE`) plus raw
-/// `CVehicleLightsComponent` (`get_veh_door_lock_comp` `0x04E9DBE0`) diagnostic fields
-/// (`+0x20` active mask, `+0x28` lock mask, `+0x60` mode/siren byte, `+0x61`/`+0x63` flags,
+/// Reads live headlight/high-beam/DRL/brake/indicator/hazard channel states
+/// (`VEHICLE::_GET_LIGHTS_STATE` / `0x0006BD00`) plus raw `CVehicleLightsComponent`
+/// (`get_veh_door_lock_comp` `0x04E9DBE0`) diagnostic fields (`+0x20` active mask,
+/// `+0x28` lock mask, `+0x60` mode/siren/dirty byte, `+0x61`/`+0x63` flags,
 /// `+0x6C` streamed light-entry count).
 pub fn read_vehicle_lights_raw(
     gt: &GameThread,
@@ -188,6 +293,14 @@ pub fn read_vehicle_lights_raw(
         });
     let low_beam = read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_HEADLIGHTS);
     let high_beam = read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_HIGH_BEAMS);
+    let drl = read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_DRL);
+    let brake_light =
+        read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_BRAKE_LIGHTS);
+    let indicator_left =
+        read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_INDICATOR_LEFT);
+    let indicator_right =
+        read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_INDICATOR_RIGHT);
+    let hazard = read_lights_state_channel(gt, base, rvas, handle, comp, LIGHT_HASH_HAZARD);
     let state_byte = comp.and_then(|c| veh_read::<u8>((c + OFF_VEH_LIGHT_STATE) as usize));
     let active_mask = comp.and_then(|c| veh_read::<u64>((c + OFF_VEH_LIGHTS_MASK) as usize));
     let lock_mask = comp.and_then(|c| veh_read::<u64>((c + OFF_VEH_LIGHTS_LOCK) as usize));
@@ -198,6 +311,11 @@ pub fn read_vehicle_lights_raw(
         state_byte,
         low_beam,
         high_beam,
+        drl,
+        brake_light,
+        indicator_left,
+        indicator_right,
+        hazard,
         active_mask,
         lock_mask,
         flags61,
@@ -210,11 +328,26 @@ pub fn read_vehicle_lights_raw(
 /// considered "open" for the wire `doors_open` bitmask.
 pub const DOOR_OPEN_ANGLE_THRESHOLD: f32 = 0.05;
 
-/// Reads a vehicle's open-door bitmask (`0..=5`: FL, FR, RL, RR, Hood, Trunk) via
-/// `veh_get_door_angle_ratio_h` when populated in `rvas.json`.
+/// Pure decoder mapping the 6 standard door angle ratios (`0..=5`: FL, FR, RL, RR, Hood, Trunk)
+/// returned by `VEHICLE::GET_VEHICLE_DOOR_ANGLE_RATIO` into a `vdoor::STANDARD_MASK` bitmask.
 ///
-/// Returns `None` when the RVA is `0` (not yet extracted in `config/rvas.json`) or the handle
-/// is invalid.
+/// Non-finite (`NaN`/`inf`), negative, and `<= DOOR_OPEN_ANGLE_THRESHOLD` (`0.05`) ratios decode as closed (`0`).
+#[inline]
+pub fn decode_doors_open(ratios: [f32; 6]) -> u8 {
+    let mut mask = 0u8;
+    for (door, ratio) in ratios.into_iter().enumerate() {
+        if ratio.is_finite() && ratio > DOOR_OPEN_ANGLE_THRESHOLD {
+            mask |= vdoor::bit(door as u8);
+        }
+    }
+    mask
+}
+
+/// Reads a vehicle's open-door bitmask (`0..=5`: FL, FR, RL, RR, Hood, Trunk) via
+/// `VEHICLE::GET_VEHICLE_DOOR_ANGLE_RATIO` (`0x04AAC040`, handler `0x04A86410`,
+/// hash `0x098A5D55219FEBD4`), overridable via `rvas.json` key `veh_get_door_angle_ratio_h`.
+///
+/// Returns `None` when disabled (`0`) or the handle is invalid.
 pub fn read_vehicle_doors_with_handle(
     _gt: &GameThread,
     base: u64,
@@ -229,18 +362,15 @@ pub fn read_vehicle_doors_with_handle(
     if base == 0 || fn_ratio == 0 || !handle.is_valid() {
         return None;
     }
-    // SAFETY: `VEHICLE::GET_VEHICLE_DOOR_ANGLE_RATIO(*const ScriptHandle, i32 door_idx) -> f32`,
-    // defaulted to RVA `0` until extracted and verified in `rvas.json`.
+    // SAFETY: verified `VEHICLE::GET_VEHICLE_DOOR_ANGLE_RATIO(*const ScriptHandle, i32 door_idx) -> f32`
+    // (`0x04AAC040`, lock-free, class-checked against mask `0x707f`, clamps `[CDoor->state + 0x08]` to `0..=1`).
     let f: extern "system" fn(*const ScriptHandle, i32) -> f32 =
         unsafe { core::mem::transmute((base + fn_ratio) as usize) };
-    let mut mask = 0u8;
-    for door in 0..6u8 {
-        let ratio = f(&handle, i32::from(door));
-        if ratio.is_finite() && ratio > DOOR_OPEN_ANGLE_THRESHOLD {
-            mask |= vdoor::bit(door);
-        }
+    let mut ratios = [0.0f32; 6];
+    for (door, slot) in ratios.iter_mut().enumerate() {
+        *slot = f(&handle, door as i32);
     }
-    Some(mask)
+    Some(decode_doors_open(ratios))
 }
 
 /// Decodes the emergency siren state (`0..=5`) from door-lock component byte
@@ -959,12 +1089,14 @@ pub fn read_vehicle(
     if horn == Some(true) {
         flags |= vflag::HORN;
     }
-    if let VehicleControls::Driver(d) = controls
-        && d.brake > 0.05
-    {
+    let brake_from_input = matches!(controls, VehicleControls::Driver(d) if d.brake > 0.05);
+    if lights_raw.brake_light == Some(true) || brake_from_input {
         flags |= vflag::BRAKE_LIGHTS;
     }
-    if let Some((left, right)) = opts.indicators_override {
+    let indicators = opts
+        .indicators_override
+        .or_else(|| lights_raw.decode_indicators().map(IndicatorMode::to_left_right));
+    if let Some((left, right)) = indicators {
         if left {
             flags |= vflag::INDICATOR_LEFT;
         }
@@ -1199,18 +1331,249 @@ mod tests {
             state_byte: Some(0x42),
             low_beam: Some(true),
             high_beam: Some(false),
-            active_mask: Some(0x10),
-            lock_mask: Some(0x10),
+            drl: Some(false),
+            brake_light: Some(false),
+            indicator_left: Some(false),
+            indicator_right: Some(false),
+            hazard: Some(false),
+            active_mask: Some(0x20040),
+            lock_mask: Some(0x200e0),
             flags61: Some(0x10),
-            flags63: Some(0x40),
-            entry_count: Some(12),
+            flags63: Some(0x00),
+            entry_count: Some(16),
         };
+        assert_eq!(
+            raw.decode_with_reason(),
+            (Some(true), Some(false), LightsDecodeReason::LiveLowBeam)
+        );
         assert_eq!(raw.decode(), (Some(true), Some(false)));
         let diag = raw.format_diag(Some(true), Some(false));
-        assert!(diag.contains("state60=0x42 (mode=2)"), "{diag}");
+        assert!(diag.contains("state60=0x42 (mode=2 dirty=1)"), "{diag}");
         assert!(diag.contains("low=1 high=0"), "{diag}");
-        assert!(diag.contains("mask20=0x10 lock28=0x10"), "{diag}");
-        assert!(diag.contains("entries=12 -> lights=1 high=0"), "{diag}");
+        assert!(diag.contains("ind=off(0,0,0) brk=0"), "{diag}");
+        assert!(diag.contains("mask20=0x20040 lock28=0x200e0"), "{diag}");
+        assert!(diag.contains("reason=live_low_beam"), "{diag}");
+        assert!(diag.contains("entries=16 reason=live_low_beam -> lights=1 high=0"), "{diag}");
+    }
+
+    #[test]
+    fn decode_headlights_matches_all_session_log_vectors() {
+        // 1. Freshly spawned car still streaming light entries (0x10012 @ 00:12:24.745):
+        //    state60=0xc0 (mode=0, init+dirty) low=0 high=0 entries=0 -> OFF (auto_off)
+        let streaming_init = VehicleLightsRaw {
+            state_byte: Some(0xc0),
+            low_beam: Some(false),
+            high_beam: Some(false),
+            active_mask: Some(0),
+            lock_mask: Some(0),
+            flags61: Some(0x20),
+            flags63: Some(0x00),
+            entry_count: Some(0),
+            ..VehicleLightsRaw::default()
+        };
+        assert_eq!(
+            streaming_init.decode_with_reason(),
+            (Some(false), Some(false), LightsDecodeReason::AutoOff)
+        );
+
+        // 2. Daytime AUTO with DRL only (0x10001: state60=0x00 mode=0 low=0 mask20=0x20):
+        //    DRL does NOT count as headlights ON!
+        let day_auto_drl = VehicleLightsRaw {
+            state_byte: Some(0x00),
+            low_beam: Some(false),
+            high_beam: Some(false),
+            drl: Some(true),
+            active_mask: Some(0x20),
+            lock_mask: Some(0),
+            flags61: Some(0x10),
+            flags63: Some(0x10),
+            entry_count: Some(19),
+            ..VehicleLightsRaw::default()
+        };
+        assert_eq!(
+            day_auto_drl.decode_with_reason(),
+            (Some(false), Some(false), LightsDecodeReason::AutoDayDrl)
+        );
+
+        // 3. Nighttime / tunnel AUTO (0x40001 @ 22:59:19.635 & 0x50001 @ 21:09:24.661):
+        //    state60=0x00 (mode=0) low=1 high=0 mask20=0x20040 -> ON (auto_low_beam)!
+        let night_auto = VehicleLightsRaw {
+            state_byte: Some(0x00),
+            low_beam: Some(true),
+            high_beam: Some(false),
+            active_mask: Some(0x20040),
+            lock_mask: Some(0),
+            flags61: Some(0x10),
+            flags63: Some(0x00),
+            entry_count: Some(18),
+            ..VehicleLightsRaw::default()
+        };
+        assert_eq!(
+            night_auto.decode_with_reason(),
+            (Some(true), Some(false), LightsDecodeReason::AutoLowBeam)
+        );
+
+        // 4. Manual OFF clean (0x10012 @ 00:12:57.419): state60=0x01 (mode=1) low=0 high=0 -> OFF
+        let manual_off = VehicleLightsRaw {
+            state_byte: Some(0x01),
+            low_beam: Some(false),
+            high_beam: Some(false),
+            active_mask: Some(0),
+            lock_mask: Some(0),
+            flags61: Some(0x10),
+            flags63: Some(0x10),
+            entry_count: Some(20),
+            ..VehicleLightsRaw::default()
+        };
+        assert_eq!(
+            manual_off.decode_with_reason(),
+            (Some(false), Some(false), LightsDecodeReason::ModeOff)
+        );
+
+        // 5. Manual OFF with dirty bit 0x40 set (0x10012 @ 00:12:58.904):
+        //    state60=0x41 (mode=1, dirty=1) low=0 high=0 -> OFF (mode_off_dirty)!
+        //    Bit 0x40 is the light-dirty flush bit (0x0006CDFA / 0x04EC1252), NEVER lights ON.
+        let manual_off_dirty = VehicleLightsRaw {
+            state_byte: Some(0x41),
+            ..manual_off
+        };
+        assert_eq!(manual_off_dirty.dirty_bit(), Some(true));
+        assert_eq!(
+            manual_off_dirty.decode_with_reason(),
+            (Some(false), Some(false), LightsDecodeReason::ModeOffDirty)
+        );
+
+        // 6. Manual OFF while braking (0x10012 @ 00:13:01.199): mask20=0x100 (brake light)
+        let manual_off_braking = VehicleLightsRaw {
+            brake_light: Some(true),
+            active_mask: Some(0x100),
+            ..manual_off
+        };
+        assert_eq!(
+            manual_off_braking.decode_with_reason(),
+            (Some(false), Some(false), LightsDecodeReason::ModeOff)
+        );
+
+        // 7. Manual LOW BEAMS ON (0x50001 @ 21:08:40.270 & 0x10008 @ 22:40:52.543):
+        //    state60=0x02 / 0x42 (mode=2) low=1 high=0 mask20=0x20040 -> ON (live_low_beam)
+        for s60 in [0x02u8, 0x42] {
+            let manual_low = VehicleLightsRaw {
+                state_byte: Some(s60),
+                low_beam: Some(true),
+                high_beam: Some(false),
+                active_mask: Some(0x20040),
+                lock_mask: Some(0),
+                flags61: Some(0x10),
+                flags63: Some(0x10),
+                entry_count: Some(19),
+                ..VehicleLightsRaw::default()
+            };
+            assert_eq!(
+                manual_low.decode_with_reason(),
+                (Some(true), Some(false), LightsDecodeReason::LiveLowBeam)
+            );
+        }
+
+        // 8. Forced HIGH BEAMS ON copy readback (0x10001 @ 21:01:22.009):
+        //    state60=0x42 (mode=2) low=1 high=1 mask20=0x200c0 lock28=0x200e0 -> BOTH ON
+        let copy_high = VehicleLightsRaw {
+            state_byte: Some(0x42),
+            low_beam: Some(true),
+            high_beam: Some(true),
+            active_mask: Some(0x200c0),
+            lock_mask: Some(0x200e0),
+            flags61: Some(0x10),
+            flags63: Some(0x00),
+            entry_count: Some(16),
+            ..VehicleLightsRaw::default()
+        };
+        assert_eq!(
+            copy_high.decode_with_reason(),
+            (Some(true), Some(true), LightsDecodeReason::LiveHighBeam)
+        );
+
+        // 9. Freshly spawned vehicle with mode=2 before light entries finish streaming (0x10003 @ 21:08:48.024):
+        //    state60=0x02 (mode=2) low=0 high=0 entries=0 -> ModeOnStreaming, entries_ready() == false!
+        let mode2_streaming = VehicleLightsRaw {
+            state_byte: Some(0x02),
+            low_beam: Some(false),
+            high_beam: Some(false),
+            active_mask: Some(0),
+            lock_mask: Some(0),
+            flags61: Some(0x00),
+            flags63: Some(0x00),
+            entry_count: Some(0),
+            ..VehicleLightsRaw::default()
+        };
+        assert!(!mode2_streaming.entries_ready());
+        assert_eq!(
+            mode2_streaming.decode_with_reason(),
+            (Some(true), Some(false), LightsDecodeReason::ModeOnStreaming)
+        );
+    }
+
+    #[test]
+    fn decode_indicators_maps_left_right_and_hazard_channels() {
+        assert_eq!(decode_indicators(None, None, None), None);
+        assert_eq!(
+            decode_indicators(Some(false), Some(false), Some(false)),
+            Some(IndicatorMode::Off)
+        );
+        assert_eq!(
+            decode_indicators(Some(true), Some(false), Some(false)),
+            Some(IndicatorMode::Left)
+        );
+        assert_eq!(
+            decode_indicators(Some(false), Some(true), Some(false)),
+            Some(IndicatorMode::Right)
+        );
+        // Dedicated engine hazard channel (0x45497C0D) decodes to Hazard (sets both wire bits!)
+        assert_eq!(
+            decode_indicators(Some(false), Some(false), Some(true)),
+            Some(IndicatorMode::Hazard)
+        );
+        // Both individual bits set also decodes to Hazard
+        assert_eq!(
+            decode_indicators(Some(true), Some(true), Some(false)),
+            Some(IndicatorMode::Hazard)
+        );
+        // Roundtrip with wire flags
+        for mode in [
+            IndicatorMode::Off,
+            IndicatorMode::Left,
+            IndicatorMode::Right,
+            IndicatorMode::Hazard,
+        ] {
+            let (l, r) = mode.to_left_right();
+            assert_eq!(IndicatorMode::from_left_right(l, r), mode);
+            let mut fl = 0u16;
+            if l {
+                fl |= vflag::INDICATOR_LEFT;
+            }
+            if r {
+                fl |= vflag::INDICATOR_RIGHT;
+            }
+            assert_eq!(IndicatorMode::from_flags(fl), mode);
+        }
+    }
+
+    #[test]
+    fn decode_doors_open_thresholds_and_sanitizes_all_six_doors() {
+        // All closed or at/below threshold (0.05) -> 0
+        assert_eq!(decode_doors_open([0.0, 0.05, -0.1, f32::NAN, f32::INFINITY, 0.049]), 0);
+        // Each individual door above threshold maps to its exact vdoor bit
+        for d in 0..6usize {
+            let mut r = [0.0f32; 6];
+            r[d] = 0.06;
+            assert_eq!(decode_doors_open(r), vdoor::bit(d as u8));
+        }
+        // Combined open doors: driver (0), hood (4), trunk (5)
+        assert_eq!(
+            decode_doors_open([0.85, 0.0, 0.02, 0.0, 1.0, 0.4]),
+            vdoor::FRONT_LEFT | vdoor::HOOD | vdoor::TRUNK
+        );
+        // All 6 open -> STANDARD_MASK (0x3F)
+        assert_eq!(decode_doors_open([1.0; 6]), vdoor::STANDARD_MASK);
     }
 
     #[test]

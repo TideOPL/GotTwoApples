@@ -31,22 +31,24 @@ use crate::vehicle::read::{
 };
 use crate::vehicle::{
     AircraftControls, CI_FORCED, CI_KEY_BRAKE, CI_KEY_HANDBRAKE, CI_KEY_PITCH, CI_KEY_ROLL,
-    CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, LIGHT_HASH_HIGH_BEAMS,
-    MAX_SIREN_STATE, OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_REQUEST, OFF_VEH_LIGHT_STATE,
-    ROAD_CI_KEYS, RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP, RVA_GET_VEH_FUEL_COMP,
-    RVA_GET_VEH_MOD_COMP, RVA_SET_ENTITY_ANGULAR_VELOCITY_H, RVA_VEH_ADD_MOD_ITEM_NATIVE,
-    RVA_VEH_APPLY_PRESET_NATIVE, RVA_VEH_CI_STORE, RVA_VEH_DOOR_OPEN, RVA_VEH_DOOR_SHUT,
-    RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_PLAY_HORN_FOR_DURATION_H,
+    CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, IndicatorMode,
+    LIGHT_HASH_HAZARD, LIGHT_HASH_HIGH_BEAMS, LIGHT_HASH_INDICATOR_LEFT,
+    LIGHT_HASH_INDICATOR_RIGHT, MAX_SIREN_STATE, OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_REQUEST,
+    OFF_VEH_LIGHT_STATE, ROAD_CI_KEYS, RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP,
+    RVA_GET_VEH_FUEL_COMP, RVA_GET_VEH_MOD_COMP, RVA_SET_ENTITY_ANGULAR_VELOCITY_H,
+    RVA_VEH_ADD_MOD_ITEM_NATIVE, RVA_VEH_APPLY_PRESET_NATIVE, RVA_VEH_CI_STORE, RVA_VEH_DOOR_OPEN,
+    RVA_VEH_DOOR_SHUT_DIRECT, RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_PLAY_HORN_FOR_DURATION_H,
     RVA_VEH_REMOVE_MOD_ITEM_NATIVE, RVA_VEH_SET_BODY_HEALTH_H, RVA_VEH_SET_BRAKE_H,
     RVA_VEH_SET_BRAKE_LIGHTS_H, RVA_VEH_SET_CI_ENABLED_H, RVA_VEH_SET_CI_FLOAT_H,
-    RVA_VEH_SET_DOOR_CONTROL, RVA_VEH_SET_EMERGENCY_SIREN_STATE_H, RVA_VEH_SET_ENGINE_HEALTH_H,
-    RVA_VEH_SET_ENGINE_ON_H, RVA_VEH_SET_FULLBEAM_H, RVA_VEH_SET_HEADLIGHT_STATE_H,
-    RVA_VEH_SET_HEADLIGHTS_NATIVE, RVA_VEH_SET_HIGHBEAMS_NATIVE, RVA_VEH_SET_INDICATOR_LIGHTS_H,
-    RVA_VEH_SET_LIGHTS_H, RVA_VEH_SET_LIGHTS_STATE_H, RVA_VEH_SET_NEON_FLAGS,
-    RVA_VEH_SET_PETROL_TANK_HEALTH_H, RVA_VEH_SET_SIREN_H, RVA_VEH_SET_SIREN_NO_DRIVER_H,
-    RVA_VEH_SET_STEER_BIAS_H, RVA_VEH_STEER_COMP, RVA_VEH_STOP_HORN_H, RemoteVehicleTarget,
-    VEH_ENGINE_RUNNING_BIT, VehicleClass, VehicleControls, VehicleLightsRaw, VehicleLooks,
-    ci_key64, classify, ecs_comp, read_entity_id, resolve_rva, vdoor, vflag,
+    RVA_VEH_SET_DOOR_CONTROL, RVA_VEH_SET_DOOR_OPEN_H, RVA_VEH_SET_DOOR_SHUT_H,
+    RVA_VEH_SET_EMERGENCY_SIREN_STATE_H, RVA_VEH_SET_ENGINE_HEALTH_H, RVA_VEH_SET_ENGINE_ON_H,
+    RVA_VEH_SET_FULLBEAM_H, RVA_VEH_SET_HEADLIGHT_STATE_H, RVA_VEH_SET_HEADLIGHTS_NATIVE,
+    RVA_VEH_SET_HIGHBEAMS_NATIVE, RVA_VEH_SET_INDICATOR_LIGHTS_H, RVA_VEH_SET_LIGHTS_H,
+    RVA_VEH_SET_LIGHTS_STATE_H, RVA_VEH_SET_NEON_FLAGS, RVA_VEH_SET_PETROL_TANK_HEALTH_H,
+    RVA_VEH_SET_SIREN_H, RVA_VEH_SET_SIREN_NO_DRIVER_H, RVA_VEH_SET_STEER_BIAS_H,
+    RVA_VEH_STEER_COMP, RVA_VEH_STOP_HORN_H, RemoteVehicleTarget, VEH_ENGINE_RUNNING_BIT,
+    VehicleClass, VehicleControls, VehicleLightsRaw, VehicleLooks, ci_key64, classify, ecs_comp,
+    read_entity_id, resolve_rva, vdoor, vflag,
 };
 
 /// Read-back tolerance for `carinput` write confirmation (`docs/research/carinput/NOTES.md` §11.3).
@@ -63,10 +65,13 @@ pub const HORN_REPEAT_MS: f64 = 250.0;
 pub const DAMAGE_STEP: f32 = 0.02;
 /// Minimum interval (ms) between damage setter calls.
 pub const DAMAGE_EVERY_MS: f64 = 500.0;
-/// Periodic readback interval (ms) to check if the game reset a discrete status (engine/lights/doors).
+/// Periodic readback interval (ms) to check if the game reset engine state.
 pub const STATUS_REASSERT_MS: f64 = 1000.0;
-/// Maximum consecutive re-assert retries for an unchanged target when live readback still disagrees
-/// (reset to `0` whenever live readback matches or the target value changes).
+/// Periodic readback interval (ms) to check if AI/auto-light logic reset copy lights/indicators.
+pub const STATUS_HOLD_CHECK_MS: f64 = 250.0;
+/// Periodic readback interval (ms) to check if copy doors drifted from the sender's door bitmask.
+pub const STATUS_DOOR_CHECK_MS: f64 = 1000.0;
+/// Maximum consecutive re-assert retries for capped `ReassertEdge::step` (engine).
 pub const STATUS_REASSERT_MAX_TRIES: u8 = 5;
 
 /// Options governing [`apply_vehicle`] behavior.
@@ -132,6 +137,49 @@ impl ReassertEdge {
             && (now_ms - self.last_check_ms) >= STATUS_REASSERT_MS
     }
 
+    /// Returns `true` when it is due to perform an uncapped hold readback check (unchanged target
+    /// and `>= check_interval_ms` since last check). Never stops checking, so a copy holds the
+    /// sender's state indefinitely even if game AI/auto-lights keep trying to reset it.
+    #[inline]
+    pub fn needs_hold_readback(&self, want: bool, now_ms: f64, check_interval_ms: f64) -> bool {
+        self.applied == Some(want) && (now_ms - self.last_check_ms) >= check_interval_ms
+    }
+
+    /// Advances the tracker with uncapped hold-on-mismatch semantics:
+    /// - Returns `Some(want)` immediately on first sight or whenever `want` changes.
+    /// - Returns `None` on every subsequent frame within `check_interval_ms` (never re-applies every frame).
+    /// - Once `check_interval_ms` elapses: if `live == Some(want)` returns `None`; if `live == Some(cur)`
+    ///   with `cur != want` re-applies `Some(want)` indefinitely; if `live == None` returns `None`.
+    pub fn step_hold(
+        &mut self,
+        want: bool,
+        live: Option<bool>,
+        now_ms: f64,
+        check_interval_ms: f64,
+    ) -> Option<bool> {
+        if self.applied != Some(want) {
+            self.applied = Some(want);
+            self.last_check_ms = now_ms;
+            self.reassert_tries = 0;
+            return Some(want);
+        }
+        if (now_ms - self.last_check_ms) < check_interval_ms {
+            return None;
+        }
+        self.last_check_ms = now_ms;
+        match live {
+            Some(cur) if cur == want => {
+                self.reassert_tries = 0;
+                None
+            }
+            Some(_) => {
+                self.reassert_tries = self.reassert_tries.saturating_add(1);
+                Some(want)
+            }
+            None => None,
+        }
+    }
+
     /// Advances the tracker for one frame:
     /// - Returns `Some(want)` immediately on first sight or whenever `want` changes.
     /// - Returns `None` on every subsequent frame within [`STATUS_REASSERT_MS`].
@@ -183,9 +231,61 @@ impl DoorChanges {
     }
 }
 
+/// Unified 4-state indicator / hazard tracker (`Off | Left | Right | Hazard`) with
+/// edge-triggered apply and uncapped periodic readback hold (re-applies ONLY when live
+/// readback differs from `want`, e.g. if steering auto-cancel `0x04EC3E40` turns off a signal).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IndicatorApply {
+    applied: Option<IndicatorMode>,
+    last_check_ms: f64,
+}
+
+impl IndicatorApply {
+    /// Returns `true` when it is due to check live indicator channels against `want`.
+    #[inline]
+    pub fn needs_readback(&self, want: IndicatorMode, now_ms: f64) -> bool {
+        self.applied == Some(want) && (now_ms - self.last_check_ms) >= STATUS_HOLD_CHECK_MS
+    }
+
+    /// Advances the tracker for one frame:
+    /// - On first sight with `want == Off`: records `Off` without dispatching unnecessary calls on spawn.
+    /// - On first sight with `want != Off` or any state change: returns `Some(want)` immediately.
+    /// - On unchanged state within [`STATUS_HOLD_CHECK_MS`]: returns `None` (never applies every frame).
+    /// - Once [`STATUS_HOLD_CHECK_MS`] elapses: returns `Some(want)` ONLY if `live` is `Some(cur)` and `cur != want`.
+    pub fn step(
+        &mut self,
+        want: IndicatorMode,
+        live: Option<IndicatorMode>,
+        now_ms: f64,
+    ) -> Option<IndicatorMode> {
+        match self.applied {
+            None => {
+                self.applied = Some(want);
+                self.last_check_ms = now_ms;
+                (want != IndicatorMode::Off).then_some(want)
+            }
+            Some(prev) if prev != want => {
+                self.applied = Some(want);
+                self.last_check_ms = now_ms;
+                Some(want)
+            }
+            Some(_) => {
+                if (now_ms - self.last_check_ms) < STATUS_HOLD_CHECK_MS {
+                    return None;
+                }
+                self.last_check_ms = now_ms;
+                match live {
+                    Some(cur) if cur != want => Some(want),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
 /// Edge-triggered per-door open/shut tracker for standard doors `0..=5`
-/// (`FL, FR, RL, RR, Hood/Bonnet, Trunk/Boot`), with optional 1 s drift re-assertion
-/// when live door-angle readback is available.
+/// (`FL, FR, RL, RR, Hood/Bonnet, Trunk/Boot`), with uncapped periodic drift re-assertion
+/// when live door-angle readback disagrees with the wanted mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DoorApply {
     applied_mask: u8,
@@ -194,23 +294,18 @@ pub struct DoorApply {
 }
 
 impl DoorApply {
-    /// Returns `true` when it is due to read back live door angles (no pending edge diff,
-    /// at least one door under retry cap, and `>= STATUS_REASSERT_MS` elapsed).
+    /// Returns `true` when it is due to read back live door angles (no pending edge diff
+    /// and `>= STATUS_DOOR_CHECK_MS` elapsed).
     #[inline]
     pub fn needs_readback(&self, want_mask: u8, now_ms: f64) -> bool {
         let want = want_mask & vdoor::STANDARD_MASK;
-        want == self.applied_mask
-            && self
-                .reassert_tries
-                .iter()
-                .any(|&t| t < STATUS_REASSERT_MAX_TRIES)
-            && (now_ms - self.last_check_ms) >= STATUS_REASSERT_MS
+        want == self.applied_mask && (now_ms - self.last_check_ms) >= STATUS_DOOR_CHECK_MS
     }
 
     /// Computes which doors to open/shut this frame.
     ///
     /// A fresh copy starts with `applied_mask = 0` (all closed), so a target with `want_mask = 0`
-    /// emits zero door calls on spawn.
+    /// emits zero door calls on spawn. Re-applies ONLY doors whose live readback disagrees.
     pub fn step(&mut self, want_mask: u8, live_mask: Option<u8>, now_ms: f64) -> DoorChanges {
         let want = want_mask & vdoor::STANDARD_MASK;
         let diff = want ^ self.applied_mask;
@@ -228,7 +323,7 @@ impl DoorApply {
             return DoorChanges { open_mask, shut_mask };
         }
 
-        if (now_ms - self.last_check_ms) < STATUS_REASSERT_MS {
+        if (now_ms - self.last_check_ms) < STATUS_DOOR_CHECK_MS {
             return DoorChanges::default();
         }
         self.last_check_ms = now_ms;
@@ -239,8 +334,8 @@ impl DoorApply {
                 let bit = 1u8 << i;
                 if (live & bit) == (want & bit) {
                     *tries = 0;
-                } else if *tries < STATUS_REASSERT_MAX_TRIES {
-                    *tries += 1;
+                } else {
+                    *tries = tries.saturating_add(1);
                     if (want & bit) != 0 {
                         open_mask |= bit;
                     } else {
@@ -400,8 +495,7 @@ pub struct CarStatusApplied {
     pub lights: ReassertEdge,
     pub high_beams: ReassertEdge,
     pub brake_lights: Edge,
-    pub indicator_left: Edge,
-    pub indicator_right: Edge,
+    pub indicators: IndicatorApply,
     pub siren: Edge,
     pub siren_state: SirenApply,
     pub horn: HornRelay,
@@ -1094,8 +1188,12 @@ pub fn apply_vehicle_door_latch(
 }
 
 /// Opens and shuts individual vehicle doors (`0..=5`: FL, FR, RL, RR, Hood/Bonnet, Trunk/Boot)
-/// using the trainer's verified `veh_door_open` (`0x04A9DB30`) and `veh_door_shut` (`0x04A9DE80`)
-/// functions (ported from `src/hook.rs:17417` `apply_vehicle_doors`).
+/// using the verified `VEHICLE::SET_VEHICLE_DOOR_OPEN` (`0x04A9DAD0` -> `0x04A9DB30`:
+/// `(CVehicle*, i32 door_idx, u8 loose, u8 open_instantly)`) and `VEHICLE::SET_VEHICLE_DOOR_SHUT`
+/// (`0x04A9D9C0` -> `0x04A9DA10`: `(CVehicle*, i32 door_idx, u8 close_instantly)`).
+///
+/// NOTE: Does NOT call the legacy misnamed `veh_door_shut` (`0x04A9DE80`), which only toggles
+/// bit `0x10` of `[CDoor + 0x5C]` and does not close doors.
 ///
 /// Returns `(opened_mask, shut_mask)` of doors for which the native call was dispatched.
 pub fn apply_vehicle_doors_mask(
@@ -1116,19 +1214,37 @@ pub fn apply_vehicle_doors_mask(
     let mut did_shut = 0u8;
 
     if open_bits != 0 {
+        let fn_open_h = resolve_rva(rvas, "veh_set_door_open_h", RVA_VEH_SET_DOOR_OPEN_H);
         let fn_open = resolve_rva(rvas, "veh_door_open", RVA_VEH_DOOR_OPEN);
-        if fn_open != 0 {
-            // SAFETY: verified `veh_door_open(CVehicle*, i32 door_idx, u8 open_instantly, u8 loose)`
-            // (`config/rvas.json:589`, `src/hook.rs:17438`).
+        let valid_h = handle.filter(|h| h.is_valid());
+        if fn_open_h != 0
+            && let Some(h) = valid_h
+        {
+            // SAFETY: verified `VEHICLE::SET_VEHICLE_DOOR_OPEN(*const ScriptHandle, i32 door_idx, u8 loose, u8 open_instantly)`
+            // (`0x04A9DAD0`, handler `0x04A92E20`, hash `0x5B98DBEDAAF31C6D`).
+            let f: extern "system" fn(*const ScriptHandle, i32, u8, u8) =
+                unsafe { core::mem::transmute((base + fn_open_h) as usize) };
+            for d in 0..6u8 {
+                let bit = vdoor::bit(d);
+                if (open_bits & bit) != 0 {
+                    let _ = apply_vehicle_door_latch(gt, base, rvas, h, i32::from(d), true);
+                    // `loose = 0` (held at target angle 1.0), `open_instantly = 0` (smooth open).
+                    f(&h, i32::from(d), 0, 0);
+                    did_open |= bit;
+                }
+            }
+        } else if fn_open != 0 {
+            // SAFETY: verified `veh_door_open(CVehicle*, i32 door_idx, u8 loose, u8 open_instantly)`
+            // (`0x04A9DB30`, tail-called by `0x04A9DAD0`).
             let f: extern "system" fn(u64, i32, u8, u8) =
                 unsafe { core::mem::transmute((base + fn_open) as usize) };
             for d in 0..6u8 {
                 let bit = vdoor::bit(d);
                 if (open_bits & bit) != 0 {
-                    if let Some(h) = handle {
+                    if let Some(h) = valid_h {
                         let _ = apply_vehicle_door_latch(gt, base, rvas, h, i32::from(d), true);
                     }
-                    f(veh, i32::from(d), 1, 0);
+                    f(veh, i32::from(d), 0, 0);
                     did_open |= bit;
                 }
             }
@@ -1136,19 +1252,36 @@ pub fn apply_vehicle_doors_mask(
     }
 
     if shut_bits != 0 {
-        let fn_shut = resolve_rva(rvas, "veh_door_shut", RVA_VEH_DOOR_SHUT);
-        if fn_shut != 0 {
-            // SAFETY: verified `veh_door_shut(CVehicle*, i32 door_idx, u8 close_instantly)`
-            // (`config/rvas.json:590`, `src/hook.rs:17452`).
-            let f: extern "system" fn(u64, i32, u8) =
-                unsafe { core::mem::transmute((base + fn_shut) as usize) };
+        let fn_shut_h = resolve_rva(rvas, "veh_set_door_shut_h", RVA_VEH_SET_DOOR_SHUT_H);
+        let fn_shut_direct = resolve_rva(rvas, "veh_door_shut_direct", RVA_VEH_DOOR_SHUT_DIRECT);
+        let valid_h = handle.filter(|h| h.is_valid());
+        if fn_shut_h != 0
+            && let Some(h) = valid_h
+        {
+            // SAFETY: verified `VEHICLE::SET_VEHICLE_DOOR_SHUT(*const ScriptHandle, i32 door_idx, u8 close_instantly)`
+            // (`0x04A9D9C0`, handler `0x04A92E90`, hash `0xE02F15F695C3DB46`).
+            let f: extern "system" fn(*const ScriptHandle, i32, u8) =
+                unsafe { core::mem::transmute((base + fn_shut_h) as usize) };
             for d in 0..6u8 {
                 let bit = vdoor::bit(d);
                 if (shut_bits & bit) != 0 {
-                    if let Some(h) = handle {
+                    let _ = apply_vehicle_door_latch(gt, base, rvas, h, i32::from(d), false);
+                    f(&h, i32::from(d), 0);
+                    did_shut |= bit;
+                }
+            }
+        } else if fn_shut_direct != 0 {
+            // SAFETY: verified `veh_door_shut_direct(CVehicle*, i32 door_idx, u8 close_instantly)`
+            // (`0x04A9DA10`, tail-called by `0x04A9D9C0`).
+            let f: extern "system" fn(u64, i32, u8) =
+                unsafe { core::mem::transmute((base + fn_shut_direct) as usize) };
+            for d in 0..6u8 {
+                let bit = vdoor::bit(d);
+                if (shut_bits & bit) != 0 {
+                    if let Some(h) = valid_h {
                         let _ = apply_vehicle_door_latch(gt, base, rvas, h, i32::from(d), false);
                     }
-                    f(veh, i32::from(d), 1);
+                    f(veh, i32::from(d), 0);
                     did_shut |= bit;
                 }
             }
@@ -1292,23 +1425,63 @@ pub fn apply_vehicle_status(
         }
     }
 
-    // Headlights & high beams (on change, plus 1 s readback re-assert if the game reset them).
+    // Headlights, high beams & indicators: shared cheap readback check (at most once per
+    // `STATUS_HOLD_CHECK_MS`), re-applying ONLY when live readback disagrees so copies hold
+    // the sender's state indefinitely without hammering natives every frame.
     let want_high_beams = (target.flags & vflag::HIGH_BEAMS) != 0;
     let want_lights = (target.flags & vflag::LIGHTS) != 0 || want_high_beams;
-    let (live_lights, live_high_beams) = if applied.lights.needs_readback(want_lights, target.now_ms)
+    let want_ind = IndicatorMode::from_flags(target.flags);
+
+    let need_lights_rb = applied
+        .lights
+        .needs_hold_readback(want_lights, target.now_ms, STATUS_HOLD_CHECK_MS)
         || applied
             .high_beams
-            .needs_readback(want_high_beams, target.now_ms)
-    {
-        read_vehicle_lights_raw(gt, base, rvas, veh_slab, veh, Some(handle), None).decode()
+            .needs_hold_readback(want_high_beams, target.now_ms, STATUS_HOLD_CHECK_MS)
+        || applied.indicators.needs_readback(want_ind, target.now_ms);
+
+    let pre_raw = if need_lights_rb {
+        Some(read_vehicle_lights_raw(
+            gt,
+            base,
+            rvas,
+            veh_slab,
+            veh,
+            Some(handle),
+            None,
+        ))
     } else {
-        (None, None)
+        None
     };
 
-    let apply_lights = applied.lights.step(want_lights, live_lights, target.now_ms);
-    let apply_high = applied
-        .high_beams
-        .step(want_high_beams, live_high_beams, target.now_ms);
+    // Wait for light entries to stream in (`entries_ready()`) before trusting `low=0`/`high=0`
+    // readback on a freshly spawned copy, so we re-apply cleanly once entries appear.
+    let (live_lights, live_high_beams, live_ind) = match pre_raw {
+        Some(rb) if rb.entries_ready() => (rb.low_beam, rb.high_beam, rb.decode_indicators()),
+        _ => (None, None, None),
+    };
+
+    let apply_lights = applied.lights.step_hold(
+        want_lights,
+        live_lights,
+        target.now_ms,
+        STATUS_HOLD_CHECK_MS,
+    );
+    let apply_high = applied.high_beams.step_hold(
+        want_high_beams,
+        live_high_beams,
+        target.now_ms,
+        STATUS_HOLD_CHECK_MS,
+    );
+    let apply_ind = applied.indicators.step(want_ind, live_ind, target.now_ms);
+
+    let fn_set_lights_state = resolve_rva(
+        rvas,
+        "veh_set_lights_state_h",
+        RVA_VEH_SET_LIGHTS_STATE_H,
+    );
+    let mut any_light_channel_dispatched = false;
+
     if apply_lights.is_some() || apply_high.is_some() {
         let mut lights_dispatched = false;
         let mut high_dispatched = false;
@@ -1348,11 +1521,6 @@ pub fn apply_vehicle_status(
         // exact same `0x019B8E40` priority-4 locked path (`comp + 0x28`) as `SET_VEHICLE_LIGHTS`
         // for both ON and OFF (including clearing high beams when `want_lights == false`), with
         // `VEHICLE::SET_VEHICLE_FULLBEAM(&h, on)` (`0x04A9D610`) as fallback if disabled in `rvas.json`.
-        let fn_set_lights_state = resolve_rva(
-            rvas,
-            "veh_set_lights_state_h",
-            RVA_VEH_SET_LIGHTS_STATE_H,
-        );
         if fn_set_lights_state != 0 {
             // SAFETY: verified `VEHICLE::_SET_LIGHTS_STATE` impl `0x04AA1640`
             // `(*const ScriptHandle, u32 light_hash, u8 on, u32 delay_mode, u32 delay_ms)`.
@@ -1394,17 +1562,8 @@ pub fn apply_vehicle_status(
         }
 
         if lights_dispatched || high_dispatched {
-            report.lights_readback = Some(read_vehicle_lights_raw(
-                gt,
-                base,
-                rvas,
-                veh_slab,
-                veh,
-                Some(handle),
-                None,
-            ));
+            any_light_channel_dispatched = true;
         }
-
         if apply_lights.is_some() && lights_dispatched {
             report.lights_applied = apply_lights;
         }
@@ -1413,8 +1572,96 @@ pub fn apply_vehicle_status(
         }
     }
 
-    // Brake lights (when `carinput` is active, `CI_KEY_BRAKE` drives real brakes/brake lights;
-    // otherwise fall back to optional `veh_set_brake_lights_h` or verified `veh_set_brake_h`).
+    // Indicators / hazards: `INDICATOR_LEFT` (`0xE91D4563`), `INDICATOR_RIGHT` (`0xF9C8D7FC`),
+    // and `HAZARD` (`0x45497C0D`) are mutually exclusive inside `0x0006C840`.
+    // Prefer `VEHICLE::_SET_LIGHTS_STATE` (`0x04AA1640`, priority 4 locked in `comp + 0x28`,
+    // immune to steering auto-cancel `0x04EC3E40`), clearing inactive channels before setting
+    // the active channel; fall back to `VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS` (`0x04A9D340`).
+    if let Some(ind_mode) = apply_ind {
+        let mut ind_dispatched = false;
+        if fn_set_lights_state != 0 {
+            // SAFETY: verified `VEHICLE::_SET_LIGHTS_STATE` impl `0x04AA1640`
+            // `(*const ScriptHandle, u32 light_hash, u8 on, u32 delay_mode, u32 delay_ms)`.
+            let f: extern "system" fn(*const ScriptHandle, u32, u8, u32, u32) =
+                unsafe { core::mem::transmute((base + fn_set_lights_state) as usize) };
+            match ind_mode {
+                IndicatorMode::Off => {
+                    f(&handle, LIGHT_HASH_HAZARD, 0, 0, 0);
+                    f(&handle, LIGHT_HASH_INDICATOR_LEFT, 0, 0, 0);
+                    f(&handle, LIGHT_HASH_INDICATOR_RIGHT, 0, 0, 0);
+                }
+                IndicatorMode::Left => {
+                    f(&handle, LIGHT_HASH_HAZARD, 0, 0, 0);
+                    f(&handle, LIGHT_HASH_INDICATOR_RIGHT, 0, 0, 0);
+                    f(&handle, LIGHT_HASH_INDICATOR_LEFT, 1, 0, 0);
+                }
+                IndicatorMode::Right => {
+                    f(&handle, LIGHT_HASH_HAZARD, 0, 0, 0);
+                    f(&handle, LIGHT_HASH_INDICATOR_LEFT, 0, 0, 0);
+                    f(&handle, LIGHT_HASH_INDICATOR_RIGHT, 1, 0, 0);
+                }
+                IndicatorMode::Hazard => {
+                    f(&handle, LIGHT_HASH_INDICATOR_LEFT, 0, 0, 0);
+                    f(&handle, LIGHT_HASH_INDICATOR_RIGHT, 0, 0, 0);
+                    f(&handle, LIGHT_HASH_HAZARD, 1, 0, 0);
+                }
+            }
+            ind_dispatched = true;
+        } else {
+            let fn_ind = resolve_rva(
+                rvas,
+                "veh_set_indicator_lights_h",
+                RVA_VEH_SET_INDICATOR_LIGHTS_H,
+            );
+            if fn_ind != 0 {
+                // SAFETY: verified `VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS(*const ScriptHandle, u8 is_left, u8 on)`
+                // (`0x04A9D340`, handler `0x04A938A0`: `1` = left `0xE91D4563`, `0` = right `0xF9C8D7FC`).
+                let f: extern "system" fn(*const ScriptHandle, u8, u8) =
+                    unsafe { core::mem::transmute((base + fn_ind) as usize) };
+                match ind_mode {
+                    IndicatorMode::Off => {
+                        f(&handle, 1, 0);
+                        f(&handle, 0, 0);
+                    }
+                    IndicatorMode::Left => {
+                        f(&handle, 0, 0);
+                        f(&handle, 1, 1);
+                    }
+                    IndicatorMode::Right => {
+                        f(&handle, 1, 0);
+                        f(&handle, 0, 1);
+                    }
+                    IndicatorMode::Hazard => {
+                        f(&handle, 1, 1);
+                        f(&handle, 0, 1);
+                    }
+                }
+                ind_dispatched = true;
+            }
+        }
+        if ind_dispatched {
+            let (l, r) = ind_mode.to_left_right();
+            report.indicator_left_applied = Some(l);
+            report.indicator_right_applied = Some(r);
+            any_light_channel_dispatched = true;
+        }
+    }
+
+    if any_light_channel_dispatched {
+        report.lights_readback = Some(read_vehicle_lights_raw(
+            gt,
+            base,
+            rvas,
+            veh_slab,
+            veh,
+            Some(handle),
+            None,
+        ));
+    }
+
+    // Brake lights: verified `VEHICLE::SET_VEHICLE_BRAKE_LIGHTS(&h, on)` (`0x05A17BC0`,
+    // handler `0x04A92030`, locks `0x6D5BC0DC` when `on=1`, unlocks via `0x0006D920` when `on=0`),
+    // falling back to `veh_set_brake_h` when disabled and `carinput` is inactive.
     let want_brake = (target.flags & vflag::BRAKE_LIGHTS) != 0;
     if let Some(on) = applied.brake_lights.step(want_brake) {
         let fn_brake_lights = resolve_rva(
@@ -1432,33 +1679,6 @@ pub fn apply_vehicle_status(
                 report.brake_lights_applied = Some(on);
             }
         }
-    }
-
-    // Indicators / hazards (optional `veh_set_indicator_lights_h`, 1 = left, 0 = right).
-    let fn_ind = resolve_rva(
-        rvas,
-        "veh_set_indicator_lights_h",
-        RVA_VEH_SET_INDICATOR_LIGHTS_H,
-    );
-    if let Some(on) = applied
-        .indicator_left
-        .step((target.flags & vflag::INDICATOR_LEFT) != 0)
-        && fn_ind != 0
-    {
-        let f: extern "system" fn(*const ScriptHandle, i32, u8) =
-            unsafe { core::mem::transmute((base + fn_ind) as usize) };
-        f(&handle, 1, u8::from(on));
-        report.indicator_left_applied = Some(on);
-    }
-    if let Some(on) = applied
-        .indicator_right
-        .step((target.flags & vflag::INDICATOR_RIGHT) != 0)
-        && fn_ind != 0
-    {
-        let f: extern "system" fn(*const ScriptHandle, i32, u8) =
-            unsafe { core::mem::transmute((base + fn_ind) as usize) };
-        f(&handle, 0, u8::from(on));
-        report.indicator_right_applied = Some(on);
     }
 
     // Siren boolean flag (`SET_VEHICLE_SIREN`).
@@ -1869,5 +2089,133 @@ mod tests {
             }
         );
         assert_eq!(doors.step(0, None, 4116.0), DoorChanges::default());
+
+        // Indefinite hold: even after 10 repeated game resets, DoorApply keeps re-asserting
+        // ONLY when readback differs, never giving up and never applying when readback matches!
+        assert_eq!(
+            doors.step(vdoor::FRONT_LEFT, None, 5000.0),
+            DoorChanges {
+                open_mask: vdoor::FRONT_LEFT,
+                shut_mask: 0,
+            }
+        );
+        let mut t = 6000.0;
+        for _ in 0..10 {
+            assert!(doors.needs_readback(vdoor::FRONT_LEFT, t));
+            assert_eq!(
+                doors.step(vdoor::FRONT_LEFT, Some(0), t),
+                DoorChanges {
+                    open_mask: vdoor::FRONT_LEFT,
+                    shut_mask: 0,
+                }
+            );
+            t += STATUS_DOOR_CHECK_MS;
+        }
+        // Matching readback emits zero calls
+        assert_eq!(
+            doors.step(vdoor::FRONT_LEFT, Some(vdoor::FRONT_LEFT), t),
+            DoorChanges::default()
+        );
+    }
+
+    #[test]
+    fn reassert_edge_hold_keeps_reapplying_indefinitely_only_on_mismatch() {
+        let mut edge = ReassertEdge::default();
+
+        // First sight applies once
+        assert_eq!(
+            edge.step_hold(true, None, 100.0, STATUS_HOLD_CHECK_MS),
+            Some(true)
+        );
+        // Inside check window: NEVER re-applies every frame
+        for dt in [16.0, 50.0, 100.0, 249.0] {
+            assert!(!edge.needs_hold_readback(true, 100.0 + dt, STATUS_HOLD_CHECK_MS));
+            assert_eq!(
+                edge.step_hold(true, Some(false), 100.0 + dt, STATUS_HOLD_CHECK_MS),
+                None
+            );
+        }
+
+        // Streaming not ready (`live = None`) at check window -> no blind spam
+        assert!(edge.needs_hold_readback(true, 350.0, STATUS_HOLD_CHECK_MS));
+        assert_eq!(
+            edge.step_hold(true, None, 350.0, STATUS_HOLD_CHECK_MS),
+            None
+        );
+
+        // Matching readback -> zero setter calls
+        assert_eq!(
+            edge.step_hold(true, Some(true), 600.0, STATUS_HOLD_CHECK_MS),
+            None
+        );
+
+        // Even if game AI/auto-light resets lights 12 times in a row (> STATUS_REASSERT_MAX_TRIES),
+        // `step_hold` NEVER gives up and re-applies once per check interval!
+        let mut t = 850.0;
+        for _ in 0..12 {
+            assert!(edge.needs_hold_readback(true, t, STATUS_HOLD_CHECK_MS));
+            assert_eq!(
+                edge.step_hold(true, Some(false), t, STATUS_HOLD_CHECK_MS),
+                Some(true)
+            );
+            // Immediately next frame: quiet!
+            assert_eq!(
+                edge.step_hold(true, Some(false), t + 16.0, STATUS_HOLD_CHECK_MS),
+                None
+            );
+            t += STATUS_HOLD_CHECK_MS;
+        }
+
+        // Once readback matches again -> completely silent!
+        assert_eq!(
+            edge.step_hold(true, Some(true), t, STATUS_HOLD_CHECK_MS),
+            None
+        );
+        // Edge to false applies immediately!
+        assert_eq!(
+            edge.step_hold(false, None, t + 16.0, STATUS_HOLD_CHECK_MS),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn indicator_apply_handles_left_right_hazard_edges_and_auto_cancel_hold() {
+        let mut ind = IndicatorApply::default();
+
+        // Fresh copy starts Off -> zero calls on spawn
+        assert_eq!(ind.step(IndicatorMode::Off, None, 0.0), None);
+        assert_eq!(ind.step(IndicatorMode::Off, None, 16.0), None);
+
+        // Left indicator turns on immediately
+        assert_eq!(
+            ind.step(IndicatorMode::Left, None, 100.0),
+            Some(IndicatorMode::Left)
+        );
+        // Quiet within hold check interval
+        assert_eq!(ind.step(IndicatorMode::Left, Some(IndicatorMode::Off), 200.0), None);
+        // Matching readback at check interval -> zero calls
+        assert!(ind.needs_readback(IndicatorMode::Left, 350.0));
+        assert_eq!(ind.step(IndicatorMode::Left, Some(IndicatorMode::Left), 350.0), None);
+        // Game steering auto-cancel turned it off -> re-applies Left!
+        assert_eq!(
+            ind.step(IndicatorMode::Left, Some(IndicatorMode::Off), 600.0),
+            Some(IndicatorMode::Left)
+        );
+
+        // Switch directly Left -> Hazard -> Right -> Off (each applies once immediately)
+        assert_eq!(
+            ind.step(IndicatorMode::Hazard, None, 616.0),
+            Some(IndicatorMode::Hazard)
+        );
+        assert_eq!(ind.step(IndicatorMode::Hazard, None, 632.0), None);
+        assert_eq!(
+            ind.step(IndicatorMode::Right, None, 650.0),
+            Some(IndicatorMode::Right)
+        );
+        assert_eq!(
+            ind.step(IndicatorMode::Off, None, 700.0),
+            Some(IndicatorMode::Off)
+        );
+        assert_eq!(ind.step(IndicatorMode::Off, Some(IndicatorMode::Off), 950.0), None);
     }
 }

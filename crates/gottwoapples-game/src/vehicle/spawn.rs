@@ -34,19 +34,16 @@ use crate::rva::RvaTable;
 use crate::vehicle::apply::write_neutral_car_inputs;
 use crate::vehicle::math::{basis_from_quat, heading_rad_from_quat, normalize_quat};
 use crate::vehicle::{
-    OFF_VEH_DOOR_LOCK_BITSET, OFF_VEH_DOOR_LOCK_FLAGS, OFF_VEH_DOOR_LOCK_FLAGS61,
-    OFF_VEH_DOOR_LOCK_FLAGS63, OFF_VEH_DOOR_LOCK_OVERRIDE, OFF_VEH_ENTRY_STATE,
-    OFF_VEH_SEAT_MGR_BLOCK_ENTRY, OFF_VEH_SEAT_MGR_FLAGS10, OFF_VEH_SEAT_MGR_FLAGS14,
-    OFF_VEH_SEAT_MGR_LOCK, OFF_VEH_VAR_COMP_FLAGS, POPTYPE_PERMANENT, POPTYPE_RANDOM_WANDER,
-    RVA_CHEAT_VEHICLE_HANDLE, RVA_DESTROY_ENTITY, RVA_GET_DAMAGE_PROOF_COMP,
-    RVA_GET_ENTITY_FROM_HANDLE, RVA_GET_MODEL_ID_FROM_HASH64,
-    RVA_GET_OR_CREATE_DAMAGE_PROOF_COMP, RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_SEAT_MGR,
-    RVA_GET_VEH_VARIATION_COMP_FAST, RVA_HAS_MODEL_LOADED, RVA_RELEASE_MODEL_REQUEST,
-    RVA_REQUEST_MODEL_BY_ID, RVA_SET_DAMAGE_PROOF_COMP_FLAG, RVA_SET_ENTITY_DAMAGE_PROOF,
-    RVA_SET_VEHICLE_AS_NO_LONGER_NEEDED_H, RVA_SPAWN_CHEAT_VEHICLE, RVA_SUBMIT_VEHICLE_CREATE,
-    RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS, RVA_VEH_DELETE_RECORD, RVA_VEH_DOOR_LOCK_SET_STATE,
-    RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_POPULATION_BUDGET_MGR,
-    RVA_VEH_SET_DOORS_LOCKED_DIRECT, classify, ecs_comp, read_entity_id, resolve_rva,
+    OFF_VEH_ENTRY_STATE, OFF_VEH_SEAT_MGR_BLOCK_ENTRY, OFF_VEH_SEAT_MGR_FLAGS10,
+    OFF_VEH_SEAT_MGR_FLAGS14, OFF_VEH_SEAT_MGR_LOCK, OFF_VEH_VAR_COMP_FLAGS, POPTYPE_PERMANENT,
+    POPTYPE_RANDOM_WANDER, RVA_CHEAT_VEHICLE_HANDLE, RVA_DESTROY_ENTITY, RVA_GET_DAMAGE_PROOF_COMP,
+    RVA_GET_ENTITY_FROM_HANDLE, RVA_GET_MODEL_ID_FROM_HASH64, RVA_GET_OR_CREATE_DAMAGE_PROOF_COMP,
+    RVA_GET_VEH_SEAT_MGR, RVA_GET_VEH_VARIATION_COMP_FAST, RVA_HAS_MODEL_LOADED,
+    RVA_RELEASE_MODEL_REQUEST, RVA_REQUEST_MODEL_BY_ID, RVA_SET_DAMAGE_PROOF_COMP_FLAG,
+    RVA_SET_ENTITY_DAMAGE_PROOF, RVA_SET_VEHICLE_AS_NO_LONGER_NEEDED_H, RVA_SPAWN_CHEAT_VEHICLE,
+    RVA_SUBMIT_VEHICLE_CREATE, RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS, RVA_VEH_DELETE_RECORD,
+    RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_POPULATION_BUDGET_MGR, RVA_VEH_SET_LOCK_FLAG,
+    classify, ecs_comp, read_entity_id, resolve_rva,
 };
 
 /// Maximum concurrent `submit_vehicle_create` requests in flight.
@@ -568,69 +565,21 @@ pub fn unlock_vehicle_copy_safe(
     }
     let is_road = classify(veh, veh_slab, rvas).is_road_or_bike();
 
-    // Layer 1: Door-lock API & component flags
-    let fn_doors_direct = resolve_rva(
-        rvas,
-        "veh_set_doors_locked_direct",
-        RVA_VEH_SET_DOORS_LOCKED_DIRECT,
-    );
-    if fn_doors_direct != 0 {
-        // SAFETY: verified `SET_VEHICLE_DOORS_LOCKED(CVehicle*, 1 = UNLOCKED)`.
-        let f: extern "system" fn(u64, u32) =
-            unsafe { core::mem::transmute((base + fn_doors_direct) as usize) };
-        f(veh, 1);
-    }
-    if let Some(dc) = ecs_comp(
-        gt,
-        base,
-        rvas,
-        resolve_rva(rvas, "get_veh_door_lock_comp", RVA_GET_VEH_DOOR_LOCK_COMP),
-        veh_slab,
-        veh,
-    ) {
-        let off_bs = resolve_rva(rvas, "veh_door_lock_bitset_off", OFF_VEH_DOOR_LOCK_BITSET);
-        if off_bs != 0 && veh_read::<u64>((dc + off_bs) as usize).unwrap_or(0) != 0 {
-            let _ = veh_write::<u64>((dc + off_bs) as usize, 0);
-        }
-        let off_ov = resolve_rva(rvas, "veh_door_lock_override_off", OFF_VEH_DOOR_LOCK_OVERRIDE);
-        if off_ov != 0 && veh_read::<u64>((dc + off_ov) as usize).unwrap_or(0) != 0 {
-            let _ = veh_write::<u64>((dc + off_ov) as usize, 0);
-        }
-        let off_61 = resolve_rva(rvas, "veh_door_lock_flags61_off", OFF_VEH_DOOR_LOCK_FLAGS61);
-        if off_61 != 0
-            && let Some(b) = veh_read::<u8>((dc + off_61) as usize)
-            && (b & 0x0A) != 0
-        {
-            let _ = veh_write::<u8>((dc + off_61) as usize, b & !0x0A);
-        }
-        let off_63 = resolve_rva(rvas, "veh_door_lock_flags63_off", OFF_VEH_DOOR_LOCK_FLAGS63);
-        if off_63 != 0
-            && let Some(b) = veh_read::<u8>((dc + off_63) as usize)
-            && (b & 0x42) != 0
-        {
-            let _ = veh_write::<u8>((dc + off_63) as usize, b & !0x42);
-        }
-        let fn_lock_state = resolve_rva(
-            rvas,
-            "veh_door_lock_set_state",
-            RVA_VEH_DOOR_LOCK_SET_STATE,
-        );
-        if fn_lock_state != 0 {
-            // SAFETY: verified 4-arg `veh_door_lock_set_state(lock_comp, 0, 0, 0)`.
-            let f: extern "system" fn(u64, u8, u8, u8) =
-                unsafe { core::mem::transmute((base + fn_lock_state) as usize) };
-            f(dc, 0, 0, 0);
-        }
-        let off_fl = resolve_rva(rvas, "veh_door_lock_flags_off", OFF_VEH_DOOR_LOCK_FLAGS);
-        if off_fl != 0
-            && let Some(cur) = veh_read::<u32>((dc + off_fl) as usize)
-        {
-            // Keep bits 0..5 (headlight/siren bits), clear door lock bits 6..7.
-            let unlocked = cur & !0xC0;
-            if unlocked != cur {
-                let _ = veh_write::<u32>((dc + off_fl) as usize, unlocked);
-            }
-        }
+    // Layer 1: Real `VEHICLE::SET_VEHICLE_DOORS_LOCKED(&ScriptHandle, 1 = UNLOCKED)`
+    // (`veh_set_lock_flag` `0x00FC4FD0`, handler `0x04A92FE0` -> door-lock comp `0x000F7490`).
+    // NOTE: Do NOT touch `get_veh_door_lock_comp` (`0x04E9DBE0`, which is actually
+    // `CVehicleLightsComponent`), `veh_set_doors_locked_direct` (`0x04A9D2E0`, actually
+    // `SET_VEHICLE_INTERIORLIGHT`), or `veh_door_lock_set_state` (`0x019B8030`, actually
+    // `SetSirenState`) — writing those wipes headlights, indicators, and sirens!
+    let fn_doors_locked = resolve_rva(rvas, "veh_set_lock_flag", RVA_VEH_SET_LOCK_FLAG);
+    if fn_doors_locked != 0
+        && let Some(h) = get_script_handle(gt, base, rvas, veh)
+    {
+        // SAFETY: verified `VEHICLE::SET_VEHICLE_DOORS_LOCKED(*const ScriptHandle, u32 lock_state)`
+        // (`0x00FC4FD0`, lock-free, game-thread safe).
+        let f: extern "system" fn(*const ScriptHandle, u32) =
+            unsafe { core::mem::transmute((base + fn_doors_locked) as usize) };
+        f(&h, 1);
     }
 
     // Layer 2: Seat manager exclusive-driver & entry-lock flags
