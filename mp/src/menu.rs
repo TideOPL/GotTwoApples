@@ -8,8 +8,9 @@
 
 use gottwoapples_mp_proto::MP_VERSION;
 use gottwoapples_mp_ui::{
-    ConfirmDialog, Hud, InputEvent, InputState, Menu, MenuItem, MenuItemKind, MenuPage, PressTimer,
-    TextInputField, UiAction, UiState, handle_ui_input,
+    ConfirmDialog, Hud, InputEvent, InputState, Menu, MenuAnchor, MenuItem, MenuItemKind,
+    MenuPage, PressTimer, ServerEntry as UiServerEntry, TextInputField, UiAction, UiState,
+    handle_ui_input,
 };
 
 use crate::config::{
@@ -32,6 +33,8 @@ pub struct BrowserRow {
     pub max_players: u16,
     pub mp_version: String,
     pub address: String,
+    pub uses_tunnel: bool,
+    pub region: String,
     pub is_full: bool,
     pub version_mismatch: bool,
     pub label: String,
@@ -45,6 +48,11 @@ pub fn format_browser_row(entry: &MasterServerEntry) -> BrowserRow {
     }
     let host_name = sanitize_display_text(&entry.host_name, MAX_DISPLAY_CHARS);
     let mp_version = sanitize_display_text(&entry.mp_version, MAX_DISPLAY_CHARS);
+    let region = entry
+        .region
+        .as_deref()
+        .map(|r| sanitize_display_text(r, 16))
+        .unwrap_or_default();
     let is_full = entry.max_players == 0 || entry.players >= entry.max_players;
     let version_mismatch = !mp_version.is_empty() && mp_version != MP_VERSION;
 
@@ -68,6 +76,8 @@ pub fn format_browser_row(entry: &MasterServerEntry) -> BrowserRow {
         max_players: entry.max_players,
         mp_version,
         address: entry.address.clone(),
+        uses_tunnel: entry.uses_tunnel,
+        region,
         is_full,
         version_mismatch,
         label,
@@ -85,6 +95,10 @@ pub const PUBLIC_NO_TUNNEL_MESSAGE: &str =
 pub const KICKED_BY_HOST_REASON: &str = "You were kicked by the host.";
 
 const MAX_PLAYERS_CHOICES: &[u8] = &[2, 4, 8, 12, 16, 32];
+
+const UI_OFFSET_STEPS: [i8; 17] = [
+    -40, -35, -30, -25, -20, -15, -10, -5, 0, 5, 10, 15, 20, 25, 30, 35, 40,
+];
 
 /// Live diagnostics shown on the About page.
 #[derive(Clone, Debug, PartialEq)]
@@ -669,10 +683,8 @@ impl MpMenuController {
                     if let Some(idx) = parse_browser_server_item_id(other)
                         && let Some(row) = self.browser_rows.get(idx).cloned()
                         && !row.is_full
-                        && let Err(err) = self.request_join_address(&row.address, fx)
                     {
-                        self.browser_error = Some(err);
-                        self.sync_browser_page();
+                        self.join_browser_address(&row.address, fx);
                     }
                 }
             },
@@ -794,7 +806,31 @@ impl MpMenuController {
                 }
             }
             UiAction::ChoiceChanged { id, index, .. } => {
-                if id == "settings_max_players"
+                if id == "settings_ui_anchor"
+                    && let Some(&anchor) = MenuAnchor::ALL.get(index)
+                    && self.config.ui_anchor != anchor
+                {
+                    self.config.ui_anchor = anchor;
+                    let placement = self.config.menu_placement();
+                    self.ui.set_menu_placement(placement);
+                    fx.save_config = true;
+                } else if id == "settings_ui_offset_x"
+                    && let Some(&pct) = UI_OFFSET_STEPS.get(index)
+                    && self.config.ui_offset_x != pct
+                {
+                    self.config.ui_offset_x = pct;
+                    let placement = self.config.menu_placement();
+                    self.ui.set_menu_placement(placement);
+                    fx.save_config = true;
+                } else if id == "settings_ui_offset_y"
+                    && let Some(&pct) = UI_OFFSET_STEPS.get(index)
+                    && self.config.ui_offset_y != pct
+                {
+                    self.config.ui_offset_y = pct;
+                    let placement = self.config.menu_placement();
+                    self.ui.set_menu_placement(placement);
+                    fx.save_config = true;
+                } else if id == "settings_max_players"
                     && let Some(&n) = MAX_PLAYERS_CHOICES.get(index)
                     && self.config.max_players != n
                 {
@@ -815,7 +851,24 @@ impl MpMenuController {
                     self.set_toggle_value("settings", "settings_public", false);
                 }
             }
-            UiAction::ServerSelected(_) => {}
+            UiAction::ServerSelected(entry) => {
+                if !entry.is_full {
+                    self.join_browser_address(&entry.address, fx);
+                }
+            }
+        }
+    }
+
+    fn join_browser_address(&mut self, address: &str, fx: &mut MenuSideEffects) {
+        match self.request_join_address(address, fx) {
+            Ok(()) => {
+                self.ui.with_menu_mut(Menu::close_menu);
+                fx.menu_closed = true;
+            }
+            Err(err) => {
+                self.browser_error = Some(err);
+                self.sync_browser_page();
+            }
         }
     }
 
@@ -874,9 +927,26 @@ impl MpMenuController {
         items.push(MenuItem::action("browser_refresh", "Refresh"));
         items.push(MenuItem::label("browser_status", status_text, ""));
         for (idx, row) in self.browser_rows.iter().enumerate() {
+            let ui_entry = UiServerEntry::new(
+                &row.name,
+                &row.address,
+                row.players,
+                row.max_players,
+                0,
+            )
+            .with_host_name(&row.host_name)
+            .with_region(&row.region)
+            .with_uses_tunnel(row.uses_tunnel)
+            .with_mp_version(&row.mp_version)
+            .with_is_full(row.is_full)
+            .with_version_mismatch(row.version_mismatch);
             items.push(
-                MenuItem::action(browser_server_item_id(idx), &row.label)
-                    .with_enabled(!row.is_full),
+                MenuItem::server_row_with_label(
+                    browser_server_item_id(idx),
+                    &row.label,
+                    ui_entry,
+                )
+                .with_enabled(!row.is_full),
             );
         }
 
@@ -1241,6 +1311,23 @@ fn max_players_choice_index(max_players: u8) -> usize {
         .unwrap_or(2) // default index 2 => 8 players
 }
 
+fn format_offset_pct(pct: i8) -> String {
+    if pct > 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
+    }
+}
+
+fn ui_offset_choice_index(pct: i8) -> usize {
+    UI_OFFSET_STEPS
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &step)| (i16::from(step) - i16::from(pct)).abs())
+        .map(|(i, _)| i)
+        .unwrap_or(8) // 0%
+}
+
 fn build_mp_menu(
     config: &MpConfig,
     preview_hud: bool,
@@ -1328,6 +1415,7 @@ fn build_mp_menu(
     .with_wide(true);
 
     let max_player_labels: Vec<String> = MAX_PLAYERS_CHOICES.iter().map(u8::to_string).collect();
+    let offset_labels: Vec<String> = UI_OFFSET_STEPS.iter().copied().map(format_offset_pct).collect();
     let settings = MenuPage::new(
         "settings",
         "Settings",
@@ -1341,6 +1429,30 @@ fn build_mp_menu(
             MenuItem::toggle("settings_tunnel", "Cloudflare Tunnel", config.use_tunnel),
             MenuItem::toggle("settings_preview_hud", "Preview HUD", preview_hud),
             MenuItem::toggle("settings_profiler", "Profiler", config.profile),
+            MenuItem::choice(
+                "settings_ui_anchor",
+                "Menu Position",
+                MenuAnchor::ALL
+                    .iter()
+                    .map(|a| a.display_name().to_owned())
+                    .collect(),
+                MenuAnchor::ALL
+                    .iter()
+                    .position(|&a| a == config.ui_anchor)
+                    .unwrap_or(4),
+            ),
+            MenuItem::choice(
+                "settings_ui_offset_x",
+                "Menu X Offset",
+                offset_labels.clone(),
+                ui_offset_choice_index(config.ui_offset_x),
+            ),
+            MenuItem::choice(
+                "settings_ui_offset_y",
+                "Menu Y Offset",
+                offset_labels,
+                ui_offset_choice_index(config.ui_offset_y),
+            ),
             MenuItem::toggle(
                 "settings_empty_world",
                 "Empty World (no traffic / NPCs)",
@@ -1417,6 +1529,7 @@ fn build_mp_menu(
         settings,
         about_page,
     ])
+    .with_placement(config.menu_placement())
 }
 
 #[cfg(test)]
@@ -2306,7 +2419,8 @@ mod tests {
         ctrl.handle_event(InputEvent::Down);
         assert_eq!(ctrl.ui.menu.page("browser").unwrap().selected, 3);
 
-        // Selecting Tide's session joins via the exact Join by Link path and updates last_server.
+        // Selecting Tide's session joins via the exact Join by Link path, updates last_server,
+        // and closes the menu for a fluid transition.
         let fx_join = ctrl.handle_event(InputEvent::Select);
         assert_eq!(
             fx_join.session_action,
@@ -2315,18 +2429,23 @@ mod tests {
             ))
         );
         assert!(fx_join.save_config);
+        assert!(fx_join.menu_closed);
+        assert!(!ctrl.ui.menu.is_open());
         assert_eq!(
             ctrl.config.last_server,
             "https://tide-room.trycloudflare.com"
         );
 
-        // Down to Older Build and select -> joins direct IP:port.
+        // Reopen menu, move down to Older Build, and select -> joins direct IP:port and closes.
+        ctrl.handle_event(InputEvent::ToggleOpen);
         ctrl.handle_event(InputEvent::Down);
         let fx_direct = ctrl.handle_event(InputEvent::Select);
         assert_eq!(
             fx_direct.session_action,
             Some(MenuSessionAction::Join("203.0.113.5:27460".into()))
         );
+        assert!(fx_direct.menu_closed);
+        assert!(!ctrl.ui.menu.is_open());
 
         // Cap at 30 rows while preserving master's exact order.
         let many: Vec<MasterServerEntry> = (0..45)
@@ -2413,5 +2532,110 @@ mod tests {
                 .iter()
                 .any(|i| i.id == "host_browser")
         );
+    }
+
+    #[test]
+    fn ui_position_settings_apply_live_and_shift_layout() {
+        let mut ctrl = test_controller();
+        assert_eq!(ctrl.config.ui_anchor, MenuAnchor::Left);
+        assert_eq!(ctrl.ui.menu.placement.anchor, MenuAnchor::Left);
+        assert_eq!(ctrl.config.ui_offset_y, -25);
+        assert_eq!(ctrl.ui.menu.placement.offset_y_pct, -25);
+
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        assert!(ctrl.ui.menu.push_page("settings"));
+
+        let atlas = FontAtlas::builtin();
+        let left_rect = build_layout(&ctrl.ui, &atlas, 1920, 1080)
+            .menu_panel
+            .expect("left panel");
+
+        // Jump to Menu Position and switch Left -> Center.
+        let anchor_idx = ctrl
+            .ui
+            .menu
+            .page("settings")
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id == "settings_ui_anchor")
+            .unwrap();
+        ctrl.ui.menu.page_mut("settings").unwrap().selected = anchor_idx;
+
+        let g_before = ctrl.ui.generation();
+        let fx_anchor = ctrl.handle_event(InputEvent::Right);
+        assert!(fx_anchor.save_config);
+        assert_eq!(ctrl.config.ui_anchor, MenuAnchor::Center);
+        assert_eq!(ctrl.ui.menu.placement.anchor, MenuAnchor::Center);
+        assert!(ctrl.ui.generation() > g_before);
+
+        let center_rect = build_layout(&ctrl.ui, &atlas, 1920, 1080)
+            .menu_panel
+            .expect("center panel");
+        assert!(
+            center_rect.x > left_rect.x,
+            "Center anchor ({}) should sit right of Left ({})",
+            center_rect.x,
+            left_rect.x
+        );
+
+        // Down to Menu X Offset (0% -> +5%) and Menu Y Offset (-25% -> -20%).
+        ctrl.handle_event(InputEvent::Down);
+        let fx_ox = ctrl.handle_event(InputEvent::Right);
+        assert!(fx_ox.save_config);
+        assert_eq!(ctrl.config.ui_offset_x, 5);
+
+        ctrl.handle_event(InputEvent::Down);
+        let fx_oy = ctrl.handle_event(InputEvent::Right);
+        assert!(fx_oy.save_config);
+        assert_eq!(ctrl.config.ui_offset_y, -20);
+
+        let shifted_rect = build_layout(&ctrl.ui, &atlas, 1920, 1080)
+            .menu_panel
+            .expect("offset panel");
+        assert!(shifted_rect.y > center_rect.y);
+    }
+
+    #[test]
+    fn revamp_server_browser_renders_structured_rows_within_quad_cap() {
+        let mut ctrl = test_controller();
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        ctrl.handle_event(InputEvent::Select);
+        assert_eq!(ctrl.ui.menu.current_page_id(), "browser");
+
+        ctrl.apply_browser_result(Ok(vec![
+            MasterServerEntry {
+                server_id: "01".into(),
+                name: "Vice City RP".into(),
+                host_name: "Tide".into(),
+                players: 14,
+                max_players: 32,
+                mp_version: MP_VERSION.into(),
+                proto_version: 3,
+                address: "https://vice-rp.trycloudflare.com".into(),
+                uses_tunnel: true,
+                region: Some("NA".into()),
+                last_seen: 1_700_000_000,
+            },
+            MasterServerEntry {
+                server_id: "02".into(),
+                name: "Free Roam EU".into(),
+                host_name: "Alex".into(),
+                players: 8,
+                max_players: 8,
+                mp_version: MP_VERSION.into(),
+                proto_version: 3,
+                address: "203.0.113.9:27460".into(),
+                uses_tunnel: false,
+                region: Some("EU".into()),
+                last_seen: 1_700_000_000,
+            },
+        ]));
+
+        let atlas = FontAtlas::builtin();
+        let out = build_layout(&ctrl.ui, &atlas, 1920, 1080);
+        let panel = out.menu_panel.expect("browser panel");
+        assert!(panel.w >= 700.0);
+        assert!(out.quads.len() <= gottwoapples_mp_ui::MAX_QUADS);
     }
 }

@@ -25,7 +25,7 @@ pub const MAX_NAMEPLATES: usize = 32;
 pub const MAX_NAMEPLATE_LABEL_CHARS: usize = 24;
 
 /// Maximum glyph quads dedicated to world nameplates so HUD and menu always
-/// retain ample headroom within `MAX_QUADS` (512).
+/// retain ample headroom within `MAX_QUADS` (2048).
 pub const MAX_NAMEPLATE_QUADS: usize = 160;
 
 /// Milliseconds without a `MainTick` publish before cached nameplates auto-hide

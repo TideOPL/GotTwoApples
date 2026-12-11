@@ -56,6 +56,108 @@ impl Hud {
     }
 }
 
+/// Screen anchor preset for placing the F11 MP menu on-screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuAnchor {
+    #[default]
+    TopLeft,
+    TopCenter,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl MenuAnchor {
+    pub const ALL: [MenuAnchor; 9] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::Left,
+        Self::Center,
+        Self::Right,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopCenter => "top-center",
+            Self::TopRight => "top-right",
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomCenter => "bottom-center",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top-Left",
+            Self::TopCenter => "Top-Center",
+            Self::TopRight => "Top-Right",
+            Self::Left => "Left",
+            Self::Center => "Center",
+            Self::Right => "Right",
+            Self::BottomLeft => "Bottom-Left",
+            Self::BottomCenter => "Bottom-Center",
+            Self::BottomRight => "Bottom-Right",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match norm.as_str() {
+            "topleft" => Some(Self::TopLeft),
+            "topcenter" | "topmiddle" | "top" => Some(Self::TopCenter),
+            "topright" => Some(Self::TopRight),
+            "left" | "centerleft" | "middleleft" => Some(Self::Left),
+            "center" | "middle" => Some(Self::Center),
+            "right" | "centerright" | "middleright" => Some(Self::Right),
+            "bottomleft" => Some(Self::BottomLeft),
+            "bottomcenter" | "bottommiddle" | "bottom" => Some(Self::BottomCenter),
+            "bottomright" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+}
+
+/// Minimum allowed fine screen offset percentage for [`MenuPlacement`].
+pub const MIN_OFFSET_PCT: i8 = -40;
+
+/// Maximum allowed fine screen offset percentage for [`MenuPlacement`].
+pub const MAX_OFFSET_PCT: i8 = 40;
+
+/// On-screen anchor and percentage offset controlling where the menu panel sits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MenuPlacement {
+    pub anchor: MenuAnchor,
+    pub offset_x_pct: i8,
+    pub offset_y_pct: i8,
+}
+
+impl MenuPlacement {
+    pub fn new(anchor: MenuAnchor, offset_x_pct: i8, offset_y_pct: i8) -> Self {
+        Self {
+            anchor,
+            offset_x_pct: offset_x_pct.clamp(MIN_OFFSET_PCT, MAX_OFFSET_PCT),
+            offset_y_pct: offset_y_pct.clamp(MIN_OFFSET_PCT, MAX_OFFSET_PCT),
+        }
+    }
+}
+
 /// One row in the scrolling Server Browser list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerEntry {
@@ -64,6 +166,12 @@ pub struct ServerEntry {
     pub players: u16,
     pub max_players: u16,
     pub ping_ms: u32,
+    pub host_name: String,
+    pub region: String,
+    pub uses_tunnel: bool,
+    pub mp_version: String,
+    pub is_full: bool,
+    pub version_mismatch: bool,
 }
 
 impl ServerEntry {
@@ -80,7 +188,43 @@ impl ServerEntry {
             players,
             max_players,
             ping_ms,
+            host_name: String::new(),
+            region: String::new(),
+            uses_tunnel: false,
+            mp_version: String::new(),
+            is_full: false,
+            version_mismatch: false,
         }
+    }
+
+    pub fn with_host_name(mut self, host_name: impl Into<String>) -> Self {
+        self.host_name = host_name.into();
+        self
+    }
+
+    pub fn with_region(mut self, region: impl Into<String>) -> Self {
+        self.region = region.into();
+        self
+    }
+
+    pub fn with_uses_tunnel(mut self, uses_tunnel: bool) -> Self {
+        self.uses_tunnel = uses_tunnel;
+        self
+    }
+
+    pub fn with_mp_version(mut self, mp_version: impl Into<String>) -> Self {
+        self.mp_version = mp_version.into();
+        self
+    }
+
+    pub fn with_is_full(mut self, is_full: bool) -> Self {
+        self.is_full = is_full;
+        self
+    }
+
+    pub fn with_version_mismatch(mut self, version_mismatch: bool) -> Self {
+        self.version_mismatch = version_mismatch;
+        self
     }
 
     /// Plain right-aligned column text: `"3/8  46 ms"`.
@@ -453,6 +597,21 @@ impl MenuItem {
         }
     }
 
+    /// Creates a `ServerRow` keeping an explicit formatted `label` (used for Classic compatibility)
+    /// while attaching structured `ServerEntry` metadata for the Revamp Server Browser.
+    pub fn server_row_with_label(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        entry: ServerEntry,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            enabled: true,
+            kind: MenuItemKind::ServerRow(entry),
+        }
+    }
+
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
@@ -487,7 +646,13 @@ impl MenuItem {
             }),
             MenuItemKind::Choice { options, selected } => options.get(*selected).cloned(),
             MenuItemKind::TextInput(_) => None,
-            MenuItemKind::ServerRow(entry) => Some(entry.summary_right()),
+            MenuItemKind::ServerRow(entry) => {
+                if self.label == entry.name {
+                    Some(entry.summary_right())
+                } else {
+                    None
+                }
+            }
         }
     }
 }
@@ -620,10 +785,11 @@ pub enum UiAction {
     Cancelled(String),
 }
 
-/// Retained multi-page plain MP menu with optional modal confirm dialog.
+/// Retained multi-page MP menu with on-screen placement and modal confirm dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Menu {
     pub open: bool,
+    pub placement: MenuPlacement,
     pub pages: Vec<MenuPage>,
     pub page_stack: Vec<String>,
     pub confirm_dialog: Option<ConfirmDialog>,
@@ -644,10 +810,16 @@ impl Menu {
             .unwrap_or_else(|| "root".into());
         Self {
             open: false,
+            placement: MenuPlacement::default(),
             pages,
             page_stack: vec![root],
             confirm_dialog: None,
         }
+    }
+
+    pub fn with_placement(mut self, placement: MenuPlacement) -> Self {
+        self.placement = placement;
+        self
     }
 
     /// Builds the canonical plain GotTwoApples MP menu:
@@ -942,6 +1114,17 @@ impl UiState {
     /// Clears HUD text (e.g. on disconnect).
     pub fn clear_hud(&mut self) -> bool {
         self.set_hud(Hud::default())
+    }
+
+    /// Updates menu on-screen placement, bumping generation on change.
+    pub fn set_menu_placement(&mut self, placement: MenuPlacement) -> bool {
+        if self.menu.placement != placement {
+            self.menu.placement = placement;
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
     }
 
     /// Mutates the menu and bumps generation if anything changed.

@@ -6,13 +6,13 @@ pub const ATLAS_WIDTH: u32 = 256;
 pub const ATLAS_HEIGHT: u32 = 128;
 pub const ATLAS_BYTE_SIZE: usize = (ATLAS_WIDTH as usize) * (ATLAS_HEIGHT as usize);
 
-/// Maximum quads per draw call (`512 × 32 B = 16 KiB` per ring slot; 4 slots = 64 KiB total).
-pub const MAX_QUADS: usize = 512;
+/// Maximum quads per draw call (`2048 × 32 B = 64 KiB` per ring slot; 4 slots = 256 KiB total).
+pub const MAX_QUADS: usize = 2048;
 
 /// Number of frame-in-flight slots in the persistently mapped instance upload ring.
 pub const INSTANCE_RING_SLOTS: usize = 4;
 
-/// Total size in bytes of the persistently mapped instance upload ring (`64 KiB`).
+/// Total size in bytes of the persistently mapped instance upload ring (`256 KiB`).
 pub const INSTANCE_RING_BYTES: usize =
     INSTANCE_RING_SLOTS * MAX_QUADS * core::mem::size_of::<QuadInstance>();
 
@@ -74,7 +74,7 @@ pub struct QuadInstance {
 }
 
 const _: () = assert!(core::mem::size_of::<QuadInstance>() == 32);
-const _: () = assert!(INSTANCE_RING_BYTES == 65_536);
+const _: () = assert!(INSTANCE_RING_BYTES == 262_144);
 
 impl QuadInstance {
     #[inline]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal D3D12 instanced overlay renderer:
 //! - One `256 × 128` `DXGI_FORMAT_R8_UNORM` glyph atlas (32 KiB) uploaded ONCE at init.
-//! - One persistently mapped `64 KiB` instance upload ring (`4 × 512 × 32 B`).
+//! - One persistently mapped `256 KiB` instance upload ring (`4 × 2048 × 32 B`).
 //! - One PSO (per swapchain RTV format) and ONE `DrawInstanced(4, N, 0, 0)` per frame.
 //! - Zero work when nothing is shown (atomic `quad_count` / `wants_draw` check).
 //! - Full SDR UNORM, SDR sRGB, scRGB FP16 HDR, and HDR10 PQ format handling.
@@ -296,7 +296,7 @@ mod d3d12_impl {
         rtv_heap: ID3D12DescriptorHeap,
         rtv_step: u32,
         rtv_cursor: u32,
-        /// Keeps the persistently mapped 64 KiB upload ring resource alive for `ring_mapped`/`ring_gpu_va`.
+        /// Keeps the persistently mapped 256 KiB upload ring resource alive for `ring_mapped`/`ring_gpu_va`.
         _ring_buf: ID3D12Resource,
         ring_mapped: *mut u8,
         ring_gpu_va: u64,

@@ -6,7 +6,7 @@
 //! - **Model & Input ([`model`], [`input`]):** Pure-Rust retained [`Hud`], multi-page [`Menu`],
 //!   scrolling server browser, text-input field, modal [`ConfirmDialog`], and deterministic [`PressTimer`].
 //! - **Layout ([`layout`]):** Resolution-scaled pure-Rust pass emitting [`QuadInstance`]s.
-//! - **Renderer ([`renderer`]):** Windows D3D12 single-PSO, 64 KiB persistently mapped ring,
+//! - **Renderer ([`renderer`]):** Windows D3D12 single-PSO, 256 KiB persistently mapped ring,
 //!   single `DrawInstanced(4, N, 0, 0)` pass with atomic zero-work bypass and SDR/sRGB/HDR support.
 
 pub mod font;
@@ -24,8 +24,8 @@ pub use font::{
 pub use input::{InputEvent, InputState, PressTimer, handle_menu_input, handle_ui_input};
 pub use layout::{LayoutOutput, Rect, build_layout, resolution_scale};
 pub use model::{
-    ConfirmDialog, Hud, Menu, MenuItem, MenuItemKind, MenuPage, ServerEntry, TextInputField,
-    UiAction, UiState,
+    ConfirmDialog, Hud, MAX_OFFSET_PCT, MIN_OFFSET_PCT, Menu, MenuAnchor, MenuItem,
+    MenuItemKind, MenuPage, MenuPlacement, ServerEntry, TextInputField, UiAction, UiState,
 };
 pub use nameplates::{
     COLOR_NAMEPLATE, MAX_NAMEPLATE_LABEL_CHARS, MAX_NAMEPLATE_QUADS, MAX_NAMEPLATES,
@@ -244,13 +244,17 @@ mod tests {
         assert!((p4k.w / p1080.w - 2.0).abs() < 0.05);
         assert!((p4k.h / p1080.h - 2.0).abs() < 0.05);
 
-        // Must contain both flat rects (flags == 0, white_uv) and shadowed text quads.
+        // Must contain both flat rects (flags == 0, white_uv) and menu glyphs.
         let rect_count = out_1080
             .quads
             .iter()
             .filter(|q| !q.is_shadowed_text() && q.uv_min == atlas.white_uv())
             .count();
-        let text_count = out_1080.quads.iter().filter(|q| q.is_shadowed_text()).count();
+        let text_count = out_1080
+            .quads
+            .iter()
+            .filter(|q| q.uv_min != atlas.white_uv())
+            .count();
         assert!(rect_count >= 4, "expected bg + separators + highlight bar, got {rect_count}");
         assert!(text_count > 20, "expected menu glyphs, got {text_count}");
 
@@ -265,7 +269,7 @@ mod tests {
             assert!((cy - vh as f32 * 0.5).abs() <= 1.5, "confirm not Y-centered at {vw}x{vh}");
         }
 
-        // Massive server list stays safely within MAX_QUADS (512).
+        // Massive server list stays safely within MAX_QUADS (2048).
         state.menu.confirm_dialog = None;
         let many: Vec<ServerEntry> = (0..40)
             .map(|i| ServerEntry::new(format!("Los Santos Server #{i:02} Free Roam"), "1.2.3.4:7777", 4, 8, 35 + i))
@@ -516,8 +520,17 @@ mod tests {
         let before_edit = build_layout(&ui, &atlas, 1920, 1080);
         handle_ui_input(&mut ui, InputEvent::Select); // enters editing mode
         let while_editing = build_layout(&ui, &atlas, 1920, 1080);
-        let rects_before = before_edit.quads.iter().filter(|q| !q.is_shadowed_text()).count();
-        let rects_editing = while_editing.quads.iter().filter(|q| !q.is_shadowed_text()).count();
+        let white_uv = atlas.white_uv();
+        let rects_before = before_edit
+            .quads
+            .iter()
+            .filter(|q| q.uv_min == white_uv && !q.is_shadowed_text())
+            .count();
+        let rects_editing = while_editing
+            .quads
+            .iter()
+            .filter(|q| q.uv_min == white_uv && !q.is_shadowed_text())
+            .count();
         // Editing adds the 1px underline accent + 1px cursor bar rects.
         assert_eq!(rects_editing, rects_before + 2);
     }
@@ -601,5 +614,129 @@ mod tests {
         assert!(renderer.wants_draw_flag().load(Ordering::Acquire));
         clear_nameplates();
         assert!(!renderer.wants_draw_flag().load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn revamp_server_browser_renders_table_inverted_selection_and_scales_cleanly() {
+        assert_eq!(MAX_QUADS, 2048);
+        assert_eq!(INSTANCE_RING_BYTES, 262_144);
+
+        let atlas = FontAtlas::builtin();
+        let mut ui = UiState::new();
+        ui.set_menu_placement(MenuPlacement::new(MenuAnchor::Center, 0, 0));
+        ui.menu.open_menu();
+
+        let servers = vec![
+            ServerEntry::new("Miami Vice Free Roam", "https://miami.trycloudflare.com", 12, 32, 38)
+                .with_host_name("Tide")
+                .with_region("US-East")
+                .with_uses_tunnel(true),
+            ServerEntry::new("Direct Ocean Beach", "203.0.113.5:27460", 6, 8, 118)
+                .with_host_name("Alex")
+                .with_uses_tunnel(false),
+            ServerEntry::new("Full Session", "198.51.100.2:27460", 8, 8, 220)
+                .with_host_name("Bob")
+                .with_is_full(true),
+            ServerEntry::new("Tunnel No Ping", "https://nop.trycloudflare.com", 3, 16, 0)
+                .with_host_name("Sam")
+                .with_uses_tunnel(true),
+        ];
+        ui.menu.set_servers(servers);
+        assert!(ui.menu.push_page("browser"));
+        // Select the first server row (below Refresh).
+        ui.menu.current_page_mut().unwrap().selected = 1;
+
+        let out_1080 = build_layout(&ui, &atlas, 1920, 1080);
+        let out_4k = build_layout(&ui, &atlas, 3840, 2160);
+        let p1080 = out_1080.menu_panel.expect("revamp browser panel 1080p");
+        let p4k = out_4k.menu_panel.expect("revamp browser panel 4k");
+        assert!(p1080.w >= 700.0, "expected wide revamp table, got {}", p1080.w);
+        assert!((p4k.w / p1080.w - 2.0).abs() < 0.05);
+        assert!(out_1080.quads.len() <= MAX_QUADS);
+        assert!(out_4k.quads.len() <= MAX_QUADS);
+
+        // Inverted selection bar fill should be present, plus crisp unshadowed glyphs.
+        let white_uv = atlas.white_uv();
+        let has_inverted_sel_bar = out_1080.quads.iter().any(|q| {
+            q.uv_min == white_uv
+                && !q.is_shadowed_text()
+                && Rgba::from_u32(q.rgba) == Rgba::new(242, 245, 248, 248)
+        });
+        assert!(has_inverted_sel_bar, "expected inverted white selection row");
+
+        let has_unshadowed_glyphs = out_1080
+            .quads
+            .iter()
+            .any(|q| q.uv_min != white_uv && !q.is_shadowed_text());
+        assert!(has_unshadowed_glyphs, "revamp should emit crisp unshadowed text");
+
+        // Text input editing in Revamp preserves the exact +2 rects (underline + cursor).
+        ui.menu.push_page("join");
+        let before_edit = build_layout(&ui, &atlas, 1920, 1080);
+        handle_ui_input(&mut ui, InputEvent::Select);
+        let while_editing = build_layout(&ui, &atlas, 1920, 1080);
+        let rects_before = before_edit
+            .quads
+            .iter()
+            .filter(|q| q.uv_min == white_uv && !q.is_shadowed_text())
+            .count();
+        let rects_editing = while_editing
+            .quads
+            .iter()
+            .filter(|q| q.uv_min == white_uv && !q.is_shadowed_text())
+            .count();
+        assert_eq!(rects_editing, rects_before + 2);
+    }
+
+    #[test]
+    fn menu_placement_anchors_offsets_clamp_inside_viewports_and_chat_stays_on_screen() {
+        let atlas = FontAtlas::builtin();
+        let mut ui = UiState::new();
+        ui.menu.open_menu();
+        ui.set_hud(
+            Hud::connected(32, 4, 8, "Tide", "1.0.1")
+                .with_chat(vec!["Alex: Heading to Ocean View".into(), "Tide: Omw".into()]),
+        );
+
+        for (vw, vh) in [
+            (1280u32, 720u32),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (3440, 1440),
+        ] {
+            for anchor in MenuAnchor::ALL {
+                for (ox, oy) in [(0i8, 0i8), (-40, -40), (40, 40)] {
+                    ui.set_menu_placement(MenuPlacement::new(anchor, ox, oy));
+                    let out = build_layout(&ui, &atlas, vw, vh);
+                    assert!(!out.quads.is_empty());
+                    let p = out.menu_panel.expect("menu panel");
+                    assert!(p.x >= 0.0 && p.right() <= vw as f32 + 1.0, "{anchor:?} ({ox},{oy}) @ {vw}x{vh}");
+                    assert!(p.y >= 0.0 && p.bottom() <= vh as f32 + 1.0, "{anchor:?} ({ox},{oy}) @ {vw}x{vh}");
+                    for q in &out.quads {
+                        assert!(
+                            q.pos_px[0] >= -1.0 && q.pos_px[0] + q.size_px[0] <= vw as f32 + 2.0,
+                            "quad X out of bounds for {anchor:?} @ {vw}x{vh}: {:?}",
+                            q.pos_px
+                        );
+                        assert!(
+                            q.pos_px[1] >= -1.0 && q.pos_px[1] + q.size_px[1] <= vh as f32 + 2.0,
+                            "quad Y out of bounds for {anchor:?} @ {vw}x{vh}: {:?}",
+                            q.pos_px
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify relative ordering between Left, Center, Right and Top, Center, Bottom at 1080p.
+        ui.set_menu_placement(MenuPlacement::new(MenuAnchor::TopLeft, 0, 0));
+        let tl = build_layout(&ui, &atlas, 1920, 1080).menu_panel.unwrap();
+        ui.set_menu_placement(MenuPlacement::new(MenuAnchor::Center, 0, 0));
+        let ctr = build_layout(&ui, &atlas, 1920, 1080).menu_panel.unwrap();
+        ui.set_menu_placement(MenuPlacement::new(MenuAnchor::BottomRight, 0, 0));
+        let br = build_layout(&ui, &atlas, 1920, 1080).menu_panel.unwrap();
+        assert!(tl.x < ctr.x && ctr.x < br.x);
+        assert!(tl.y < ctr.y && ctr.y < br.y);
     }
 }

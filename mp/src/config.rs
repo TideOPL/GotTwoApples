@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gottwoapples_mp_proto::MAX_NAME_BYTES;
 use gottwoapples_mp_server::{DEFAULT_MAX_PLAYERS, DEFAULT_PORT, config::MAX_PLAYERS_LIMIT};
+use gottwoapples_mp_ui::{MAX_OFFSET_PCT, MIN_OFFSET_PCT, MenuAnchor, MenuPlacement};
 
 /// Default menu toggle virtual-key code: `VK_F11` (`0x7A`), free in LarpCity v1.2.4 and Trainer.
 pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
@@ -139,6 +140,12 @@ pub struct MpConfig {
     pub nameplates: bool,
     /// Show other players on the map and radar at any distance (default `true`).
     pub player_blips: bool,
+    /// On-screen anchor preset for the F11 MP menu (default `Left`).
+    pub ui_anchor: MenuAnchor,
+    /// Horizontal offset from anchor in percent of screen width (`-40..=40`, default `0`).
+    pub ui_offset_x: i8,
+    /// Vertical offset from anchor in percent of screen height (`-40..=40`, default `-25`).
+    pub ui_offset_y: i8,
     /// List hosted session in public server browser.
     pub public: bool,
     /// Route hosted session through Cloudflare Tunnel to hide host IP (default `true`).
@@ -165,6 +172,9 @@ impl Default for MpConfig {
             chat_key: DEFAULT_CHAT_KEY_VK,
             nameplates: true,
             player_blips: true,
+            ui_anchor: MenuAnchor::Left,
+            ui_offset_x: 0,
+            ui_offset_y: -25,
             public: false,
             use_tunnel: true,
             server_port: DEFAULT_PORT,
@@ -176,6 +186,12 @@ impl Default for MpConfig {
 }
 
 impl MpConfig {
+    /// Returns the combined on-screen [`MenuPlacement`] configured by `ui_anchor` and offsets.
+    #[inline]
+    pub fn menu_placement(&self) -> MenuPlacement {
+        MenuPlacement::new(self.ui_anchor, self.ui_offset_x, self.ui_offset_y)
+    }
+
     /// Parses `mp.ini` contents, applying defaults for any missing or malformed keys.
     pub fn parse_ini(text: &str) -> Self {
         let mut cfg = Self::default();
@@ -237,6 +253,21 @@ impl MpConfig {
                         cfg.player_blips = b;
                     }
                 }
+                "ui_anchor" | "menu_anchor" | "menu_position" => {
+                    if let Some(anchor) = MenuAnchor::parse(val) {
+                        cfg.ui_anchor = anchor;
+                    }
+                }
+                "ui_offset_x" | "menu_offset_x" => {
+                    if let Some(pct) = parse_offset_pct(val) {
+                        cfg.ui_offset_x = pct;
+                    }
+                }
+                "ui_offset_y" | "menu_offset_y" => {
+                    if let Some(pct) = parse_offset_pct(val) {
+                        cfg.ui_offset_y = pct;
+                    }
+                }
                 "public" | "public_server" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.public = b;
@@ -295,6 +326,18 @@ impl MpConfig {
         ));
         out.push_str(&format!("nameplates = {}\r\n", self.nameplates));
         out.push_str(&format!("player_blips = {}\r\n", self.player_blips));
+        out.push_str(&format!(
+            "ui_anchor = {} ; top-left, top-center, top-right, left, center, right, bottom-left, bottom-center, bottom-right\r\n",
+            self.ui_anchor.as_ini_str()
+        ));
+        out.push_str(&format!(
+            "ui_offset_x = {} ; -40..40 percent of screen width\r\n",
+            self.ui_offset_x.clamp(MIN_OFFSET_PCT, MAX_OFFSET_PCT)
+        ));
+        out.push_str(&format!(
+            "ui_offset_y = {} ; -40..40 percent of screen height\r\n",
+            self.ui_offset_y.clamp(MIN_OFFSET_PCT, MAX_OFFSET_PCT)
+        ));
         out.push_str(&format!("last_server = {}\r\n", self.last_server));
         out.push_str(&format!(
             "master_url = {}\r\n",
@@ -437,6 +480,12 @@ pub fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
+fn parse_offset_pct(raw: &str) -> Option<i8> {
+    let trimmed = raw.trim().trim_end_matches('%').trim();
+    let v = trimmed.parse::<i16>().ok()?;
+    Some(v.clamp(i16::from(MIN_OFFSET_PCT), i16::from(MAX_OFFSET_PCT)) as i8)
+}
+
 /// Parses a Win32 virtual-key code from hex (`0x7A`), decimal (`122`), or key name (`F11`, `F3`).
 pub fn parse_vk(raw: &str) -> Option<u32> {
     let s = raw.trim();
@@ -562,6 +611,9 @@ mod tests {
             chat_key: 0x59,
             nameplates: false,
             player_blips: false,
+            ui_anchor: MenuAnchor::TopRight,
+            ui_offset_x: -10,
+            ui_offset_y: 15,
             public: true,
             use_tunnel: true,
             server_port: 27477,
@@ -631,5 +683,36 @@ mod tests {
         let u_sanitized = sanitize_player_name(&unicode);
         assert!(u_sanitized.len() <= MAX_NAME_BYTES);
         assert_eq!(u_sanitized.len(), 32);
+    }
+
+    #[test]
+    fn ui_placement_defaults_parse_clamping_and_roundtrip() {
+        let def = MpConfig::default();
+        assert_eq!(def.ui_anchor, MenuAnchor::Left);
+        assert_eq!(def.ui_offset_x, 0);
+        assert_eq!(def.ui_offset_y, -25);
+
+        let raw = r#"
+            [mp]
+            ui_anchor = bottom-right
+            ui_offset_x = +75%
+            ui_offset_y = -99%
+        "#;
+        let parsed = MpConfig::parse_ini(raw);
+        assert_eq!(parsed.ui_anchor, MenuAnchor::BottomRight);
+        assert_eq!(parsed.ui_offset_x, MAX_OFFSET_PCT);
+        assert_eq!(parsed.ui_offset_y, MIN_OFFSET_PCT);
+
+        let serialized = parsed.to_ini_string();
+        let reparsed = MpConfig::parse_ini(&serialized);
+        assert_eq!(reparsed.ui_anchor, MenuAnchor::BottomRight);
+        assert_eq!(reparsed.ui_offset_x, MAX_OFFSET_PCT);
+        assert_eq!(reparsed.ui_offset_y, MIN_OFFSET_PCT);
+
+        let garbage = "ui_anchor = nowhere\nui_offset_x = abc\nui_offset_y = xyz\n";
+        let fb = MpConfig::parse_ini(garbage);
+        assert_eq!(fb.ui_anchor, MenuAnchor::Left);
+        assert_eq!(fb.ui_offset_x, 0);
+        assert_eq!(fb.ui_offset_y, -25);
     }
 }
