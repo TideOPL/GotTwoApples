@@ -26,6 +26,8 @@
 pub mod radio;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -41,9 +43,9 @@ use gottwoapples_game::vehicle::{
     RemoteVehicleTarget, SpawnCompletion, SpawnDiagnostics, SpawnPath, SpawnPurpose, SpawnResult,
     StatusApplyReport, VehicleClass as GameVehicleClass, VehicleControls as GameVehicleControls,
     VehicleCopyState, VehicleLightsRaw, VehicleRadio as GameVehicleRadio, VehicleSnapshot,
-    VehicleSpawner, WireVehicleState, apply_vehicle, classify, read_car_parts_with_handle,
-    read_vehicle, read_vehicle_seats, release_vehicle_copy, spawn_vehicle_copy, vdoor,
-    write_neutral_car_inputs,
+    VehicleSpawner, WireVehicleState, apply_vehicle, classify, logical_to_raw_seat,
+    read_car_parts_with_handle, read_vehicle, read_vehicle_seats, release_vehicle_copy,
+    spawn_vehicle_copy, vdoor, warp_ped_into_vehicle_seat_raw, write_neutral_car_inputs,
 };
 use gottwoapples_mp_proto::{
     AircraftControls, DEFAULT_VEHICLE_TICK_HZ, DriverInputs, LandingGearState, VehicleClass,
@@ -95,6 +97,42 @@ const STATUS_LOG_COOLDOWN: Duration = Duration::from_secs(1);
 /// Hold duration suppressing brief `mask20 == 0` wipes while the local car remains in `AUTO`
 /// (`mode == 0`) at night without affecting instant manual toggle (`mode == 1 / 2`) latency.
 const AUTO_LIGHTS_DROP_HOLD: Duration = Duration::from_millis(600);
+
+/// How often the local player's last-driven parked vehicle is polled during post-exit grace
+/// so door-shut and lights-off transitions are spotted promptly (~10 Hz).
+pub const POST_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Low-rate transmit cadence during post-exit grace (~4 Hz; door/lights changes send immediately).
+pub const POST_EXIT_SEND_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long all standard doors (`0..=5`) must remain shut and lights/engine steady before
+/// post-exit grace finishes.
+pub const POST_EXIT_CLOSED_STEADY: Duration = Duration::from_secs(2);
+
+/// Hard upper bound for post-exit grace (prevents indefinite sending if a door stays open/broken).
+pub const POST_EXIT_MAX_DURATION: Duration = Duration::from_secs(15);
+
+/// Status flags tracked for post-exit settle detection (lights, high beams, engine, indicators, siren).
+const POST_EXIT_STATUS_MASK: u16 = vflag::ENGINE_ON
+    | vflag::LIGHTS
+    | vflag::HIGH_BEAMS
+    | vflag::INDICATOR_LEFT
+    | vflag::INDICATOR_RIGHT
+    | vflag::SIREN;
+
+/// Verified 1.0.2.1 story protagonist 64-bit model hashes (`config/rvas.json:100-101`).
+pub const DEFAULT_PROTAG_MODEL_HASH_0: u64 = 0x6B13_B6B4_3F95_9856; // Lucia
+pub const DEFAULT_PROTAG_MODEL_HASH_1: u64 = 0xFBF1_DAE4_1545_B75D; // Jason
+
+/// Window for a second Enter (F / Y) press to trigger scripted passenger entry even when both
+/// local player and driver copy are story models.
+const PASSENGER_DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(2_500);
+/// Maximum ticks to retry a scripted passenger seat warp if `current_vehicle` updates a tick late.
+const PASSENGER_WARP_RETRY_TICKS: u8 = 8;
+/// Road/boat/bike proximity radius (m) for scripted passenger entry on Enter (F / Y).
+pub const PASSENGER_ENTRY_RADIUS_GROUND_M: f32 = 5.5;
+/// Aircraft proximity radius (m) for scripted passenger entry on Enter (F / Y) (covers 747 airliner).
+pub const PASSENGER_ENTRY_RADIUS_AIRCRAFT_M: f32 = 12.0;
 
 // ---------------------------------------------------------------------------
 // Diagnostics counters
@@ -638,13 +676,15 @@ impl LocalLightsLogState {
 }
 
 /// Per-copy rate-limited logging tracker for lights and door state applications.
-/// Always logs the very first lights apply and the very first doors apply on a copy,
-/// then rate-limits subsequent log lines to at most once per [`STATUS_LOG_COOLDOWN`].
+/// Always logs the very first lights apply, the very first doors apply, and any door-mask
+/// transition (e.g. `0x01 -> 0x00` final shut) on a copy, then rate-limits repeated
+/// reconciliations of the same mask to at most once per [`STATUS_LOG_COOLDOWN`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StatusLogState {
     lights_logged: bool,
     last_lights_log: Option<Instant>,
     doors_logged: bool,
+    last_doors_mask: Option<u8>,
     last_doors_log: Option<Instant>,
 }
 
@@ -693,6 +733,10 @@ impl StatusLogState {
     }
 
     /// Formats a doors-apply log line for `net_id` if doors were opened/shut and logging is due.
+    ///
+    /// Always logs the first doors apply and any change in `target_doors & vdoor::STANDARD_MASK`
+    /// (so a final door-shut `0x01 -> 0x00` right after an open is never swallowed by cooldown),
+    /// while rate-limiting repeated reconciliations of the same mask to [`STATUS_LOG_COOLDOWN`].
     pub fn maybe_format_doors(
         &mut self,
         net_id: u32,
@@ -703,7 +747,10 @@ impl StatusLogState {
         if !status.any_doors_applied() {
             return None;
         }
+        let mask = target_doors & vdoor::STANDARD_MASK;
+        let mask_changed = self.last_doors_mask.is_some_and(|prev| prev != mask);
         let allow = !self.doors_logged
+            || mask_changed
             || self
                 .last_doors_log
                 .is_none_or(|t| now.saturating_duration_since(t) >= STATUS_LOG_COOLDOWN);
@@ -712,14 +759,250 @@ impl StatusLogState {
         }
         let first_tag = if !self.doors_logged { " (first)" } else { "" };
         self.doors_logged = true;
+        self.last_doors_mask = Some(mask);
         self.last_doors_log = Some(now);
+        let reconcile_tag = if status.doors_reconciled {
+            " (reconcile)"
+        } else {
+            ""
+        };
+        let readback_suffix = status
+            .doors_readback
+            .map_or_else(String::new, |rb| format!(" readback={rb:#04x}"));
         Some(format!(
-            "[sync_vehicles] copy net_id={net_id:#x} doors applied{first_tag}: opened={:#04x} shut={:#04x} mask={:#04x}",
+            "[sync_vehicles] copy net_id={net_id:#x} doors applied{first_tag}: opened={:#04x} shut={:#04x} mask={mask:#04x}{reconcile_tag}{readback_suffix}",
             status.doors_opened,
             status.doors_shut,
-            target_doors & vdoor::STANDARD_MASK,
         ))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Post-exit door & lights grace state machine
+// ---------------------------------------------------------------------------
+
+/// Reason a [`PostExitGrace`] window terminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostExitStopReason {
+    /// All standard doors (`0..=5`) remained shut (and lights/engine steady) for
+    /// [`POST_EXIT_CLOSED_STEADY`] (2 s).
+    DoorsClosedSteady,
+    /// Reached [`POST_EXIT_MAX_DURATION`] (15 s) cap.
+    MaxDurationReached,
+    /// Another player took over driving this vehicle.
+    TakenOverByPeer,
+    /// Another ped entered the local vehicle's driver seat.
+    OtherDriverSeated,
+    /// Local player re-entered a vehicle as driver.
+    LocalDriverEntered,
+    /// Vehicle entity vanished from the pool or could no longer be read.
+    VehicleLost,
+}
+
+/// Per-tick decision produced by [`PostExitGrace::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostExitAction {
+    /// Grace continues; wait until the next send interval or state change.
+    Wait,
+    /// Transmit a low-rate post-exit `VehicleState` now (`changed == true` when doors or
+    /// lights/engine changed since the previous sample).
+    Send { changed: bool },
+    /// Grace finished; stop polling and sending.
+    Stop(PostExitStopReason),
+}
+
+/// Low-rate post-exit transmit tracker for the local player's last-driven vehicle.
+///
+/// Keeps transmitting the parked vehicle's doors, lights, and engine state after the local
+/// player leaves seat 0 until all standard doors (`0..=5`) have been shut and steady for
+/// [`POST_EXIT_CLOSED_STEADY`] (2 s), capped at [`POST_EXIT_MAX_DURATION`] (15 s), or until
+/// another player takes over driving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostExitGrace {
+    pub net_id: u32,
+    pub entity: u64,
+    pub entity_id: u32,
+    pub model: u64,
+    started_at: Instant,
+    last_poll_at: Option<Instant>,
+    last_sent_at: Option<Instant>,
+    last_doors_mask: Option<u8>,
+    last_status_flags: Option<u16>,
+    all_closed_since: Option<Instant>,
+    sent_count: u32,
+}
+
+impl PostExitGrace {
+    /// Starts a post-exit grace window for `(net_id, entity, entity_id, model)` at `now`,
+    /// optionally seeded with the last doors mask and flags observed while driving so any
+    /// door-shut or lights-off edge immediately after exit triggers an immediate send.
+    pub fn start(
+        net_id: u32,
+        entity: u64,
+        entity_id: u32,
+        model: u64,
+        now: Instant,
+        initial_doors: Option<u8>,
+        initial_flags: Option<u16>,
+    ) -> Self {
+        let seeded_doors = initial_doors.map(|d| d & vdoor::STANDARD_MASK);
+        let seeded_status = initial_flags.map(|f| f & POST_EXIT_STATUS_MASK);
+        Self {
+            net_id,
+            entity,
+            entity_id,
+            model,
+            started_at: now,
+            last_poll_at: None,
+            last_sent_at: None,
+            last_doors_mask: seeded_doors,
+            last_status_flags: seeded_status,
+            all_closed_since: (seeded_doors == Some(0)).then_some(now),
+            sent_count: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn sent_count(&self) -> u32 {
+        self.sent_count
+    }
+
+    #[inline]
+    pub fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= POST_EXIT_MAX_DURATION
+    }
+
+    #[inline]
+    pub fn is_poll_due(&self, now: Instant) -> bool {
+        self.last_poll_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= POST_EXIT_POLL_INTERVAL)
+    }
+
+    #[inline]
+    pub fn mark_polled(&mut self, now: Instant) {
+        self.last_poll_at = Some(now);
+    }
+
+    /// Evaluates one observed `(doors_open, flags)` sample at `now` and returns whether to
+    /// wait, send now, or stop the grace window.
+    pub fn step(&mut self, doors_open: u8, flags: u16, now: Instant) -> PostExitAction {
+        if self.is_expired(now) {
+            return PostExitAction::Stop(PostExitStopReason::MaxDurationReached);
+        }
+
+        let doors = doors_open & vdoor::STANDARD_MASK;
+        let status = flags & POST_EXIT_STATUS_MASK;
+        let first_sample = self.last_doors_mask.is_none();
+        let doors_changed = self.last_doors_mask.is_some_and(|prev| prev != doors);
+        let status_changed = self.last_status_flags.is_some_and(|prev| prev != status);
+        let changed = doors_changed || status_changed;
+
+        self.last_doors_mask = Some(doors);
+        self.last_status_flags = Some(status);
+
+        if doors != 0 {
+            self.all_closed_since = None;
+        } else if changed || self.all_closed_since.is_none() {
+            self.all_closed_since = Some(now);
+        } else if let Some(since) = self.all_closed_since
+            && self.sent_count > 0
+            && now.saturating_duration_since(since) >= POST_EXIT_CLOSED_STEADY
+        {
+            return PostExitAction::Stop(PostExitStopReason::DoorsClosedSteady);
+        }
+
+        let send_due = first_sample
+            || changed
+            || self
+                .last_sent_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= POST_EXIT_SEND_INTERVAL);
+
+        if send_due {
+            PostExitAction::Send { changed }
+        } else {
+            PostExitAction::Wait
+        }
+    }
+
+    /// Records that a post-exit `VehicleState` packet was queued for transmission at `now`.
+    pub fn mark_sent(&mut self, now: Instant) {
+        self.last_sent_at = Some(now);
+        self.sent_count = self.sent_count.saturating_add(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripted passenger-entry decision helpers (non-story models & aircraft)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `model_hash` matches one of the two GTA VI story protagonists
+/// (Lucia `0x6b13b6b43f959856` or Jason `0xfbf1dae41545b75d`), or is `0` (unknown).
+#[inline]
+pub fn is_story_protagonist_model(model_hash: u64, rvas: &RvaTable) -> bool {
+    if model_hash == 0 {
+        return true;
+    }
+    let p0 = if rvas.protag_model_hash_0 != 0 {
+        rvas.protag_model_hash_0
+    } else {
+        DEFAULT_PROTAG_MODEL_HASH_0
+    };
+    let p1 = if rvas.protag_model_hash_1 != 0 {
+        rvas.protag_model_hash_1
+    } else {
+        DEFAULT_PROTAG_MODEL_HASH_1
+    };
+    model_hash == p0 || model_hash == p1
+}
+
+/// Entry proximity radius (m) for scripted passenger entry on Enter (F / Y).
+#[inline]
+pub const fn passenger_entry_radius_m(class: VehicleClass) -> f32 {
+    if matches!(class, VehicleClass::Plane | VehicleClass::Heli) {
+        PASSENGER_ENTRY_RADIUS_AIRCRAFT_M
+    } else {
+        PASSENGER_ENTRY_RADIUS_GROUND_M
+    }
+}
+
+/// Decides whether pressing Enter (F / Y) near an actively-driven remote vehicle copy should
+/// immediately seat the local player into the first free passenger seat via scripted warp:
+/// - Always `true` if either the local player OR the remote driver copy is a non-story model
+///   (works around GTA VI's story-protagonist passenger-entry gating / missing NPC entry anims).
+/// - Always `true` for aircraft (`Plane | Heli`, where native proximity can fail on large jets).
+/// - For story-to-story ground/water vehicles, returns `false` on the first press so native
+///   GTA VI climb-in animation plays untouched, and `true` on a second press within
+///   [`PASSENGER_DOUBLE_PRESS_WINDOW`] as a universal fallback.
+#[inline]
+pub const fn decide_passenger_entry(
+    local_is_story: bool,
+    driver_is_story: bool,
+    class: VehicleClass,
+    second_press_within_window: bool,
+) -> bool {
+    !local_is_story
+        || !driver_is_story
+        || matches!(class, VehicleClass::Plane | VehicleClass::Heli)
+        || second_press_within_window
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveLocalDriver {
+    net_id: u32,
+    entity: u64,
+    entity_id: u32,
+    model: u64,
+    last_doors_mask: Option<u8>,
+    last_status_flags: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingPassengerWarp {
+    net_id: u32,
+    veh_entity: u64,
+    raw_seat: i32,
+    logical_seat: u8,
+    retries_left: u8,
 }
 
 struct RemoteVehicle {
@@ -788,6 +1071,10 @@ pub struct LocalVehicleInput {
     pub snapshot: Option<VehicleSnapshot>,
     /// Sampled car radio state when driving.
     pub radio: Option<VehicleRadio>,
+    /// Low-rate snapshot of the last-driven local vehicle during [`PostExitGrace`] (while not in seat 0).
+    pub post_exit_snapshot: Option<VehicleSnapshot>,
+    /// `true` when the vehicle tracked by [`PostExitGrace`] vanished from the pool or changed `entity_id`.
+    pub post_exit_lost: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -808,8 +1095,12 @@ pub struct VehiclesModule {
     /// Tracked local open-door bitmask per vehicle `CVehicle*` (used as fallback when live
     /// `veh_get_door_angle_ratio_h` is not populated in `rvas.json`).
     local_doors_open: HashMap<u64, u8>,
-    /// `net_id` of the vehicle the local player is actively driving right now (`None` when not driver).
-    active_driver_net_id: Option<u32>,
+    /// Active local driver state (`None` when not in seat 0).
+    active_driver: Option<ActiveLocalDriver>,
+    /// Low-rate post-exit grace tracker for syncing doors & lights after leaving seat 0.
+    post_exit_grace: Option<PostExitGrace>,
+    post_exit_cached_veh: u64,
+    post_exit_cached_handle: Option<ScriptHandle>,
     last_send_at: Option<Instant>,
     local_cached_veh: u64,
     local_cached_handle: Option<ScriptHandle>,
@@ -817,6 +1108,11 @@ pub struct VehiclesModule {
     local_lights_stabilizer: LocalLightsStabilizer,
     local_lights_log: LocalLightsLogState,
     local_doors_log: LocalDoorsLogState,
+
+    /// Rising-edge Enter (F / Y) tracker and scripted passenger-warp retry state.
+    enter_was_down: bool,
+    last_enter_press: Option<(u32, Instant)>,
+    pending_passenger_warp: Option<PendingPassengerWarp>,
 
     /// Remote vehicles tracked by `net_id` (strictly one copy per `net_id`).
     remotes: HashMap<u32, RemoteVehicle>,
@@ -856,7 +1152,10 @@ impl VehiclesModule {
             next_counter: 1,
             local_entity_ids: HashMap::new(),
             local_doors_open: HashMap::new(),
-            active_driver_net_id: None,
+            active_driver: None,
+            post_exit_grace: None,
+            post_exit_cached_veh: 0,
+            post_exit_cached_handle: None,
             last_send_at: None,
             local_cached_veh: 0,
             local_cached_handle: None,
@@ -864,6 +1163,9 @@ impl VehiclesModule {
             local_lights_stabilizer: LocalLightsStabilizer::default(),
             local_lights_log: LocalLightsLogState::default(),
             local_doors_log: LocalDoorsLogState::default(),
+            enter_was_down: false,
+            last_enter_press: None,
+            pending_passenger_warp: None,
             remotes: HashMap::new(),
             remote_player_driving: HashMap::new(),
             pending_releases: Vec::new(),
@@ -897,7 +1199,13 @@ impl VehiclesModule {
     /// Currently driven local vehicle's `net_id`, if any.
     #[inline]
     pub fn active_driver_net_id(&self) -> Option<u32> {
-        self.active_driver_net_id
+        self.active_driver.map(|d| d.net_id)
+    }
+
+    /// Active post-exit door/lights sync grace window, if any.
+    #[inline]
+    pub fn post_exit_grace(&self) -> Option<&PostExitGrace> {
+        self.post_exit_grace.as_ref()
     }
 
     /// Latest buffered `VehicleState` for a tracked remote `net_id`.
@@ -1010,7 +1318,7 @@ impl VehiclesModule {
         }
         // Requirement 2: ignore states for a net id whose owner is us.
         if (self.local_player_id != 0 && state.owner_id == self.local_player_id)
-            || self.active_driver_net_id == Some(state.net_id)
+            || self.active_driver.is_some_and(|d| d.net_id == state.net_id)
         {
             self.counters.states_in_dropped += 1;
             return false;
@@ -1100,6 +1408,10 @@ impl VehiclesModule {
 
         self.counters.states_in += 1;
 
+        if self.post_exit_grace.is_some_and(|g| g.net_id == net_id) {
+            self.stop_post_exit_grace(PostExitStopReason::TakenOverByPeer, None);
+        }
+
         if let Some((ent, _)) = adopted_local {
             self.local_entity_ids.remove(&ent);
         }
@@ -1125,6 +1437,150 @@ impl VehiclesModule {
         true
     }
 
+    fn start_post_exit_grace(
+        &mut self,
+        prev: ActiveLocalDriver,
+        now: Instant,
+        logger: Option<&LogHandle>,
+    ) {
+        self.local_radio_tracker.reset();
+        self.local_lights_stabilizer.reset();
+        self.local_lights_log.reset();
+        if prev.entity != 0 && prev.model != 0 {
+            if self.local_cached_veh == prev.entity && self.local_cached_handle.is_some() {
+                self.post_exit_cached_veh = prev.entity;
+                self.post_exit_cached_handle = self.local_cached_handle;
+            } else {
+                self.post_exit_cached_veh = 0;
+                self.post_exit_cached_handle = None;
+            }
+            self.post_exit_grace = Some(PostExitGrace::start(
+                prev.net_id,
+                prev.entity,
+                prev.entity_id,
+                prev.model,
+                now,
+                prev.last_doors_mask,
+                prev.last_status_flags,
+            ));
+            self.log_info(
+                logger,
+                format!(
+                    "[sync_vehicles] post-exit grace started for net_id={:#x} (doors={:#04x}, max={}s)",
+                    prev.net_id,
+                    prev.last_doors_mask.unwrap_or(0),
+                    POST_EXIT_MAX_DURATION.as_secs(),
+                ),
+            );
+        } else {
+            self.local_doors_log.reset();
+            self.post_exit_grace = None;
+            self.post_exit_cached_veh = 0;
+            self.post_exit_cached_handle = None;
+        }
+    }
+
+    fn stop_post_exit_grace(&mut self, reason: PostExitStopReason, logger: Option<&LogHandle>) {
+        if let Some(grace) = self.post_exit_grace.take() {
+            self.post_exit_cached_veh = 0;
+            self.post_exit_cached_handle = None;
+            self.local_doors_log.reset();
+            self.log_info(
+                logger,
+                format!(
+                    "[sync_vehicles] post-exit grace ended for net_id={:#x}: {reason:?} (doors={:#04x}, sent={})",
+                    grace.net_id,
+                    grace.last_doors_mask.unwrap_or(0),
+                    grace.sent_count(),
+                ),
+            );
+        }
+    }
+
+    fn step_post_exit_grace(
+        &mut self,
+        input: &LocalVehicleInput,
+        outbound: &OutboundSender,
+        now: Instant,
+        logger: Option<&LogHandle>,
+    ) {
+        let Some(grace_copy) = self.post_exit_grace else {
+            return;
+        };
+        if input.post_exit_lost {
+            self.stop_post_exit_grace(PostExitStopReason::VehicleLost, logger);
+            return;
+        }
+        if grace_copy.is_expired(now) {
+            self.stop_post_exit_grace(PostExitStopReason::MaxDurationReached, logger);
+            return;
+        }
+        let Some(ref snap) = input.post_exit_snapshot else {
+            return;
+        };
+        if snap.model == 0 {
+            return;
+        }
+        // If another ped has already entered the driver seat, stop sending immediately.
+        if snap
+            .seats
+            .driver
+            .is_some_and(|d| d != 0 && d != input.local_ped)
+        {
+            self.stop_post_exit_grace(PostExitStopReason::OtherDriverSeated, logger);
+            return;
+        }
+
+        let net_id = grace_copy.net_id;
+        if let Some(line) = self.local_doors_log.maybe_format(net_id, snap.doors_open, now) {
+            self.log_info(logger, line);
+        }
+
+        let action = {
+            let Some(grace) = self.post_exit_grace.as_mut() else {
+                return;
+            };
+            grace.step(snap.doors_open, snap.flags, now)
+        };
+
+        match action {
+            PostExitAction::Wait => {}
+            PostExitAction::Stop(reason) => {
+                self.stop_post_exit_grace(reason, logger);
+            }
+            PostExitAction::Send { changed } => {
+                let mut state = snapshot_to_proto_state(snap, net_id, self.local_player_id, None);
+                // Parked post-exit state carries no driver steering/throttle so the receiver
+                // releases forced `carinput` while applying final doors, lights, and engine.
+                state.controls = VehicleControls::None;
+                state.radio = None;
+                if state.is_valid() {
+                    let _ = outbound.send_vehicle_state(state);
+                    let first = self
+                        .post_exit_grace
+                        .as_ref()
+                        .is_some_and(|g| g.sent_count() == 0);
+                    if let Some(grace) = self.post_exit_grace.as_mut() {
+                        grace.mark_sent(now);
+                    }
+                    self.counters.states_out += 1;
+                    if first || changed {
+                        self.log_info(
+                            logger,
+                            format!(
+                                "[sync_vehicles] post-exit sent net_id={net_id:#x}: doors={:#04x} lights={} high_beams={} engine={}",
+                                state.doors_open & vdoor::STANDARD_MASK,
+                                u8::from((state.flags & vflag::LIGHTS) != 0),
+                                u8::from((state.flags & vflag::HIGH_BEAMS) != 0),
+                                u8::from((state.flags & vflag::ENGINE_ON) != 0),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Processes a local player vehicle observation (used directly by `on_tick` in-game and by
     /// headless tests with `game: None`).
     #[allow(clippy::too_many_arguments)]
@@ -1141,22 +1597,21 @@ impl VehiclesModule {
         let seat = input.seat;
         self.last_local_vehicle_entity = cur_veh;
 
-        // 1. On foot: stop sending and clear local vehicle world state.
+        // 1. On foot: clear `world.local_vehicle` and enter/advance post-exit grace for the
+        //    last-driven car so door-shut and lights-off transitions still reach peers.
         if cur_veh == 0 {
-            if let Some(prev_id) = self.active_driver_net_id.take() {
-                self.local_radio_tracker.reset();
-                self.local_lights_stabilizer.reset();
-                self.local_lights_log.reset();
-                self.local_doors_log.reset();
+            if let Some(prev) = self.active_driver.take() {
                 self.log_info(
                     logger,
-                    format!("[sync_vehicles] left driver seat of net_id={prev_id:#x}"),
+                    format!("[sync_vehicles] left driver seat of net_id={:#x}", prev.net_id),
                 );
+                self.start_post_exit_grace(prev, now, logger);
             }
             world::with_world(|w| {
                 w.local_vehicle = None;
                 w.local_vehicle_entity = 0;
             });
+            self.step_post_exit_grace(input, outbound, now, logger);
             return;
         }
 
@@ -1173,22 +1628,21 @@ impl VehiclesModule {
             // Passenger seat (`seat >= 1`): report in `world.local_vehicle`, do NOT take over,
             // do NOT send `VehicleState`, keep syncing the copy from its owner.
             if seat_idx != 0 {
-                if let Some(prev_id) = self.active_driver_net_id.take() {
-                    self.local_radio_tracker.reset();
-                    self.local_lights_stabilizer.reset();
-                    self.local_lights_log.reset();
-                    self.local_doors_log.reset();
+                if let Some(prev) = self.active_driver.take() {
                     self.log_info(
                         logger,
                         format!(
-                            "[sync_vehicles] moved to passenger seat {seat_idx} of copy net_id={copy_net_id:#x} (stopped driving {prev_id:#x})"
+                            "[sync_vehicles] moved to passenger seat {seat_idx} of copy net_id={copy_net_id:#x} (stopped driving {:#x})",
+                            prev.net_id
                         ),
                     );
+                    self.start_post_exit_grace(prev, now, logger);
                 }
                 world::with_world(|w| {
                     w.local_vehicle = Some((copy_net_id, seat_idx));
                     w.local_vehicle_entity = cur_veh;
                 });
+                self.step_post_exit_grace(input, outbound, now, logger);
                 return;
             }
 
@@ -1199,46 +1653,65 @@ impl VehiclesModule {
             } else {
                 // Previous owner is still actively driving: never drive the copy with
                 // `apply_vehicle` while we sit in seat 0, and wait to take over until they stop.
-                self.active_driver_net_id = None;
+                if let Some(prev) = self.active_driver.take() {
+                    self.start_post_exit_grace(prev, now, logger);
+                }
                 world::with_world(|w| {
                     w.local_vehicle = Some((copy_net_id, 0));
                     w.local_vehicle_entity = cur_veh;
                 });
+                self.step_post_exit_grace(input, outbound, now, logger);
                 return;
             }
         }
 
         // 3. Non-copy vehicle (or a remote copy we just took over).
         if seat != Some(0) {
-            // Passenger in a non-copy vehicle: stop sending; expose net_id if we previously
-            // assigned one to this vehicle.
-            if let Some(prev_id) = self.active_driver_net_id.take() {
-                self.local_radio_tracker.reset();
-                self.local_lights_stabilizer.reset();
-                self.local_lights_log.reset();
-                self.local_doors_log.reset();
+            // Passenger in a non-copy vehicle: stop active driving; expose net_id if we previously
+            // assigned one to this vehicle, and advance post-exit grace if active.
+            if let Some(prev) = self.active_driver.take() {
                 self.log_info(
                     logger,
-                    format!("[sync_vehicles] left driver seat of net_id={prev_id:#x}"),
+                    format!("[sync_vehicles] left driver seat of net_id={:#x}", prev.net_id),
                 );
+                self.start_post_exit_grace(prev, now, logger);
             }
             let known_id = self.local_entity_ids.get(&cur_veh).map(|r| r.net_id);
             world::with_world(|w| {
                 w.local_vehicle = known_id.zip(seat);
                 w.local_vehicle_entity = cur_veh;
             });
+            self.step_post_exit_grace(input, outbound, now, logger);
             return;
         }
 
         // Local player is DRIVER (`seat == Some(0)`).
+        if self.post_exit_grace.is_some() {
+            self.stop_post_exit_grace(PostExitStopReason::LocalDriverEntered, logger);
+        }
         let snap_model = input.snapshot.as_ref().map_or(0, |s| s.model);
         let snap_ent_id = input.snapshot.as_ref().map_or(0, |s| s.entity_id);
         let net_id = self.resolve_or_assign_local_net_id(cur_veh, snap_ent_id, snap_model, logger);
 
-        if self.active_driver_net_id != Some(net_id) {
-            self.active_driver_net_id = Some(net_id);
+        if self.active_driver.is_none_or(|d| d.net_id != net_id) {
+            self.active_driver = Some(ActiveLocalDriver {
+                net_id,
+                entity: cur_veh,
+                entity_id: snap_ent_id,
+                model: snap_model,
+                last_doors_mask: None,
+                last_status_flags: None,
+            });
             self.last_send_at = None;
             self.local_radio_tracker.reset();
+        } else if let Some(drv) = self.active_driver.as_mut() {
+            drv.entity = cur_veh;
+            if snap_ent_id != 0 {
+                drv.entity_id = snap_ent_id;
+            }
+            if snap_model != 0 {
+                drv.model = snap_model;
+            }
         }
 
         world::with_world(|w| {
@@ -1271,6 +1744,23 @@ impl VehiclesModule {
         });
 
         if let Some(ref snap) = input.snapshot {
+            if let Some(drv) = self.active_driver.as_mut() {
+                drv.last_doors_mask = Some(snap.doors_open & vdoor::STANDARD_MASK);
+                let mut eff_flags = snap.flags;
+                if let Some((hl, hb)) = stabilized_lights {
+                    if hl {
+                        eff_flags |= vflag::LIGHTS;
+                    } else {
+                        eff_flags &= !vflag::LIGHTS;
+                    }
+                    if hb {
+                        eff_flags |= vflag::HIGH_BEAMS;
+                    } else {
+                        eff_flags &= !vflag::HIGH_BEAMS;
+                    }
+                }
+                drv.last_status_flags = Some(eff_flags & POST_EXIT_STATUS_MASK);
+            }
             let (diag_hl, diag_hb) = match stabilized_lights {
                 Some((hl, hb)) => (Some(hl), Some(hb)),
                 None => (snap.headlights, snap.high_beams),
@@ -1389,6 +1879,9 @@ impl VehiclesModule {
                 _ => 0,
             });
 
+        if self.post_exit_grace.is_some() {
+            self.stop_post_exit_grace(PostExitStopReason::LocalDriverEntered, logger);
+        }
         self.insert_local_entity_record(
             entity,
             LocalVehicleRecord {
@@ -1397,7 +1890,14 @@ impl VehiclesModule {
                 net_id,
             },
         );
-        self.active_driver_net_id = Some(net_id);
+        self.active_driver = Some(ActiveLocalDriver {
+            net_id,
+            entity,
+            entity_id,
+            model,
+            last_doors_mask: None,
+            last_status_flags: None,
+        });
         self.last_send_at = None;
         self.local_radio_tracker.reset();
         self.counters.takeovers += 1;
@@ -1444,12 +1944,14 @@ impl VehiclesModule {
     }
 
     fn insert_local_entity_record(&mut self, entity: u64, rec: LocalVehicleRecord) {
+        let active_id = self.active_driver_net_id();
+        let grace_id = self.post_exit_grace.map(|g| g.net_id);
         if self.local_entity_ids.len() >= MAX_LOCAL_ENTITY_CACHE
             && !self.local_entity_ids.contains_key(&entity)
-            && let Some(&evict) = self
-                .local_entity_ids
-                .keys()
-                .find(|&&k| Some(self.local_entity_ids[&k].net_id) != self.active_driver_net_id)
+            && let Some(&evict) = self.local_entity_ids.keys().find(|&&k| {
+                let id = Some(self.local_entity_ids[&k].net_id);
+                id != active_id && id != grace_id
+            })
         {
             self.local_entity_ids.remove(&evict);
         }
@@ -1724,59 +2226,107 @@ impl VehiclesModule {
         if cur_veh == 0 || local_ped == 0 {
             self.local_cached_veh = 0;
             self.local_cached_handle = None;
-            return out;
-        }
+        } else {
+            // Normalized seat occupancy (0..=15, driver_seat_raw -> 0 per S4 Rank 4).
+            let seats = read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, cur_veh);
+            out.seat = seats.seat_of_ped(local_ped).or_else(|| {
+                if seats.driver == Some(local_ped) {
+                    Some(0)
+                } else if seats.max_seats == 0
+                    && rvas.fn_get_veh_seat_mgr == 0
+                    && rvas.get("get_veh_seat_mgr").is_none()
+                {
+                    Some(0)
+                } else {
+                    None
+                }
+            });
 
-        // Normalized seat occupancy (0..=15, driver_seat_raw -> 0 per S4 Rank 4).
-        let seats = read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, cur_veh);
-        out.seat = seats.seat_of_ped(local_ped).or_else(|| {
-            if seats.driver == Some(local_ped) {
-                Some(0)
-            } else if seats.max_seats == 0
-                && rvas.fn_get_veh_seat_mgr == 0
-                && rvas.get("get_veh_seat_mgr").is_none()
+            if self.local_cached_veh != cur_veh
+                || self.local_cached_handle.is_none_or(|h| !h.is_valid())
             {
-                Some(0)
-            } else {
-                None
+                self.local_cached_veh = cur_veh;
+                self.local_cached_handle = get_script_handle(gt, base, rvas, cur_veh);
             }
-        });
 
-        if self.local_cached_veh != cur_veh
-            || self.local_cached_handle.is_none_or(|h| !h.is_valid())
-        {
-            self.local_cached_veh = cur_veh;
-            self.local_cached_handle = get_script_handle(gt, base, rvas, cur_veh);
+            // Only run full `read_vehicle` + radio read when driving and either sending now or
+            // discovering a brand-new local vehicle.
+            let need_snapshot = out.seat == Some(0)
+                && (self.is_send_due(now)
+                    || !self.local_entity_ids.contains_key(&cur_veh)
+                    || self.active_driver.is_none());
+            if need_snapshot {
+                let mut opts =
+                    ReadVehicleOptions::local_driver(local_ped, self.local_cached_handle);
+                let tracked_doors = self.local_doors_open(cur_veh);
+                if tracked_doors != 0 {
+                    opts.doors_open_override = Some(tracked_doors);
+                }
+                let veh_slab = self.pools.vehicles.as_ref().map(|p| &p.slab);
+                let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
+                out.snapshot = read_vehicle(gt, base, rvas, veh_slab, ped_slab, cur_veh, &opts);
+                if let Some(ref snap) = out.snapshot {
+                    out.local_pos = snap.transform.pos;
+                }
+                if self.radio_enabled && self.is_send_due(now) {
+                    let server_clock_ms = self.estimated_server_clock_ms(now, clock_offset_ms);
+                    out.radio = self.radio.read_vehicle_radio(
+                        gt,
+                        base,
+                        rvas,
+                        cur_veh,
+                        server_clock_ms,
+                        logger,
+                    );
+                }
+            }
         }
 
-        // Only run full `read_vehicle` + radio read when driving and either sending now or
-        // discovering a brand-new local vehicle.
-        let need_snapshot = out.seat == Some(0)
-            && (self.is_send_due(now)
-                || !self.local_entity_ids.contains_key(&cur_veh)
-                || self.active_driver_net_id.is_none());
-        if need_snapshot {
-            let mut opts = ReadVehicleOptions::local_driver(local_ped, self.local_cached_handle);
-            let tracked_doors = self.local_doors_open(cur_veh);
-            if tracked_doors != 0 {
-                opts.doors_open_override = Some(tracked_doors);
-            }
+        // Low-rate post-exit poll of our last-driven vehicle so door-shut & lights-off updates
+        // continue arriving after the driver leaves seat 0.
+        if out.seat != Some(0)
+            && let Some(grace) = self.post_exit_grace.as_mut()
+            && grace.is_poll_due(now)
+        {
+            grace.mark_polled(now);
+            let grace_ent = grace.entity;
+            let grace_ent_id = grace.entity_id;
             let veh_slab = self.pools.vehicles.as_ref().map(|p| &p.slab);
             let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
-            out.snapshot = read_vehicle(gt, base, rvas, veh_slab, ped_slab, cur_veh, &opts);
-            if let Some(ref snap) = out.snapshot {
-                out.local_pos = snap.transform.pos;
-            }
-            if self.radio_enabled && self.is_send_due(now) {
-                let server_clock_ms = self.estimated_server_clock_ms(now, clock_offset_ms);
-                out.radio = self.radio.read_vehicle_radio(
-                    gt,
-                    base,
-                    rvas,
-                    cur_veh,
-                    server_clock_ms,
-                    logger,
-                );
+            let live = if let Some(slab) = veh_slab {
+                slab.slot_if_live(grace_ent as usize, None).is_some()
+                    && (grace_ent_id == 0
+                        || slab
+                            .read_field_in_entity::<u32>(
+                                grace_ent as usize,
+                                rvas.ped_entity_id as usize,
+                            )
+                            .is_none_or(|cur_id| cur_id == grace_ent_id))
+            } else {
+                (grace_ent as usize) >= USER_MIN_ADDR
+            };
+            if !live {
+                out.post_exit_lost = true;
+            } else {
+                if cur_veh == grace_ent && self.local_cached_handle.is_some_and(|h| h.is_valid()) {
+                    self.post_exit_cached_veh = grace_ent;
+                    self.post_exit_cached_handle = self.local_cached_handle;
+                } else if self.post_exit_cached_veh != grace_ent
+                    || self.post_exit_cached_handle.is_none_or(|h| !h.is_valid())
+                {
+                    self.post_exit_cached_veh = grace_ent;
+                    self.post_exit_cached_handle = get_script_handle(gt, base, rvas, grace_ent);
+                }
+                let mut opts = ReadVehicleOptions::post_exit(self.post_exit_cached_handle);
+                let tracked_doors = self.local_doors_open(grace_ent);
+                if tracked_doors != 0 {
+                    opts.doors_open_override = Some(tracked_doors);
+                }
+                out.post_exit_snapshot =
+                    read_vehicle(gt, base, rvas, veh_slab, ped_slab, grace_ent, &opts);
+                if out.post_exit_snapshot.is_none() {
+                    out.post_exit_lost = true;
+                }
             }
         }
 
@@ -2223,6 +2773,166 @@ impl VehiclesModule {
         }
     }
 
+    /// Scripted passenger-entry helper for actively-driven remote vehicle copies.
+    ///
+    /// When the local player presses Enter (`F` / controller `Y` / `Triangle`) on foot near a
+    /// remotely-driven copy, GTA VI can refuse native passenger entry if either the local player
+    /// or the remote driver copy uses a non-story ped model (see
+    /// `docs/research/mp2/passenger-models.md`). This helper seats the local player directly into
+    /// the first free passenger seat via [`warp_ped_into_vehicle_seat_raw`] on the first press for
+    /// non-story models / aircraft, or on a double-press within [`PASSENGER_DOUBLE_PRESS_WINDOW`]
+    /// for story-to-story ground vehicles (preserving native climb-in animations on single press).
+    #[allow(clippy::too_many_arguments)]
+    fn step_passenger_entry_game(
+        &mut self,
+        gt: &GameThread,
+        base: u64,
+        rvas: &RvaTable,
+        local_ped: u64,
+        local_pos: [f32; 3],
+        local_veh: u64,
+        now: Instant,
+        logger: Option<&LogHandle>,
+    ) {
+        let veh_slab = self.pools.vehicles.as_ref().map(|p| &p.slab);
+        let ped_slab = self.pools.peds.as_ref().map(|p| &p.slab);
+
+        // 1. Advance any pending multi-tick passenger warp confirmation.
+        if let Some(mut pw) = self.pending_passenger_warp {
+            if local_veh != 0 {
+                if local_veh == pw.veh_entity {
+                    self.log_info(
+                        logger,
+                        format!(
+                            "[sync_vehicles] passenger entry assist confirmed: net_id={:#x} seat={} entity={:#x}",
+                            pw.net_id, pw.logical_seat, pw.veh_entity
+                        ),
+                    );
+                }
+                self.pending_passenger_warp = None;
+            } else if local_ped == 0 || pw.retries_left == 0 {
+                self.pending_passenger_warp = None;
+            } else {
+                let veh_live = match veh_slab {
+                    Some(s) => s.slot_if_live(pw.veh_entity as usize, None).is_some(),
+                    None => (pw.veh_entity as usize) >= USER_MIN_ADDR,
+                };
+                if !veh_live {
+                    self.pending_passenger_warp = None;
+                } else {
+                    let _ = warp_ped_into_vehicle_seat_raw(
+                        gt,
+                        base,
+                        rvas,
+                        veh_slab,
+                        local_ped,
+                        pw.veh_entity,
+                        pw.raw_seat,
+                    );
+                    pw.retries_left = pw.retries_left.saturating_sub(1);
+                    self.pending_passenger_warp = (pw.retries_left > 0).then_some(pw);
+                }
+            }
+        }
+
+        // 2. Track rising edge of Enter Vehicle (`F` / `Y` / `Triangle`) even while seated so
+        //    holding the exit key never triggers an accidental immediate re-entry.
+        let down = enter_vehicle_button_down();
+        let rising = down && !self.enter_was_down;
+        self.enter_was_down = down;
+
+        if !rising || local_veh != 0 || local_ped == 0 || base == 0 {
+            return;
+        }
+
+        // 3. Find the nearest live remotely-driven vehicle copy within proximity radius.
+        let mut best: Option<(u32, u64, u16, VehicleClass, f32)> = None;
+        for (&net_id, rv) in &self.remotes {
+            let ent = rv.lifecycle.live_entity();
+            if ent == 0 {
+                continue;
+            }
+            let Some(latest) = rv.buffer.latest() else {
+                continue;
+            };
+            let pos = match veh_slab {
+                Some(s) => read_position_in_slab(s, ent as usize, rvas)
+                    .or_else(|| read_position_veh(ent as usize, rvas))
+                    .unwrap_or(latest.state.pos),
+                None => read_position_veh(ent as usize, rvas).unwrap_or(latest.state.pos),
+            };
+            let dx = local_pos[0] - pos[0];
+            let dy = local_pos[1] - pos[1];
+            let dz = local_pos[2] - pos[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist > passenger_entry_radius_m(latest.state.class) {
+                continue;
+            }
+            if best.is_none_or(|b| dist < b.4) {
+                best = Some((net_id, ent, rv.owner_id, latest.state.class, dist));
+            }
+        }
+
+        let Some((net_id, ent, owner_id, class, dist)) = best else {
+            return;
+        };
+
+        // 4. Only assist passenger entry when another player is actually driving this copy
+        //    (never hijack Enter on an empty/parked copy the local player wants to take over).
+        let seats = read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, ent);
+        let owner_driving = self
+            .remote_player_driving
+            .get(&owner_id)
+            .copied()
+            .flatten()
+            == Some(net_id);
+        let driver_ped = seats.driver.filter(|&d| d != 0 && d != local_ped);
+        if driver_ped.is_none() && !owner_driving {
+            return;
+        }
+
+        let Some(logical_seat) = seats.first_free_passenger_seat() else {
+            return;
+        };
+
+        let local_model = read_entity_model_hash64(local_ped, ped_slab, rvas);
+        let driver_model = driver_ped.map_or(0, |d| read_entity_model_hash64(d, ped_slab, rvas));
+        let local_is_story = is_story_protagonist_model(local_model, rvas);
+        let driver_is_story = is_story_protagonist_model(driver_model, rvas);
+        let second_press = self.last_enter_press.is_some_and(|(prev_id, t)| {
+            prev_id == net_id && now.saturating_duration_since(t) <= PASSENGER_DOUBLE_PRESS_WINDOW
+        });
+
+        if decide_passenger_entry(local_is_story, driver_is_story, class, second_press) {
+            self.last_enter_press = None;
+            let raw_seat = logical_to_raw_seat(logical_seat, seats.driver_seat_raw);
+            let ok = warp_ped_into_vehicle_seat_raw(
+                gt,
+                base,
+                rvas,
+                veh_slab,
+                local_ped,
+                ent,
+                raw_seat,
+            );
+            self.pending_passenger_warp = Some(PendingPassengerWarp {
+                net_id,
+                veh_entity: ent,
+                raw_seat,
+                logical_seat,
+                retries_left: PASSENGER_WARP_RETRY_TICKS,
+            });
+            self.log_info(
+                logger,
+                format!(
+                    "[sync_vehicles] passenger entry assist: net_id={net_id:#x} seat={logical_seat} (raw={raw_seat}) local_model={local_model:#x} (story={local_is_story}) driver_model={driver_model:#x} (story={driver_is_story}) class={class:?} second_press={second_press} dist={dist:.1}m warp_ok={ok}"
+                ),
+            );
+        } else {
+            self.last_enter_press = Some((net_id, now));
+        }
+    }
+
     fn maybe_log_diag_summary(&mut self, now: Instant, logger: Option<&LogHandle>) {
         let due = self
             .last_diag_log_at
@@ -2294,7 +3004,10 @@ impl SyncModule for VehiclesModule {
         self.next_counter = 1;
         self.local_entity_ids.clear();
         self.local_doors_open.clear();
-        self.active_driver_net_id = None;
+        self.active_driver = None;
+        self.post_exit_grace = None;
+        self.post_exit_cached_veh = 0;
+        self.post_exit_cached_handle = None;
         self.last_send_at = None;
         self.local_cached_veh = 0;
         self.local_cached_handle = None;
@@ -2302,6 +3015,9 @@ impl SyncModule for VehiclesModule {
         self.local_lights_stabilizer.reset();
         self.local_lights_log.reset();
         self.local_doors_log.reset();
+        self.enter_was_down = false;
+        self.last_enter_press = None;
+        self.pending_passenger_warp = None;
         self.remotes.clear();
         self.remote_player_driving.clear();
         self.pending_releases.clear();
@@ -2357,7 +3073,10 @@ impl SyncModule for VehiclesModule {
         self.next_counter = 1;
         self.local_entity_ids.clear();
         self.local_doors_open.clear();
-        self.active_driver_net_id = None;
+        self.active_driver = None;
+        self.post_exit_grace = None;
+        self.post_exit_cached_veh = 0;
+        self.post_exit_cached_handle = None;
         self.last_send_at = None;
         self.local_cached_veh = 0;
         self.local_cached_handle = None;
@@ -2365,6 +3084,9 @@ impl SyncModule for VehiclesModule {
         self.local_lights_stabilizer.reset();
         self.local_lights_log.reset();
         self.local_doors_log.reset();
+        self.enter_was_down = false;
+        self.last_enter_press = None;
+        self.pending_passenger_warp = None;
         self.remote_player_driving.clear();
         self.radio.reset();
         self.last_local_vehicle_entity = 0;
@@ -2399,6 +3121,11 @@ impl SyncModule for VehiclesModule {
                         None
                     };
                     self.remote_player_driving.insert(msg.player_id, driving);
+                    if let Some(driven_id) = driving
+                        && self.post_exit_grace.is_some_and(|g| g.net_id == driven_id)
+                    {
+                        self.stop_post_exit_grace(PostExitStopReason::TakenOverByPeer, None);
+                    }
                 }
             }
             _ => {}
@@ -2478,12 +3205,159 @@ impl SyncModule for VehiclesModule {
                 local_input.vehicle_entity,
                 local_input.seat,
             );
+
+            // Assist passenger entry on Enter (F / Y) for non-story models, aircraft, or double-press.
+            self.step_passenger_entry_game(
+                gt,
+                ctx.title_base,
+                ctx.rvas,
+                local_input.local_ped,
+                local_input.local_pos,
+                local_input.vehicle_entity,
+                ctx.now,
+                ctx.logger,
+            );
         }
 
         if ctx.budget.allow_p1() {
             self.maybe_log_diag_summary(ctx.now, ctx.logger);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-syscall ped model reader & Enter-Vehicle (F / Y / Triangle) button probe
+// ---------------------------------------------------------------------------
+
+/// Reads `[[CEntity + entity_model_info_off] + model_info_hash64_off]` via Tier 1/2 reads.
+#[inline]
+fn read_entity_model_hash64(ent: u64, slab: Option<&PoolSlab>, rvas: &RvaTable) -> u64 {
+    let ent_u = ent as usize;
+    if ent_u < USER_MIN_ADDR {
+        return 0;
+    }
+    let mi_off = rvas.entity_model_info_off as usize;
+    let mi = match slab {
+        Some(s) => s.read_field_in_entity::<u64>(ent_u, mi_off),
+        None => ent_u.checked_add(mi_off).and_then(veh_read::<u64>),
+    }
+    .unwrap_or(0) as usize;
+    if mi < USER_MIN_ADDR {
+        return 0;
+    }
+    mi.checked_add(rvas.model_info_hash64_off as usize)
+        .and_then(veh_read::<u64>)
+        .unwrap_or(0)
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct VehXInputGamepad {
+    w_buttons: u16,
+    b_left_trigger: u8,
+    b_right_trigger: u8,
+    s_thumb_lx: i16,
+    s_thumb_ly: i16,
+    s_thumb_rx: i16,
+    s_thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct VehXInputState {
+    dw_packet_number: u32,
+    gamepad: VehXInputGamepad,
+}
+
+type VehXInputGetStateFn = unsafe extern "system" fn(u32, *mut VehXInputState) -> u32;
+
+fn resolve_xinput_get_state() -> Option<VehXInputGetStateFn> {
+    static FN: OnceLock<Option<VehXInputGetStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        const DLLS: [&[u8]; 3] = [
+            b"xinput1_4.dll\0",
+            b"xinput9_1_0.dll\0",
+            b"xinput1_3.dll\0",
+        ];
+        for dll in DLLS {
+            let h = GetModuleHandleA(dll.as_ptr());
+            if !h.is_null()
+                && let Some(p) = GetProcAddress(h, b"XInputGetState\0".as_ptr())
+            {
+                return Some(core::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    VehXInputGetStateFn,
+                >(p));
+            }
+        }
+        for dll in DLLS {
+            let h = LoadLibraryA(dll.as_ptr());
+            if !h.is_null()
+                && let Some(p) = GetProcAddress(h, b"XInputGetState\0".as_ptr())
+            {
+                return Some(core::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    VehXInputGetStateFn,
+                >(p));
+            }
+        }
+        None
+    })
+}
+
+fn xinput_y_down() -> bool {
+    const XINPUT_GAMEPAD_Y: u16 = 0x8000;
+    let Some(f) = resolve_xinput_get_state() else {
+        return false;
+    };
+    let mut state = VehXInputState::default();
+    for slot in 0..4u32 {
+        if unsafe { f(slot, &mut state) } == 0 && (state.gamepad.w_buttons & XINPUT_GAMEPAD_Y) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when the Enter Vehicle key/button (`F` on keyboard, `Y` / `Triangle` on
+/// LarpCity shared page, VODKA PlayStation HID, or XInput) is currently held while the game
+/// window is focused and neither the MP menu nor chat input is capturing controls.
+fn enter_vehicle_button_down() -> bool {
+    const VK_F: i32 = 0x46;
+    const LARP_OR_PS_BTN_Y: u32 = 0x0020;
+
+    if !crate::input::foreground_is_our_process() {
+        return false;
+    }
+    if crate::input::MP_INPUT_STATE
+        .block_menu_nav
+        .load(Ordering::Acquire)
+        || crate::input::MP_INPUT_STATE
+            .block_full_keyboard
+            .load(Ordering::Acquire)
+    {
+        return false;
+    }
+    if crate::input::key_down(VK_F) {
+        return true;
+    }
+    if let Ok(hub) = gottwoapples_hookhub::HookHub::attach_or_create()
+        && hub
+            .larp_read_buttons()
+            .is_some_and(|b| (b & LARP_OR_PS_BTN_Y) != 0)
+    {
+        return true;
+    }
+    if gottwoapples_hookhub::input::ps_hid_read_buttons(2500)
+        .is_some_and(|b| (b & LARP_OR_PS_BTN_Y) != 0)
+    {
+        return true;
+    }
+    xinput_y_down()
 }
 
 // ---------------------------------------------------------------------------
@@ -2621,6 +3495,7 @@ mod tests {
             seat: Some(0),
             snapshot: Some(sample_snapshot(veh_a, model_a, GameVehicleClass::Road)),
             radio: None,
+            ..LocalVehicleInput::default()
         };
 
         // 1. Entering car A as driver assigns `(3 << 16) | 1` and sends immediately.
@@ -2693,6 +3568,7 @@ mod tests {
             seat: Some(0),
             snapshot: Some(sample_snapshot(veh_b, 0x9999_8888, GameVehicleClass::Bike)),
             radio: None,
+            ..LocalVehicleInput::default()
         };
         module.step_local_input(
             &drv_b,
@@ -2751,6 +3627,7 @@ mod tests {
             seat: Some(0),
             snapshot: Some(sample_snapshot(copy_ent, model, GameVehicleClass::Road)),
             radio: None,
+            ..LocalVehicleInput::default()
         };
         module.step_local_input(
             &seat0_input,
@@ -3055,6 +3932,7 @@ mod tests {
             seat: Some(2),
             snapshot: None,
             radio: None,
+            ..LocalVehicleInput::default()
         };
         module.step_local_input(
             &passenger_input,
@@ -3211,6 +4089,7 @@ mod tests {
             seat: Some(0),
             snapshot: Some(sample_snapshot(veh_ptr, model, GameVehicleClass::Road)),
             radio: Some(radio),
+            ..LocalVehicleInput::default()
         };
         alice_veh.step_local_input(
             &local_input,
@@ -3575,5 +4454,337 @@ mod tests {
             stab.step(0x40001, auto_day_drl, false, false, t0 + Duration::from_secs(3) + Duration::from_millis(16)),
             (false, false)
         );
+    }
+
+    #[test]
+    fn post_exit_grace_sends_door_shut_and_stops_after_steady_window() {
+        let t0 = Instant::now();
+        let mut grace = PostExitGrace::start(
+            0x20001,
+            0x4000_0000,
+            0x1234,
+            0x9861_6824_B640_027A,
+            t0,
+            Some(vdoor::FRONT_LEFT),
+            Some(vflag::ENGINE_ON | vflag::LIGHTS),
+        );
+
+        // Immediately after exit (door FL still open): first send fires immediately.
+        assert_eq!(
+            grace.step(vdoor::FRONT_LEFT, vflag::ENGINE_ON | vflag::LIGHTS, t0 + Duration::from_millis(50)),
+            PostExitAction::Send { changed: false }
+        );
+        grace.mark_sent(t0 + Duration::from_millis(50));
+
+        // 100 ms later (< 250 ms send interval, unchanged): waits.
+        assert_eq!(
+            grace.step(vdoor::FRONT_LEFT, vflag::ENGINE_ON | vflag::LIGHTS, t0 + Duration::from_millis(150)),
+            PostExitAction::Wait
+        );
+
+        // 250 ms after last send (door still open): low-rate keepalive send.
+        assert_eq!(
+            grace.step(vdoor::FRONT_LEFT, vflag::ENGINE_ON | vflag::LIGHTS, t0 + Duration::from_millis(300)),
+            PostExitAction::Send { changed: false }
+        );
+        grace.mark_sent(t0 + Duration::from_millis(300));
+
+        // 4 s after exit: driver shuts door behind them (`0x01 -> 0x00`) -> immediate send!
+        let t_shut = t0 + Duration::from_secs(4);
+        assert_eq!(
+            grace.step(0, vflag::ENGINE_ON | vflag::LIGHTS, t_shut),
+            PostExitAction::Send { changed: true }
+        );
+        grace.mark_sent(t_shut);
+
+        // 1 s after door shut (< 2 s steady window): still sending keepalives, not stopped yet.
+        let t_lights_off = t_shut + Duration::from_secs(1);
+        // Lights & engine turn off -> immediate send AND resets the 2 s steady window!
+        assert_eq!(
+            grace.step(0, 0, t_lights_off),
+            PostExitAction::Send { changed: true }
+        );
+        grace.mark_sent(t_lights_off);
+
+        // 1.5 s after lights-off (< 2 s): still active.
+        assert_eq!(
+            grace.step(0, 0, t_lights_off + Duration::from_millis(1500)),
+            PostExitAction::Send { changed: false }
+        );
+        grace.mark_sent(t_lights_off + Duration::from_millis(1500));
+
+        // If a door reopens before steady finishes, steady timer resets!
+        let t_reopen = t_lights_off + Duration::from_millis(1800);
+        assert_eq!(
+            grace.step(vdoor::FRONT_RIGHT, 0, t_reopen),
+            PostExitAction::Send { changed: true }
+        );
+        grace.mark_sent(t_reopen);
+
+        // Door shuts again; steady for full 2 s -> stops with DoorsClosedSteady.
+        let t_shut2 = t_reopen + Duration::from_millis(500);
+        assert_eq!(
+            grace.step(0, 0, t_shut2),
+            PostExitAction::Send { changed: true }
+        );
+        grace.mark_sent(t_shut2);
+        assert_eq!(
+            grace.step(0, 0, t_shut2 + POST_EXIT_CLOSED_STEADY),
+            PostExitAction::Stop(PostExitStopReason::DoorsClosedSteady)
+        );
+    }
+
+    #[test]
+    fn post_exit_grace_stops_at_max_duration_cap() {
+        let t0 = Instant::now();
+        let mut grace = PostExitGrace::start(
+            0x20001,
+            0x4000_0000,
+            0x1234,
+            0x9861_6824_B640_027A,
+            t0,
+            Some(vdoor::FRONT_LEFT),
+            Some(vflag::LIGHTS),
+        );
+
+        // Door stays open (e.g. broken or propped open) until just under 15 s.
+        assert_eq!(
+            grace.step(vdoor::FRONT_LEFT, vflag::LIGHTS, t0 + Duration::from_secs(14)),
+            PostExitAction::Send { changed: false }
+        );
+        grace.mark_sent(t0 + Duration::from_secs(14));
+
+        // At 15 s cap: stops unconditionally.
+        assert_eq!(
+            grace.step(vdoor::FRONT_LEFT, vflag::LIGHTS, t0 + POST_EXIT_MAX_DURATION),
+            PostExitAction::Stop(PostExitStopReason::MaxDurationReached)
+        );
+    }
+
+    #[test]
+    fn post_exit_grace_module_sends_logs_and_stops_on_takeover_reentry_and_loss() {
+        world::clear();
+        let dir = tempdir().expect("tempdir");
+        let log_path = dir.path().join("mp_post_exit.log");
+        let log = LogHandle::start(log_path.clone(), dir.path().join("profile.log"));
+
+        let mut sender = VehiclesModule::new(Some(log.clone()));
+        sender.on_session_start(&start_info(2));
+        let mut receiver = VehiclesModule::new(Some(log.clone()));
+        receiver.on_session_start(&start_info(1));
+
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let t0 = Instant::now();
+
+        let veh = 0x4000_0000u64;
+        let model = 0x9861_6824_B640_027Au64;
+        let expected_id = (2u32 << 16) | 1;
+
+        // 1. Driver is in seat 0 with FL door open & lights on.
+        let mut snap_open = sample_snapshot(veh, model, GameVehicleClass::Road);
+        snap_open.doors_open = vdoor::FRONT_LEFT;
+        snap_open.flags = vflag::ENGINE_ON | vflag::LIGHTS;
+        let drv = LocalVehicleInput {
+            local_ped: 0x2000_0000,
+            local_pos: [100.0, 200.0, 25.0],
+            vehicle_entity: veh,
+            seat: Some(0),
+            snapshot: Some(snap_open.clone()),
+            ..LocalVehicleInput::default()
+        };
+        sender.step_local_input(&drv, &outbound, t0, 0, None, Some(&log));
+        assert_eq!(sender.active_driver_net_id(), Some(expected_id));
+
+        // 2. Driver exits to on-foot: grace starts, world.local_vehicle clears immediately.
+        let t_exit = t0 + Duration::from_secs(1);
+        let exit_open = LocalVehicleInput {
+            local_ped: 0x2000_0000,
+            local_pos: [101.0, 200.0, 25.0],
+            post_exit_snapshot: Some(snap_open.clone()),
+            ..LocalVehicleInput::default()
+        };
+        sender.step_local_input(&exit_open, &outbound, t_exit, 0, None, Some(&log));
+        assert_eq!(sender.active_driver_net_id(), None);
+        assert!(sender.post_exit_grace().is_some());
+        world::with_world(|w| {
+            assert_eq!(w.local_vehicle, None);
+        });
+
+        // 3. 4 s later: character shuts door behind them & lights turn off -> post-exit send!
+        let t_shut = t_exit + Duration::from_secs(4);
+        let mut snap_shut = snap_open.clone();
+        snap_shut.doors_open = 0;
+        snap_shut.flags = 0;
+        let exit_shut = LocalVehicleInput {
+            local_ped: 0x2000_0000,
+            local_pos: [103.0, 200.0, 25.0],
+            post_exit_snapshot: Some(snap_shut.clone()),
+            ..LocalVehicleInput::default()
+        };
+        sender.step_local_input(&exit_shut, &outbound, t_shut, 0, None, Some(&log));
+
+        // Drain outbound packets and feed into receiver; verify final packet has controls=None & doors=0.
+        let mut drained = Vec::new();
+        queues.outbound_states.drain_into(&mut drained, 16);
+        assert!(drained.len() >= 3, "expected drive + post-exit open + post-exit shut packets");
+        let mut last_state = None;
+        for (i, item) in drained.into_iter().enumerate() {
+            if let OutboundState::VehicleState(st) = item {
+                assert!(receiver.on_vehicle_state_at(
+                    (i + 1) as u16,
+                    ((i + 1) * 100) as u32,
+                    st,
+                    t_shut + Duration::from_millis(i as u64 * 10),
+                ));
+                last_state = Some(st);
+            }
+        }
+        let final_st = last_state.expect("final VehicleState");
+        assert_eq!(final_st.net_id, expected_id);
+        assert_eq!(final_st.doors_open, 0);
+        assert_eq!(final_st.flags, 0);
+        assert_eq!(final_st.controls, VehicleControls::None);
+        assert_eq!(receiver.remote_latest_state(expected_id).unwrap().state.doors_open, 0);
+
+        // Simulate receiver logging doors applied for the final shut state (mask=0x00).
+        let mut status_log = StatusLogState::default();
+        let open_report = StatusApplyReport {
+            doors_opened: vdoor::FRONT_LEFT,
+            doors_readback: Some(vdoor::FRONT_LEFT),
+            ..StatusApplyReport::default()
+        };
+        if let Some(line) = status_log.maybe_format_doors(expected_id, &open_report, vdoor::FRONT_LEFT, t_exit) {
+            log.info(line);
+        }
+        let shut_report = StatusApplyReport {
+            doors_shut: vdoor::FRONT_LEFT,
+            doors_reconciled: true,
+            doors_readback: Some(0),
+            ..StatusApplyReport::default()
+        };
+        // Even within 1 s cooldown, a mask change (0x01 -> 0x00) MUST log immediately!
+        let shut_line = status_log
+            .maybe_format_doors(expected_id, &shut_report, 0, t_exit + Duration::from_millis(200))
+            .expect("final door shut must log immediately without cooldown suppression");
+        log.info(shut_line);
+
+        // 4. Steady closed for 2 s -> grace ends cleanly with DoorsClosedSteady.
+        sender.step_local_input(
+            &exit_shut,
+            &outbound,
+            t_shut + POST_EXIT_CLOSED_STEADY,
+            0,
+            None,
+            Some(&log),
+        );
+        assert!(sender.post_exit_grace().is_none());
+
+        // 5. Verify cancellation paths:
+        // (a) Another player takes over via PlayerState driving this net_id.
+        let t_b = t_shut + Duration::from_secs(5);
+        sender.step_local_input(&drv, &outbound, t_b, 0, None, Some(&log));
+        sender.step_local_input(&exit_open, &outbound, t_b + Duration::from_millis(100), 0, None, Some(&log));
+        assert!(sender.post_exit_grace().is_some());
+        sender.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 100,
+            msg: PlayerStateMsg {
+                player_id: 3,
+                state: PlayerState {
+                    flags: pflag::IN_VEHICLE,
+                    vehicle_net_id: expected_id,
+                    seat: 0,
+                    ..PlayerState::default()
+                },
+            },
+        });
+        assert!(sender.post_exit_grace().is_none());
+
+        // (b) Another ped sits in seat 0 locally (`OtherDriverSeated`).
+        sender.step_local_input(&drv, &outbound, t_b + Duration::from_secs(1), 0, None, Some(&log));
+        sender.step_local_input(&exit_open, &outbound, t_b + Duration::from_millis(1100), 0, None, Some(&log));
+        let mut snap_stolen = snap_open.clone();
+        snap_stolen.seats.driver = Some(0x9999_0000);
+        sender.step_local_input(
+            &LocalVehicleInput {
+                local_ped: 0x2000_0000,
+                post_exit_snapshot: Some(snap_stolen),
+                ..LocalVehicleInput::default()
+            },
+            &outbound,
+            t_b + Duration::from_millis(1200),
+            0,
+            None,
+            Some(&log),
+        );
+        assert!(sender.post_exit_grace().is_none());
+
+        // (c) Vehicle vanishes from pool (`post_exit_lost = true`).
+        sender.step_local_input(&drv, &outbound, t_b + Duration::from_secs(2), 0, None, Some(&log));
+        sender.step_local_input(&exit_open, &outbound, t_b + Duration::from_millis(2100), 0, None, Some(&log));
+        sender.step_local_input(
+            &LocalVehicleInput {
+                local_ped: 0x2000_0000,
+                post_exit_lost: true,
+                ..LocalVehicleInput::default()
+            },
+            &outbound,
+            t_b + Duration::from_millis(2200),
+            0,
+            None,
+            Some(&log),
+        );
+        assert!(sender.post_exit_grace().is_none());
+
+        // (d) Peer VehicleState takeover cancels grace (`TakenOverByPeer`).
+        sender.step_local_input(&drv, &outbound, t_b + Duration::from_secs(3), 0, None, Some(&log));
+        sender.step_local_input(&exit_open, &outbound, t_b + Duration::from_millis(3100), 0, None, Some(&log));
+        assert!(sender.on_vehicle_state_at(
+            1,
+            1000,
+            sample_remote_state(expected_id, 3, model),
+            t_b + Duration::from_millis(3200),
+        ));
+        assert!(sender.post_exit_grace().is_none());
+
+        // Verify emitted log lines show both post-exit send and final door shut applied.
+        log.shutdown();
+        let text = std::fs::read_to_string(&log_path).expect("read log");
+        assert!(text.contains("post-exit sent net_id=0x20001: doors=0x00 lights=0"), "{text}");
+        assert!(text.contains("doors applied: opened=0x00 shut=0x01 mask=0x00 (reconcile) readback=0x00"), "{text}");
+        assert!(text.contains("post-exit grace ended for net_id=0x20001: DoorsClosedSteady"), "{text}");
+    }
+
+    #[test]
+    fn passenger_entry_decision_rules_and_protag_detection() {
+        let rvas = RvaTable::default();
+        let lucia = DEFAULT_PROTAG_MODEL_HASH_0;
+        let jason = DEFAULT_PROTAG_MODEL_HASH_1;
+        let non_story = 0x9546_0BFD_B390_7738u64; // Tide's beta 5 non-story model
+
+        assert!(is_story_protagonist_model(lucia, &rvas));
+        assert!(is_story_protagonist_model(jason, &rvas));
+        assert!(is_story_protagonist_model(0, &rvas));
+        assert!(!is_story_protagonist_model(non_story, &rvas));
+
+        // Radii: 5.5 m ground, 12 m aircraft
+        assert_eq!(passenger_entry_radius_m(VehicleClass::Wheeled), PASSENGER_ENTRY_RADIUS_GROUND_M);
+        assert_eq!(passenger_entry_radius_m(VehicleClass::Boat), PASSENGER_ENTRY_RADIUS_GROUND_M);
+        assert_eq!(passenger_entry_radius_m(VehicleClass::Plane), PASSENGER_ENTRY_RADIUS_AIRCRAFT_M);
+        assert_eq!(passenger_entry_radius_m(VehicleClass::Heli), PASSENGER_ENTRY_RADIUS_AIRCRAFT_M);
+
+        // Non-story local player OR non-story driver -> immediate assist on first press.
+        assert!(decide_passenger_entry(false, true, VehicleClass::Wheeled, false));
+        assert!(decide_passenger_entry(true, false, VehicleClass::Wheeled, false));
+        assert!(decide_passenger_entry(false, false, VehicleClass::Wheeled, false));
+
+        // Aircraft -> immediate assist on first press even for story-to-story.
+        assert!(decide_passenger_entry(true, true, VehicleClass::Plane, false));
+        assert!(decide_passenger_entry(true, true, VehicleClass::Heli, false));
+
+        // Story-to-story ground vehicle: preserve native climb-in on 1st press; assist on 2nd press.
+        assert!(!decide_passenger_entry(true, true, VehicleClass::Wheeled, false));
+        assert!(decide_passenger_entry(true, true, VehicleClass::Wheeled, true));
     }
 }

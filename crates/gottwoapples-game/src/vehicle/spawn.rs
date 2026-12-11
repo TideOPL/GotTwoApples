@@ -36,14 +36,16 @@ use crate::vehicle::math::{basis_from_quat, heading_rad_from_quat, normalize_qua
 use crate::vehicle::{
     OFF_VEH_ENTRY_STATE, OFF_VEH_SEAT_MGR_BLOCK_ENTRY, OFF_VEH_SEAT_MGR_FLAGS10,
     OFF_VEH_SEAT_MGR_FLAGS14, OFF_VEH_SEAT_MGR_LOCK, OFF_VEH_VAR_COMP_FLAGS, POPTYPE_PERMANENT,
-    POPTYPE_RANDOM_WANDER, RVA_CHEAT_VEHICLE_HANDLE, RVA_DESTROY_ENTITY, RVA_GET_DAMAGE_PROOF_COMP,
-    RVA_GET_ENTITY_FROM_HANDLE, RVA_GET_MODEL_ID_FROM_HASH64, RVA_GET_OR_CREATE_DAMAGE_PROOF_COMP,
-    RVA_GET_VEH_SEAT_MGR, RVA_GET_VEH_VARIATION_COMP_FAST, RVA_HAS_MODEL_LOADED,
-    RVA_RELEASE_MODEL_REQUEST, RVA_REQUEST_MODEL_BY_ID, RVA_SET_DAMAGE_PROOF_COMP_FLAG,
-    RVA_SET_ENTITY_DAMAGE_PROOF, RVA_SET_VEHICLE_AS_NO_LONGER_NEEDED_H, RVA_SPAWN_CHEAT_VEHICLE,
-    RVA_SUBMIT_VEHICLE_CREATE, RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS, RVA_VEH_DELETE_RECORD,
-    RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_POPULATION_BUDGET_MGR, RVA_VEH_SET_LOCK_FLAG,
-    classify, ecs_comp, read_entity_id, resolve_rva,
+    POPTYPE_RANDOM_WANDER, RVA_CHEAT_VEHICLE_HANDLE, RVA_CLEAR_PED_TASKS, RVA_DESTROY_ENTITY,
+    RVA_GET_DAMAGE_PROOF_COMP, RVA_GET_ENTITY_FROM_HANDLE, RVA_GET_MODEL_ID_FROM_HASH64,
+    RVA_GET_OR_CREATE_DAMAGE_PROOF_COMP, RVA_GET_PED_SEAT_WARP_COMP, RVA_GET_VEH_SEAT_MGR,
+    RVA_GET_VEH_VARIATION_COMP_FAST, RVA_HAS_MODEL_LOADED, RVA_RELEASE_MODEL_REQUEST,
+    RVA_REQUEST_MODEL_BY_ID, RVA_SET_DAMAGE_PROOF_COMP_FLAG, RVA_SET_ENTITY_DAMAGE_PROOF,
+    RVA_SET_PED_INTO_VEHICLE_DIRECT, RVA_SET_VEHICLE_AS_NO_LONGER_NEEDED_H,
+    RVA_SPAWN_CHEAT_VEHICLE, RVA_SUBMIT_VEHICLE_CREATE, RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS,
+    RVA_VEH_DELETE_RECORD, RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_POPULATION_BUDGET_MGR,
+    RVA_VEH_SET_LOCK_FLAG, RVA_WARP_PED_INTO_VEHICLE, classify, ecs_comp, read_entity_id,
+    resolve_rva,
 };
 
 /// Maximum concurrent `submit_vehicle_create` requests in flight.
@@ -662,6 +664,72 @@ pub fn unlock_vehicle_copy_safe(
             }
         }
     }
+}
+
+/// Unlocks `veh`, clears any pending task on `ped`, and seats `ped` directly into
+/// `raw_seat` using the verified `SET_PED_INTO_VEHICLE_DIRECT` (`0x04C0_3280`) with
+/// `get_ped_seat_warp_comp` (`0x01B6_1240`) + `warp_ped_into_vehicle` (`0x0162_8870`)
+/// fallback.
+///
+/// Used by the passenger-entry helper so any player model (including non-story models)
+/// can reliably enter a remote player's vehicle copy as a passenger without triggering
+/// carjack logic against seat 0.
+pub fn warp_ped_into_vehicle_seat_raw(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    ped: u64,
+    veh: u64,
+    raw_seat: i32,
+) -> bool {
+    if base == 0 || (ped as usize) < USER_MIN_ADDR || (veh as usize) < USER_MIN_ADDR || raw_seat < 0 {
+        return false;
+    }
+
+    // Ensure doors and seat manager allow entry regardless of model or spawn flags.
+    unlock_vehicle_copy_safe(gt, base, rvas, veh_slab, veh);
+
+    // Clear any in-progress jack/entry task on the ped so seat attach never fights it.
+    let fn_clear = resolve_rva(rvas, "clear_ped_tasks", RVA_CLEAR_PED_TASKS);
+    if fn_clear != 0
+        && let Some(ph) = get_script_handle(gt, base, rvas, ped)
+    {
+        // SAFETY: verified `TASK::CLEAR_PED_TASKS(*const ScriptHandle, u8 reset_loco)` (`0x044F_7490`).
+        let clear: extern "system" fn(*const ScriptHandle, u8) =
+            unsafe { core::mem::transmute((base + fn_clear) as usize) };
+        clear(&ph, 0);
+    }
+
+    let fn_direct = resolve_rva(
+        rvas,
+        "set_ped_into_vehicle_direct",
+        RVA_SET_PED_INTO_VEHICLE_DIRECT,
+    );
+    if fn_direct != 0 {
+        // SAFETY: verified 4-arg `SET_PED_INTO_VEHICLE_DIRECT(CPed*, CVehicle*, 0, raw_seat)` (`0x04C0_3280`).
+        let set_into: extern "system" fn(u64, u64, u8, i32) =
+            unsafe { core::mem::transmute((base + fn_direct) as usize) };
+        set_into(ped, veh, 0, raw_seat);
+        return true;
+    }
+
+    let fn_comp = resolve_rva(rvas, "get_ped_seat_warp_comp", RVA_GET_PED_SEAT_WARP_COMP);
+    let fn_warp = resolve_rva(rvas, "warp_ped_into_vehicle", RVA_WARP_PED_INTO_VEHICLE);
+    if fn_comp != 0 && fn_warp != 0 {
+        // SAFETY: verified `GetPedSeatWarpComp(CPed*) -> comp*` + `WarpPedIntoVehicle`.
+        let get_comp: extern "system" fn(u64) -> u64 =
+            unsafe { core::mem::transmute((base + fn_comp) as usize) };
+        let comp = get_comp(ped);
+        if (comp as usize) >= USER_MIN_ADDR {
+            let warp: extern "system" fn(u64, u64, i32, u64, f32) =
+                unsafe { core::mem::transmute((base + fn_warp) as usize) };
+            warp(comp, veh, raw_seat, 0x10u64, -1.0);
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Checks whether a vehicle entity ID names pool slot `idx` with `slot_flags`

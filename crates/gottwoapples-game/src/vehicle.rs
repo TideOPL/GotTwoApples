@@ -44,9 +44,10 @@ pub use apply::{
     IndicatorApply, ReassertEdge, STATUS_DOOR_CHECK_MS, STATUS_HOLD_CHECK_MS,
     STATUS_REASSERT_MAX_TRIES, STATUS_REASSERT_MS, SirenApply, StatusApplyReport,
     VehicleCopyState, apply_vehicle, apply_vehicle_door_latch, apply_vehicle_doors_mask,
-    apply_vehicle_light_channels, apply_vehicle_looks, apply_vehicle_status,
-    should_apply_aircraft_controls, should_apply_driver_inputs, should_run_ci_readback_enable,
-    write_aircraft_controls, write_driver_inputs, write_neutral_car_inputs,
+    apply_vehicle_doors_mask_ex, apply_vehicle_light_channels, apply_vehicle_looks,
+    apply_vehicle_status, should_apply_aircraft_controls, should_apply_driver_inputs,
+    should_run_ci_readback_enable, write_aircraft_controls, write_driver_inputs,
+    write_neutral_car_inputs,
 };
 pub use math::{
     BlendConfig, BlendedMotion, MAX_EXTRAPOLATE_S, MIN_SNAP_THRESHOLD_M, MotionCommand,
@@ -58,12 +59,12 @@ pub use math::{
 };
 pub use read::{
     CiKeyDefInfo, ReadVehicleOptions, decode_doors_open, decode_headlights,
-    decode_headlights_with_reason, decode_indicators, fetch_ci_float, normalize_seat_occupancy,
-    probe_aircraft_ci_defs, read_aircraft_controls_from_comp, read_angular_velocity_with_handle,
-    read_car_parts_with_handle, read_ci_key_def, read_driver_inputs_from_comp,
-    read_lights_state_channel, read_vehicle, read_vehicle_doors_with_handle,
-    read_vehicle_lights_raw, read_vehicle_looks, read_vehicle_seats, resolve_ped_handle_in_slab,
-    siren_state_of,
+    decode_headlights_with_reason, decode_indicators, fetch_ci_float, logical_to_raw_seat,
+    normalize_seat_occupancy, probe_aircraft_ci_defs, read_aircraft_controls_from_comp,
+    read_angular_velocity_with_handle, read_car_parts_with_handle, read_ci_key_def,
+    read_driver_inputs_from_comp, read_lights_state_channel, read_vehicle,
+    read_vehicle_doors_with_handle, read_vehicle_lights_raw, read_vehicle_looks,
+    read_vehicle_seats, resolve_ped_handle_in_slab, siren_state_of,
 };
 pub use spawn::{
     ASYNC_VEH_MAX_INFLIGHT, ASYNC_VEH_TIMEOUT, AsyncSubmitOutcome, DestroyVerdict, ReleaseOptions,
@@ -71,7 +72,7 @@ pub use spawn::{
     SpawnResult, VehicleCreateRequest, VehicleSpawner, build_vehicle_create_request,
     call_damage_proof, collect_spawn_diagnostics, decide_spawn_action, destroy_vehicle_checked,
     encode_entity_pop_flags, read_entity_pop, release_vehicle_copy, spawn_vehicle_copy,
-    unlock_vehicle_copy_safe, veh_id_names_slot, write_entity_pop,
+    unlock_vehicle_copy_safe, veh_id_names_slot, warp_ped_into_vehicle_seat_raw, write_entity_pop,
 };
 
 // ---------------------------------------------------------------------------
@@ -312,6 +313,8 @@ pub const RVA_SET_PED_KEEP_TASK: u64 = 0x0214_4690;
 pub const RVA_SET_BLOCKING_OF_NON_TEMPORARY_EVENTS_H: u64 = 0x013C_E0A0;
 pub const RVA_CLEAR_PED_TASKS: u64 = 0x044F_7490;
 pub const RVA_SET_PED_INTO_VEHICLE_DIRECT: u64 = 0x04C0_3280;
+pub const RVA_GET_PED_SEAT_WARP_COMP: u64 = 0x01B6_1240;
+pub const RVA_WARP_PED_INTO_VEHICLE: u64 = 0x0162_8870;
 /// Note S4 C.2/C.3 Test C1: trainer autopilot key `0x044DA6E0` vs native `TASK_VEHICLE_DRIVE_WANDER`
 /// impl `0x01B7E0E0` (handler `0x044C9430`). Overridable at runtime via `rvas.json`.
 pub const RVA_TASK_VEHICLE_DRIVE_WANDER: u64 = 0x044D_A6E0;
@@ -743,6 +746,21 @@ impl SeatOccupancy {
     /// Number of currently occupied seats.
     pub fn occupied_count(&self) -> usize {
         self.occupants.iter().filter(|p| p.is_some()).count()
+    }
+
+    /// Returns the lowest free normalized passenger seat (`1..max_seats`), or `None` if
+    /// the vehicle has no passenger seats or every passenger seat is occupied.
+    pub fn first_free_passenger_seat(&self) -> Option<u8> {
+        let limit = usize::from(self.max_seats.min(16));
+        if limit <= 1 {
+            return None;
+        }
+        for seat in 1..limit {
+            if self.occupants[seat].is_none() {
+                return Some(seat as u8);
+            }
+        }
+        None
     }
 }
 

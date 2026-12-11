@@ -82,6 +82,22 @@ impl ReadVehicleOptions {
             indicators_override: None,
         }
     }
+
+    /// Low-overhead options for reading the local player's last-driven vehicle during the
+    /// post-exit grace period (syncs doors, lights, engine, and parked pose without driver
+    /// inputs so the receiver releases forced `carinput`).
+    pub fn post_exit(cached_handle: Option<ScriptHandle>) -> Self {
+        Self {
+            cached_handle,
+            horn_ped: None,
+            read_driver_inputs: false,
+            aircraft_controls_verified: false,
+            read_looks: false,
+            read_damage: true,
+            doors_open_override: None,
+            indicators_override: None,
+        }
+    }
 }
 
 /// Decodes `(headlights_on, high_beams_on, reason)` from the authoritative
@@ -796,6 +812,20 @@ pub fn normalize_seat_occupancy(
         }
     }
     occ
+}
+
+/// Inverse of [`normalize_seat_occupancy`]: maps a normalized logical seat index
+/// (`0` = driver/pilot, `1..=15` = passengers) back to the raw engine seat index
+/// expected by `set_ped_into_vehicle_direct` / `warp_ped_into_vehicle`.
+#[inline]
+pub const fn logical_to_raw_seat(logical_seat: u8, driver_seat_raw: u8) -> i32 {
+    if logical_seat == 0 {
+        driver_seat_raw as i32
+    } else if driver_seat_raw == 0 || logical_seat > driver_seat_raw {
+        logical_seat as i32
+    } else {
+        (logical_seat - 1) as i32
+    }
 }
 
 /// Resolves a ped-pool handle (`u32`, `0x1_FFFF` = empty) against a [`PoolSlab`]
@@ -1595,6 +1625,26 @@ mod tests {
         assert_eq!(occ.seat_of_ped(0x7000_0000), Some(7));
         assert_eq!(occ.seat_of_ped(0xE000_0000), Some(14));
         assert_eq!(occ.occupied_count(), 4);
+
+        // `logical_to_raw_seat` is the exact inverse of `normalize_seat_occupancy`:
+        assert_eq!(logical_to_raw_seat(0, 2), 2);
+        assert_eq!(logical_to_raw_seat(1, 2), 0);
+        assert_eq!(logical_to_raw_seat(2, 2), 1);
+        assert_eq!(logical_to_raw_seat(3, 2), 3);
+        assert_eq!(logical_to_raw_seat(7, 2), 7);
+        assert_eq!(logical_to_raw_seat(14, 2), 14);
+        assert_eq!(logical_to_raw_seat(0, 0), 0);
+        assert_eq!(logical_to_raw_seat(1, 0), 1);
+        assert_eq!(logical_to_raw_seat(3, 0), 3);
+
+        // `first_free_passenger_seat`: seat 1 is occupied (raw 0), so seat 2 (raw 1) is first free.
+        assert_eq!(occ.first_free_passenger_seat(), Some(2));
+        // 1-seater vehicle has no passenger seats.
+        let one_seater = normalize_seat_occupancy(0, 1, &[Some(0x1000)]);
+        assert_eq!(one_seater.first_free_passenger_seat(), None);
+        // Full 2-seater returns None.
+        let full_two = normalize_seat_occupancy(0, 2, &[Some(0x1000), Some(0x2000)]);
+        assert_eq!(full_two.first_free_passenger_seat(), None);
     }
 
     #[test]

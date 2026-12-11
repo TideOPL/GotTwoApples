@@ -70,7 +70,7 @@ pub const STATUS_REASSERT_MS: f64 = 1000.0;
 /// Periodic readback interval (ms) to check if AI/auto-light logic reset copy lights/indicators.
 pub const STATUS_HOLD_CHECK_MS: f64 = 250.0;
 /// Periodic readback interval (ms) to check if copy doors drifted from the sender's door bitmask.
-pub const STATUS_DOOR_CHECK_MS: f64 = 1000.0;
+pub const STATUS_DOOR_CHECK_MS: f64 = 500.0;
 /// Maximum consecutive re-assert retries for capped `ReassertEdge::step` (engine).
 pub const STATUS_REASSERT_MAX_TRIES: u8 = 5;
 
@@ -347,6 +347,19 @@ impl DoorApply {
 
         DoorChanges { open_mask, shut_mask }
     }
+
+    /// Returns a bitmask of doors (`0..=5`) that have failed smooth readback reconciliation
+    /// at least twice in a row and should escalate to `close_instantly = 1` when shutting.
+    #[inline]
+    pub fn instant_shut_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (i, &tries) in self.reassert_tries.iter().enumerate() {
+            if tries >= 2 {
+                mask |= 1u8 << i;
+            }
+        }
+        mask
+    }
 }
 
 /// Horn action for this frame.
@@ -466,6 +479,12 @@ pub struct StatusApplyReport {
     pub horn_action: HornAction,
     pub doors_opened: u8,
     pub doors_shut: u8,
+    /// `true` when door changes were triggered by a live readback mismatch (reconciliation)
+    /// rather than an incoming wire mask change.
+    pub doors_reconciled: bool,
+    /// Post-apply live door bitmask read back from `GET_VEHICLE_DOOR_ANGLE_RATIO` when
+    /// doors were applied on this tick.
+    pub doors_readback: Option<u8>,
 }
 
 impl StatusApplyReport {
@@ -1205,11 +1224,29 @@ pub fn apply_vehicle_doors_mask(
     open_mask: u8,
     shut_mask: u8,
 ) -> (u8, u8) {
+    apply_vehicle_doors_mask_ex(gt, base, rvas, veh, handle, open_mask, shut_mask, 0)
+}
+
+/// Variant of [`apply_vehicle_doors_mask`] that allows passing `close_instantly = 1` for
+/// specific door bits in `close_instantly_mask` (used when smooth shut retries still read
+/// open during readback reconciliation).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_vehicle_doors_mask_ex(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    handle: Option<ScriptHandle>,
+    open_mask: u8,
+    shut_mask: u8,
+    close_instantly_mask: u8,
+) -> (u8, u8) {
     if base == 0 || (veh as usize) < USER_MIN_ADDR {
         return (0, 0);
     }
     let open_bits = open_mask & vdoor::STANDARD_MASK;
     let shut_bits = shut_mask & vdoor::STANDARD_MASK;
+    let instant_bits = close_instantly_mask & vdoor::STANDARD_MASK;
     let mut did_open = 0u8;
     let mut did_shut = 0u8;
 
@@ -1266,7 +1303,8 @@ pub fn apply_vehicle_doors_mask(
                 let bit = vdoor::bit(d);
                 if (shut_bits & bit) != 0 {
                     let _ = apply_vehicle_door_latch(gt, base, rvas, h, i32::from(d), false);
-                    f(&h, i32::from(d), 0);
+                    let close_instantly = u8::from((instant_bits & bit) != 0);
+                    f(&h, i32::from(d), close_instantly);
                     did_shut |= bit;
                 }
             }
@@ -1281,7 +1319,8 @@ pub fn apply_vehicle_doors_mask(
                     if let Some(h) = valid_h {
                         let _ = apply_vehicle_door_latch(gt, base, rvas, h, i32::from(d), false);
                     }
-                    f(veh, i32::from(d), 0);
+                    let close_instantly = u8::from((instant_bits & bit) != 0);
+                    f(veh, i32::from(d), close_instantly);
                     did_shut |= bit;
                 }
             }
@@ -1734,7 +1773,8 @@ pub fn apply_vehicle_status(
             .doors
             .step(target.doors_open, live_doors, target.now_ms);
         if !door_changes.is_empty() {
-            let (opened, shut) = apply_vehicle_doors_mask(
+            let instant_shut = applied.doors.instant_shut_mask() & door_changes.shut_mask;
+            let (opened, shut) = apply_vehicle_doors_mask_ex(
                 gt,
                 base,
                 rvas,
@@ -1742,9 +1782,12 @@ pub fn apply_vehicle_status(
                 Some(handle),
                 door_changes.open_mask,
                 door_changes.shut_mask,
+                instant_shut,
             );
             report.doors_opened = opened;
             report.doors_shut = shut;
+            report.doors_reconciled = live_doors.is_some();
+            report.doors_readback = read_vehicle_doors_with_handle(gt, base, rvas, handle);
         }
     }
 
@@ -2111,11 +2154,50 @@ mod tests {
             );
             t += STATUS_DOOR_CHECK_MS;
         }
-        // Matching readback emits zero calls
+        // Matching readback emits zero calls and resets instant-shut escalation
         assert_eq!(
             doors.step(vdoor::FRONT_LEFT, Some(vdoor::FRONT_LEFT), t),
             DoorChanges::default()
         );
+        assert_eq!(doors.instant_shut_mask(), 0);
+
+        // Post-exit reconciliation: target is 0 (shut), copy driver-ped exit reopens FL door.
+        // Edge shut -> smooth (instant_shut_mask == 0), 1st readback mismatch -> smooth (tries == 1),
+        // 2nd consecutive mismatch -> escalates to instant shut (tries >= 2), then matching readback resets!
+        assert_eq!(
+            doors.step(0, None, t + 100.0),
+            DoorChanges {
+                open_mask: 0,
+                shut_mask: vdoor::FRONT_LEFT,
+            }
+        );
+        assert_eq!(doors.instant_shut_mask(), 0);
+        let t_r1 = t + 100.0 + STATUS_DOOR_CHECK_MS;
+        assert!(doors.needs_readback(0, t_r1));
+        assert_eq!(
+            doors.step(0, Some(vdoor::FRONT_LEFT), t_r1),
+            DoorChanges {
+                open_mask: 0,
+                shut_mask: vdoor::FRONT_LEFT,
+            }
+        );
+        assert_eq!(doors.instant_shut_mask(), 0, "1st retry still uses smooth shut");
+        let t_r2 = t_r1 + STATUS_DOOR_CHECK_MS;
+        assert_eq!(
+            doors.step(0, Some(vdoor::FRONT_LEFT), t_r2),
+            DoorChanges {
+                open_mask: 0,
+                shut_mask: vdoor::FRONT_LEFT,
+            }
+        );
+        assert_eq!(
+            doors.instant_shut_mask(),
+            vdoor::FRONT_LEFT,
+            "2nd consecutive stubborn mismatch escalates to close_instantly = 1"
+        );
+        let t_r3 = t_r2 + STATUS_DOOR_CHECK_MS;
+        assert_eq!(doors.step(0, Some(0), t_r3), DoorChanges::default());
+        assert_eq!(doors.instant_shut_mask(), 0, "confirmed shut resets retry count");
     }
 
     #[test]

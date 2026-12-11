@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use gottwoapples_game::entity::{
     GameThread, read_matrix_in_slab, read_matrix_veh, read_position_in_slab, read_position_veh,
 };
-use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
+use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read, veh_write};
 use gottwoapples_game::ped::{
     CopyHandle, CopySpawnOptions, DiscreteApplyOptions, DiscreteFlags, EnqueueResult,
     JumpEdgeStatus, LocalPlayerReader, MetaPedItemQueue, MissingRvaLogOnce, ModelRequestBook,
@@ -1113,7 +1113,8 @@ impl SyncModule for PlayerSyncModule {
                                 swap_opts,
                                 local_now_ms,
                             ) {
-                                Ok(new_handle) => {
+                                Ok(mut new_handle) => {
+                                    let rel_grp = configure_friendly_copy_ped(gt, &ped_ctx, &mut new_handle);
                                     let new_entity = new_handle.entity;
                                     let actual_model = new_handle.model_hash;
                                     spawned_this_frame = true;
@@ -1130,8 +1131,9 @@ impl SyncModule for PlayerSyncModule {
                                     self.log_info(
                                         ctx.logger,
                                         format!(
-                                            "[players] swapped model for '{name}' (#{player_id}): {from_model:#x} -> {actual_model:#x} (copy {old_entity:#x} -> {new_entity:#x}, seated={})",
-                                            old_seat_veh.is_some()
+                                            "[players] swapped model for '{name}' (#{player_id}): {from_model:#x} -> {actual_model:#x} (copy {old_entity:#x} -> {new_entity:#x}, seated={}, rel_group={:#x})",
+                                            old_seat_veh.is_some(),
+                                            rel_grp.unwrap_or(0),
                                         ),
                                     );
                                 }
@@ -1234,7 +1236,8 @@ impl SyncModule for PlayerSyncModule {
                     spawn_opts,
                     local_now_ms,
                 ) {
-                    Ok(handle) => {
+                    Ok(mut handle) => {
+                        let rel_grp = configure_friendly_copy_ped(gt, &ped_ctx, &mut handle);
                         let entity = handle.entity;
                         let actual_model = handle.model_hash;
                         spawned_this_frame = true;
@@ -1258,7 +1261,8 @@ impl SyncModule for PlayerSyncModule {
                         self.log_info(
                             ctx.logger,
                             format!(
-                                "[players] spawned copy {entity:#x} for '{name}' (#{player_id}) model={actual_model:#x} ({spawn_reason})"
+                                "[players] spawned copy {entity:#x} for '{name}' (#{player_id}) model={actual_model:#x} ({spawn_reason}, rel_group={:#x})",
+                                rel_grp.unwrap_or(0),
                             ),
                         );
                     }
@@ -1418,6 +1422,9 @@ impl SyncModule for PlayerSyncModule {
                         }
                         remote.last_seat_try = Some(ctx.now);
                         if warp_ped_into_vehicle_seat(gt, &ped_ctx, copy.entity, veh_entity, seat) {
+                            if seat == 0 {
+                                let _ = configure_friendly_copy_ped(gt, &ped_ctx, copy);
+                            }
                             copy.active_vehicle_ptr = veh_entity;
                             copy.active_seat = Some(seat);
                             remote.seated_net_id =
@@ -1841,6 +1848,129 @@ fn is_copy_ped_dead(
         return false;
     };
     cur.is_finite() && max.is_finite() && max > 0.0 && cur <= 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Friendly relationship & anti-hostile config flags for remote player copies
+// ---------------------------------------------------------------------------
+
+/// Verified `PED::SET_PED_RELATIONSHIP_GROUP_HASH(*const ScriptHandle, u32)` impl RVA
+/// (`docs/research/vise/NOTES.md:67`, `config/rvas.json:637`).
+const RVA_SET_PED_REL_GROUP_HASH: u64 = 0x0174_2A40;
+/// Verified `get_ped_config_flags_comp(u32 ent_id) -> comp*` (`config/rvas.json:539`).
+const RVA_GET_PED_CONFIG_FLAGS_COMP: u64 = 0x04EF_6280;
+/// Verified `CPedConfigFlags` base and override table offsets (`config/rvas.json:270-271`).
+const OFF_PED_CONFIG_FLAGS_BASE: u64 = 0x10;
+const OFF_PED_CONFIG_FLAGS_OVERRIDE: u64 = 0x9C;
+/// Verified `PLAYER` relationship group hash (`config/rvas.json:66`).
+const DEFAULT_REL_GROUP_PLAYER: u32 = 0x6F07_83F5;
+
+/// Resolves the friendly relationship group hash applied to every remote player copy
+/// (matches Jason/Lucia's `PLAYER` group, falling back to `COMPANION` if `PLAYER` is unset).
+#[inline]
+pub fn resolve_friendly_rel_group(rvas: &RvaTable) -> u32 {
+    if rvas.rel_group_player != 0 {
+        rvas.rel_group_player
+    } else if rvas.rel_group_companion != 0 {
+        rvas.rel_group_companion
+    } else {
+        DEFAULT_REL_GROUP_PLAYER
+    }
+}
+
+#[inline]
+fn resolve_optional_override_rva(rvas: &RvaTable, key: &str, fallback: u64) -> u64 {
+    if rvas.get_raw(key) == Some(0) {
+        0
+    } else {
+        rvas.get(key).unwrap_or(fallback)
+    }
+}
+
+/// Sets a single verified `ePedScriptConfigFlags` bit on a live ped copy.
+fn set_copy_ped_config_flag(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    ent_id: u32,
+    flag: u32,
+    enable: bool,
+) {
+    if base == 0 || ent_id == 0 || flag >= 1120 {
+        return;
+    }
+    let fn_comp = resolve_optional_override_rva(
+        rvas,
+        "get_ped_config_flags_comp",
+        RVA_GET_PED_CONFIG_FLAGS_COMP,
+    );
+    if fn_comp == 0 {
+        return;
+    }
+    // SAFETY: verified 1-arg `get_ped_config_flags_comp(u32 ent_id) -> comp*` (`src/hook.rs:14858`).
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { core::mem::transmute((base + fn_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if (comp as usize) < USER_MIN_ADDR {
+        return;
+    }
+    let base_off = rvas
+        .get("ped_config_flags_base")
+        .unwrap_or(OFF_PED_CONFIG_FLAGS_BASE);
+    let override_off = rvas
+        .get("ped_config_flags_override")
+        .unwrap_or(OFF_PED_CONFIG_FLAGS_OVERRIDE);
+    let word_off = u64::from(flag >> 5) * 4;
+    let bit = 1u32 << (flag & 31);
+    for table_off in [base_off, override_off] {
+        let addr = (comp + table_off + word_off) as usize;
+        if let Some(cur) = veh_read::<u32>(addr) {
+            let next = if enable { cur | bit } else { cur & !bit };
+            if next != cur {
+                let _ = veh_write::<u32>(addr, next);
+            }
+        }
+    }
+}
+
+/// Marks a newly spawned or model-swapped remote player copy as friendly to the local player
+/// (same `PLAYER` relationship group as Jason/Lucia + non-enemy ped config flags), so GTA VI's
+/// native vehicle entry treats non-story driver copies as friendly companions instead of
+/// neutral/hostile NPCs to carjack.
+fn configure_friendly_copy_ped(
+    gt: &GameThread,
+    ctx: &PedContext<'_>,
+    copy: &mut CopyHandle,
+) -> Option<u32> {
+    if ctx.base == 0 || !copy.is_valid() {
+        return None;
+    }
+
+    // Clear hostile / enemy-to-player ped config flags on every remote copy model.
+    // Verified `ePedScriptConfigFlags` (`src/hook.rs:18833-18835`):
+    // 183 = PCF_PedIsEnemyToPlayer, 193 = PCF_DontAttackPlayerWithoutWantedLevel,
+    // 464 = PCF_CanBeAttackedByFriendlyPed.
+    if copy.entity_id != 0 {
+        set_copy_ped_config_flag(gt, ctx.base, ctx.rvas, copy.entity_id, 183, false);
+        set_copy_ped_config_flag(gt, ctx.base, ctx.rvas, copy.entity_id, 193, true);
+        set_copy_ped_config_flag(gt, ctx.base, ctx.rvas, copy.entity_id, 464, false);
+    }
+
+    let grp = resolve_friendly_rel_group(ctx.rvas);
+    let fn_set_rel = resolve_optional_override_rva(
+        ctx.rvas,
+        "set_ped_rel_group_hash",
+        RVA_SET_PED_REL_GROUP_HASH,
+    );
+    if grp == 0 || fn_set_rel == 0 {
+        return None;
+    }
+    let handle = copy.ensure_script_handle(gt, ctx)?;
+    // SAFETY: verified `PED::SET_PED_RELATIONSHIP_GROUP_HASH(*const ScriptHandle, u32)` (`0x01742A40`).
+    let set_rel: extern "system" fn(*const gottwoapples_game::entity::ScriptHandle, u32) =
+        unsafe { core::mem::transmute((ctx.base + fn_set_rel) as usize) };
+    set_rel(&handle, grp);
+    Some(grp)
 }
 
 // ---------------------------------------------------------------------------
@@ -3582,5 +3712,50 @@ mod tests {
         bob_net.leave();
         let _ = server.stop();
         world::clear();
+    }
+
+    #[test]
+    fn friendly_rel_group_and_non_story_passenger_copy_seating() {
+        // 1. Relationship group resolution prefers `rel_group_player` (same as Jason/Lucia),
+        //    falling back to `rel_group_companion`, then verified `0x6F07_83F5`.
+        let mut rvas = RvaTable::default();
+        assert_eq!(resolve_friendly_rel_group(&rvas), DEFAULT_REL_GROUP_PLAYER);
+        rvas.rel_group_companion = 0x880E_50D5;
+        assert_eq!(resolve_friendly_rel_group(&rvas), 0x880E_50D5);
+        rvas.rel_group_player = 0x6F07_83F5;
+        assert_eq!(resolve_friendly_rel_group(&rvas), 0x6F07_83F5);
+
+        // 2. Non-story-model remote passenger (model 0x95460bfdb3907738) in our own car
+        //    resolves cleanly to our vehicle entity and seats into seat=1.
+        let mut w = world::SyncWorld::default();
+        w.local_vehicle = Some((0x20001, 0));
+        w.local_vehicle_entity = 0x262D_6E140;
+        assert_eq!(resolve_seat_vehicle(&w, 0x20001), Some(0x262D_6E140));
+
+        let decision = decide_vehicle_seat(&SeatInput {
+            remote_in_vehicle: true,
+            vehicle_net_id: 0x20001,
+            seat: 1,
+            resolved_vehicle_entity: Some(0x262D_6E140),
+            vehicle_is_live: true,
+            currently_seated_veh: 0,
+            currently_seated_net_id: None,
+            currently_seated_seat: None,
+            currently_hidden: false,
+            local_occupies_same_seat: false,
+            seat_retry_due: true,
+            target_pos: [10.0, 20.0, 5.0],
+            seated_vehicle_live: false,
+            seat_lost_grace: false,
+            seat_exit_grace: false,
+        });
+        assert_eq!(
+            decision,
+            SeatDecision::WarpIntoSeat {
+                veh_entity: 0x262D_6E140,
+                seat: 1,
+                unhide_first: false,
+            }
+        );
     }
 }
