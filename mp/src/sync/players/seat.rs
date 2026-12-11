@@ -10,6 +10,7 @@ use std::time::Duration;
 use gottwoapples_game::entity::{GameThread, ScriptHandle, get_script_handle, set_position_light, teleport_entity};
 use gottwoapples_game::mem::{PoolSlab, USER_MIN_ADDR, veh_read};
 use gottwoapples_game::ped::{PedContext, rvas as ped_rvas};
+use gottwoapples_game::vehicle::logical_to_raw_seat;
 
 /// Cooldown between repeated seat-warp attempts if an initial warp did not take.
 pub const SEAT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -252,10 +253,11 @@ pub fn warp_ped_into_vehicle_seat(
     if ctx.base == 0 || (ped as usize) < USER_MIN_ADDR || (veh as usize) < USER_MIN_ADDR {
         return false;
     }
+    let driver_raw = resolve_driver_seat_idx(gt, ctx, veh);
     let internal_seat = if seat == 0 {
-        resolve_driver_seat_idx(gt, ctx, veh)
+        driver_raw
     } else {
-        i32::from(seat)
+        logical_to_raw_seat(seat, driver_raw.clamp(0, 15) as u8)
     };
 
     let fn_unlock = ped_rvas::resolve_rva(

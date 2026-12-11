@@ -34,18 +34,18 @@ use crate::rva::RvaTable;
 use crate::vehicle::apply::write_neutral_car_inputs;
 use crate::vehicle::math::{basis_from_quat, heading_rad_from_quat, normalize_quat};
 use crate::vehicle::{
-    OFF_VEH_ENTRY_STATE, OFF_VEH_SEAT_MGR_BLOCK_ENTRY, OFF_VEH_SEAT_MGR_FLAGS10,
-    OFF_VEH_SEAT_MGR_FLAGS14, OFF_VEH_SEAT_MGR_LOCK, OFF_VEH_VAR_COMP_FLAGS, POPTYPE_PERMANENT,
-    POPTYPE_RANDOM_WANDER, RVA_CHEAT_VEHICLE_HANDLE, RVA_CLEAR_PED_TASKS, RVA_DESTROY_ENTITY,
-    RVA_GET_DAMAGE_PROOF_COMP, RVA_GET_ENTITY_FROM_HANDLE, RVA_GET_MODEL_ID_FROM_HASH64,
-    RVA_GET_OR_CREATE_DAMAGE_PROOF_COMP, RVA_GET_PED_SEAT_WARP_COMP, RVA_GET_VEH_SEAT_MGR,
-    RVA_GET_VEH_VARIATION_COMP_FAST, RVA_HAS_MODEL_LOADED, RVA_RELEASE_MODEL_REQUEST,
-    RVA_REQUEST_MODEL_BY_ID, RVA_SET_DAMAGE_PROOF_COMP_FLAG, RVA_SET_ENTITY_DAMAGE_PROOF,
-    RVA_SET_PED_INTO_VEHICLE_DIRECT, RVA_SET_VEHICLE_AS_NO_LONGER_NEEDED_H,
-    RVA_SPAWN_CHEAT_VEHICLE, RVA_SUBMIT_VEHICLE_CREATE, RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS,
-    RVA_VEH_DELETE_RECORD, RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_POPULATION_BUDGET_MGR,
-    RVA_VEH_SET_LOCK_FLAG, RVA_WARP_PED_INTO_VEHICLE, classify, ecs_comp, read_entity_id,
-    resolve_rva,
+    OFF_VEH_ENTRY_STATE, OFF_VEH_SEAT_MGR_BLOCK_ENTRY, OFF_VEH_SEAT_MGR_EXCL_DRIVER,
+    OFF_VEH_SEAT_MGR_FLAGS10, OFF_VEH_SEAT_MGR_FLAGS14, OFF_VEH_SEAT_MGR_LOCK,
+    OFF_VEH_VAR_COMP_FLAGS, POPTYPE_PERMANENT, POPTYPE_RANDOM_WANDER, RVA_CHEAT_VEHICLE_HANDLE,
+    RVA_CLEAR_PED_TASKS, RVA_DESTROY_ENTITY, RVA_GET_DAMAGE_PROOF_COMP, RVA_GET_ENTITY_FROM_HANDLE,
+    RVA_GET_MODEL_ID_FROM_HASH64, RVA_GET_OR_CREATE_DAMAGE_PROOF_COMP, RVA_GET_PED_SEAT_WARP_COMP,
+    RVA_GET_VEH_SEAT_MGR, RVA_GET_VEH_VARIATION_COMP_FAST, RVA_HAS_MODEL_LOADED,
+    RVA_RELEASE_MODEL_REQUEST, RVA_REQUEST_MODEL_BY_ID, RVA_SET_DAMAGE_PROOF_COMP_FLAG,
+    RVA_SET_ENTITY_DAMAGE_PROOF, RVA_SET_PED_INTO_VEHICLE_DIRECT,
+    RVA_SET_VEHICLE_AS_NO_LONGER_NEEDED_H, RVA_SPAWN_CHEAT_VEHICLE, RVA_SUBMIT_VEHICLE_CREATE,
+    RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS, RVA_VEH_DELETE_RECORD, RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H,
+    RVA_VEH_POPULATION_BUDGET_MGR, RVA_VEH_SET_EXCLUSIVE_DRIVER, RVA_VEH_SET_LOCK_FLAG,
+    RVA_WARP_PED_INTO_VEHICLE, classify, ecs_comp, read_entity_id, resolve_rva,
 };
 
 /// Maximum concurrent `submit_vehicle_create` requests in flight.
@@ -551,6 +551,150 @@ pub fn call_damage_proof(
     false
 }
 
+/// Reads the raw ped-pool handle stored in `CVehicleSeatManager + 0xF30` (exclusive driver slot 0),
+/// returning `None` if empty (`0x1_FFFF`) or unreadable.
+pub fn read_vehicle_exclusive_driver_raw(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    veh: u64,
+) -> Option<u32> {
+    if base == 0 || (veh as usize) < USER_MIN_ADDR {
+        return None;
+    }
+    let sm = ecs_comp(
+        gt,
+        base,
+        rvas,
+        resolve_rva(rvas, "get_veh_seat_mgr", RVA_GET_VEH_SEAT_MGR),
+        veh_slab,
+        veh,
+    )?;
+    let off = resolve_rva(
+        rvas,
+        "veh_seat_mgr_excl_driver_off",
+        OFF_VEH_SEAT_MGR_EXCL_DRIVER,
+    );
+    if off == 0 {
+        return None;
+    }
+    let handle = veh_read::<u32>((sm + off) as usize)?;
+    ((handle & 0x1_FFFF) != 0x1_FFFF).then_some(handle)
+}
+
+/// Designates `driver_ped` as the exclusive driver of `veh` via verified
+/// `CVehicleSeatManager::SetExclusiveDriver(sm, ped, slot_idx)` (`0x04119B20`).
+///
+/// While set, GTA VI's `CTaskEnterVehicle` (`0x038510E0` at `0x03851309` -> `0x0411B0F0`)
+/// routes friendly entering peds to passenger entry (`action = 9, flags[9] |= 4`) or
+/// refuses driver-seat entry (`action = 5/6`), preventing carjacking or seat-0 takeover.
+/// Returns `true` when read-back confirms slot 0 (`[sm + 0xF30]`) holds a non-empty ped handle.
+pub fn set_vehicle_exclusive_driver(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    veh: u64,
+    driver_ped: u64,
+) -> bool {
+    if base == 0 || (veh as usize) < USER_MIN_ADDR || (driver_ped as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    let Some(sm) = ecs_comp(
+        gt,
+        base,
+        rvas,
+        resolve_rva(rvas, "get_veh_seat_mgr", RVA_GET_VEH_SEAT_MGR),
+        veh_slab,
+        veh,
+    ) else {
+        return false;
+    };
+    let explicit = rvas.get("veh_set_exclusive_driver");
+    let fn_set_excl = resolve_rva(
+        rvas,
+        "veh_set_exclusive_driver",
+        RVA_VEH_SET_EXCLUSIVE_DRIVER,
+    );
+    if fn_set_excl == 0 {
+        return false;
+    }
+    let Some(target) = base.checked_add(fn_set_excl) else {
+        return false;
+    };
+    if explicit.is_none()
+        && (veh_read::<u16>(base as usize) != Some(0x5A4D)
+            || veh_read::<u8>(target as usize).is_none())
+    {
+        return false;
+    }
+    // SAFETY: verified lock-free, `scrThread`-free `CVehicleSeatManager::SetExclusiveDriver(sm, ped, slot_idx)` (`0x04119B20`).
+    let set_excl: extern "system" fn(u64, u64, u32) =
+        unsafe { core::mem::transmute(target as usize) };
+    set_excl(sm, driver_ped, 0);
+    set_excl(sm, 0, 1);
+
+    let off = resolve_rva(
+        rvas,
+        "veh_seat_mgr_excl_driver_off",
+        OFF_VEH_SEAT_MGR_EXCL_DRIVER,
+    );
+    if off != 0 {
+        veh_read::<u32>((sm + off) as usize).is_some_and(|h| (h & 0x1_FFFF) != 0x1_FFFF)
+    } else {
+        true
+    }
+}
+
+/// Clears both exclusive-driver slots (`[sm + 0xF30] = 0x0001FFFF_0001FFFF`) via verified
+/// `veh_clear_exclusive_drivers` (`0x04119BC0`), restoring normal driver-seat entry when a
+/// remote driver leaves a vehicle copy.
+pub fn clear_vehicle_exclusive_drivers(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    veh: u64,
+) -> bool {
+    if base == 0 || (veh as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    let Some(sm) = ecs_comp(
+        gt,
+        base,
+        rvas,
+        resolve_rva(rvas, "get_veh_seat_mgr", RVA_GET_VEH_SEAT_MGR),
+        veh_slab,
+        veh,
+    ) else {
+        return false;
+    };
+    let explicit = rvas.get("veh_clear_exclusive_drivers");
+    let fn_clear_excl = resolve_rva(
+        rvas,
+        "veh_clear_exclusive_drivers",
+        RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS,
+    );
+    if fn_clear_excl == 0 {
+        return false;
+    }
+    let Some(target) = base.checked_add(fn_clear_excl) else {
+        return false;
+    };
+    if explicit.is_none()
+        && (veh_read::<u16>(base as usize) != Some(0x5A4D)
+            || veh_read::<u8>(target as usize).is_none())
+    {
+        return false;
+    }
+    // SAFETY: verified leaf `CVehicleSeatManager::ClearExclusiveDrivers(sm)` (`0x04119BC0`).
+    let clear_excl: extern "system" fn(u64) =
+        unsafe { core::mem::transmute(target as usize) };
+    clear_excl(sm);
+    true
+}
+
 /// Class-safe immobilizer / door unlock for spawned copies (S4 Part A Rank 5 fix 2):
 /// - Layers 1 & 2 (door-lock + seat manager unlock) run on all vehicle classes.
 /// - Layer 3 (variation comp flags + `veh_entry_state`) runs ONLY on Road/Bike.
@@ -561,6 +705,30 @@ pub fn unlock_vehicle_copy_safe(
     rvas: &RvaTable,
     veh_slab: Option<&PoolSlab>,
     veh: u64,
+) {
+    unlock_vehicle_copy_inner(gt, base, rvas, veh_slab, veh, true);
+}
+
+/// Like [`unlock_vehicle_copy_safe`], but **preserves** `CVehicleSeatManager + 0xF30`
+/// exclusive-driver protection so warping a passenger into an actively-driven remote copy
+/// never clears the remote driver's seat-0 protection.
+pub fn unlock_vehicle_copy_keep_exclusive_driver(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    veh: u64,
+) {
+    unlock_vehicle_copy_inner(gt, base, rvas, veh_slab, veh, false);
+}
+
+fn unlock_vehicle_copy_inner(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    veh: u64,
+    clear_exclusive_drivers: bool,
 ) {
     if base == 0 || (veh as usize) < USER_MIN_ADDR {
         return;
@@ -593,15 +761,17 @@ pub fn unlock_vehicle_copy_safe(
         veh_slab,
         veh,
     ) {
-        let fn_clear_excl = resolve_rva(
-            rvas,
-            "veh_clear_exclusive_drivers",
-            RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS,
-        );
-        if fn_clear_excl != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { core::mem::transmute((base + fn_clear_excl) as usize) };
-            f(sm);
+        if clear_exclusive_drivers {
+            let fn_clear_excl = resolve_rva(
+                rvas,
+                "veh_clear_exclusive_drivers",
+                RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS,
+            );
+            if fn_clear_excl != 0 {
+                let f: extern "system" fn(u64) =
+                    unsafe { core::mem::transmute((base + fn_clear_excl) as usize) };
+                f(sm);
+            }
         }
         let off_blk = resolve_rva(
             rvas,
@@ -671,9 +841,8 @@ pub fn unlock_vehicle_copy_safe(
 /// `get_ped_seat_warp_comp` (`0x01B6_1240`) + `warp_ped_into_vehicle` (`0x0162_8870`)
 /// fallback.
 ///
-/// Used by the passenger-entry helper so any player model (including non-story models)
-/// can reliably enter a remote player's vehicle copy as a passenger without triggering
-/// carjack logic against seat 0.
+/// Preserves exclusive-driver protection (`CVehicleSeatManager + 0xF30`) so seating a
+/// passenger into an actively-driven remote copy never strips seat-0 protection.
 pub fn warp_ped_into_vehicle_seat_raw(
     gt: &GameThread,
     base: u64,
@@ -687,8 +856,8 @@ pub fn warp_ped_into_vehicle_seat_raw(
         return false;
     }
 
-    // Ensure doors and seat manager allow entry regardless of model or spawn flags.
-    unlock_vehicle_copy_safe(gt, base, rvas, veh_slab, veh);
+    // Ensure doors and entry-lock bits allow passenger entry while preserving exclusive driver.
+    unlock_vehicle_copy_keep_exclusive_driver(gt, base, rvas, veh_slab, veh);
 
     // Clear any in-progress jack/entry task on the ped so seat attach never fights it.
     let fn_clear = resolve_rva(rvas, "clear_ped_tasks", RVA_CLEAR_PED_TASKS);
@@ -933,6 +1102,7 @@ pub fn release_vehicle_copy(
         }
     }
 
+    let _ = clear_vehicle_exclusive_drivers(gt, base, rvas, veh_slab, veh);
     let damage_proof_cleared = call_damage_proof(gt, base, rvas, veh_slab, veh, false);
     let pop_demoted = write_entity_pop(veh, veh_slab, rvas, POPTYPE_RANDOM_WANDER).is_some();
 

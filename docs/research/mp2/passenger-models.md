@@ -106,3 +106,46 @@ Root causes fixed:
    - Remembered remote copy entity pointers in `known_remote_copies` (`CVehicle* -> remote net_id`) and skipped expiring copies from `self.remotes` while the local player sits inside them, so a remote copy can never lose its owner binding and be assigned a brand-new local `net_id`.
    - Preserved `remote_player_driving` across transient peer `PlayerState` frames with `IN_VEHICLE && vehicle_net_id == 0`.
    - In `step_local_input`, while a remote owner is actively driving a copy (`!can_take_over_remote` or `remote_driver_present`), never claim/take over, never allocate a local `net_id`, never send `VehicleState`, never report `seat = 0` in `world.local_vehicle` (always `>= 1`), and rescue the local ped to a free passenger seat if it somehow lands in seat `0`.
+
+---
+
+## Beta 8 Fix (Real Seat Count, Driver-Seat Protection, and Overlap Guard)
+
+During Beta 8 testing (`GotTwoApplesMP.log`, session `15:48:53`, joined `15:52:16`), Tide pressed Enter repeatedly next to Andy's cars `0x170001` (model `0x65a46d35b8a9cfad`, entity `0x25720c200`) and `0x190001` (model `0x9132b1fa6b156c7c`, entity `0x257200f00` / `0x25720b800`), and passengers still kicked the driver out.
+
+Static analysis of `game_scarlett_master.exe` (Xbox Series 1.0.2.1) and the Beta 8 log identified all three root causes:
+
+### 1. Real Seat Count (`RVA_VEH_GET_NUM_SEATS = 0x04DB_6280`)
+- **Bug in old `read_vehicle_seats`:** computed `seat_count = byte[seat_list + 0x02] + 1`. Disassembly of `0x050E1D80` (`CVehicleSeatList::FindPed`, called by `PED::GET_SEAT_PED_IS_USING` `0x04BF4CF0` -> `0x02146820`) proves that signed `i8 [seat_list + 0x02]` is the **highest occupied seat index** (`-1` when empty, `0` when only the driver is aboard), NOT the vehicle's total seat capacity. Consequently, whenever only a remote driver sat in seat 0, `max_seats` evaluated to `1`, logging `passenger entry assist skipped: ... has no free passenger seat (max_seats=1, driver_raw=0)` on every normal 2+/4-seat car.
+- **Verified engine path:**
+  - `VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS` (handler `0x04A84370`, hash `0xEA19D1F9563AA0E3`, impl `0x0213C8A0`) fetches `sm = get_veh_seat_mgr([veh + 0x9C])`, calls `0x04DB6280([sm + 0x08])`, and returns `eax - 1`.
+  - `VEHICLE::IS_VEHICLE_SEAT_FREE` (handler `0x04A8A720`, hash `0x355B131B1FAD3E4E`, impl `0x05E8BB50`) calls the same `0x04DB6280([sm + 0x08])` for total seat count and indexes the fixed 16-slot handle array `[seat_list + 0x44 + seat*4]` (`0x1_FFFF` = empty) via `0x04DB6390` without checking `byte[seat_list + 0x02]`.
+  - `0x04DB6280(CVehicle*) -> u32` -> `0x04DB62A0` (`and rcx, ~0xF`) -> `0x04DB62B0`: checks dynamic per-vehicle seat-layout override at `veh_delete_record(entity_id) + 0x660` (`+0x08` base / `+0x10` override) and otherwise falls back to `0x00562160([veh + 0x20], [veh + 0x30])` = `[CModelInfo + 0xF8] + 0x08`, then reads `movzx eax, byte ptr [layout + 0x83D]`. Entire call tree is lock-free, `scrThread`-free, and allocation-free.
+- **Implemented resolution order (`resolve_seat_count` in `crates/gottwoapples-game/src/vehicle/read.rs`):**
+  1. `SeatCountSource::EngineLayout`: `veh_get_num_seats` (`0x04DB6280`) returning `1..=16`.
+  2. `SeatCountSource::ModelInfoLayout`: direct memory read `[[CModelInfo + 0xF8] + 0x08 + 0x83D]` when `ent_type == 2`.
+  3. `SeatCountSource::RoadFallback`: safe `>= 2` seat minimum for `VehicleClass::Road` if both layout reads fail.
+  4. `SeatCountSource::SeatListOccupied`: non-road fallback from `last_occupied + 1`.
+  Always clamped with `occupied_bound` (`<= 16`) so occupied seats are never dropped, and empty cars (`last_occupied == -1`) preserve their real `max_seats`.
+
+### 2. Driver-Seat Protection (`RVA_VEH_SET_EXCLUSIVE_DRIVER = 0x0411_9B20`)
+- **Verified engine mechanism:**
+  - `VEHICLE::SET_VEHICLE_EXCLUSIVE_DRIVER` (handler `0x04A931D0`, hash `0xC46B9C49394640ED`, impl `0x04A9D860`) tail-calls `CVehicleSeatManager::SetExclusiveDriver(sm, ped, slot_idx)` (`0x04119B20`, lock-free, `scrThread`-free), which encodes `ped` into a ped-pool handle and writes `[sm + 0xF30 + slot_idx*4]` (`veh_seat_mgr_excl_driver_off = 0xF30`, paired with `veh_clear_exclusive_drivers` `0x04119BC0` from `CLEAR_VEHICLE_EXCLUSIVE_DRIVERS` `0x04A7FCE0`, hash `0xD7D7C7A6864E6652`, impl `0x04ABB750`).
+  - Confirmed `0x000F7490` and `0x04EB3780` (`get_veh_seat_mgr`) are identical ECS column lookups (`byte [rdx + 0x77]` on `0xABBF3B0`).
+  - Verified the actual consumer in `CTaskEnterVehicle` seat/jack evaluation (`0x038510E0` at `0x03851304`–`0x038514DB`): resolves `[sm + 0xF30]` / `[sm + 0xF34]` via `0x0411B0F0`; if a live exclusive driver exists and is not the entering ped, checks `0x0167D790` (friendly relationship check -> `true` for `PLAYER` `0x6F0783F5`), forcing `out_action = 9` (**enter as passenger**, setting `flags[9] |= 4`) if passenger seats exist or `out_action = 5/6` (refuse driver entry), returning **before** any carjack/drag-out logic executes.
+- **Bug in old `unlock_vehicle_copy_safe`:** `warp_ped_into_vehicle_seat_raw` called `unlock_vehicle_copy_safe` -> `veh_clear_exclusive_drivers`, stripping exclusive-driver protection on passenger warps.
+- **Implemented lifecycle (`vehicle/spawn.rs`, `mp/src/sync/players.rs`, `mp/src/sync/vehicles.rs`):**
+  - Added `set_vehicle_exclusive_driver`, `clear_vehicle_exclusive_drivers`, `read_vehicle_exclusive_driver_raw`, and `unlock_vehicle_copy_keep_exclusive_driver` (used by `warp_ped_into_vehicle_seat_raw` / `warp_ped_into_passenger_seat_raw`).
+  - `PlayerSyncModule` sets the remote copy ped as exclusive driver on `seat == 0` (`WarpIntoSeat` and periodic re-assert during `KeepInSeat`) and clears exclusive drivers whenever the remote driver detaches, leaves seat 0, switches cars, despawns, times out, or ends the session.
+  - `VehiclesModule` also clears exclusive drivers on legitimate takeover (`take_over_remote_copy`) and vehicle release (`release_vehicle_copy`), restoring normal driver entry rules once the remote driver leaves.
+
+### 3. Log Finding for `0x180001` (`entity=0x2571f0f00`) & Overlap/Seat-Mapping Hardening
+- **Beta 8 log finding:** At `15:52:29.473`, `assigned local net_id=0x180001 for entity=0x2571f0f00 model=0x65a46d35b8a9cfad` was Tide's own protagonist story car (vehicle pool slot `0x0F`, same default story model `0x65a46d35b8a9cfad`), **not** a clone or replacement of Andy's copy `0x170001` (`entity=0x25720c200`, pool slot `0x1C2`), which remained live and receiving updates concurrently (`copies=1/1`, `spawns=1`, `releases=0` throughout `15:52:29`–`15:52:45`).
+- **Hardening added:**
+  - `VehiclesModule::find_overlapping_active_remote_copy`: if the local player ever sits in a vehicle whose entity pointer is not in `remotes`/`known_remote_copies`, but has the exact same model and overlaps (`<= 2.0 m`) an actively-driven live remote copy, `step_local_input` treats it as that remote copy (never allocates a local `net_id`, never sends `VehicleState`, never reports seat 0), while still allowing a separate local car of the same model parked elsewhere to be claimed normally.
+  - Fixed `warp_ped_into_vehicle_seat` in `mp/src/sync/players/seat.rs` to map `seat >= 1` through `logical_to_raw_seat(seat, driver_raw)` instead of raw `i32::from(seat)`, preventing non-zero `driver_seat_raw` vehicles from seating remote passenger copies into seat 0.
+
+### 4. Immediate Passenger Entry Assist & Enter-Attempt Diagnostics
+- `decide_passenger_entry` now immediately assists Enter (`F` / `Y` / `Triangle`) near any actively-driven friend's car into the lowest free passenger seat (front passenger seat 1 first, then 2, 3, ...), while empty/parked copies remain untouched for normal seat-0 takeover.
+- On full or 1-seat actively-driven copies, `step_passenger_entry_game` clears the local ped's native entry task (`clear_ped_tasks`) in addition to exclusive-driver protection.
+- Every enter attempt logs `seat_count_source`, `max_seats`, `chosen_seat` (logical + raw + `driver_raw`), `readback_seat`, `seat0_after` (who occupies seat 0 afterwards on our side), and `excl_driver`.

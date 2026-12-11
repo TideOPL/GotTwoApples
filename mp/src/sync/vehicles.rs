@@ -40,15 +40,16 @@ use gottwoapples_game::rva::RvaTable;
 use gottwoapples_game::vehicle::{
     AircraftControls as GameAircraftControls, ApplyVehicleOptions, DestroyVerdict,
     DriverInputs as GameDriverInputs, Edge, LandingGearState as GameLandingGearState,
-    MAX_VEHICLE_LOOKS_PARTS, MotionCommand, ReadVehicleOptions, ReleaseOptions,
-    RemoteVehicleTarget, SirenApply, SpawnCompletion, SpawnDiagnostics, SpawnPath, SpawnPurpose,
-    SpawnResult, StatusApplyReport, VehicleClass as GameVehicleClass,
-    VehicleControls as GameVehicleControls, VehicleCopyState, VehicleLightsRaw, VehicleLooks,
-    VehicleLooksApplyOutcome, VehicleRadio as GameVehicleRadio, VehicleSnapshot, VehicleSpawner,
-    WireVehicleState, apply_vehicle, apply_vehicle_looks_detailed, classify,
-    read_car_parts_with_handle, read_vehicle, read_vehicle_looks, read_vehicle_seats,
-    release_vehicle_copy, spawn_vehicle_copy, vdoor, warp_ped_into_passenger_seat_raw,
-    write_neutral_car_inputs,
+    MAX_VEHICLE_LOOKS_PARTS, MotionCommand, RVA_CLEAR_PED_TASKS, ReadVehicleOptions,
+    ReleaseOptions, RemoteVehicleTarget, SeatCountSource, SirenApply, SpawnCompletion,
+    SpawnDiagnostics, SpawnPath, SpawnPurpose, SpawnResult, StatusApplyReport,
+    VehicleClass as GameVehicleClass, VehicleControls as GameVehicleControls, VehicleCopyState,
+    VehicleLightsRaw, VehicleLooks, VehicleLooksApplyOutcome, VehicleRadio as GameVehicleRadio,
+    VehicleSnapshot, VehicleSpawner, WireVehicleState, apply_vehicle, apply_vehicle_looks_detailed,
+    classify, clear_vehicle_exclusive_drivers, read_car_parts_with_handle, read_vehicle,
+    read_vehicle_exclusive_driver_raw, read_vehicle_looks, read_vehicle_seats,
+    release_vehicle_copy, set_vehicle_exclusive_driver, spawn_vehicle_copy, vdoor,
+    warp_ped_into_passenger_seat_raw, write_neutral_car_inputs,
 };
 use gottwoapples_mp_proto::{
     AircraftControls, DEFAULT_VEHICLE_TICK_HZ, DriverInputs, EventPayload, LandingGearState,
@@ -146,6 +147,9 @@ const MAX_KNOWN_REMOTE_COPIES: usize = 128;
 pub const PASSENGER_ENTRY_RADIUS_GROUND_M: f32 = 5.5;
 /// Aircraft proximity radius (m) for scripted passenger entry on Enter (F / Y) (covers 747 airliner).
 pub const PASSENGER_ENTRY_RADIUS_AIRCRAFT_M: f32 = 12.0;
+/// Tight overlap radius (m) within which a vehicle of the exact same model as an actively-driven
+/// live remote copy is treated as that remote copy rather than claimed as a new local vehicle.
+pub const REMOTE_COPY_OVERLAP_RADIUS_M: f32 = 2.0;
 
 /// How often the local driven vehicle's mod component is polled for variant/mod changes (~500 ms).
 pub const VEHICLE_LOOKS_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -1473,24 +1477,34 @@ pub const fn passenger_entry_radius_m(class: VehicleClass) -> f32 {
 }
 
 /// Decides whether pressing Enter (F / Y) near an actively-driven remote vehicle copy should
-/// immediately seat the local player into the first free passenger seat via scripted warp:
-/// - Always `true` if either the local player OR the remote driver copy is a non-story model
-///   (works around GTA VI's story-protagonist passenger-entry gating / missing NPC entry anims).
-/// - Always `true` for aircraft (`Plane | Heli`, where native proximity can fail on large jets).
-/// - For story-to-story ground/water vehicles, returns `false` on the first press so native
-///   GTA VI climb-in animation plays untouched, and `true` on a second press within
-///   [`PASSENGER_DOUBLE_PRESS_WINDOW`] as a universal fallback.
+/// immediately seat the local player into the first free passenger seat (front passenger first)
+/// via scripted warp.
+///
+/// Always returns `true` for actively-driven remote copies (empty/parked copies already exit
+/// before calling this function so local takeover into seat 0 works untouched), ensuring GTA VI's
+/// native entry AI never reaches the driver seat or attempts to carjack a friend's copy ped.
 #[inline]
 pub const fn decide_passenger_entry(
-    local_is_story: bool,
-    driver_is_story: bool,
-    class: VehicleClass,
-    second_press_within_window: bool,
+    _local_is_story: bool,
+    _driver_is_story: bool,
+    _class: VehicleClass,
+    _second_press_within_window: bool,
 ) -> bool {
-    !local_is_story
-        || !driver_is_story
-        || matches!(class, VehicleClass::Plane | VehicleClass::Heli)
-        || second_press_within_window
+    true
+}
+
+/// Formats who occupies seat 0 after an enter attempt for diagnostic logs.
+fn describe_seat0_occupant(
+    seat0: Option<u64>,
+    local_ped: u64,
+    remote_driver_ped: Option<u64>,
+) -> String {
+    match seat0 {
+        Some(p) if p != 0 && p == local_ped => format!("local({p:#x})"),
+        Some(p) if p != 0 && Some(p) == remote_driver_ped => format!("remote_driver({p:#x})"),
+        Some(p) if p != 0 => format!("other({p:#x})"),
+        _ => "empty".to_string(),
+    }
 }
 
 /// Returns `true` when an Enter press on `net_id` at `now` is a genuine second press within
@@ -1528,6 +1542,8 @@ struct PendingPassengerWarp {
     raw_seat: i32,
     logical_seat: u8,
     driver_seat_raw: u8,
+    seat_count_source: SeatCountSource,
+    remote_driver_ped: Option<u64>,
     retries_left: u8,
 }
 
@@ -1593,6 +1609,8 @@ pub struct LocalVehicleInput {
     pub local_pos: [f32; 3],
     /// Vehicle entity pointer the local player currently occupies (`0` on foot).
     pub vehicle_entity: u64,
+    /// Model hash of `vehicle_entity` (populated even before a full snapshot is taken).
+    pub vehicle_model: u64,
     /// Normalized seat (`0` = driver/pilot, `1..=15` = passenger); `None` on foot / unknown.
     pub seat: Option<u8>,
     /// Live vehicle snapshot (required when driving to emit `VehicleState`).
@@ -2242,8 +2260,26 @@ impl VehiclesModule {
         }
 
         // 2. Check if the local player is sitting inside one of our remote copies (live in
-        //    `self.remotes` OR remembered in `self.known_remote_copies` while still occupied).
-        let remote_copy_net_id = self.remote_copy_net_id_for_entity(cur_veh);
+        //    `self.remotes` OR remembered in `self.known_remote_copies` while still occupied),
+        //    OR inside a vehicle overlapping an actively-driven remote copy of the exact same
+        //    model while its remote driver is present.
+        let cur_model = if input.vehicle_model != 0 {
+            input.vehicle_model
+        } else {
+            input.snapshot.as_ref().map_or(0, |s| s.model)
+        };
+        let cur_pos = input
+            .snapshot
+            .as_ref()
+            .map_or(input.local_pos, |s| s.transform.pos);
+        let (remote_copy_net_id, matched_by_overlap) =
+            match self.remote_copy_net_id_for_entity(cur_veh) {
+                Some(id) => (Some(id), false),
+                None => match self.find_overlapping_active_remote_copy(cur_model, cur_pos, now) {
+                    Some(id) => (Some(id), true),
+                    None => (None, false),
+                },
+            };
 
         if let Some(copy_net_id) = remote_copy_net_id {
             let fallback_passenger_seat = self
@@ -2278,13 +2314,16 @@ impl VehiclesModule {
 
             // Local ped appears to be in seat 0 of a remote copy: only allow takeover when the
             // remote owner has genuinely stopped driving and no remote driver occupies seat 0.
+            // Never allow takeover on a spatial-overlap match while a remote driver is active.
             let in_remotes = self.remotes.contains_key(&copy_net_id);
             let peer_driving = input.remote_driver_present
                 || self
                     .remote_player_driving
                     .values()
                     .any(|&v| v == Some(copy_net_id));
-            let allow_takeover = if in_remotes {
+            let allow_takeover = if matched_by_overlap {
+                false
+            } else if in_remotes {
                 !input.remote_driver_present && self.can_take_over_remote(copy_net_id, now)
             } else {
                 !peer_driving
@@ -2588,6 +2627,46 @@ impl VehiclesModule {
             .or_else(|| self.known_remote_copies.get(&entity).copied())
     }
 
+    /// Detects a vehicle of the exact same `model` overlapping (`<= REMOTE_COPY_OVERLAP_RADIUS_M`)
+    /// an actively-driven live remote copy while its remote driver is still present, so we never
+    /// allocate a duplicate local `net_id` or report seat 0 on a cloned/re-pooled remote copy.
+    fn find_overlapping_active_remote_copy(
+        &self,
+        model: u64,
+        pos: [f32; 3],
+        now: Instant,
+    ) -> Option<u32> {
+        if model == 0 || !pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let max_d2 = REMOTE_COPY_OVERLAP_RADIUS_M * REMOTE_COPY_OVERLAP_RADIUS_M;
+        let mut best: Option<(u32, f32)> = None;
+        for (&net_id, rv) in &self.remotes {
+            if rv.model != model || rv.lifecycle.live_entity() == 0 {
+                continue;
+            }
+            let owner_active = !self.can_take_over_remote(net_id, now)
+                || self
+                    .remote_player_driving
+                    .values()
+                    .any(|&v| v == Some(net_id));
+            if !owner_active {
+                continue;
+            }
+            let Some(latest) = rv.buffer.latest() else {
+                continue;
+            };
+            let dx = pos[0] - latest.state.pos[0];
+            let dy = pos[1] - latest.state.pos[1];
+            let dz = pos[2] - latest.state.pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= max_d2 && best.is_none_or(|b| d2 < b.1) {
+                best = Some((net_id, d2));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
     fn assisted_passenger_seat_for(&self, entity: u64) -> Option<u8> {
         if entity == 0 {
             return None;
@@ -2638,12 +2717,14 @@ impl VehiclesModule {
         };
         self.known_remote_copies.remove(&entity);
 
-        // Release forced road carinput once so our own local driver controls aren't fought.
-        if rv.copy_state.car_input.active
-            && let Some((gt, base, rvas, veh_slab)) = game_ctx
-            && classify(entity, veh_slab, rvas).is_road_or_bike()
-        {
-            let _ = write_neutral_car_inputs(gt, base, rvas, veh_slab, entity, false);
+        // Restore normal exclusive-driver rules when the local player legitimately takes over
+        // an abandoned remote copy, and release forced road carinput once.
+        if let Some((gt, base, rvas, veh_slab)) = game_ctx {
+            let _ = clear_vehicle_exclusive_drivers(gt, base, rvas, veh_slab, entity);
+            if rv.copy_state.car_input.active && classify(entity, veh_slab, rvas).is_road_or_bike()
+            {
+                let _ = write_neutral_car_inputs(gt, base, rvas, veh_slab, entity, false);
+            }
         }
 
         // Remove from remote copies table and bind the preserved `net_id` to our local vehicle.
@@ -3028,7 +3109,17 @@ impl VehiclesModule {
             self.local_cached_veh = 0;
             self.local_cached_handle = None;
         } else {
-            let is_remote_copy = self.remote_copy_net_id_for_entity(cur_veh).is_some();
+            out.vehicle_model = read_entity_model_hash64(cur_veh, veh_slab, rvas);
+            let veh_pos = match veh_slab {
+                Some(s) => read_position_in_slab(s, cur_veh as usize, rvas)
+                    .or_else(|| read_position_veh(cur_veh as usize, rvas))
+                    .unwrap_or(out.local_pos),
+                None => read_position_veh(cur_veh as usize, rvas).unwrap_or(out.local_pos),
+            };
+            let is_remote_copy = self.remote_copy_net_id_for_entity(cur_veh).is_some()
+                || self
+                    .find_overlapping_active_remote_copy(out.vehicle_model, veh_pos, now)
+                    .is_some();
             // Normalized seat occupancy (0..=15, driver_seat_raw -> 0 per S4 Rank 4).
             let seats = read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, cur_veh);
             out.remote_driver_present = seats.driver.is_some_and(|d| d != 0 && d != local_ped);
@@ -3669,12 +3760,24 @@ impl VehiclesModule {
                 Some(s) => s.slot_if_live(pw.veh_entity as usize, None).is_some(),
                 None => (pw.veh_entity as usize) >= USER_MIN_ADDR,
             };
-            let readback_seat = if veh_live && local_ped != 0 {
-                read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, pw.veh_entity)
-                    .seat_of_ped(local_ped)
+            let after_seats = if veh_live && local_ped != 0 {
+                Some(read_vehicle_seats(
+                    gt,
+                    base,
+                    rvas,
+                    veh_slab,
+                    ped_slab,
+                    pw.veh_entity,
+                ))
             } else {
                 None
             };
+            let readback_seat = after_seats.and_then(|s| s.seat_of_ped(local_ped));
+            let seat0_desc = describe_seat0_occupant(
+                after_seats.and_then(|s| s.driver),
+                local_ped,
+                pw.remote_driver_ped,
+            );
 
             if let Some(actual_seat) = readback_seat
                 && actual_seat >= 1
@@ -3688,8 +3791,13 @@ impl VehiclesModule {
                 self.log_info(
                     logger,
                     format!(
-                        "[sync_vehicles] passenger entry assist confirmed: net_id={:#x} chosen_seat={} (raw={}, driver_raw={}) readback_seat=Some({actual_seat}) entity={:#x}",
-                        pw.net_id, pw.logical_seat, pw.raw_seat, pw.driver_seat_raw, pw.veh_entity
+                        "[sync_vehicles] passenger entry assist confirmed: net_id={:#x} seat_count_source={} chosen_seat={} (raw={}, driver_raw={}) readback_seat=Some({actual_seat}) seat0_after={seat0_desc} entity={:#x}",
+                        pw.net_id,
+                        pw.seat_count_source.as_str(),
+                        pw.logical_seat,
+                        pw.raw_seat,
+                        pw.driver_seat_raw,
+                        pw.veh_entity
                     ),
                 );
                 self.pending_passenger_warp = None;
@@ -3704,9 +3812,11 @@ impl VehiclesModule {
                     pw.veh_entity,
                     pw.raw_seat,
                 );
-                let after_seat =
-                    read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, pw.veh_entity)
-                        .seat_of_ped(local_ped);
+                let retry_seats =
+                    read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, pw.veh_entity);
+                let after_seat = retry_seats.seat_of_ped(local_ped);
+                let after_seat0 =
+                    describe_seat0_occupant(retry_seats.driver, local_ped, pw.remote_driver_ped);
                 let safe_seat = after_seat.filter(|&s| s >= 1).unwrap_or(pw.logical_seat).max(1);
                 self.last_assisted_passenger = Some((pw.net_id, pw.veh_entity, safe_seat, now));
                 self.last_effective_local_seat = Some(safe_seat);
@@ -3717,8 +3827,12 @@ impl VehiclesModule {
                 self.log_warn(
                     logger,
                     format!(
-                        "[sync_vehicles] passenger entry assist readback hit seat 0: net_id={:#x} retrying chosen_seat={} (raw={}, driver_raw={}) after_readback={after_seat:?} warp_ok={ok}",
-                        pw.net_id, pw.logical_seat, pw.raw_seat, pw.driver_seat_raw
+                        "[sync_vehicles] passenger entry assist readback hit seat 0: net_id={:#x} seat_count_source={} retrying chosen_seat={} (raw={}, driver_raw={}) after_readback={after_seat:?} seat0_after={after_seat0} warp_ok={ok}",
+                        pw.net_id,
+                        pw.seat_count_source.as_str(),
+                        pw.logical_seat,
+                        pw.raw_seat,
+                        pw.driver_seat_raw
                     ),
                 );
                 pw.retries_left = pw.retries_left.saturating_sub(1);
@@ -3751,8 +3865,13 @@ impl VehiclesModule {
                     self.log_info(
                         logger,
                         format!(
-                            "[sync_vehicles] passenger entry assist settled in veh: net_id={:#x} chosen_seat={} (raw={}, driver_raw={}) readback_seat=None entity={:#x}",
-                            pw.net_id, pw.logical_seat, pw.raw_seat, pw.driver_seat_raw, pw.veh_entity
+                            "[sync_vehicles] passenger entry assist settled in veh: net_id={:#x} seat_count_source={} chosen_seat={} (raw={}, driver_raw={}) readback_seat=None seat0_after={seat0_desc} entity={:#x}",
+                            pw.net_id,
+                            pw.seat_count_source.as_str(),
+                            pw.logical_seat,
+                            pw.raw_seat,
+                            pw.driver_seat_raw,
+                            pw.veh_entity
                         ),
                     );
                     self.pending_passenger_warp = None;
@@ -3763,8 +3882,12 @@ impl VehiclesModule {
                 self.log_info(
                     logger,
                     format!(
-                        "[sync_vehicles] passenger entry assist ended without seating: net_id={:#x} chosen_seat={} (raw={}, driver_raw={}) readback_seat={readback_seat:?} veh_live={veh_live}",
-                        pw.net_id, pw.logical_seat, pw.raw_seat, pw.driver_seat_raw
+                        "[sync_vehicles] passenger entry assist ended without seating: net_id={:#x} seat_count_source={} chosen_seat={} (raw={}, driver_raw={}) readback_seat={readback_seat:?} seat0_after={seat0_desc} veh_live={veh_live}",
+                        pw.net_id,
+                        pw.seat_count_source.as_str(),
+                        pw.logical_seat,
+                        pw.raw_seat,
+                        pw.driver_seat_raw
                     ),
                 );
                 self.pending_passenger_warp = None;
@@ -3778,9 +3901,11 @@ impl VehiclesModule {
                     pw.veh_entity,
                     pw.raw_seat,
                 );
-                let after_seat =
-                    read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, pw.veh_entity)
-                        .seat_of_ped(local_ped);
+                let retry_seats =
+                    read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, pw.veh_entity);
+                let after_seat = retry_seats.seat_of_ped(local_ped);
+                let after_seat0 =
+                    describe_seat0_occupant(retry_seats.driver, local_ped, pw.remote_driver_ped);
                 pw.retries_left = pw.retries_left.saturating_sub(1);
                 if let Some(s) = after_seat
                     && s >= 1
@@ -3794,8 +3919,13 @@ impl VehiclesModule {
                     self.log_info(
                         logger,
                         format!(
-                            "[sync_vehicles] passenger entry assist confirmed on retry: net_id={:#x} chosen_seat={} (raw={}, driver_raw={}) readback_seat=Some({s}) warp_ok={ok} entity={:#x}",
-                            pw.net_id, pw.logical_seat, pw.raw_seat, pw.driver_seat_raw, pw.veh_entity
+                            "[sync_vehicles] passenger entry assist confirmed on retry: net_id={:#x} seat_count_source={} chosen_seat={} (raw={}, driver_raw={}) readback_seat=Some({s}) seat0_after={after_seat0} warp_ok={ok} entity={:#x}",
+                            pw.net_id,
+                            pw.seat_count_source.as_str(),
+                            pw.logical_seat,
+                            pw.raw_seat,
+                            pw.driver_seat_raw,
+                            pw.veh_entity
                         ),
                     );
                     self.pending_passenger_warp = None;
@@ -3865,12 +3995,42 @@ impl VehiclesModule {
             return;
         }
 
+        // Ensure the remote driver copy holds exclusive-driver protection on seat 0 right now
+        // so GTA VI's native `CTaskEnterVehicle` (`0x03851309`) can never jack or take seat 0.
+        let mut excl_active =
+            read_vehicle_exclusive_driver_raw(gt, base, rvas, veh_slab, ent).is_some();
+        if !excl_active
+            && let Some(drv) = driver_ped
+        {
+            excl_active = set_vehicle_exclusive_driver(gt, base, rvas, veh_slab, ent, drv);
+        }
+
         let Some((logical_seat, raw_seat)) = seats.first_free_passenger_seat_raw() else {
+            // Vehicle genuinely has no free passenger seat (e.g. 1-seater or full): clear any
+            // native enter/jack task on the local ped so native entry cannot disturb seat 0.
+            let fn_clear = if rvas.get_raw("clear_ped_tasks") == Some(0) {
+                0
+            } else {
+                rvas.get("clear_ped_tasks").unwrap_or(RVA_CLEAR_PED_TASKS)
+            };
+            if fn_clear != 0
+                && let Some(ph) = get_script_handle(gt, base, rvas, local_ped)
+            {
+                // SAFETY: verified `TASK::CLEAR_PED_TASKS(*const ScriptHandle, u8)` (`0x044F_7490`).
+                let clear: extern "system" fn(*const ScriptHandle, u8) =
+                    unsafe { core::mem::transmute((base + fn_clear) as usize) };
+                clear(&ph, 0);
+            }
+            let after_seats = read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, ent);
+            let seat0_after =
+                describe_seat0_occupant(after_seats.driver, local_ped, driver_ped);
             self.log_info(
                 logger,
                 format!(
-                    "[sync_vehicles] passenger entry assist skipped: net_id={net_id:#x} has no free passenger seat (max_seats={}, driver_raw={})",
-                    seats.max_seats, seats.driver_seat_raw
+                    "[sync_vehicles] passenger entry assist skipped: net_id={net_id:#x} no free passenger seat (seat_count_source={}, max_seats={}, driver_raw={}, chosen_seat=none, seat0_after={seat0_after}, excl_driver={excl_active})",
+                    seats.seat_count_source.as_str(),
+                    seats.max_seats,
+                    seats.driver_seat_raw,
                 ),
             );
             return;
@@ -3879,8 +4039,6 @@ impl VehiclesModule {
         let local_model = read_entity_model_hash64(local_ped, ped_slab, rvas);
         let driver_model = driver_ped.map_or(0, |d| read_entity_model_hash64(d, ped_slab, rvas));
         let local_is_story = is_story_protagonist_model(local_model, rvas);
-        // If `owner_driving` is true but the remote driver copy isn't seated in seat 0 locally yet,
-        // native Enter would climb into empty seat 0; treat as needing passenger assist.
         let driver_is_story =
             driver_ped.is_some() && is_story_protagonist_model(driver_model, rvas);
         let second_press = is_passenger_double_press(self.last_enter_press, net_id, now);
@@ -3898,6 +4056,8 @@ impl VehiclesModule {
             );
             let after_seats = read_vehicle_seats(gt, base, rvas, veh_slab, ped_slab, ent);
             let readback_seat = after_seats.seat_of_ped(local_ped);
+            let seat0_after =
+                describe_seat0_occupant(after_seats.driver, local_ped, driver_ped);
             let readback_cur_veh = if rvas.current_vehicle != 0 {
                 base.checked_add(rvas.current_vehicle)
                     .and_then(|a| veh_read::<u64>(a as usize))
@@ -3934,6 +4094,8 @@ impl VehiclesModule {
                     raw_seat,
                     logical_seat,
                     driver_seat_raw: seats.driver_seat_raw,
+                    seat_count_source: seats.seat_count_source,
+                    remote_driver_ped: driver_ped,
                     retries_left: PASSENGER_WARP_RETRY_TICKS,
                 });
             }
@@ -3941,7 +4103,9 @@ impl VehiclesModule {
             self.log_info(
                 logger,
                 format!(
-                    "[sync_vehicles] passenger entry assist: net_id={net_id:#x} chosen_seat={logical_seat} (raw={raw_seat}, driver_raw={}) readback_seat={readback_seat:?} readback_veh={readback_cur_veh:#x} target_veh={ent:#x} local_model={local_model:#x} (story={local_is_story}) driver_model={driver_model:#x} (story={driver_is_story}) class={class:?} second_press={second_press} dist={dist:.1}m warp_ok={ok}",
+                    "[sync_vehicles] passenger entry assist: net_id={net_id:#x} seat_count_source={} max_seats={} chosen_seat={logical_seat} (raw={raw_seat}, driver_raw={}) readback_seat={readback_seat:?} seat0_after={seat0_after} excl_driver={excl_active} readback_veh={readback_cur_veh:#x} target_veh={ent:#x} local_model={local_model:#x} (story={local_is_story}) driver_model={driver_model:#x} (story={driver_is_story}) class={class:?} dist={dist:.1}m warp_ok={ok}",
+                    seats.seat_count_source.as_str(),
+                    seats.max_seats,
                     seats.driver_seat_raw
                 ),
             );
@@ -5829,8 +5993,9 @@ mod tests {
         assert!(decide_passenger_entry(true, true, VehicleClass::Plane, false));
         assert!(decide_passenger_entry(true, true, VehicleClass::Heli, false));
 
-        // Story-to-story ground vehicle: preserve native climb-in on 1st press; assist on 2nd press.
-        assert!(!decide_passenger_entry(true, true, VehicleClass::Wheeled, false));
+        // Actively-driven friend's vehicle -> always assist passenger entry on 1st press so
+        // native GTA VI entry AI never reaches seat 0 or tries to jack the friend's copy ped.
+        assert!(decide_passenger_entry(true, true, VehicleClass::Wheeled, false));
         assert!(decide_passenger_entry(true, true, VehicleClass::Wheeled, true));
 
         // Double-press debounce: sub-200ms bounce must NOT hijack native story entry.
@@ -6022,6 +6187,111 @@ mod tests {
             !text.contains("assigned local net_id"),
             "passenger in remote copy must never assign a local net_id:\n{text}"
         );
+    }
+
+    #[test]
+    fn overlapping_vehicle_same_model_while_remote_driver_present_is_never_claimed_or_reported_seat_0()
+    {
+        world::clear();
+        let dir = tempdir().expect("tempdir");
+        let log_path = dir.path().join("mp_overlap_guard.log");
+        let log = LogHandle::start(log_path.clone(), dir.path().join("profile.log"));
+
+        // Tide (#24) near Andy's (#23) copy `0x170001` (same model `0x65a46d35b8a9cfad`).
+        let mut module = VehiclesModule::new(Some(log.clone()));
+        module.on_session_start(&start_info(24));
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let t0 = Instant::now();
+
+        let andy_net_id = (23u32 << 16) | 1; // 0x170001
+        let andy_copy_ent = 0x25720_C200u64;
+        let model = 0x65A4_6D35_B8A9_CFADu64;
+        let mut remote_state = sample_remote_state(andy_net_id, 23, model);
+        remote_state.pos = [100.0, 200.0, 15.0];
+
+        assert!(module.on_vehicle_state_at(1, 100, remote_state, t0));
+        assert!(module.mark_copy_spawned(
+            andy_net_id,
+            andy_copy_ent,
+            0x4_01C2,
+            SpawnPath::AsyncCreate,
+            t0,
+        ));
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 100,
+            msg: PlayerStateMsg {
+                player_id: 23,
+                state: PlayerState {
+                    flags: pflag::IN_VEHICLE,
+                    vehicle_net_id: andy_net_id,
+                    seat: 0,
+                    ..PlayerState::default()
+                },
+            },
+        });
+
+        // 1. Different entity pointer at Andy's exact position with the exact same model while
+        //    Andy is actively driving -> MUST NOT claim, MUST NOT emit VehicleState, MUST NOT
+        //    report seat 0!
+        let overlapping_ent = 0x2571F_0F00u64;
+        let mut overlap_snap = sample_snapshot(overlapping_ent, model, GameVehicleClass::Road);
+        overlap_snap.transform.pos = [100.4, 200.2, 15.0]; // 0.45 m from Andy's copy
+        let overlap_input = LocalVehicleInput {
+            local_ped: 0x10003_0200,
+            local_pos: [100.4, 200.2, 15.0],
+            vehicle_entity: overlapping_ent,
+            vehicle_model: model,
+            seat: Some(0),
+            snapshot: Some(overlap_snap),
+            remote_driver_present: true,
+            ..LocalVehicleInput::default()
+        };
+        module.step_local_input(
+            &overlap_input,
+            &outbound,
+            t0 + Duration::from_millis(50),
+            0,
+            None,
+            Some(&log),
+        );
+        assert_eq!(module.active_driver_net_id(), None);
+        assert_eq!(queues.outbound_states.len(), 0);
+        world::with_world(|w| {
+            let (nid, seat) = w.local_vehicle.expect("must report Andy's remote net_id");
+            assert_eq!(nid, andy_net_id);
+            assert!(seat >= 1, "overlapping copy must never report seat 0, got {seat}");
+        });
+
+        // 2. Tide's OWN separate car of the same model parked 10 m away -> legitimately claimed!
+        let mut own_snap = sample_snapshot(overlapping_ent, model, GameVehicleClass::Road);
+        own_snap.transform.pos = [110.0, 200.0, 15.0]; // 10 m away from Andy's copy
+        let own_car_input = LocalVehicleInput {
+            local_ped: 0x10003_0200,
+            local_pos: [110.0, 200.0, 15.0],
+            vehicle_entity: overlapping_ent,
+            vehicle_model: model,
+            seat: Some(0),
+            snapshot: Some(own_snap),
+            remote_driver_present: false,
+            ..LocalVehicleInput::default()
+        };
+        module.step_local_input(
+            &own_car_input,
+            &outbound,
+            t0 + Duration::from_millis(100),
+            0,
+            None,
+            Some(&log),
+        );
+        let expected_local_id = (24u32 << 16) | 1;
+        assert_eq!(module.active_driver_net_id(), Some(expected_local_id));
+        world::with_world(|w| {
+            assert_eq!(w.local_vehicle, Some((expected_local_id, 0)));
+        });
+
+        log.shutdown();
     }
 
     #[test]

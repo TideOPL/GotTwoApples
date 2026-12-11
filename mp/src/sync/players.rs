@@ -40,6 +40,10 @@ use gottwoapples_game::ped::{
 };
 use gottwoapples_game::pools::WorldPools;
 use gottwoapples_game::rva::RvaTable;
+use gottwoapples_game::vehicle::{
+    clear_vehicle_exclusive_drivers, read_vehicle_exclusive_driver_raw,
+    set_vehicle_exclusive_driver,
+};
 use gottwoapples_mp_proto::{
     DEFAULT_PLAYER_TICK_HZ, EventPayload, PedLooksState, PlayerDiscreteState, PlayerState, caps,
     pflag,
@@ -159,6 +163,8 @@ struct RemotePlayer {
     last_seat_target: Option<(u64, u8)>,
     /// Vehicle `net_id` this copy was last warped into (`None` when on foot).
     seated_net_id: Option<u32>,
+    /// Live `CVehicle*` on which we set this copy as exclusive driver (`0` = none).
+    exclusive_driver_veh: u64,
     /// Since when the remote's vehicle copy has been unresolved / not live while they drive.
     seat_lost_since: Option<Instant>,
     /// Since when `!remote_in_vehicle` has held while this copy is still seated in a live vehicle.
@@ -191,6 +197,7 @@ impl RemotePlayer {
             last_seat_try: None,
             last_seat_target: None,
             seated_net_id: None,
+            exclusive_driver_veh: 0,
             seat_lost_since: None,
             seat_exit_since: None,
             last_jump_edge_log: None,
@@ -214,6 +221,7 @@ struct PendingDespawn {
     player_id: u16,
     name: String,
     copy: Option<CopyHandle>,
+    exclusive_driver_veh: u64,
     reason: &'static str,
 }
 
@@ -394,6 +402,7 @@ impl PlayerSyncModule {
             player_id,
             name: remote.name,
             copy,
+            exclusive_driver_veh: remote.exclusive_driver_veh,
             reason,
         });
     }
@@ -413,6 +422,16 @@ impl PlayerSyncModule {
         let ped_ctx = PedContext::new(base, rvas, ped_slab, veh_slab);
         let items = std::mem::take(&mut self.pending_despawns);
         for mut item in items {
+            if item.exclusive_driver_veh != 0 && is_vehicle_live(veh_slab, item.exclusive_driver_veh)
+            {
+                let _ = clear_vehicle_exclusive_drivers(
+                    gt,
+                    base,
+                    rvas,
+                    veh_slab,
+                    item.exclusive_driver_veh,
+                );
+            }
             if let Some(ref mut handle) = item.copy {
                 let outcome = despawn_player_copy(gt, &ped_ctx, handle);
                 self.log_info(
@@ -953,9 +972,10 @@ impl SyncModule for PlayerSyncModule {
             };
 
             if let Some(reason) = respawn_reason {
-                let (old_entity, name, old_copy) = {
+                let (old_entity, name, old_copy, old_excl_veh) = {
                     let remote = self.remotes.get_mut(&player_id).unwrap();
                     let old_entity = remote.live_entity();
+                    let old_excl_veh = std::mem::take(&mut remote.exclusive_driver_veh);
                     let old_slot = std::mem::replace(
                         &mut remote.copy,
                         CopySlot::PendingSpawn {
@@ -978,8 +998,17 @@ impl SyncModule for PlayerSyncModule {
                         CopySlot::Live(h) => Some(h),
                         CopySlot::PendingSpawn { .. } => None,
                     };
-                    (old_entity, remote.name.clone(), old_copy)
+                    (old_entity, remote.name.clone(), old_copy, old_excl_veh)
                 };
+                if old_excl_veh != 0 && is_vehicle_live(veh_slab, old_excl_veh) {
+                    let _ = clear_vehicle_exclusive_drivers(
+                        gt,
+                        ctx.title_base,
+                        ctx.rvas,
+                        veh_slab,
+                        old_excl_veh,
+                    );
+                }
                 if old_entity != 0 {
                     self.looks_queue.cancel_ped(old_entity);
                 }
@@ -1138,6 +1167,20 @@ impl SyncModule for PlayerSyncModule {
                                     );
                                 }
                                 Err(err) => {
+                                    let old_excl_veh = self
+                                        .remotes
+                                        .get_mut(&player_id)
+                                        .map_or(0, |r| std::mem::take(&mut r.exclusive_driver_veh));
+                                    if old_excl_veh != 0 && is_vehicle_live(veh_slab, old_excl_veh)
+                                    {
+                                        let _ = clear_vehicle_exclusive_drivers(
+                                            gt,
+                                            ctx.title_base,
+                                            ctx.rvas,
+                                            veh_slab,
+                                            old_excl_veh,
+                                        );
+                                    }
                                     with_world(|w| {
                                         w.player_copies
                                             .insert(player_id, PlayerCopy { entity: 0 });
@@ -1383,8 +1426,37 @@ impl SyncModule for PlayerSyncModule {
                 });
 
                 match seat_decision {
-                    SeatDecision::OnFoot => {}
+                    SeatDecision::OnFoot => {
+                        if remote.exclusive_driver_veh != 0 {
+                            let old_veh = std::mem::take(&mut remote.exclusive_driver_veh);
+                            if is_vehicle_live(veh_slab, old_veh) {
+                                let _ = clear_vehicle_exclusive_drivers(
+                                    gt,
+                                    ctx.title_base,
+                                    ctx.rvas,
+                                    veh_slab,
+                                    old_veh,
+                                );
+                            }
+                        }
+                    }
                     SeatDecision::DetachToOnFoot { unhide } => {
+                        let old_veh = if remote.exclusive_driver_veh != 0 {
+                            std::mem::take(&mut remote.exclusive_driver_veh)
+                        } else if copy.active_seat == Some(0) {
+                            copy.active_vehicle_ptr
+                        } else {
+                            0
+                        };
+                        if old_veh != 0 && is_vehicle_live(veh_slab, old_veh) {
+                            let _ = clear_vehicle_exclusive_drivers(
+                                gt,
+                                ctx.title_base,
+                                ctx.rvas,
+                                veh_slab,
+                                old_veh,
+                            );
+                        }
                         detach_ped_from_vehicle(gt, &ped_ctx, copy.entity);
                         if unhide {
                             unhide_ped_copy(gt, &ped_ctx, copy.entity);
@@ -1398,11 +1470,25 @@ impl SyncModule for PlayerSyncModule {
                         copy.walker.reset_handback();
                         remote.last_seat_try = None;
                         seat_log = Some(format!(
-                            "[players] detached copy {:#x} for '{}' (#{player_id}) back to on-foot",
-                            copy.entity, remote.name
+                            "[players] detached copy {:#x} for '{}' (#{player_id}) back to on-foot (cleared_excl={})",
+                            copy.entity,
+                            remote.name,
+                            old_veh != 0,
                         ));
                     }
                     SeatDecision::UnhideToOnFoot => {
+                        if remote.exclusive_driver_veh != 0 {
+                            let old_veh = std::mem::take(&mut remote.exclusive_driver_veh);
+                            if is_vehicle_live(veh_slab, old_veh) {
+                                let _ = clear_vehicle_exclusive_drivers(
+                                    gt,
+                                    ctx.title_base,
+                                    ctx.rvas,
+                                    veh_slab,
+                                    old_veh,
+                                );
+                            }
+                        }
                         unhide_ped_copy(gt, &ped_ctx, copy.entity);
                         remote.hidden_for_vehicle = false;
                         remote.seated_net_id = None;
@@ -1422,8 +1508,41 @@ impl SyncModule for PlayerSyncModule {
                         }
                         remote.last_seat_try = Some(ctx.now);
                         if warp_ped_into_vehicle_seat(gt, &ped_ctx, copy.entity, veh_entity, seat) {
+                            let mut excl_ok = false;
                             if seat == 0 {
                                 let _ = configure_friendly_copy_ped(gt, &ped_ctx, copy);
+                                if remote.exclusive_driver_veh != 0
+                                    && remote.exclusive_driver_veh != veh_entity
+                                    && is_vehicle_live(veh_slab, remote.exclusive_driver_veh)
+                                {
+                                    let _ = clear_vehicle_exclusive_drivers(
+                                        gt,
+                                        ctx.title_base,
+                                        ctx.rvas,
+                                        veh_slab,
+                                        remote.exclusive_driver_veh,
+                                    );
+                                }
+                                excl_ok = set_vehicle_exclusive_driver(
+                                    gt,
+                                    ctx.title_base,
+                                    ctx.rvas,
+                                    veh_slab,
+                                    veh_entity,
+                                    copy.entity,
+                                );
+                                remote.exclusive_driver_veh = if excl_ok { veh_entity } else { 0 };
+                            } else if remote.exclusive_driver_veh != 0 {
+                                let old_veh = std::mem::take(&mut remote.exclusive_driver_veh);
+                                if is_vehicle_live(veh_slab, old_veh) {
+                                    let _ = clear_vehicle_exclusive_drivers(
+                                        gt,
+                                        ctx.title_base,
+                                        ctx.rvas,
+                                        veh_slab,
+                                        old_veh,
+                                    );
+                                }
                             }
                             copy.active_vehicle_ptr = veh_entity;
                             copy.active_seat = Some(seat);
@@ -1433,7 +1552,7 @@ impl SyncModule for PlayerSyncModule {
                             copy.walk_hold = WalkHold::InVehicle;
                             copy.walker.forget();
                             seat_log = Some(format!(
-                                "[players] seated copy {:#x} for '{}' (#{player_id}) in veh {veh_entity:#x} (net_id={}, seat={seat})",
+                                "[players] seated copy {:#x} for '{}' (#{player_id}) in veh {veh_entity:#x} (net_id={}, seat={seat}, excl_driver={excl_ok})",
                                 copy.entity, remote.name, target.vehicle_net_id
                             ));
                         } else {
@@ -1446,9 +1565,44 @@ impl SyncModule for PlayerSyncModule {
                             copy.walker.forget();
                         }
                     }
-                    SeatDecision::KeepInSeat { .. } => {
+                    SeatDecision::KeepInSeat { veh_entity, seat } => {
                         copy.walk_hold = WalkHold::InVehicle;
                         copy.walker.forget();
+                        if seat == 0 && is_vehicle_live(veh_slab, veh_entity) {
+                            let need_reassert = remote.exclusive_driver_veh != veh_entity
+                                || (self.frame % 15 == 0
+                                    && read_vehicle_exclusive_driver_raw(
+                                        gt,
+                                        ctx.title_base,
+                                        ctx.rvas,
+                                        veh_slab,
+                                        veh_entity,
+                                    )
+                                    .is_none());
+                            if need_reassert {
+                                if set_vehicle_exclusive_driver(
+                                    gt,
+                                    ctx.title_base,
+                                    ctx.rvas,
+                                    veh_slab,
+                                    veh_entity,
+                                    copy.entity,
+                                ) {
+                                    remote.exclusive_driver_veh = veh_entity;
+                                }
+                            }
+                        } else if seat != 0 && remote.exclusive_driver_veh != 0 {
+                            let old_veh = std::mem::take(&mut remote.exclusive_driver_veh);
+                            if is_vehicle_live(veh_slab, old_veh) {
+                                let _ = clear_vehicle_exclusive_drivers(
+                                    gt,
+                                    ctx.title_base,
+                                    ctx.rvas,
+                                    veh_slab,
+                                    old_veh,
+                                );
+                            }
+                        }
                         if remote_in_vehicle
                             && target.vehicle_net_id != 0
                             && resolved_veh.is_none()
@@ -1470,6 +1624,22 @@ impl SyncModule for PlayerSyncModule {
                         }
                     }
                     SeatDecision::DetachAndHide { pos } => {
+                        let old_veh = if remote.exclusive_driver_veh != 0 {
+                            std::mem::take(&mut remote.exclusive_driver_veh)
+                        } else if copy.active_seat == Some(0) {
+                            copy.active_vehicle_ptr
+                        } else {
+                            0
+                        };
+                        if old_veh != 0 && is_vehicle_live(veh_slab, old_veh) {
+                            let _ = clear_vehicle_exclusive_drivers(
+                                gt,
+                                ctx.title_base,
+                                ctx.rvas,
+                                veh_slab,
+                                old_veh,
+                            );
+                        }
                         seat_log = Some(format!(
                             "[players] pulled copy {:#x} for '{}' (#{player_id}) out of veh {:#x} and hid it (net_id={}, seated_net_id={:?}, resolved={}, live={veh_live}, seated_live={seated_vehicle_live}, world_vehs={world_veh_count})",
                             copy.entity, remote.name, copy.active_vehicle_ptr, target.vehicle_net_id,
@@ -1493,6 +1663,18 @@ impl SyncModule for PlayerSyncModule {
                         pos,
                         apply_hide_flags,
                     } => {
+                        if remote.exclusive_driver_veh != 0 {
+                            let old_veh = std::mem::take(&mut remote.exclusive_driver_veh);
+                            if is_vehicle_live(veh_slab, old_veh) {
+                                let _ = clear_vehicle_exclusive_drivers(
+                                    gt,
+                                    ctx.title_base,
+                                    ctx.rvas,
+                                    veh_slab,
+                                    old_veh,
+                                );
+                            }
+                        }
                         if apply_hide_flags {
                             hide_ped_copy(gt, &ped_ctx, copy.entity);
                             remote.hidden_for_vehicle = true;

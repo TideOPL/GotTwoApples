@@ -61,20 +61,23 @@ pub use math::{
 pub use read::{
     CiKeyDefInfo, ReadVehicleOptions, decode_doors_open, decode_headlights,
     decode_headlights_with_reason, decode_indicators, fetch_ci_float, logical_to_raw_seat,
-    normalize_seat_occupancy, passenger_logical_to_raw_seat, probe_aircraft_ci_defs,
-    read_aircraft_controls_from_comp, read_angular_velocity_with_handle, read_car_parts_with_handle,
-    read_ci_key_def, read_driver_inputs_from_comp, read_lights_state_channel, read_vehicle,
-    read_vehicle_doors_with_handle, read_vehicle_lights_raw, read_vehicle_looks,
-    read_vehicle_seats, resolve_ped_handle_in_slab, sanitize_driver_seat_raw, siren_state_of,
+    normalize_seat_occupancy, normalize_seat_occupancy_with_source, passenger_logical_to_raw_seat,
+    probe_aircraft_ci_defs, read_aircraft_controls_from_comp, read_angular_velocity_with_handle,
+    read_car_parts_with_handle, read_ci_key_def, read_driver_inputs_from_comp,
+    read_lights_state_channel, read_vehicle, read_vehicle_doors_with_handle,
+    read_vehicle_lights_raw, read_vehicle_looks, read_vehicle_seats, resolve_ped_handle_in_slab,
+    resolve_seat_count, sanitize_driver_seat_raw, siren_state_of,
 };
 pub use spawn::{
     ASYNC_VEH_MAX_INFLIGHT, ASYNC_VEH_TIMEOUT, AsyncSubmitOutcome, DestroyVerdict, ReleaseOptions,
     ReleaseResult, SpawnCompletion, SpawnDecision, SpawnDiagnostics, SpawnPath, SpawnPurpose,
     SpawnResult, VehicleCreateRequest, VehicleSpawner, build_vehicle_create_request,
-    call_damage_proof, collect_spawn_diagnostics, decide_spawn_action, destroy_vehicle_checked,
-    encode_entity_pop_flags, read_entity_pop, release_vehicle_copy, spawn_vehicle_copy,
-    unlock_vehicle_copy_safe, veh_id_names_slot, warp_ped_into_passenger_seat_raw,
-    warp_ped_into_vehicle_seat_raw, write_entity_pop,
+    call_damage_proof, clear_vehicle_exclusive_drivers, collect_spawn_diagnostics,
+    decide_spawn_action, destroy_vehicle_checked, encode_entity_pop_flags, read_entity_pop,
+    read_vehicle_exclusive_driver_raw, release_vehicle_copy, set_vehicle_exclusive_driver,
+    spawn_vehicle_copy, unlock_vehicle_copy_keep_exclusive_driver, unlock_vehicle_copy_safe,
+    veh_id_names_slot, warp_ped_into_passenger_seat_raw, warp_ped_into_vehicle_seat_raw,
+    write_entity_pop,
 };
 
 // ---------------------------------------------------------------------------
@@ -129,7 +132,21 @@ pub const OFF_VEH_DOOR_LOCK_FLAGS63: u64 = 0x63;
 pub const OFF_VEH_SEAT_MGR_FLAGS10: u64 = 0x10;
 pub const OFF_VEH_SEAT_MGR_FLAGS14: u64 = 0x14;
 pub const OFF_VEH_SEAT_MGR_BLOCK_ENTRY: u64 = 0x41;
+/// `CVehicleSeatManager + 0xF30`: 2×`u32` exclusive-driver ped-pool handle slots
+/// (`0x1_FFFF` = empty; `config/rvas.json` `veh_seat_mgr_excl_driver_off`, verified via
+/// `SET_VEHICLE_EXCLUSIVE_DRIVER` `0x04119B20`, `CLEAR_VEHICLE_EXCLUSIVE_DRIVERS` `0x04119BC0`,
+/// and `CTaskEnterVehicle` `0x03851309` -> `0x0411B0F0`).
+pub const OFF_VEH_SEAT_MGR_EXCL_DRIVER: u64 = 0xF30;
 pub const OFF_VEH_SEAT_MGR_LOCK: u64 = 0xF4C;
+/// `CVehicleModelInfo + 0xF8`: pointer to seat-layout container (`+0x08` = `CVehicleLayoutInfo*`
+/// for vehicle entity type `2`; verified from `0x00562160` called by `CVehicle::GetNumSeats` `0x04DB6280`).
+pub const OFF_MODEL_INFO_SEAT_LAYOUT_PTR: u64 = 0xF8;
+/// `CVehicleLayoutInfo + 0x83D`: `u8` total seat count (verified from `0x04DB628E`:
+/// `movzx eax, byte ptr [rax + 0x83d]`, called by `GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS`
+/// `0x04A84370` -> `0x0213C8A0` and `IS_VEHICLE_SEAT_FREE` `0x04A8A720` -> `0x05E8BB50`).
+pub const OFF_SEAT_LAYOUT_NUM_SEATS: u64 = 0x83D;
+/// `CEntity + 0x30`: entity type byte (`2` = `CVehicle`, verified in `0x04DB62B6` & `0x00562160`).
+pub const OFF_ENTITY_TYPE_BYTE: u64 = 0x30;
 pub const OFF_VEH_VAR_COMP_FLAGS: u64 = 0x10;
 pub const OFF_VEH_ENTRY_STATE: u64 = 0xE8;
 /// Vehicle mod component field offsets (`src/trainer.rs:2672-2678`).
@@ -297,7 +314,22 @@ pub const RVA_VEH_SET_DOORS_LOCKED_DIRECT: u64 = 0x04A9_D2E0;
 /// Legacy `veh_door_lock_set_state` (`config/rvas.json:952` — actually `CVehicleLightsComponent::SetSirenState`
 /// `0x019B8030`! Do NOT call to unlock doors).
 pub const RVA_VEH_DOOR_LOCK_SET_STATE: u64 = 0x019B_8030;
-/// `veh_clear_exclusive_drivers` (`config/rvas.json:953`).
+/// `veh_get_num_seats` (`(CVehicle*) -> u32`): returns total seat count (`0..=16`) from
+/// dynamic/model seat layout `+0x83D`. Statically verified against `game_scarlett_master.exe`
+/// 1.0.2.1 from `VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS` (handler `0x04A84370`, hash
+/// `0xEA19D1F9563AA0E3`, impl `0x0213C8A0`) and `VEHICLE::IS_VEHICLE_SEAT_FREE` (handler
+/// `0x04A8A720`, hash `0x355B131B1FAD3E4E`, impl `0x05E8BB50`). Lock-free, `scrThread`-free.
+pub const RVA_VEH_GET_NUM_SEATS: u64 = 0x04DB_6280;
+/// `veh_set_exclusive_driver` (`(CVehicleSeatManager*, CPed*, u32 slot_idx /* 0 or 1 */)`):
+/// writes ped-pool handle (or `0x1_FFFF` if `ped == 0`) to `[sm + 0xF30 + slot_idx*4]`.
+/// Statically verified against `game_scarlett_master.exe` 1.0.2.1 from
+/// `VEHICLE::SET_VEHICLE_EXCLUSIVE_DRIVER` (handler `0x04A931D0`, hash `0xC46B9C49394640ED`,
+/// impl `0x04A9D860`) and its consumer in `CTaskEnterVehicle` (`0x038510E0` at `0x03851309`
+/// -> `0x0411B0F0`). Lock-free, `scrThread`-free.
+pub const RVA_VEH_SET_EXCLUSIVE_DRIVER: u64 = 0x0411_9B20;
+/// `veh_clear_exclusive_drivers` (`(CVehicleSeatManager*)`: writes `0x0001FFFF_0001FFFF` to
+/// `[sm + 0xF30]`; `config/rvas.json:953`, verified from `CLEAR_VEHICLE_EXCLUSIVE_DRIVERS`
+/// handler `0x04A7FCE0`, hash `0xD7D7C7A6864E6652`, impl `0x04ABB750`).
 pub const RVA_VEH_CLEAR_EXCLUSIVE_DRIVERS: u64 = 0x0411_9BC0;
 /// `veh_set_lock_flag` — verified real `VEHICLE::SET_VEHICLE_DOORS_LOCKED(&ScriptHandle, u32 lock_state)`
 /// (`handler 0x04A92FE0`, hash `0xF8A2AA2669087595` -> impl `0x00FC4FD0` -> door-lock comp `0x000F7490`).
@@ -724,6 +756,35 @@ impl Default for WireVehicleState {
     }
 }
 
+/// Provenance of [`SeatOccupancy::max_seats`] for diagnostics and fallback verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeatCountSource {
+    /// Seat manager / layout unreadable.
+    #[default]
+    Unknown,
+    /// Authoritative engine `CVehicle::GetNumSeats` (`0x04DB6280`, layout `+0x83D`).
+    EngineLayout,
+    /// Direct memory read of `[[CModelInfo + 0xF8] + 0x08 + 0x83D]`.
+    ModelInfoLayout,
+    /// Safe fallback (`>= 2` seats) for [`VehicleClass::Road`] when layout info was unreadable.
+    RoadFallback,
+    /// Fallback from `seat_list + 0x02` highest occupied seat index (non-road classes).
+    SeatListOccupied,
+}
+
+impl SeatCountSource {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::EngineLayout => "engine_layout(0x04db6280)",
+            Self::ModelInfoLayout => "model_info_layout(+0x83d)",
+            Self::RoadFallback => "road_fallback(>=2)",
+            Self::SeatListOccupied => "seat_list_occupied",
+        }
+    }
+}
+
 /// Seat occupancy snapshot supporting all `0..=15` vehicle seats, normalized so
 /// logical seat `0` is always the driver seat (`driver_seat_raw` from `list + 0x00`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -732,6 +793,8 @@ pub struct SeatOccupancy {
     pub driver_seat_raw: u8,
     /// Total seats reported by the vehicle (`0..=16`).
     pub max_seats: u8,
+    /// Where `max_seats` came from (engine seat layout, model info fallback, road fallback, etc.).
+    pub seat_count_source: SeatCountSource,
     /// Live `CPed*` currently occupying the driver seat, if any.
     pub driver: Option<u64>,
     /// Live `CPed*` occupants indexed by normalized seat (`0` = driver, `1..16` = passengers).

@@ -20,7 +20,8 @@ use crate::vehicle::{
     LIGHT_HASH_BRAKE_LIGHTS, LIGHT_HASH_DRL, LIGHT_HASH_HAZARD, LIGHT_HASH_HEADLIGHTS,
     LIGHT_HASH_HIGH_BEAMS, LIGHT_HASH_INDICATOR_LEFT, LIGHT_HASH_INDICATOR_RIGHT, LandingGearState,
     LightsDecodeReason, MAX_ANG_SPEED, MAX_SIREN_STATE, MAX_SPEED, OFF_CI_VALUES_COUNT,
-    OFF_CI_VALUES_PTR, OFF_VEH_DOOR_LOCK_FLAGS61, OFF_VEH_DOOR_LOCK_FLAGS63,
+    OFF_CI_VALUES_PTR, OFF_ENTITY_TYPE_BYTE, OFF_MODEL_INFO_SEAT_LAYOUT_PTR,
+    OFF_SEAT_LAYOUT_NUM_SEATS, OFF_VEH_DOOR_LOCK_FLAGS61, OFF_VEH_DOOR_LOCK_FLAGS63,
     OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_STATE, OFF_VEH_LIGHTS_ENTRY_COUNT, OFF_VEH_LIGHTS_LOCK,
     OFF_VEH_LIGHTS_MASK, OFF_VEH_MOD_COMP_ARR, OFF_VEH_MOD_COMP_COUNT, OFF_VEH_MOD_COMP_KIT,
     OFF_VEH_MOD_COMP_PRESET, OFF_VEH_MOD_DEF_SLOT, OFF_VEH_MOD_ITEM_DEF, OFF_VEH_MOD_ITEM_HASH,
@@ -28,9 +29,10 @@ use crate::vehicle::{
     RVA_GET_VEH_MOD_COMP, RVA_GET_VEH_SEAT_MGR, RVA_PED_IS_PRESSING_HORN, RVA_VEH_CI_DEF_OF,
     RVA_VEH_CI_FETCH, RVA_VEH_GET_BODY_HEALTH_H, RVA_VEH_GET_BRAKE_FROM_COMP,
     RVA_VEH_GET_DOOR_ANGLE_RATIO_H, RVA_VEH_GET_ENGINE_HEALTH_H, RVA_VEH_GET_HANDBRAKE_FROM_COMP,
-    RVA_VEH_GET_LIGHTS_STATE_COMP, RVA_VEH_GET_LIGHTS_STATE_H, RVA_VEH_GET_PETROL_TANK_HEALTH_H,
-    RVA_VEH_GET_STEERING_FROM_COMP, RVA_VEH_GET_THROTTLE_FROM_COMP, RVA_VEH_PARKED_COMP,
-    RVA_VEH_STEER_COMP, RemoteVehicleTarget, SeatOccupancy, VEH_ENGINE_RUNNING_BIT,
+    RVA_VEH_GET_LIGHTS_STATE_COMP, RVA_VEH_GET_LIGHTS_STATE_H, RVA_VEH_GET_NUM_SEATS,
+    RVA_VEH_GET_PETROL_TANK_HEALTH_H, RVA_VEH_GET_STEERING_FROM_COMP,
+    RVA_VEH_GET_THROTTLE_FROM_COMP, RVA_VEH_PARKED_COMP, RVA_VEH_STEER_COMP, RemoteVehicleTarget,
+    SeatCountSource, SeatOccupancy, VEH_ENGINE_RUNNING_BIT,
     VEH_LIGHT_DIRTY_BIT, VEH_SIREN_BITS, VehicleClass, VehicleControls, VehicleLightsRaw,
     VehicleLooks, VehicleSnapshot, WireVehicleState, ci_key64, classify, ecs_comp,
     order_vehicle_looks_parts, read_entity_id, read_model_hash64, resolve_rva, vdoor, vflag,
@@ -798,6 +800,58 @@ pub const fn sanitize_driver_seat_raw(raw_byte: i8, seat_count: u8) -> u8 {
     }
 }
 
+/// Pure helper that resolves a vehicle's real seat capacity (`0..=16`) and its
+/// [`SeatCountSource`] from:
+/// 1. Authoritative engine `CVehicle::GetNumSeats` (`0x04DB6280` -> `layout + 0x83D`),
+/// 2. Direct model-info seat layout read (`[[CModelInfo + 0xF8] + 0x08 + 0x83D]`),
+/// 3. Safe fallback for [`VehicleClass::Road`] (`>= 2` seats),
+/// 4. Non-road fallback from `seat_list + 0x02` (`last_occupied + 1`, since `byte[list + 2]`
+///    is the highest occupied seat index per `0x050E1D80`, NOT total seat capacity).
+///
+/// Always ensures the resolved seat count is at least `occupied_bound` (clamped to `16`) so
+/// an occupied seat beyond a stale/missing layout is never dropped.
+#[inline]
+pub const fn resolve_seat_count(
+    engine_layout_seats: Option<u8>,
+    model_info_seats: Option<u8>,
+    seat_list_last_occupied: i8,
+    class: VehicleClass,
+) -> (u8, SeatCountSource) {
+    let occupied_bound = if seat_list_last_occupied >= 0 {
+        let idx = seat_list_last_occupied as u8;
+        if idx >= 15 { 16 } else { idx + 1 }
+    } else {
+        0
+    };
+
+    if let Some(n) = engine_layout_seats
+        && n >= 1
+        && n <= 16
+    {
+        let total = if n > occupied_bound { n } else { occupied_bound };
+        return (total, SeatCountSource::EngineLayout);
+    }
+
+    if let Some(n) = model_info_seats
+        && n >= 1
+        && n <= 16
+    {
+        let total = if n > occupied_bound { n } else { occupied_bound };
+        return (total, SeatCountSource::ModelInfoLayout);
+    }
+
+    if matches!(class, VehicleClass::Road) {
+        let total = if occupied_bound > 2 { occupied_bound } else { 2 };
+        return (total, SeatCountSource::RoadFallback);
+    }
+
+    if occupied_bound > 0 {
+        (occupied_bound, SeatCountSource::SeatListOccupied)
+    } else {
+        (0, SeatCountSource::Unknown)
+    }
+}
+
 /// Pure helper that normalizes raw engine seat occupant slots into a
 /// [`SeatOccupancy`] where logical seat `0` is ALWAYS the driver seat
 /// (`driver_seat_raw` from `seat_list + 0x00`), fixing S4 Part A Rank 4!
@@ -805,6 +859,21 @@ pub fn normalize_seat_occupancy(
     driver_seat_raw: u8,
     raw_seat_count: u8,
     raw_occupants: &[Option<u64>],
+) -> SeatOccupancy {
+    normalize_seat_occupancy_with_source(
+        driver_seat_raw,
+        raw_seat_count,
+        raw_occupants,
+        SeatCountSource::Unknown,
+    )
+}
+
+/// Like [`normalize_seat_occupancy`], recording the [`SeatCountSource`] provenance.
+pub fn normalize_seat_occupancy_with_source(
+    driver_seat_raw: u8,
+    raw_seat_count: u8,
+    raw_occupants: &[Option<u64>],
+    seat_count_source: SeatCountSource,
 ) -> SeatOccupancy {
     let max_seats = raw_seat_count.min(16);
     let effective_driver = if max_seats > 0 && driver_seat_raw < max_seats {
@@ -815,6 +884,7 @@ pub fn normalize_seat_occupancy(
     let mut occ = SeatOccupancy {
         driver_seat_raw: effective_driver,
         max_seats,
+        seat_count_source,
         driver: None,
         occupants: [None; 16],
     };
@@ -906,11 +976,87 @@ pub fn resolve_ped_handle_in_slab(ped_slab: &PoolSlab, handle: u32) -> Option<u6
     ped_slab.entity_ptr(idx).map(|p| p as u64)
 }
 
-/// Reads seat occupancy (all `0..=15` seats, normalized with `driver_seat` from
-/// `seat_list + 0x00` mapped to logical seat `0`) using Tier 1 [`PoolSlab`] when
+/// Queries the engine's authoritative `CVehicle::GetNumSeats(CVehicle*) -> u32` (`0x04DB6280`),
+/// verified from `VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS` (`0x04A84370` -> `0x0213C8A0`)
+/// and `VEHICLE::IS_VEHICLE_SEAT_FREE` (`0x04A8A720` -> `0x05E8BB50`).
+fn read_vehicle_engine_num_seats(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+) -> Option<u8> {
+    let explicit = rvas.get("veh_get_num_seats");
+    let fn_num_seats = resolve_rva(rvas, "veh_get_num_seats", RVA_VEH_GET_NUM_SEATS);
+    if base == 0 || fn_num_seats == 0 || (veh as usize) < USER_MIN_ADDR {
+        return None;
+    }
+    let Some(target) = base.checked_add(fn_num_seats) else {
+        return None;
+    };
+    // When using the compiled-in 1.0.2.1 fallback RVA (not an explicit test/table entry),
+    // verify `base` points to a live PE image (`MZ`) and the target code byte is mapped so
+    // synthetic unit-test bases (e.g. `base = USER_MIN_ADDR`) never jump into unmapped memory.
+    if explicit.is_none()
+        && (veh_read::<u16>(base as usize) != Some(0x5A4D)
+            || veh_read::<u8>(target as usize).is_none())
+    {
+        return None;
+    }
+    // SAFETY: verified lock-free, `scrThread`-free leaf chain `0x04DB6280(CVehicle*) -> u32`
+    // (`0x04DB6280` -> `0x04DB62A0` -> `0x04DB62B0` -> `0x04DB6310`/`0x00562160` -> `[layout+0x83D]`).
+    let get_num_seats: extern "system" fn(u64) -> u32 =
+        unsafe { core::mem::transmute(target as usize) };
+    let n = get_num_seats(veh);
+    (1..=16).contains(&n).then_some(n as u8)
+}
+
+/// Pure memory fallback matching `0x00562160` + `0x04DB628E`:
+/// for vehicle entities (`[veh + 0x30] == 2`), reads `[[veh + model_info] + 0xF8] + 0x08 + 0x83D`.
+fn read_vehicle_model_info_num_seats(
+    veh: u64,
+    veh_slab: Option<&PoolSlab>,
+    rvas: &RvaTable,
+) -> Option<u8> {
+    let veh_u = veh as usize;
+    if veh_u < USER_MIN_ADDR {
+        return None;
+    }
+    let ent_type = match veh_slab {
+        Some(s) => s.read_field_in_entity::<u8>(veh_u, OFF_ENTITY_TYPE_BYTE as usize),
+        None => veh_u
+            .checked_add(OFF_ENTITY_TYPE_BYTE as usize)
+            .and_then(veh_read::<u8>),
+    }?;
+    if ent_type != 2 {
+        return None;
+    }
+    let mi_off = rvas.entity_model_info_off as usize;
+    let mi = match veh_slab {
+        Some(s) => s.read_field_in_entity::<u64>(veh_u, mi_off),
+        None => veh_u.checked_add(mi_off).and_then(veh_read::<u64>),
+    }? as usize;
+    if mi < USER_MIN_ADDR {
+        return None;
+    }
+    let layout_container = mi
+        .checked_add(OFF_MODEL_INFO_SEAT_LAYOUT_PTR as usize)
+        .and_then(veh_read::<u64>)? as usize;
+    if layout_container < USER_MIN_ADDR {
+        return None;
+    }
+    let n = layout_container
+        .checked_add(8 + OFF_SEAT_LAYOUT_NUM_SEATS as usize)
+        .and_then(veh_read::<u8>)?;
+    (1..=16).contains(&n).then_some(n)
+}
+
+/// Reads real seat capacity and occupancy (all `0..=15` seats, normalized with `driver_seat`
+/// from `seat_list + 0x00` mapped to logical seat `0`) using Tier 1 [`PoolSlab`] when
 /// `ped_slab` is supplied, or Tier 2 [`veh_read`] otherwise.
 ///
-/// Fixes S4 Part A Rank 4 (`driver_seat != 0` and `COOP_MAX_SEAT = 3` cap).
+/// Uses `CVehicle::GetNumSeats` (`0x04DB6280` -> `layout + 0x83D`) instead of `byte[list + 2]`
+/// (which is the highest occupied seat index per `0x050E1D80`, NOT total seat count), with
+/// `CModelInfo` layout read and Road (`>= 2` seats) fallback.
 pub fn read_vehicle_seats(
     gt: &GameThread,
     base: u64,
@@ -931,19 +1077,43 @@ pub fn read_vehicle_seats(
     let Some(driver_seat_byte) = veh_read::<i8>(list as usize) else {
         return SeatOccupancy::default();
     };
-    let Some(last) = veh_read::<i8>((list + 2) as usize) else {
-        return SeatOccupancy::default();
+    let last_occupied = veh_read::<i8>((list + 2) as usize).unwrap_or(-1);
+
+    let engine_seats = read_vehicle_engine_num_seats(gt, base, rvas, veh);
+    let model_seats = if engine_seats.is_none() {
+        read_vehicle_model_info_num_seats(veh, veh_slab, rvas)
+    } else {
+        None
     };
-    if last < 0 {
+    let class = if engine_seats.is_none() && model_seats.is_none() {
+        classify(veh, veh_slab, rvas)
+    } else {
+        VehicleClass::Other
+    };
+    let (seat_count, seat_count_source) =
+        resolve_seat_count(engine_seats, model_seats, last_occupied, class);
+    if seat_count == 0 {
         return SeatOccupancy {
             driver_seat_raw: 0,
             max_seats: 0,
+            seat_count_source,
             driver: None,
             occupants: [None; 16],
         };
     }
-    let seat_count = (last as u8).min(15) + 1;
     let driver_seat_raw = sanitize_driver_seat_raw(driver_seat_byte, seat_count);
+
+    // If `last_occupied < 0` the seat list is empty, so skip ped-pool resolution while
+    // still preserving the real `max_seats` and `seat_count_source`.
+    if last_occupied < 0 {
+        return SeatOccupancy {
+            driver_seat_raw,
+            max_seats: seat_count,
+            seat_count_source,
+            driver: None,
+            occupants: [None; 16],
+        };
+    }
 
     // Fallback Tier 2 ped-pool metadata only when `ped_slab` wasn't passed in.
     let fallback_pool = if ped_slab.is_none() && base != 0 && rvas.ped_pool != 0 {
@@ -968,7 +1138,11 @@ pub fn read_vehicle_seats(
     };
 
     let mut raw_occ = [None; 16];
-    let limit = usize::from(seat_count).max(usize::from(driver_seat_raw).min(15) + 1).min(16);
+    // `CVehicleSeatList::GetPedInSeat` (`0x04DB6390`) indexes all `0..=15` fixed handle slots
+    // directly (`0x1_FFFF` = empty) without gating on `byte[list + 2]`.
+    let limit = usize::from(seat_count)
+        .max(usize::from(driver_seat_raw).min(15) + 1)
+        .min(16);
     for (seat, slot) in raw_occ.iter_mut().enumerate().take(limit) {
         let Some(handle) = veh_read::<u32>((list + 0x44 + 4 * (seat as u64)) as usize) else {
             continue;
@@ -994,7 +1168,12 @@ pub fn read_vehicle_seats(
         };
     }
 
-    normalize_seat_occupancy(driver_seat_raw, seat_count, &raw_occ[..limit])
+    normalize_seat_occupancy_with_source(
+        driver_seat_raw,
+        seat_count,
+        &raw_occ[..limit],
+        seat_count_source,
+    )
 }
 
 /// Reads the complete state snapshot of a live vehicle on the game thread:
@@ -1872,5 +2051,81 @@ mod tests {
             assert_eq!(w.class, proto_u8);
             assert_eq!(w.controls, VehicleControls::None);
         }
+    }
+
+    #[test]
+    fn resolve_seat_count_prefers_engine_and_model_layout_over_last_occupied_with_road_fallback() {
+        // Beta 8 regression: only driver seated (`last_occupied == 0`) in a 4-seat sedan.
+        // Previously computed `0 + 1 = 1` and skipped passenger entry!
+        let (n, src) = resolve_seat_count(Some(4), None, 0, VehicleClass::Road);
+        assert_eq!(n, 4);
+        assert_eq!(src, SeatCountSource::EngineLayout);
+        let occ = normalize_seat_occupancy_with_source(
+            0,
+            n,
+            &[Some(0x1000_35900), None, None, None],
+            src,
+        );
+        assert_eq!(occ.max_seats, 4);
+        assert_eq!(occ.seat_count_source, SeatCountSource::EngineLayout);
+        assert_eq!(occ.first_free_passenger_seat_raw(), Some((1, 1)));
+
+        // Empty 2-seat coupe (`last_occupied == -1`) still reports real 2 seats.
+        assert_eq!(
+            resolve_seat_count(Some(2), None, -1, VehicleClass::Road),
+            (2, SeatCountSource::EngineLayout)
+        );
+
+        // Genuine 1-seater (e.g. forklift / fighter jet) reported by engine layout -> 1 seat.
+        assert_eq!(
+            resolve_seat_count(Some(1), None, 0, VehicleClass::Road),
+            (1, SeatCountSource::EngineLayout)
+        );
+
+        // Engine layout unavailable (0 / None), model info layout available -> ModelInfoLayout.
+        assert_eq!(
+            resolve_seat_count(None, Some(4), 0, VehicleClass::Road),
+            (4, SeatCountSource::ModelInfoLayout)
+        );
+        assert_eq!(
+            resolve_seat_count(Some(0), Some(2), 0, VehicleClass::Bike),
+            (2, SeatCountSource::ModelInfoLayout)
+        );
+
+        // Both layouts unreadable on a Road car -> safe RoadFallback >= 2 seats!
+        assert_eq!(
+            resolve_seat_count(None, None, 0, VehicleClass::Road),
+            (2, SeatCountSource::RoadFallback)
+        );
+        assert_eq!(
+            resolve_seat_count(None, None, -1, VehicleClass::Road),
+            (2, SeatCountSource::RoadFallback)
+        );
+        // Occupied index beyond 1 expands RoadFallback cleanly.
+        assert_eq!(
+            resolve_seat_count(None, None, 3, VehicleClass::Road),
+            (4, SeatCountSource::RoadFallback)
+        );
+
+        // Non-road classes with unreadable layouts fall back to occupied bound or Unknown.
+        assert_eq!(
+            resolve_seat_count(None, None, 0, VehicleClass::Plane),
+            (1, SeatCountSource::SeatListOccupied)
+        );
+        assert_eq!(
+            resolve_seat_count(None, None, -1, VehicleClass::Boat),
+            (0, SeatCountSource::Unknown)
+        );
+
+        // Out-of-range layout byte (> 16) is rejected and falls through cleanly.
+        assert_eq!(
+            resolve_seat_count(Some(99), Some(6), 0, VehicleClass::Heli),
+            (6, SeatCountSource::ModelInfoLayout)
+        );
+        // Occupied seat beyond layout count is never dropped (clamped to 16).
+        assert_eq!(
+            resolve_seat_count(Some(2), None, 3, VehicleClass::Road),
+            (4, SeatCountSource::EngineLayout)
+        );
     }
 }
