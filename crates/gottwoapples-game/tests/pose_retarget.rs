@@ -613,7 +613,28 @@ fn real_same_model_exact_local_plus_clothing_copy_and_rigid_fallback() {
         quat_rot(dst_live[dst_hat_start].quat, hat_chain[1].1),
     );
 
-    let cmap = build_clothing_bone_map(&src_bind, &dst_bind, None, None);
+    // Without verified parent tag chains, EVERY clothing bone defaults to LIVE-relative reattach.
+    let cmap_unverified = build_clothing_bone_map(&src_bind, &dst_bind, None, None);
+    assert_eq!(cmap_unverified.matched_parts, 0);
+    assert_eq!(cmap_unverified.copied_clothing_bones, 0);
+    assert_eq!(cmap_unverified.rigid_clothing_bones, 5);
+
+    // With verified parent tag chains for the shirt (`0x5001..0x5003` on Spine3), reordered shirt
+    // matches cleanly while unmatched hat (`0x6001..0x6002`) stays on LIVE-relative reattach.
+    let mut src_tags = vec![0u32; src_bind.total_bones];
+    src_tags[j_jump.part0_bones] = 0x4001;
+    src_tags[j_jump.part0_bones + 1] = 0x4002;
+    src_tags[src_shirt_start] = 0x5001;
+    src_tags[src_shirt_start + 1] = 0x5002;
+    src_tags[src_shirt_start + 2] = 0x5003;
+    let mut dst_tags = vec![0u32; dst_bind.total_bones];
+    dst_tags[j_stand.part0_bones] = 0x5001;
+    dst_tags[j_stand.part0_bones + 1] = 0x5002;
+    dst_tags[j_stand.part0_bones + 2] = 0x5003;
+    dst_tags[dst_hat_start] = 0x6001;
+    dst_tags[dst_hat_start + 1] = 0x6002;
+
+    let cmap = build_clothing_bone_map(&src_bind, &dst_bind, Some(&src_tags), Some(&dst_tags));
     assert_eq!(cmap.matched_parts, 1);
     assert_eq!(cmap.total_parts, 2);
     assert_eq!(cmap.copied_clothing_bones, 3);
@@ -1146,6 +1167,144 @@ fn real_fixture_remapped_clothing_upload_and_live_rigid_attach() {
             let want_p = vec3_add(posed[pelvis].pos, quat_rot(posed[pelvis].quat, live_acc_p));
             assert!(quat_angle_deg(posed[slot].quat, want_q) < 0.1);
             assert!(vec3_dist(posed[slot].pos, want_p) < 0.002);
+        }
+    }
+}
+
+#[test]
+fn real_fixtures_sparse_part0_bone_set_encodes_and_reproduces_midjump_with_live_clothing() {
+    use gottwoapples_game::ped::pose::{
+        MAX_NETWORK_PART0_BONES, Part0BoneSet, capture_part0_sparse_rotations_into,
+        decode_part0_sparse_into_local_pose, pack_quat_48, unpack_quat_48,
+    };
+
+    for (stand_name, jump_name) in [
+        ("jason_standing.json", "jason_midjump.json"),
+        ("lucia_standing.json", "lucia_midjump.json"),
+    ] {
+        let stand = load_fixture(stand_name);
+        let jump = load_fixture(jump_name);
+
+        let bone_set = Part0BoneSet::from_bind(&jump.bind);
+        let bone_set_dst = Part0BoneSet::from_bind(&stand.bind);
+        assert_eq!(
+            bone_set.bone_set_id, bone_set_dst.bone_set_id,
+            "{stand_name}: sender and receiver must agree on bone_set_id"
+        );
+        assert!(bone_set.bone_set_id >= 2, "must not collide with 0 or palette v1");
+        assert!(bone_set.bone_indices.len() <= MAX_NETWORK_PART0_BONES);
+        assert!(
+            bone_set.bone_indices.len() >= 100,
+            "{stand_name}: expected rich sparse part0 set, got {}",
+            bone_set.bone_indices.len()
+        );
+        // Strictly ascending and ancestor-closed.
+        for w in bone_set.bone_indices.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        for &b in &bone_set.bone_indices {
+            let p = jump.bind.parents[b as usize];
+            if p >= 0 && (p as usize) < jump.bind.part0_bones {
+                assert!(
+                    bone_set.bone_indices.binary_search(&(p as u16)).is_ok(),
+                    "bone {b}'s parent {p} missing from ancestor-closed set"
+                );
+            }
+        }
+        // Every mapped canonical palette bone must be in the sparse set.
+        for &pb in &jump.bind.palette_bone_idx {
+            if pb >= 0 && (pb as usize) < jump.bind.part0_bones {
+                assert!(bone_set.bone_indices.binary_search(&(pb as u16)).is_ok());
+            }
+        }
+
+        // Capture sparse part0 rotations from midjump dump + simulate 48-bit wire quantization.
+        let src_valid = vec![true; jump.reg_b.len()];
+        let mut wire_bones = Vec::new();
+        let (pelvis_bind_z_mm, pelvis_delta_m, root_quat) = capture_part0_sparse_rotations_into(
+            &jump.bind,
+            &bone_set,
+            &jump.reg_b,
+            &src_valid,
+            QUAT_IDENTITY,
+            &mut wire_bones,
+        )
+        .expect("capture sparse part0");
+        assert!(pelvis_bind_z_mm >= 700 && pelvis_bind_z_mm <= 1300);
+        assert!(pelvis_delta_m[2] > 0.25, "{jump_name}: midjump pelvis Z delta should be > 0.25 m");
+
+        // Round-trip every bone quaternion through 48-bit smallest-three quantization.
+        let quantized: Vec<(u16, Quat)> = wire_bones
+            .iter()
+            .map(|&(idx, q)| (idx, unpack_quat_48(pack_quat_48(q))))
+            .collect();
+        let q_root = unpack_quat_48(pack_quat_48(root_quat));
+
+        // Attach reordered clothing parts onto standing copy (NO tags -> LIVE-relative reattach!).
+        let sp3 = stand.tag_to_bone["SKEL_Spine3"];
+        let pelvis = stand.bind.pelvis_bone_idx as usize;
+        let shirt_chain = vec![
+            (quat_from_axis_angle([0.0, 1.0, 0.0], 0.22), [0.0, 0.11, -0.02]),
+            (quat_from_axis_angle([1.0, 0.0, 0.0], -0.14), [0.0, 0.02, -0.22]),
+        ];
+        let shorts_chain = vec![
+            (quat_from_axis_angle([0.0, 0.0, 1.0], -0.18), [0.09, 0.01, -0.05]),
+            (QUAT_IDENTITY, [0.0, 0.0, -0.20]),
+        ];
+        let (dst_bind, _dst_rest, dst_live) = attach_clothing_parts(
+            &stand.bind,
+            &stand.reg_b,
+            &[(sp3, shirt_chain), (pelvis, shorts_chain)],
+        );
+
+        let mut frame = LocalPoseFrame::default();
+        assert!(decode_part0_sparse_into_local_pose(
+            &dst_bind,
+            pelvis_delta_m,
+            q_root,
+            true,
+            &quantized,
+            &mut frame,
+        ));
+        let applied = apply_exact_local_pose_pure(&dst_bind, &frame, &dst_live, 1.0);
+
+        // Verify ALL 30 core palette bones reproduce real mid-jump orientation & position!
+        for k in 0..30 {
+            let b_raw = jump.bind.palette_bone_idx[k];
+            if b_raw < 0 {
+                continue;
+            }
+            let b = b_raw as usize;
+            let q_err = quat_angle_deg(applied[b].quat, jump.reg_b[b].quat);
+            let p_err = vec3_dist(applied[b].pos, jump.reg_b[b].pos);
+            assert!(
+                q_err < 0.15,
+                "{stand_name}->{jump_name} core bone {} ({b}) quat err {q_err:.3}°",
+                POSE_PALETTE_V1[k].name
+            );
+            // Anatomical body bones (k < 28) stay within 2 cm; prop-helper bones (`PH_{L,R}_Hand`,
+            // k = 28..30) have small clip-animated local translation (~3–4 cm between idle & jump)
+            // because the wire transmits rotations + pelvis_delta.
+            let max_pos_err = if k < 28 { 0.02 } else { 0.06 };
+            assert!(
+                p_err < max_pos_err,
+                "{stand_name}->{jump_name} core bone {} ({b}) pos err {p_err:.4} m (limit {max_pos_err:.2} m)",
+                POSE_PALETTE_V1[k].name
+            );
+        }
+
+        // Verify clothing bones (shirt on Spine3, shorts on Pelvis) preserved exact LIVE-relative
+        // attachment under their overridden parents (zero offset/rotation drift!).
+        let p0 = dst_bind.part0_bones;
+        for &(d, attach) in &[(p0, sp3), (p0 + 1, sp3), (p0 + 2, pelvis), (p0 + 3, pelvis)] {
+            let delta_q = quat_mul(applied[attach].quat, quat_conj(dst_live[attach].quat));
+            let want_q = quat_normalize(quat_mul(delta_q, dst_live[d].quat));
+            let want_p = vec3_add(
+                applied[attach].pos,
+                quat_rot(delta_q, vec3_sub(dst_live[d].pos, dst_live[attach].pos)),
+            );
+            assert!(quat_angle_deg(applied[d].quat, want_q) < 0.05);
+            assert!(vec3_dist(applied[d].pos, want_p) < 0.001);
         }
     }
 }

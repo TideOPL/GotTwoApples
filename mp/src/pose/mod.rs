@@ -11,8 +11,8 @@ pub mod mirror;
 pub mod probe;
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use gottwoapples_game::entity::GameThread;
@@ -32,6 +32,139 @@ use crate::pose::hooks::{PoseHookEngine, install_skin_mtx_hooks};
 use crate::pose::mirror::MirrorPedController;
 use crate::pose::probe::SkeletonProbe;
 use crate::profiler::MpProfiler;
+
+/// Deferred context registered once `game_scarlett_master.exe` image base is discovered,
+/// allowing `skin_mtx_*` hooks to be installed lazily on demand (either when a `[debug]` flag is
+/// set OR when the first pose-driven networked remote copy appears).
+struct DeferredPoseHookCtx {
+    hub: &'static HookHub,
+    title_base: u64,
+    rvas: RvaTable,
+    logger: LogHandle,
+}
+
+struct SharedPoseHooksState {
+    deferred: Option<DeferredPoseHookCtx>,
+    engine: Option<Arc<PoseHookEngine>>,
+    skin_mtx_tokens: Vec<SkinMtxToken>,
+}
+
+static SHARED_POSE_HOOKS: OnceLock<Mutex<SharedPoseHooksState>> = OnceLock::new();
+static POSE_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static POSE_HOOKS_INSTALL_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn shared_pose_hooks() -> &'static Mutex<SharedPoseHooksState> {
+    SHARED_POSE_HOOKS.get_or_init(|| {
+        Mutex::new(SharedPoseHooksState {
+            deferred: None,
+            engine: None,
+            skin_mtx_tokens: Vec::new(),
+        })
+    })
+}
+
+/// Registers the HookHub + title-base context for on-demand `skin_mtx_*` hook installation.
+///
+/// Installs **zero hooks** itself: with `pose_sync` off and no pose-driven copies (and debug flags
+/// off), zero `skin_mtx_*` hooks are ever patched and runtime cost is zero.
+pub fn register_pose_hook_context(
+    hub: &'static HookHub,
+    title_base: u64,
+    rvas: RvaTable,
+    logger: LogHandle,
+) {
+    POSE_HOOKS_INSTALL_FAILED.store(false, Ordering::Release);
+    if let Ok(mut g) = shared_pose_hooks().lock() {
+        g.deferred = Some(DeferredPoseHookCtx {
+            hub,
+            title_base,
+            rvas,
+            logger,
+        });
+    }
+}
+
+/// Returns `true` if shared `skin_mtx_*` pose hooks have been installed in this process.
+#[inline]
+pub fn has_installed_pose_hooks() -> bool {
+    POSE_HOOKS_INSTALLED.load(Ordering::Acquire)
+}
+
+/// Returns the shared [`PoseHookEngine`] ONLY if hooks are already installed (never installs hooks).
+pub fn current_pose_hook_engine() -> Option<Arc<PoseHookEngine>> {
+    if !POSE_HOOKS_INSTALLED.load(Ordering::Acquire) {
+        return None;
+    }
+    shared_pose_hooks()
+        .lock()
+        .ok()
+        .and_then(|g| g.engine.clone())
+}
+
+/// Lazily installs the 4 HookHub `skin_mtx_*` hook groups on first demand (e.g. when the first
+/// pose-driven remote copy appears, or when `[debug] skeleton_probe/mirror_ped` starts) and
+/// returns the shared [`PoseHookEngine`].
+///
+/// Returns `None` without installing anything when no live HookHub context has been registered
+/// (headless tests) or when HookHub predates ABI v1.2 `skin_mtx`.
+pub fn ensure_pose_hook_engine(reason: &str) -> Option<Arc<PoseHookEngine>> {
+    if POSE_HOOKS_INSTALL_FAILED.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut g = shared_pose_hooks().lock().ok()?;
+    if let Some(ref eng) = g.engine {
+        return Some(Arc::clone(eng));
+    }
+    let ctx = g.deferred.as_ref()?;
+    if !ctx.hub.has_skin_mtx() {
+        ctx.logger.warn(
+            "[POSE] HookHub shared mapping predates ABI v1.2 (no skin_mtx table); falling back to TaskOnly",
+        );
+        POSE_HOOKS_INSTALL_FAILED.store(true, Ordering::Release);
+        return None;
+    }
+
+    let engine = PoseHookEngine::new();
+    let (tokens, report) = install_skin_mtx_hooks(ctx.hub, ctx.title_base, &ctx.rvas, &engine);
+    if tokens.is_empty() || report.total_callsites() == 0 {
+        ctx.logger.warn(format!(
+            "[POSE] Failed to install any skin_mtx hooks ({reason}); errors={:?}; falling back to TaskOnly",
+            report.errors
+        ));
+        POSE_HOOKS_INSTALL_FAILED.store(true, Ordering::Release);
+        return None;
+    }
+    ctx.logger.important(format!(
+        "[POSE] Installed HookHub skin_mtx hooks ({reason}; total={} callsites: ped={}, base={}, lod={}, mp={})",
+        report.total_callsites(),
+        report.ped_callsites,
+        report.base_callsites,
+        report.lod_callsites,
+        report.mp_callsites,
+    ));
+    for err in &report.errors {
+        ctx.logger
+            .warn(format!("[POSE] skin_mtx group install note: {err}"));
+    }
+    g.skin_mtx_tokens = tokens;
+    g.engine = Some(Arc::clone(&engine));
+    POSE_HOOKS_INSTALLED.store(true, Ordering::Release);
+    Some(engine)
+}
+
+/// Tears down all shared `skin_mtx_*` pose hooks and drains in-flight workers cleanly on unload.
+pub fn shutdown_shared_pose_hooks() {
+    POSE_HOOKS_INSTALLED.store(false, Ordering::Release);
+    POSE_HOOKS_INSTALL_FAILED.store(false, Ordering::Release);
+    if let Ok(mut g) = shared_pose_hooks().lock() {
+        if let Some(ref eng) = g.engine {
+            eng.clear_all();
+        }
+        g.skin_mtx_tokens.clear();
+        g.engine = None;
+        g.deferred = None;
+    }
+}
 
 /// Configuration slice extracted from [`MpConfig`] for the Phase 0/1 pose debug runtime.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -166,6 +299,24 @@ pub struct PoseDebugRuntime {
 }
 
 impl PoseDebugRuntime {
+    /// Starts the Phase 0/1 pose debug runtime using the process-wide shared [`PoseHookEngine`]
+    /// (installed lazily via [`ensure_pose_hook_engine`]) so local mirror (slot 0) and networked
+    /// remote copies (slots `1..32`) share one set of HookHub `skin_mtx_*` wrappers.
+    pub fn try_start_shared(
+        hub: &HookHub,
+        title_base: u64,
+        rvas: RvaTable,
+        cfg: &PoseDebugConfig,
+        profiler: &'static MpProfiler,
+        logger: LogHandle,
+    ) -> Option<Self> {
+        if !cfg.any_enabled() {
+            return None;
+        }
+        let engine = ensure_pose_hook_engine("debug skeleton_probe/mirror_ped")?;
+        Self::start_with_engine(hub, title_base, rvas, cfg, profiler, logger, engine, Vec::new())
+    }
+
     /// Starts the Phase 0/1 pose debug runtime when at least one `[debug]` flag is enabled.
     ///
     /// Returns `None` with **zero hooks installed** when both `skeleton_probe` and `mirror_ped`
@@ -209,6 +360,29 @@ impl PoseDebugRuntime {
             logger.warn(format!("[POSE] skin_mtx group install note: {err}"));
         }
 
+        Self::start_with_engine(
+            hub,
+            title_base,
+            rvas,
+            cfg,
+            profiler,
+            logger,
+            engine,
+            skin_mtx_tokens,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_engine(
+        hub: &HookHub,
+        title_base: u64,
+        rvas: RvaTable,
+        cfg: &PoseDebugConfig,
+        profiler: &'static MpProfiler,
+        logger: LogHandle,
+        engine: Arc<PoseHookEngine>,
+        skin_mtx_tokens: Vec<SkinMtxToken>,
+    ) -> Option<Self> {
         let dump_dir = MpPaths::resolve_from_hmodule(crate::runtime::DLL_HMODULE.load(Ordering::Acquire))
             .map(|p| p.data_dir)
             .unwrap_or_else(|| PathBuf::from("GotTwoApplesMP"));
@@ -268,9 +442,13 @@ impl Drop for PoseDebugRuntime {
     fn drop(&mut self) {
         // 1. Stop new MainTick invocations and wait for any in-flight tick to finish.
         self.tick_token = None;
-        // 2. Disable active copy slots & local capture and wait for worker `in_flight == 0`.
-        self.engine.clear_all();
-        // 3. Unregister all 4 HookHub `skin_mtx_*` wrapper slots (waits for stub `in_flight == 0`).
+        // 2. Unregister mirror slot 0 & local capture (only clear all slots when owning private tokens).
+        if self.skin_mtx_tokens.is_empty() {
+            self.engine.unregister_copy_slot(0);
+        } else {
+            self.engine.clear_all();
+        }
+        // 3. Unregister any private HookHub `skin_mtx_*` wrapper slots (waits for stub `in_flight == 0`).
         self.skin_mtx_tokens.clear();
         // 4. `_tick_ctx` and `engine` drop safely after all callbacks have drained.
     }
@@ -305,6 +483,31 @@ mod tests {
         assert!(hub.skin_mtx_stub(SkinMtxGroup::Lod).is_none());
         assert!(hub.skin_mtx_stub(SkinMtxGroup::Mp).is_none());
 
+        log.shutdown();
+    }
+
+    #[test]
+    fn shared_pose_hook_context_stays_uninstalled_until_first_copy() {
+        let dir = tempdir().expect("tempdir");
+        let log = LogHandle::start(dir.path().join("mp.log"), dir.path().join("profile.log"));
+
+        let pid = std::process::id();
+        let hub: &'static HookHub = Box::leak(Box::new(
+            HookHub::attach_or_create_named(
+                &format!("Local\\G2A_PoseLazyOff_{pid}"),
+                &format!("Local\\G2A_PoseLazyOffMtx_{pid}"),
+            )
+            .expect("isolated hub"),
+        ));
+
+        // Registering context alone installs ZERO hooks and creates NO engine.
+        register_pose_hook_context(hub, 0x1_4000_0000, RvaTable::default(), log.clone());
+        assert!(!has_installed_pose_hooks());
+        assert!(current_pose_hook_engine().is_none());
+
+        shutdown_shared_pose_hooks();
+        assert!(!has_installed_pose_hooks());
+        assert!(current_pose_hook_engine().is_none());
         log.shutdown();
     }
 }

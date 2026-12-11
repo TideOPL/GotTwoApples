@@ -647,6 +647,62 @@ pub fn read_all_object_transforms_fast(
     read_object_transforms_range(hdr, hdr.total_bones_usize(), out, valid_out)
 }
 
+/// Fast per-frame capture helper reading ONLY the selected `bone_indices` (e.g. a networked
+/// [`crate::ped::pose::Part0BoneSet`], `<= 168` bones) into caller-owned `part0`-sized scratch
+/// buffers (`out`, `valid_out`). Uses one 32-byte `veh_read` per selected bone (~5x faster than
+/// reading the entire 918-bone skeleton).
+pub fn read_selected_object_transforms(
+    hdr: &SkeletonHeader,
+    bone_indices: &[u16],
+    out: &mut Vec<BoneTransform>,
+    valid_out: &mut Vec<bool>,
+) -> usize {
+    let nb = hdr.part0_bones_usize().min(hdr.total_bones_usize());
+    let ns = hdr.n_slots;
+    if out.len() < nb {
+        out.resize(nb, BoneTransform::default());
+    }
+    valid_out.clear();
+    valid_out.resize(nb, false);
+
+    let mut count = 0usize;
+    for &b_u16 in bone_indices {
+        let b_idx = b_u16 as usize;
+        if b_idx >= nb {
+            continue;
+        }
+        let Some(slot_addr) = hdr.map_base.checked_add(b_idx * 2) else {
+            continue;
+        };
+        let Some(slot) = veh_read::<i16>(slot_addr) else {
+            continue;
+        };
+        if slot < 0 || (slot as i32) >= ns {
+            continue;
+        }
+        let Some(tptr) = hdr.obj_base.checked_add((slot as usize) * TRS_STRIDE) else {
+            continue;
+        };
+        if tptr < USER_MIN_ADDR {
+            continue;
+        }
+        let Some(qp) = veh_read::<[f32; 8]>(tptr) else {
+            continue;
+        };
+        let q = [qp[0], qp[1], qp[2], qp[3]];
+        let pos = [qp[4], qp[5], qp[6]];
+        if q.iter().chain(&pos).all(|v| v.is_finite()) {
+            out[b_idx] = BoneTransform {
+                quat: quat_normalize(q),
+                pos,
+            };
+            valid_out[b_idx] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
 fn read_object_transforms_range(
     hdr: &SkeletonHeader,
     count_limit: usize,

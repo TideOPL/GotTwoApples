@@ -474,17 +474,17 @@ Pose Sync is **strictly additive** and never removes today's task-based locomoti
                                ▼                             │
                 ┌──────────────────────────┐    ┌───────────────────────┐
                 │  PoseMode::PoseDriven    │───▶│  PoseMode::BlendingOut│
-                │  blend: 0.0 -> 1.0 (150ms│    │  pose_age > 100 ms    │
+                │  blend: 0.0 -> 1.0 (150ms│    │  pose_age > 250 ms    │
                 │  Kinematic root + skin_  │◀───│  blend: 1.0 -> 0.0    │
                 │  mtx overwrite.          │    │  Re-enables walker.   │
                 └──────────────────────────┘    └───────────────────────┘
-                       fresh pose arrives before 250 ms
+                       fresh pose arrives before fade completes
 ```
 
-- **Smooth Cross-Fade (Zero Visual Pop):** Inside `MainTick` FK prep, when `blend_weight < 1.0`, NLERP each canonical bone between the copy's live native `obj_base` rotation and the streamed target rotation by `blend_weight` (`150 ms` ramp on entry and on stale timeout).
+- **Smooth Cross-Fade (Zero Visual Pop):** Inside the `skin_mtx_*` save -> overwrite -> upload -> restore sandwich, when `blend_weight < 1.0`, each bone NLERPs between the copy's live native task pose (`orig_obj`) and the streamed target pose by `blend_weight` (`150 ms` ramp on entry and on `> 250 ms` stale timeout). Because `place_ped_kinematic_root` uses `bWarp = 0, clear_tasks = 0`, the copy's own task animation stays running underneath as the fallback layer, and physics/walker handback immediately re-enables during `BlendingOut`.
 - **Mixed Sessions:** Because `mp-server` tracks `Client::caps` per connection (`mp-server/src/server.rs:56`), an old 1.0.1 client and new 1.0.2+ clients can share the same lobby: updated clients get 1:1 pose sync with each other while automatically rendering the old client via `TaskOnly`, and the server never sends `PacketType::PlayerPose` to the old client.
 - **RVA / Hook Failure Resilience:** If any required RVA (`get_ped_expr_slot`, `get_ped_anim_owner`, `skel_bone_id_to_idx`, or all 4 `skin_mtx_*` hooks) is missing or fails to patch, MP logs a single info/warn line (using `MissingRvaLogOnce`), omits `caps::PED_POSE` from `Hello::caps`, and runs `TaskOnly` cleanly.
-- **User Opt-Out:** Expose `pose_sync = true` in `mp.ini` (`mp/src/config.rs`) for troubleshooting and A/B comparison.
+- **User Opt-Out & Lazy Zero-Cost Hooks:** Exposed as `[sync] pose_sync = true` (on by default in MP) in `mp.ini` (`mp/src/config.rs`). `skin_mtx_*` hooks are installed lazily only when the first pose-driven remote copy (or debug mirror/probe flag) becomes active; with `pose_sync = false` and no active copies, zero hooks are installed and zero per-frame work runs.
 
 ---
 
@@ -541,7 +541,7 @@ Every phase produces a self-contained, testable milestone without breaking exist
 
 ### Phase 1: Local "Mirror-Bones" Prototype — No Networking — **CLOTHING & CROSS-MODEL RETARGET IMPLEMENTED**
 - **Implemented & offline-verified against real Jason & Lucia dumps:**
-  1. **Full-skeleton same-model path + MetaPed clothing bones (`pose.rs`, `skeleton.rs`, `hooks.rs`, `mirror.rs`):** Captures all `0..total_bones` via `read_all_object_transforms_fast`. Copies full local TRS `(local_q, local_p)` for all `part0` bones and every matched MetaPed clothing part (`ClothingBoneMap`), and drives unmatched clothing parts rigidly from their `part0` attach bone (`obj_attach_new * inv(obj_attach_rest) * obj_clothing_rest` via `inv_bind_sub`, with live-FK fallback).
+  1. **Full-skeleton same-model path + LIVE-relative MetaPed clothing reattach (`pose.rs`, `skeleton.rs`, `hooks.rs`, `mirror.rs`):** Captures `part0` local rotations and drives every MetaPed clothing bone (`part0_bones..total_bones`) by **LIVE-relative reattach** by default: `rel = inv(copy_orig_obj[parent]) * copy_orig_obj[bone]` from the copy's own pre-override pose, re-applied under the overridden parent (`new_obj[bone] = new_obj[parent] * rel`). Live Beta 12 testing (`7d24cd2`, Jason mirror) proved that copying source clothing local TRS (`LocalTrsCopy`) misposes shirts/shorts when source and copy MetaPed part orders, slot aliasing, or collapsed parents differ; `build_clothing_bone_map` therefore defaults every clothing bone to LIVE-relative reattach and only enables `LocalTrsCopy` when both tag slices are provided AND the entire parent tag chain up to the `part0` attach bone is verified identical. The networked receiver follows the exact same rule, keeping wire clothing rotations optional.
   2. **Cross-model `RestNormalized` default (`pose.rs`, `hooks.rs`, `mirror.rs`, `tests/pose_retarget.rs`):** Replaced `DirectLocal` with rest-relative `RestNormalized` as the default (fixing `SKEL_ROOT` / `SKEL_Pelvis` / `SKEL_Spine_Root` sibling alignment, `SKEL_Spine6` -> clavicle topology, identity deltas on extra intermediate destination bones, leg-height pelvis scaling, and rigid clothing attach). Legacy `DirectLocal` remains opt-in via `[debug] pose_direct_local = true` (default `false`).
   3. **Full-skeleton dump & debug key defaults off LarpCity F5/F7–F10 (`dump.rs`, `skeleton.rs`, `config.rs`):**
      - `skeleton_probe_key = Home (0x24)`
@@ -565,17 +565,32 @@ Every phase produces a self-contained, testable milestone without breaking exist
   - `mp/src/net/mod.rs`: added `OutboundState::PlayerPose`, `InboundMsg::PlayerPose`, `OutboundSender::send_player_pose` on the existing bounded drop-oldest `BoundedRingQueue`s (zero socket work on the game thread), off-thread `caps::PED_POSE` suppression against older servers, and atomic profiler counters (`poses_in`, `poses_out`, `pose_bytes_in`, `pose_bytes_out`) on `NetQueues` / `NetStatsSnapshot`.
 - **Verified:** `cargo +stable-x86_64-pc-windows-msvc test --release --workspace -- --test-threads=1` and release builds of `gottwoapples-mp` and `gottwoapples-mp-server`.
 
-### Phase 3: Networked On-Foot Pose Sync, `PoseTrack` Interpolation & Fallback (~2–3 days)
-- **Scope:**
-  - Add `PoseTrack` in `mp/src/sync/players/pose.rs` synchronized to `PlayerTrack`'s `t_play` clock, NLERP + FK pre-compute on `MainTick` into the copy's lock-free triple buffer.
-  - Wire sender 30 Hz (10 Hz idle) pose capture + sparse mask encoder (0.5 s keyframe interval) in `PlayerSyncModule::on_tick`.
-  - Wire receiver `PoseMode` (`TaskOnly` <-> `PoseDriven` <-> `BlendingOut` with 150 ms cross-fade, 250 ms stale timeout), kinematic root placement (`0x01B74350`, `bWarp = 0`), and `despawn`/`PedLooks` safe unregister-before-mutate barriers.
-  - Add `pose_sync` diagnostic counters (`poses_in`, `poses_out`, `pose_copies`, `skin_hits`, `sync_pose_us`) to 5-second `profile.log`.
-- **In-game test:**
-  1. 2-player LAN & WAN co-op: walking, sprinting, jumping, climbing vans, ragdolling, weapon aim/fire, swapping models/outfits mid-session.
+### Phase 3: Networked On-Foot Pose Sync, `PoseTrack` Interpolation & Fallback — **IMPLEMENTED & VERIFIED HEADLESSLY**
+- **Implemented:**
+  1. **Sender (`mp/src/sync/players/pose.rs`, `crates/gottwoapples-game/src/ped/{pose.rs,skeleton.rs}`, `mp/src/sync/players.rs`, `mp/src/config.rs`, `mp/src/runtime.rs`):**
+     - **On by default in MP** via `[sync] pose_sync = true` in `mp.ini` (live toggleable via `live_pose_sync()`; gates `caps::PED_POSE` negotiation on `StartHosting` / `Join`).
+     - Deterministic ancestor-closed sparse `part0` bone set (`Part0BoneSet`, capped at `MAX_NETWORK_PART0_BONES = 168` for `<= 1200 B` MTU safety on skeletons up to 1,024 bones: Priority 1 = all mapped `POSE_PALETTE_V1` + ancestors, Priority 2 = non-leaf non-head body/limb/twist bones, Priority 3 = remaining shallow body bones; FNV-1a `bone_set_id >= 2`).
+     - Selective reader `read_selected_object_transforms` reads only the `<= 168` selected `part0` bones (~5x faster than full-skeleton capture).
+     - `PoseSender` transmits at **30 Hz while moving/animating** and **~10 Hz when idle**, emitting a full `KEYFRAME` every `POSE_KEYFRAME_INTERVAL` (15 frames / 0.5 s at 30 Hz) and stateless sparse `DELTA` packets (`>= 0.5°` bone change) in between via the non-blocking `OutboundSender::send_player_pose` queue (zero game-thread socket work). Automatically pauses and resets baseline while in/entering/exiting a vehicle or dead.
+  2. **Receiver (`mp/src/sync/players/pose.rs`, `mp/src/sync/players.rs`, `mp/src/pose/{mod.rs,hooks.rs}`):**
+     - Per-player `PoseTrack` (16-frame ring buffer, `pose_seq` ordering, delta assembly onto keyframe baseline) anchored to `PlayerTrack::timestamp_anchor()` and sampled on the **exact same `t_play = sampled.at_ms` clock** as position interpolation, performing hemisphere-aligned NLERP between bracketing poses and bounded newest-hold (never rotational extrapolation).
+     - Exact same-model path (`decode_same_model_into` -> `publish_exact_local_pose`, with **LIVE-relative clothing reattach** across all `crSkeleton*` aliases via `PedSkeletonSet`) and automatic cross-model `RestNormalized` fallback (`decode_cross_model` -> `reconstruct_canonical_rotations` -> `publish_copy_pose`) when models differ.
+     - `PoseModeController`: `TaskOnly <-> PoseDriven <-> BlendingOut` with **150 ms cross-fade** and **250 ms stale timeout**, falling back immediately to `TaskOnly` whenever a peer is in / entering / exiting a vehicle (Phase 4 scope), dead, or `pose_sync = false`.
+     - **Root & capsule agreement:** During `PoseDriven`, `place_ped_kinematic_root` (`0x01B74350`, `clear_tasks = 0, bWarp = 0`) places the copy's capsule on `t_play` (smoothly lerped during entry cross-fade) with `phys_freeze_entity` + `set_ped_can_ragdoll(false)` and close/climb/ragdoll collision guard while `pelvis_delta_m` drives vertical hip offset inside the skeleton and the copy's own task animation stays alive underneath; `apply_discrete_state` suppresses only `sync_jump`/`sync_ragdoll` while pose-driven. On `BlendingOut`/`TaskOnly`, physics/ragdoll/collision restore immediately and `apply_copy_movement` resumes seamlessly as bones fade `1.0 -> 0.0`.
+     - **Safe unregister barriers:** Unregisters the copy's network slot (`PoseHookEngine::release_network_slot`, blocking until `in_flight == 0`) BEFORE despawn, respawn, `ModelSwapAction::SwapNow`, `step_metaped_item_queue`, `ApplyOutfit`, `RunItemRound`, vehicle seat warp/hide, roster leave, and `on_session_end`.
+  3. **Lazy Zero-Cost Hooks (`mp/src/pose/{mod.rs,hooks.rs}`, `mp/src/runtime.rs`):**
+     - Process-wide lazy hook manager (`register_pose_hook_context` / `ensure_pose_hook_engine` / `shutdown_shared_pose_hooks`) shares one `PoseHookEngine` (slot `0` reserved for mirror, slots `1..32` dynamically allocated via `alloc_network_slot`/`release_network_slot`) and installs `skin_mtx_*` hooks **only** when the first pose-driven copy appears (or debug mirror/probe flags are enabled). With `pose_sync = false` and no copies, zero hooks are installed and zero cost is incurred.
+  4. **Profiler (`mp/src/profiler.rs`, `mp/src/sync/players.rs`):**
+     - Emits 5-second `pose_sync(5s): poses_in ..., poses_out ..., copies ..., skin_hits ..., us/frame p50 ... / p95 ... / max ... (n=...)` counters in `profile.log` (omitted when idle).
+  5. **Headless Unit & Fixture Verification:**
+     - Real Jason & Lucia dump fixture tests (`crates/gottwoapples-game/tests/pose_retarget.rs`, `mp/src/sync/players/pose.rs`) verifying `Part0BoneSet` encode -> 48-bit wire round-trip -> `PoseTrack` NLERP -> `apply_exact_local_pose_pure` (`< 0.15°` core rotation error, `< 2 cm` position error on mid-jump) and reordered-part LIVE-relative clothing attachment.
+     - `PoseTrack` NLERP & delta assembly, `PoseModeController` 150 ms cross-fade / 250 ms stale timeout, `PoseSender` 30 Hz moving / 10 Hz idle & 15-frame keyframe cadence, `PlayerSyncModule` pose RX / vehicle fallback / stale timeout / zero-hook checks, `MpConfig` `[sync] pose_sync`, and `MpProfiler` `pose_sync(5s)` log formatting.
+- **In-game test checklist (next):**
+  1. 2-player LAN & WAN co-op: walking, sprinting, jumping, climbing vans, ragdolling, weapon aim/fire, swapping models/outfits mid-session — verify clothes stay properly attached on torso/legs (LIVE-relative reattach) and capsule/pelvis agree with zero floating or sinking on jumps.
   2. Mixed-version test: 1 old client (no `caps::PED_POSE`) + 2 new clients on updated server — verify zero disconnects/errors and automatic `TaskOnly` fallback for the old client.
-  3. Packet-loss / disconnect stress test: throttle/drop packets and verify smooth 150 ms cross-fade to `TaskOnly` and back with zero T-pose/freeze.
-  4. Verify Gate 2 performance target (`s5-perf.md`): total MP `MainTick` median **`< 1.0 ms/frame`** with zero hitches `> 50 ms`.
+  3. Vehicle transition test: enter and exit vehicles — verify clean immediate fallback to `TaskOnly` while entering/in/exiting vehicles and smooth resume on foot.
+  4. Packet-loss / disconnect stress test: throttle/drop packets and verify smooth 150 ms cross-fade to `TaskOnly` after 250 ms stale timeout and back with zero T-pose/freeze.
+  5. Verify Gate 2 performance target (`s5-perf.md`): total MP `MainTick` median **`< 1.0 ms/frame`** with `pose_sync(5s)` logged in `profile.log` and zero hitches `> 50 ms`.
 
 ### Phase 4: Vehicles (Enter/Exit + Seated Poses), Fingers & 8-Player Scale Polish (~2 days)
 - **Scope:**

@@ -445,6 +445,9 @@ impl LocalCaptureState {
 /// Shared runtime engine driving the 4 `skin_mtx_*` HookHub wrapper callbacks.
 pub struct PoseHookEngine {
     active_copy_count: AtomicU32,
+    /// Bitmask of allocated network copy slots (bit 0 reserved for Phase 1 mirror; bits `1..32`
+    /// allocated dynamically to networked remote player copies).
+    network_slot_mask: AtomicU32,
     slots: Box<[PoseCopySlot; MAX_POSE_COPIES]>,
     local_cap: LocalCaptureState,
     // Check W4 & periodic diagnostic hit counters.
@@ -476,6 +479,7 @@ impl PoseHookEngine {
             .unwrap_or_else(|_| unreachable!());
         Arc::new(Self {
             active_copy_count: AtomicU32::new(0),
+            network_slot_mask: AtomicU32::new(0),
             slots: slots_arr,
             local_cap: LocalCaptureState::new(),
             copy_hits_ped: AtomicU64::new(0),
@@ -496,6 +500,65 @@ impl PoseHookEngine {
             unmatched_same_part0: AtomicU64::new(0),
             unmatched_samples: UnmatchedSampleTable::new(),
         })
+    }
+
+    /// Current number of active pose-driven copy slots (`0` on idle fast path).
+    #[inline]
+    pub fn active_copy_count(&self) -> u32 {
+        self.active_copy_count.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative `skin_mtx_*` upload calls where a copy pose overwrite was applied.
+    #[inline]
+    pub fn applied_calls(&self) -> u64 {
+        self.applied_calls.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative matched copy hits across all 4 `skin_mtx_*` hook groups.
+    #[inline]
+    pub fn total_copy_skin_hits(&self) -> u64 {
+        self.copy_hits_ped.load(Ordering::Relaxed)
+            + self.copy_hits_base.load(Ordering::Relaxed)
+            + self.copy_hits_lod.load(Ordering::Relaxed)
+            + self.copy_hits_mp_3x4.load(Ordering::Relaxed)
+            + self.copy_hits_mp_dq.load(Ordering::Relaxed)
+    }
+
+    /// Allocates an exclusive copy slot (`1..MAX_POSE_COPIES`; slot `0` stays reserved for the
+    /// Phase 1 local mirror ped) for a networked remote player copy.
+    pub fn alloc_network_slot(&self) -> Option<usize> {
+        let mut cur = self.network_slot_mask.load(Ordering::Acquire);
+        loop {
+            let mut chosen = None;
+            for idx in 1..MAX_POSE_COPIES {
+                let bit = 1u32 << idx;
+                if (cur & bit) == 0 {
+                    chosen = Some((idx, cur | bit));
+                    break;
+                }
+            }
+            let (idx, next) = chosen?;
+            match self.network_slot_mask.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(idx),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Unregisters a previously allocated networked copy slot (waiting for `in_flight == 0`) and
+    /// returns it to the free pool.
+    pub fn release_network_slot(&self, slot_idx: usize) {
+        if slot_idx == 0 || slot_idx >= MAX_POSE_COPIES {
+            return;
+        }
+        self.unregister_copy_slot(slot_idx);
+        let bit = 1u32 << slot_idx;
+        self.network_slot_mask.fetch_and(!bit, Ordering::AcqRel);
     }
 
     /// Reads a snapshot of all per-hook hit and unmatched counters (Check W4 + 5 s telemetry).
@@ -1873,7 +1936,10 @@ mod tests {
             rest_obj.iter().map(|t| t.pos).collect(),
             pal,
         );
-        let cmap = build_clothing_bone_map(&bind, &bind, None, None);
+        let mut tags = vec![0u32; total_bones];
+        tags[16] = 0x5101;
+        tags[17] = 0x5102;
+        let cmap = build_clothing_bone_map(&bind, &bind, Some(&tags), Some(&tags));
         assert_eq!(cmap.copied_clothing_bones, 2);
         assert_eq!(cmap.rigid_clothing_bones, 0);
 
@@ -1989,7 +2055,10 @@ mod tests {
             rest_obj.iter().map(|t| t.pos).collect(),
             pal,
         );
-        let cmap = build_clothing_bone_map(&bind, &bind, None, None);
+        let mut tags = vec![0u32; total_bones];
+        tags[16] = 0x6101;
+        tags[17] = 0x6102;
+        let cmap = build_clothing_bone_map(&bind, &bind, Some(&tags), Some(&tags));
 
         // Animate source: torso twist + jump + shirt billow.
         let mut src_lq = rest_lq.clone();

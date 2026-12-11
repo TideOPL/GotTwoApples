@@ -675,7 +675,7 @@ impl MirrorPedController {
                 "None".to_owned()
             } else if same_model {
                 format!(
-                    "LocalTrsCopy({})+RigidAttach({}) parts={}/{}",
+                    "LocalTrsCopy({})+LiveRelativeAttach({}) parts={}/{}",
                     self.clothing_map.copied_clothing_bones,
                     self.clothing_map.rigid_clothing_bones,
                     self.clothing_map.matched_parts,
@@ -683,7 +683,7 @@ impl MirrorPedController {
                 )
             } else {
                 format!(
-                    "RigidAttach({}) parts=0/{}",
+                    "LiveRelativeAttach({}) parts=0/{}",
                     clothing_total, cc.bind.part_count
                 )
             };

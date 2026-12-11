@@ -231,6 +231,7 @@ fn init_main() {
 
     // Configure profiler enabled state from `mp.ini`.
     profiler().set_enabled(config.profile);
+    crate::profiler::register_active_profiler(profiler());
 
     // 4. Load `rvas.json` via `gottwoapples-game`'s canonical lookup order.
     let rvas = RvaTable::load_with_dirs(Some(&paths.dll_dir), paths.larp_root.as_deref());
@@ -371,10 +372,14 @@ fn run_base_scan_and_hook(
                 start.elapsed().as_secs_f32()
             ));
 
+            // Register deferred HookHub context so `skin_mtx_*` hooks install lazily ONLY when
+            // `[debug]` flags are on OR when the first pose-driven remote player copy appears.
+            crate::pose::register_pose_hook_context(hub, base, rvas.clone(), logger.clone());
+
             // Phase 0/1 pose debug prototype: ONLY installs skin_mtx_* hooks & MainTick callback
             // when `[debug] skeleton_probe = true` or `[debug] mirror_ped = true` (default OFF).
             let pose_rt = if pose_cfg.any_enabled() {
-                PoseDebugRuntime::try_start(
+                PoseDebugRuntime::try_start_shared(
                     hub,
                     base,
                     rvas.clone(),
@@ -652,10 +657,19 @@ fn run_ui_input_loop(
                                 display: format!("127.0.0.1:{bound_port}"),
                             };
                             let display = target.display().to_owned();
+                            let net_cfg = NetConfig {
+                                caps: if ctrl.config.pose_sync {
+                                    gottwoapples_mp_proto::caps::ALL_V3
+                                } else {
+                                    gottwoapples_mp_proto::caps::ALL_V3
+                                        & !gottwoapples_mp_proto::caps::PED_POSE
+                                },
+                                ..NetConfig::default()
+                            };
                             match NetClient::connect(
                                 target,
                                 ctrl.config.player_name.clone(),
-                                NetConfig::default(),
+                                net_cfg,
                                 Some(logger.clone()),
                                 Some(profiler()),
                             ) {
@@ -713,10 +727,19 @@ fn run_ui_input_loop(
                             host_mgr.stop();
 
                             let display = target.display().to_owned();
+                            let net_cfg = NetConfig {
+                                caps: if ctrl.config.pose_sync {
+                                    gottwoapples_mp_proto::caps::ALL_V3
+                                } else {
+                                    gottwoapples_mp_proto::caps::ALL_V3
+                                        & !gottwoapples_mp_proto::caps::PED_POSE
+                                },
+                                ..NetConfig::default()
+                            };
                             match NetClient::connect(
                                 target,
                                 ctrl.config.player_name.clone(),
-                                NetConfig::default(),
+                                net_cfg,
                                 Some(logger.clone()),
                                 Some(profiler()),
                             ) {
@@ -881,6 +904,7 @@ fn shutdown_inner(join_threads: bool) {
         };
         // 1. Unregister all HookHub callbacks first (drops wait for in_flight == 0).
         g.pose_debug = None;
+        crate::pose::shutdown_shared_pose_hooks();
         g.tick_token = None;
         g.present_token = None;
         g.input_token = None;

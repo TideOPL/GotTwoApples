@@ -28,6 +28,9 @@ pub const DEFAULT_MASTER_URL: &str = "https://servers.hykits.club";
 /// game tick with zero locks.
 static EMPTY_WORLD_LIVE: AtomicBool = AtomicBool::new(true);
 
+/// Process-wide live `[sync] pose_sync` setting (default `true`, on by default in MP).
+static POSE_SYNC_LIVE: AtomicBool = AtomicBool::new(true);
+
 /// Updates the live `empty_world` toggle read on the game thread.
 #[inline]
 pub fn set_live_empty_world(enabled: bool) {
@@ -38,6 +41,18 @@ pub fn set_live_empty_world(enabled: bool) {
 #[inline]
 pub fn live_empty_world() -> bool {
     EMPTY_WORLD_LIVE.load(Ordering::Acquire)
+}
+
+/// Updates the live `[sync] pose_sync` toggle read on the game thread.
+#[inline]
+pub fn set_live_pose_sync(enabled: bool) {
+    POSE_SYNC_LIVE.store(enabled, Ordering::Release);
+}
+
+/// Reads the live `[sync] pose_sync` toggle (`true` by default).
+#[inline]
+pub fn live_pose_sync() -> bool {
+    POSE_SYNC_LIVE.load(Ordering::Acquire)
 }
 
 // LarpCity GameInput shared-page button bits (`0x5A52_4F58_0000`, S2 §4.2).
@@ -164,6 +179,8 @@ pub struct MpConfig {
     pub last_server: String,
     /// Base URL of the public server list service (no trailing slash).
     pub master_url: String,
+    /// `[sync]` Enable networked 1:1 on-foot skeleton pose sync (default `true`).
+    pub pose_sync: bool,
     /// `[debug]` Phase 0 read-only `crSkeleton` diagnostic probe (default `false`).
     pub skeleton_probe: bool,
     /// `[debug]` Phase 1 local "mirror-bones" test ped (default `false`).
@@ -202,6 +219,7 @@ impl Default for MpConfig {
             max_players: DEFAULT_MAX_PLAYERS,
             last_server: String::new(),
             master_url: DEFAULT_MASTER_URL.into(),
+            pose_sync: true,
             skeleton_probe: false,
             mirror_ped: false,
             mirror_model: String::new(),
@@ -332,6 +350,11 @@ impl MpConfig {
                 "master_url" => {
                     cfg.master_url = sanitize_master_url(val);
                 }
+                "pose_sync" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.pose_sync = b;
+                    }
+                }
                 "skeleton_probe" | "debug_skeleton_probe" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.skeleton_probe = b;
@@ -415,6 +438,8 @@ impl MpConfig {
         out.push_str(&format!("use_tunnel = {}\r\n", self.use_tunnel));
         out.push_str(&format!("port = {}\r\n", self.server_port));
         out.push_str(&format!("max_players = {}\r\n", self.max_players));
+        out.push_str("\r\n[sync]\r\n");
+        out.push_str(&format!("pose_sync = {}\r\n", self.pose_sync));
         out.push_str("\r\n[debug]\r\n");
         out.push_str(&format!("skeleton_probe = {}\r\n", self.skeleton_probe));
         out.push_str(&format!("mirror_ped = {}\r\n", self.mirror_ped));
@@ -441,9 +466,10 @@ impl MpConfig {
         out
     }
 
-    /// Pushes the live (game-thread) toggles: Empty World, nameplates, player blips.
+    /// Pushes the live (game-thread) toggles: Empty World, pose sync, nameplates, player blips.
     pub fn apply_live_toggles(&self) {
         set_live_empty_world(self.empty_world);
+        set_live_pose_sync(self.pose_sync);
         crate::sync::markers::set_nameplates_enabled(self.nameplates);
         crate::sync::markers::set_player_blips_enabled(self.player_blips);
     }
@@ -719,6 +745,7 @@ mod tests {
             max_players: 16,
             last_server: "https://demo-123.trycloudflare.com".into(),
             master_url: "https://custom.master.example".into(),
+            pose_sync: false,
             skeleton_probe: true,
             mirror_ped: true,
             mirror_model: "0x6b13b6b43f959856".into(),
@@ -738,7 +765,9 @@ mod tests {
         assert_eq!(super::parse_vk("t"), Some(0x54));
         assert_eq!(super::vk_display_name(0x54), "T");
         assert!(!live_empty_world());
+        assert!(!live_pose_sync());
         set_live_empty_world(true);
+        set_live_pose_sync(true);
     }
 
     #[test]

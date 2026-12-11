@@ -379,6 +379,15 @@ impl PlayerTrack {
         self.last_rx_at
     }
 
+    /// Returns `(last_raw_ts_ms, last_unwrapped_ts_ms)` once at least one packet has been pushed,
+    /// allowing [`super::pose::PoseTrack`] to anchor its unwrapped timeline onto the exact same
+    /// sender clock.
+    #[inline]
+    pub fn timestamp_anchor(&self) -> Option<(u32, f64)> {
+        self.last_seq
+            .map(|_| (self.last_raw_ts_ms, self.last_unwrapped_ts_ms))
+    }
+
     /// Returns the newest accepted [`PlayerState`], if any.
     #[inline]
     pub fn latest(&self) -> Option<&PlayerState> {

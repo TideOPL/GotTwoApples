@@ -17,10 +17,12 @@
 //!   despawns, and teleports with reasons.
 
 pub mod looks;
+pub mod pose;
 pub mod seat;
 pub mod track;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -28,15 +30,25 @@ use gottwoapples_game::entity::{
     GameThread, read_matrix_in_slab, read_matrix_veh, read_position_in_slab, read_position_veh,
 };
 use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read, veh_write};
+use gottwoapples_game::ped::pose::{
+    BoneTransform, CORE_BONE_COUNT, LocalPoseFrame, Part0BoneSet, entity_tilt_quat,
+    reconstruct_canonical_rotations, vec3_lerp,
+};
+use gottwoapples_game::ped::skeleton::{
+    PedSkeletonSet, SkeletonCache, SkeletonRefresh, build_skeleton_cache,
+    read_selected_object_transforms, refresh_skeleton_cache, resolve_ped_skeleton_chain,
+    resolve_ped_skeleton_set,
+};
 use gottwoapples_game::ped::{
     CopyHandle, CopySpawnOptions, DiscreteApplyOptions, DiscreteFlags, EnqueueResult,
     JumpEdgeStatus, LocalPlayerReader, MetaPedItemQueue, MissingRvaLogOnce, ModelRequestBook,
     OutfitApplyResult, PedContext, PedOrderBudget, PedOrderTier, RemotePedTarget, SpawnError,
     WalkHold, apply_copy_movement, apply_discrete_state, apply_ped_outfit, check_item_rvas,
-    check_read_rvas, despawn_player_copy, dist_3d, plan_dress, poll_or_request_ped_model,
-    read_ped_looks, read_ped_outfit_hash, read_worn_items, reap_model_requests,
-    release_all_model_requests, remove_ped_categories, rvas as ped_rvas, spawn_player_copy,
-    speed_xy, step_metaped_item_queue,
+    check_read_rvas, despawn_player_copy, dist_3d, phys_freeze_entity, phys_unfreeze_entity,
+    place_ped_kinematic_root, plan_dress, poll_or_request_ped_model, read_ped_looks,
+    read_ped_outfit_hash, read_worn_items, reap_model_requests, release_all_model_requests,
+    remove_ped_categories, rvas as ped_rvas, set_entity_collision, set_ped_can_ragdoll,
+    spawn_player_copy, speed_xy, step_metaped_item_queue,
 };
 use gottwoapples_game::pools::WorldPools;
 use gottwoapples_game::rva::RvaTable;
@@ -45,16 +57,22 @@ use gottwoapples_game::vehicle::{
     set_vehicle_exclusive_driver,
 };
 use gottwoapples_mp_proto::{
-    DEFAULT_PLAYER_TICK_HZ, EventPayload, PedLooksState, PlayerDiscreteState, PlayerState, caps,
-    pflag,
+    DEFAULT_PLAYER_TICK_HZ, EventPayload, PedLooksState, PlayerDiscreteState, PlayerPoseMsg,
+    PlayerState, caps, pflag,
 };
 
+use crate::config::live_pose_sync;
 use crate::logger::{LogHandle, format_local_hms};
 use crate::net::InboundMsg;
+use crate::pose::hooks::PoseHookEngine;
 use crate::session::{RosterChange, RosterPlayer};
 use crate::sync::players::looks::{
     LocalLooksTracker, ModelSwapAction, ModelSwapTracker, RemoteLooksAction, RemoteLooksController,
     format_outcome_failures,
+};
+use crate::sync::players::pose::{
+    PoseMode, PoseModeController, PoseModeInput, PosePushOutcome, PoseSender, PoseTrack,
+    SampledPose, is_locomotion_active, is_vehicle_pose_blocked,
 };
 use crate::sync::players::seat::{
     SEAT_EXIT_GRACE, SEAT_LOST_GRACE, SEAT_RETRY_INTERVAL, SeatDecision, SeatInput,
@@ -123,6 +141,8 @@ pub struct PlayerSyncDiag {
     pub teleports: u64,
     pub spawns: u64,
     pub despawns: u64,
+    pub poses_in: u64,
+    pub poses_out: u64,
 }
 
 impl PlayerSyncDiag {
@@ -152,6 +172,117 @@ enum CopySlot {
     Live(CopyHandle),
 }
 
+struct RemotePoseState {
+    /// Per-remote-player pose ring buffer sampled on the exact same `t_play` clock as `track`.
+    track: PoseTrack,
+    /// `TaskOnly <-> PoseDriven <-> BlendingOut` mode & 150 ms cross-fade controller.
+    mode: PoseModeController,
+    /// Network copy slot (`1..32`) allocated in [`PoseHookEngine`] while pose-driven.
+    slot: Option<usize>,
+    /// Cached humanoid bind-pose & parent-chain model for this copy ped.
+    cache: Option<SkeletonCache>,
+    /// Deterministic `part0` skeleton fingerprint (`Part0BoneSet::fingerprint_part0`) for same-model matching.
+    bone_set_id: u32,
+    /// All live `crSkeleton*` aliases registered for this copy (primary + clothing sub-skeletons).
+    skel_set: PedSkeletonSet,
+    /// Monotonic topology generation incremented whenever `cache` rebuilds.
+    topo_gen: u64,
+    /// Tracks whether pose sync disabled local Euphoria ragdoll on this copy.
+    ragdoll_disabled: bool,
+    /// Tracks whether pose sync froze physics integration on this copy.
+    phys_frozen: bool,
+    /// Tracks whether pose sync temporarily disabled entity collision on this copy.
+    collision_disabled: bool,
+    /// Last logged [`PoseMode`] to keep mode transition logs one-shot and readable.
+    last_mode_logged: PoseMode,
+}
+
+impl RemotePoseState {
+    fn new() -> Self {
+        Self {
+            track: PoseTrack::new(),
+            mode: PoseModeController::new(),
+            slot: None,
+            cache: None,
+            bone_set_id: 0,
+            skel_set: PedSkeletonSet::default(),
+            topo_gen: 0,
+            ragdoll_disabled: false,
+            phys_frozen: false,
+            collision_disabled: false,
+            last_mode_logged: PoseMode::TaskOnly,
+        }
+    }
+
+    fn release_slot_only(&mut self, engine: Option<&PoseHookEngine>) {
+        if let Some(slot) = self.slot.take()
+            && let Some(eng) = engine
+        {
+            eng.release_network_slot(slot);
+        }
+    }
+
+    fn restore_physics(
+        &mut self,
+        entity: u64,
+        hidden_for_vehicle: bool,
+        gt: &GameThread,
+        ped_ctx: &PedContext<'_>,
+    ) {
+        if entity == 0 {
+            self.phys_frozen = false;
+            self.ragdoll_disabled = false;
+            self.collision_disabled = false;
+            return;
+        }
+        if self.phys_frozen {
+            if !hidden_for_vehicle {
+                let _ = phys_unfreeze_entity(gt, ped_ctx, entity);
+            }
+            self.phys_frozen = false;
+        }
+        if self.ragdoll_disabled {
+            let _ = set_ped_can_ragdoll(gt, ped_ctx, entity, true);
+            self.ragdoll_disabled = false;
+        }
+        if self.collision_disabled {
+            if !hidden_for_vehicle {
+                let _ = set_entity_collision(gt, ped_ctx, entity, true);
+            }
+            self.collision_disabled = false;
+        }
+    }
+
+    /// Unregisters this copy's slot from [`PoseHookEngine`] (blocking until `in_flight == 0`),
+    /// invalidates its cached skeleton pointers, resets mode to `TaskOnly`, and optionally
+    /// restores physics/ragdoll/collision state.
+    fn unregister_and_invalidate(
+        &mut self,
+        engine: Option<&PoseHookEngine>,
+        entity: u64,
+        hidden_for_vehicle: bool,
+        gt: Option<&GameThread>,
+        ped_ctx: Option<&PedContext<'_>>,
+        restore_physics: bool,
+    ) {
+        self.release_slot_only(engine);
+        self.mode.reset();
+        self.last_mode_logged = PoseMode::TaskOnly;
+        self.cache = None;
+        self.bone_set_id = 0;
+        self.skel_set = PedSkeletonSet::default();
+        if restore_physics
+            && let (Some(gt), Some(ped_ctx)) = (gt, ped_ctx)
+        {
+            self.restore_physics(entity, hidden_for_vehicle, gt, ped_ctx);
+        } else {
+            self.phys_frozen = false;
+            self.ragdoll_disabled = false;
+            self.collision_disabled = false;
+        }
+    }
+}
+
 struct RemotePlayer {
     name: String,
     track: PlayerTrack,
@@ -178,6 +309,8 @@ struct RemotePlayer {
     model_swap: ModelSwapTracker,
     /// Per-copy MetaPed outfit & clothing item sync state machine.
     looks: RemoteLooksController,
+    /// Per-copy networked on-foot pose sync state (track, mode, hook slot, skeleton cache).
+    pose: RemotePoseState,
 }
 
 impl RemotePlayer {
@@ -205,6 +338,7 @@ impl RemotePlayer {
             was_remote_dead: false,
             model_swap: ModelSwapTracker::new(),
             looks: RemoteLooksController::new(),
+            pose: RemotePoseState::new(),
         }
     }
 
@@ -242,18 +376,31 @@ pub struct PlayerSyncModule {
     send_cadence: SendCadence,
     last_local_jump_flags: Option<LocalJumpFlagsSnapshot>,
     local_looks: LocalLooksTracker,
+    // Local player networked pose capture & sparse encoder
+    local_pose_cache: Option<SkeletonCache>,
+    local_pose_bone_set: Option<Part0BoneSet>,
+    local_pose_obj_scratch: Vec<BoneTransform>,
+    local_pose_valid_scratch: Vec<bool>,
+    pose_sender: PoseSender,
 
     // Remote players, async model book, per-frame order budget, looks queue, and pools
     remotes: HashMap<u16, RemotePlayer>,
     roster_names: HashMap<u16, String>,
     /// Cached `PedLooks` received before a peer's first `PlayerState` creates its `RemotePlayer`.
     pending_looks: HashMap<u16, PedLooksState>,
+    /// Cached `PlayerPose` received before a peer's first `PlayerState` creates its `RemotePlayer`.
+    pending_poses: HashMap<u16, (u32, PlayerPoseMsg, Instant)>,
     pending_despawns: Vec<PendingDespawn>,
     models: ModelRequestBook,
     looks_queue: MetaPedItemQueue,
     missing_rva_log: MissingRvaLogOnce,
     order_budget: PedOrderBudget,
     pools: WorldPools,
+    // Shared lazy pose-hook engine (acquired only when the first pose-driven copy appears)
+    pose_engine: Option<Arc<PoseHookEngine>>,
+    pose_engine_hook_attempted: bool,
+    sampled_pose_scratch: SampledPose,
+    decoded_local_pose_scratch: LocalPoseFrame,
 
     // Game-thread context cached on first live tick so `on_session_end` can despawn cleanly.
     game_thread_id: Option<ThreadId>,
@@ -282,15 +429,25 @@ impl PlayerSyncModule {
             send_cadence: SendCadence::new(DEFAULT_PLAYER_TICK_HZ),
             last_local_jump_flags: None,
             local_looks: LocalLooksTracker::default(),
+            local_pose_cache: None,
+            local_pose_bone_set: None,
+            local_pose_obj_scratch: Vec::new(),
+            local_pose_valid_scratch: Vec::new(),
+            pose_sender: PoseSender::new(),
             remotes: HashMap::new(),
             roster_names: HashMap::new(),
             pending_looks: HashMap::new(),
+            pending_poses: HashMap::new(),
             pending_despawns: Vec::new(),
             models: ModelRequestBook::default(),
             looks_queue: MetaPedItemQueue::default(),
             missing_rva_log: MissingRvaLogOnce::new(),
             order_budget: PedOrderBudget::default(),
             pools: WorldPools::new(),
+            pose_engine: None,
+            pose_engine_hook_attempted: false,
+            sampled_pose_scratch: SampledPose::default(),
+            decoded_local_pose_scratch: LocalPoseFrame::default(),
             game_thread_id: None,
             cached_title_base: 0,
             cached_rvas: None,
@@ -332,6 +489,46 @@ impl PlayerSyncModule {
             .get(&player_id)
             .and_then(|r| r.looks.desired())
             .or_else(|| self.pending_looks.get(&player_id))
+    }
+
+    /// Returns the current [`PoseMode`] of `player_id`, if tracked.
+    pub fn remote_pose_mode(&self, player_id: u16) -> Option<PoseMode> {
+        self.remotes.get(&player_id).map(|r| r.pose.mode.mode())
+    }
+
+    /// Returns the current pose blend weight (`0.0..=1.0`) of `player_id`, if tracked.
+    pub fn remote_pose_blend_weight(&self, player_id: u16) -> Option<f32> {
+        self.remotes
+            .get(&player_id)
+            .map(|r| r.pose.mode.blend_weight())
+    }
+
+    /// Returns the active [`PoseHookEngine`] copy slot allocated to `player_id`, if any.
+    pub fn remote_pose_slot(&self, player_id: u16) -> Option<usize> {
+        self.remotes.get(&player_id).and_then(|r| r.pose.slot)
+    }
+
+    /// Number of remote copies currently driven by networked pose sync (`PoseDriven` or
+    /// `BlendingOut`).
+    pub fn active_pose_driven_copies(&self) -> u32 {
+        self.remotes
+            .values()
+            .filter(|r| r.pose.mode.mode() != PoseMode::TaskOnly && r.pose.mode.blend_weight() > 0.0)
+            .count() as u32
+    }
+
+    /// Returns `true` when this module has attached to a [`PoseHookEngine`] (i.e. hooks were
+    /// lazily installed for at least one pose-driven copy, or a test engine was injected).
+    #[inline]
+    pub fn pose_engine_attached(&self) -> bool {
+        self.pose_engine.is_some()
+    }
+
+    /// Injects an isolated [`PoseHookEngine`] for headless unit tests without installing
+    /// process-wide `HookHub` stubs.
+    pub fn set_test_pose_engine(&mut self, engine: Arc<PoseHookEngine>) {
+        self.pose_engine = Some(engine);
+        self.pose_engine_hook_attempted = true;
     }
 
     /// Current active 5-second window counters.
@@ -379,10 +576,21 @@ impl PlayerSyncModule {
             w.player_positions.remove(&player_id);
         });
         self.pending_looks.remove(&player_id);
-        let Some(remote) = self.remotes.remove(&player_id) else {
+        self.pending_poses.remove(&player_id);
+        let Some(mut remote) = self.remotes.remove(&player_id) else {
             return;
         };
+        // Unregister any active `PoseHookEngine` slot (blocking until `in_flight == 0`) BEFORE
+        // the copy ped can be queued for despawn.
         let entity = remote.live_entity();
+        remote.pose.unregister_and_invalidate(
+            self.pose_engine.as_deref(),
+            entity,
+            remote.hidden_for_vehicle,
+            None,
+            None,
+            false,
+        );
         if entity != 0 {
             self.looks_queue.cancel_ped(entity);
         }
@@ -518,11 +726,29 @@ impl SyncModule for PlayerSyncModule {
         self.send_cadence.reset(info.player_tick_hz);
         self.last_local_jump_flags = None;
         self.local_looks.reset();
-        self.remotes.clear();
+        self.local_pose_cache = None;
+        self.local_pose_bone_set = None;
+        self.pose_sender.reset();
+        let old_ids: Vec<u16> = self.remotes.keys().copied().collect();
+        for id in old_ids {
+            if let Some(mut r) = self.remotes.remove(&id) {
+                let ent = r.live_entity();
+                r.pose.unregister_and_invalidate(
+                    self.pose_engine.as_deref(),
+                    ent,
+                    r.hidden_for_vehicle,
+                    None,
+                    None,
+                    false,
+                );
+            }
+        }
         self.roster_names.clear();
         self.pending_looks.clear();
+        self.pending_poses.clear();
         self.pending_despawns.clear();
         self.looks_queue.clear();
+        self.pose_engine_hook_attempted = false;
         self.diag = PlayerSyncDiag::default();
         self.last_flushed_diag = PlayerSyncDiag::default();
         self.diag_window_start = Some(now);
@@ -582,8 +808,14 @@ impl SyncModule for PlayerSyncModule {
 
         self.roster_names.clear();
         self.pending_looks.clear();
+        self.pending_poses.clear();
         self.looks_queue.clear();
         self.local_looks.reset();
+        self.local_pose_cache = None;
+        self.local_pose_bone_set = None;
+        self.pose_sender.reset();
+        self.pose_engine = None;
+        self.pose_engine_hook_attempted = false;
         self.local_player_id = 0;
         self.negotiated_caps = 0;
         self.last_tick_now = None;
@@ -659,6 +891,33 @@ impl SyncModule for PlayerSyncModule {
                 }
                 return;
             }
+            InboundMsg::PlayerPose {
+                timestamp_ms,
+                msg,
+                ..
+            } => {
+                if !live_pose_sync()
+                    || (self.negotiated_caps & caps::PED_POSE) == 0
+                    || msg.player_id == 0
+                    || msg.player_id == self.local_player_id
+                {
+                    return;
+                }
+                let rx_at = self.current_rx_time();
+                let player_id = msg.player_id;
+                if let Some(remote) = self.remotes.get_mut(&player_id) {
+                    let anchor = remote.track.timestamp_anchor();
+                    if remote.pose.track.push(*timestamp_ms, msg, rx_at, anchor)
+                        == PosePushOutcome::Added
+                    {
+                        self.diag.poses_in = self.diag.poses_in.saturating_add(1);
+                    }
+                } else {
+                    self.pending_poses
+                        .insert(player_id, (*timestamp_ms, msg.clone(), rx_at));
+                }
+                return;
+            }
             InboundMsg::PlayerState { .. } => {}
             _ => return,
         }
@@ -691,6 +950,11 @@ impl SyncModule for PlayerSyncModule {
         } else {
             None
         };
+        let cached_pose = if is_new {
+            self.pending_poses.remove(&player_id)
+        } else {
+            None
+        };
 
         let remote = self.remotes.entry(player_id).or_insert_with(|| {
             let mut r = RemotePlayer::new(
@@ -709,6 +973,17 @@ impl SyncModule for PlayerSyncModule {
         {
             PushOutcome::Added | PushOutcome::Jumped => {
                 self.diag.states_in = self.diag.states_in.saturating_add(1);
+                if let Some((pose_ts_ms, pose_msg, pose_rx_at)) = cached_pose {
+                    let anchor = remote.track.timestamp_anchor();
+                    if remote
+                        .pose
+                        .track
+                        .push(pose_ts_ms, &pose_msg, pose_rx_at, anchor)
+                        == PosePushOutcome::Added
+                    {
+                        self.diag.poses_in = self.diag.poses_in.saturating_add(1);
+                    }
+                }
                 let marker_pos = remote_pos_from_state(&msg.state);
                 with_world(|w| {
                     if is_new {
@@ -735,6 +1010,7 @@ impl SyncModule for PlayerSyncModule {
         self.frame = self.frame.saturating_add(1);
         self.last_tick_now = Some(ctx.now);
         let local_now_ms = self.local_ms_of(ctx.now);
+        let mut pose_sync_us_total: u64 = 0;
 
         // Cache game-thread identity + RVAs once so `on_session_end` can safely tear down.
         if ctx.game.is_some() && ctx.title_base != 0 {
@@ -767,6 +1043,9 @@ impl SyncModule for PlayerSyncModule {
                 if local.model_hash != 0 {
                     if self.local_model_hash != 0 && local.model_hash != self.local_model_hash {
                         self.local_looks.trigger_immediate_poll(ctx.now);
+                        self.local_pose_cache = None;
+                        self.local_pose_bone_set = None;
+                        self.pose_sender.reset();
                     }
                     self.local_model_hash = local.model_hash;
                 }
@@ -848,6 +1127,95 @@ impl SyncModule for PlayerSyncModule {
                         }
                     }
                 }
+
+                // 2c. Networked on-foot pose capture & send (30 Hz moving / ~10 Hz idle, sparse part0).
+                if live_pose_sync()
+                    && (self.negotiated_caps & caps::PED_POSE) != 0
+                    && !ctx.budget.overrun()
+                {
+                    let local_dead = out_state.has_flag(pflag::DEAD)
+                        || out_state.state_id == PlayerDiscreteState::Dead;
+                    if is_vehicle_pose_blocked(&out_state) || local_dead {
+                        self.pose_sender.reset_stream_baseline();
+                    } else if self.local_model_hash != 0 && self.pose_sender.capture_due(ctx.now) {
+                        let t_pose_tx = Instant::now();
+                        let chain = resolve_ped_skeleton_chain(
+                            gt,
+                            ctx.title_base,
+                            ctx.rvas,
+                            local.entity,
+                        );
+                        if chain.is_valid() {
+                            let need_rebuild = match self.local_pose_cache.as_mut() {
+                                Some(cache) => match refresh_skeleton_cache(
+                                    cache,
+                                    chain.skel,
+                                    self.local_model_hash,
+                                ) {
+                                    SkeletonRefresh::Unchanged => false,
+                                    SkeletonRefresh::ClothingUpdated => false,
+                                    SkeletonRefresh::RebuildRequired => true,
+                                },
+                                None => true,
+                            };
+                            if need_rebuild {
+                                self.local_pose_cache = build_skeleton_cache(
+                                    gt,
+                                    ctx.title_base,
+                                    ctx.rvas,
+                                    chain.skel,
+                                    self.local_model_hash,
+                                );
+                                self.local_pose_bone_set = self
+                                    .local_pose_cache
+                                    .as_ref()
+                                    .map(|c| Part0BoneSet::from_bind(&c.bind));
+                            }
+                            if let (Some(cache), Some(bone_set)) = (
+                                self.local_pose_cache.as_ref(),
+                                self.local_pose_bone_set.as_ref(),
+                            ) && cache.bind.mapped_core_count >= 10
+                                && read_selected_object_transforms(
+                                    &cache.header,
+                                    &bone_set.bone_indices,
+                                    &mut self.local_pose_obj_scratch,
+                                    &mut self.local_pose_valid_scratch,
+                                ) > 0
+                            {
+                                let root_tilt = read_matrix_veh(local.entity as usize, ctx.rvas)
+                                    .map_or([0.0, 0.0, 0.0, 1.0], |tf| {
+                                        entity_tilt_quat(tf.right, tf.forward, tf.up)
+                                    });
+                                let sender_ts_ms = (local_now_ms as u64) as u32;
+                                let is_moving = is_locomotion_active(&out_state);
+                                let is_ragdoll = out_state.has_flag(pflag::RAGDOLL)
+                                    || out_state.state_id == PlayerDiscreteState::Ragdoll;
+                                if let Some(pose_msg) = self
+                                    .pose_sender
+                                    .try_build_from_object_transforms(
+                                        ctx.now,
+                                        sender_ts_ms,
+                                        self.local_model_hash,
+                                        is_moving,
+                                        is_ragdoll,
+                                        &cache.bind,
+                                        bone_set,
+                                        &self.local_pose_obj_scratch,
+                                        &self.local_pose_valid_scratch,
+                                        root_tilt,
+                                    )
+                                    && ctx.outbound.send_player_pose(pose_msg)
+                                {
+                                    self.diag.poses_out = self.diag.poses_out.saturating_add(1);
+                                }
+                            }
+                        }
+                        pose_sync_us_total =
+                            pose_sync_us_total.saturating_add(t_pose_tx.elapsed().as_micros() as u64);
+                    }
+                } else {
+                    self.pose_sender.reset_stream_baseline();
+                }
             }
         }
 
@@ -881,6 +1249,21 @@ impl SyncModule for PlayerSyncModule {
             let ped_ctx = PedContext::new(ctx.title_base, ctx.rvas, ped_slab, veh_slab);
             let _ = reap_model_requests(gt, &ped_ctx, &mut self.models, local_now_ms);
             if !self.looks_queue.is_empty() && !ctx.budget.overrun() {
+                // Unregister any pose-driven copy whose MetaPed wardrobe is about to be mutated
+                // so clothing sub-skeleton rebuilds never race `skin_mtx_*` hooks.
+                for remote in self.remotes.values_mut() {
+                    let ent = remote.live_entity();
+                    if ent != 0 && self.looks_queue.has_pending_for(ent) {
+                        remote.pose.unregister_and_invalidate(
+                            self.pose_engine.as_deref(),
+                            ent,
+                            remote.hidden_for_vehicle,
+                            Some(gt),
+                            Some(&ped_ctx),
+                            true,
+                        );
+                    }
+                }
                 let _ = step_metaped_item_queue(gt, &ped_ctx, &mut self.looks_queue, self.frame);
             }
         }
@@ -926,6 +1309,33 @@ impl SyncModule for PlayerSyncModule {
             });
 
             let Some(gt) = ctx.game else {
+                // Headless tick (no game thread): keep `PoseTrack` + `PoseModeController` in sync
+                // on the exact `t_play` clock without installing any `HookHub` stubs.
+                if let Some(remote) = self.remotes.get_mut(&player_id) {
+                    if sampled.snapped {
+                        remote.pose.track.reset_on_snap();
+                    }
+                    let pose_sync_enabled =
+                        live_pose_sync() && (self.negotiated_caps & caps::PED_POSE) != 0;
+                    let vehicle_blocked = is_vehicle_pose_blocked(&sampled.state);
+                    let remote_is_dead = sampled.state.has_flag(pflag::DEAD)
+                        || sampled.state.state_id == PlayerDiscreteState::Dead;
+                    let has_valid_pose = !remote.pose.track.is_empty()
+                        && remote
+                            .pose
+                            .track
+                            .sample_into(sampled.at_ms, &mut self.sampled_pose_scratch)
+                        && !self.sampled_pose_scratch.is_seated()
+                        && !self.sampled_pose_scratch.bones.is_empty();
+                    let _ = remote.pose.mode.step(PoseModeInput {
+                        pose_sync_enabled,
+                        vehicle_blocked,
+                        remote_is_dead,
+                        has_valid_pose,
+                        pose_age_ms: remote.pose.track.age_ms(ctx.now),
+                        dt_ms: ctx.dt_secs * 1000.0,
+                    });
+                }
                 continue;
             };
             if ctx.title_base == 0 {
@@ -975,6 +1385,15 @@ impl SyncModule for PlayerSyncModule {
                 let (old_entity, name, old_copy, old_excl_veh) = {
                     let remote = self.remotes.get_mut(&player_id).unwrap();
                     let old_entity = remote.live_entity();
+                    // Unregister pose hook slot (waits for `in_flight == 0`) BEFORE despawn.
+                    remote.pose.unregister_and_invalidate(
+                        self.pose_engine.as_deref(),
+                        old_entity,
+                        remote.hidden_for_vehicle,
+                        Some(gt),
+                        Some(&ped_ctx),
+                        false,
+                    );
                     let old_excl_veh = std::mem::take(&mut remote.exclusive_driver_veh);
                     let old_slot = std::mem::replace(
                         &mut remote.copy,
@@ -1073,6 +1492,15 @@ impl SyncModule for PlayerSyncModule {
                             ) = {
                                 let remote = self.remotes.get_mut(&player_id).unwrap();
                                 let old_entity = remote.live_entity();
+                                // Unregister pose hook slot BEFORE model swap despawn.
+                                remote.pose.unregister_and_invalidate(
+                                    self.pose_engine.as_deref(),
+                                    old_entity,
+                                    remote.hidden_for_vehicle,
+                                    Some(gt),
+                                    Some(&ped_ctx),
+                                    false,
+                                );
                                 let (swap_pos, swap_heading) = read_copy_pose(
                                     ped_slab,
                                     old_entity,
@@ -1373,6 +1801,7 @@ impl SyncModule for PlayerSyncModule {
             let mut seat_log: Option<String> = None;
             let mut jump_log: Option<String> = None;
             let mut looks_log: Option<String> = None;
+            let mut pose_log: Option<String> = None;
 
             if let Some(remote) = self.remotes.get_mut(&player_id)
                 && let CopySlot::Live(ref mut copy) = remote.copy
@@ -1502,6 +1931,15 @@ impl SyncModule for PlayerSyncModule {
                         seat,
                         unhide_first,
                     } => {
+                        // Vehicles are Phase 4 scope: fall back to TaskOnly & unregister before warp.
+                        remote.pose.unregister_and_invalidate(
+                            self.pose_engine.as_deref(),
+                            copy.entity,
+                            remote.hidden_for_vehicle,
+                            Some(gt),
+                            Some(&ped_ctx),
+                            true,
+                        );
                         if unhide_first {
                             unhide_ped_copy(gt, &ped_ctx, copy.entity);
                             remote.hidden_for_vehicle = false;
@@ -1624,6 +2062,14 @@ impl SyncModule for PlayerSyncModule {
                         }
                     }
                     SeatDecision::DetachAndHide { pos } => {
+                        remote.pose.unregister_and_invalidate(
+                            self.pose_engine.as_deref(),
+                            copy.entity,
+                            remote.hidden_for_vehicle,
+                            Some(gt),
+                            Some(&ped_ctx),
+                            true,
+                        );
                         let old_veh = if remote.exclusive_driver_veh != 0 {
                             std::mem::take(&mut remote.exclusive_driver_veh)
                         } else if copy.active_seat == Some(0) {
@@ -1663,6 +2109,14 @@ impl SyncModule for PlayerSyncModule {
                         pos,
                         apply_hide_flags,
                     } => {
+                        remote.pose.unregister_and_invalidate(
+                            self.pose_engine.as_deref(),
+                            copy.entity,
+                            remote.hidden_for_vehicle,
+                            Some(gt),
+                            Some(&ped_ctx),
+                            true,
+                        );
                         if remote.exclusive_driver_veh != 0 {
                             let old_veh = std::mem::take(&mut remote.exclusive_driver_veh);
                             if is_vehicle_live(veh_slab, old_veh) {
@@ -1686,6 +2140,226 @@ impl SyncModule for PlayerSyncModule {
                     }
                 }
 
+                // 6c-pose. Sample `PoseTrack` on the exact same `t_play = sampled.at_ms` clock,
+                // decode same-model (`LocalPoseFrame`, LIVE-relative clothing reattach) or
+                // cross-model (`RestNormalized`) fallback, lazily acquire `PoseHookEngine` on the
+                // first pose-driven copy, and step `TaskOnly <-> PoseDriven <-> BlendingOut`.
+                let t_pose_rx = Instant::now();
+                if sampled.snapped {
+                    remote.pose.track.reset_on_snap();
+                }
+                let pose_sync_enabled =
+                    live_pose_sync() && (self.negotiated_caps & caps::PED_POSE) != 0;
+                let looks_busy = self.looks_queue.has_pending_for(copy.entity);
+                let vehicle_blocked = !seat_decision.run_on_foot_movement()
+                    || remote.hidden_for_vehicle
+                    || copy.active_vehicle_ptr != 0
+                    || remote_in_vehicle
+                    || is_vehicle_pose_blocked(&sampled.state);
+
+                let mut decoded_exact = false;
+                let mut decoded_canon = None;
+                let mut sampled_pose_ragdoll = false;
+                let mut pose_path_label = "none";
+
+                if pose_sync_enabled
+                    && !vehicle_blocked
+                    && !remote_is_dead
+                    && !looks_busy
+                    && !remote.pose.track.is_empty()
+                    && remote
+                        .pose
+                        .track
+                        .sample_into(sampled.at_ms, &mut self.sampled_pose_scratch)
+                    && !self.sampled_pose_scratch.is_seated()
+                {
+                    sampled_pose_ragdoll = self.sampled_pose_scratch.is_ragdoll();
+                    let chain = resolve_ped_skeleton_chain(
+                        gt,
+                        ctx.title_base,
+                        ctx.rvas,
+                        copy.entity,
+                    );
+                    if chain.is_valid() {
+                        let need_rebuild = match remote.pose.cache.as_mut() {
+                            Some(cache) => match refresh_skeleton_cache(
+                                cache,
+                                chain.skel,
+                                copy.model_hash,
+                            ) {
+                                SkeletonRefresh::Unchanged => false,
+                                SkeletonRefresh::ClothingUpdated => {
+                                    remote.pose.topo_gen = remote.pose.topo_gen.wrapping_add(1);
+                                    remote.pose.skel_set = resolve_ped_skeleton_set(
+                                        gt,
+                                        ctx.title_base,
+                                        ctx.rvas,
+                                        copy.entity,
+                                    );
+                                    false
+                                }
+                                SkeletonRefresh::RebuildRequired => true,
+                            },
+                            None => true,
+                        };
+                        if need_rebuild {
+                            remote.pose.cache = build_skeleton_cache(
+                                gt,
+                                ctx.title_base,
+                                ctx.rvas,
+                                chain.skel,
+                                copy.model_hash,
+                            );
+                            if let Some(ref cache) = remote.pose.cache {
+                                remote.pose.topo_gen = remote.pose.topo_gen.wrapping_add(1);
+                                remote.pose.bone_set_id =
+                                    Part0BoneSet::fingerprint_part0(&cache.bind);
+                                remote.pose.skel_set = resolve_ped_skeleton_set(
+                                    gt,
+                                    ctx.title_base,
+                                    ctx.rvas,
+                                    copy.entity,
+                                );
+                            } else {
+                                remote.pose.bone_set_id = 0;
+                                remote.pose.skel_set = PedSkeletonSet::default();
+                            }
+                        } else if remote.pose.skel_set.count == 0 || self.frame % 30 == 0 {
+                            let refreshed = resolve_ped_skeleton_set(
+                                gt,
+                                ctx.title_base,
+                                ctx.rvas,
+                                copy.entity,
+                            );
+                            if refreshed.count > 0 {
+                                remote.pose.skel_set = refreshed;
+                            }
+                        }
+
+                        if let Some(ref cache) = remote.pose.cache
+                            && cache.bind.mapped_core_count >= 10
+                            && cache.bind.part0_bones > 0
+                        {
+                            if self.sampled_pose_scratch.decode_same_model_into(
+                                &cache.bind,
+                                copy.model_hash,
+                                remote.pose.bone_set_id,
+                                &mut self.decoded_local_pose_scratch,
+                            ) {
+                                decoded_exact = true;
+                                pose_path_label = "exact_local";
+                            } else if let Some(canon) = self.sampled_pose_scratch.decode_cross_model()
+                                && (canon.bone_mask & ((1u64 << CORE_BONE_COUNT) - 1)).count_ones() >= 10
+                            {
+                                decoded_canon = Some(reconstruct_canonical_rotations(
+                                    &canon,
+                                    &cache.bind,
+                                ));
+                                pose_path_label = "rest_normalized";
+                            }
+                        }
+                    }
+                }
+
+                let has_valid_pose = decoded_exact || decoded_canon.is_some();
+                let mut pose_step = remote.pose.mode.step(PoseModeInput {
+                    pose_sync_enabled: pose_sync_enabled && !looks_busy,
+                    vehicle_blocked,
+                    remote_is_dead,
+                    has_valid_pose,
+                    pose_age_ms: remote.pose.track.age_ms(ctx.now),
+                    dt_ms: ctx.dt_secs * 1000.0,
+                });
+
+                if pose_step.is_pose_active() {
+                    if self.pose_engine.is_none() && !self.pose_engine_hook_attempted {
+                        self.pose_engine_hook_attempted = true;
+                        self.pose_engine =
+                            crate::pose::ensure_pose_hook_engine("networked pose sync");
+                    }
+                    if let (Some(eng), Some(cache)) =
+                        (self.pose_engine.as_deref(), remote.pose.cache.as_ref())
+                    {
+                        let slot_opt = match remote.pose.slot {
+                            Some(s) => Some(s),
+                            None => {
+                                let allocated = eng.alloc_network_slot();
+                                remote.pose.slot = allocated;
+                                allocated
+                            }
+                        };
+                        if let Some(slot) = slot_opt {
+                            if remote.pose.skel_set.count > 0 {
+                                eng.set_slot_skels(
+                                    slot,
+                                    remote.pose.skel_set.as_slice(),
+                                    cache.header.part0,
+                                );
+                            } else {
+                                eng.set_slot_skels(slot, &[cache.header.skel], cache.header.part0);
+                            }
+                            if decoded_exact {
+                                eng.publish_exact_local_pose(
+                                    slot,
+                                    copy.entity,
+                                    cache.header.skel,
+                                    remote.pose.topo_gen,
+                                    &cache.bind,
+                                    &self.decoded_local_pose_scratch,
+                                    pose_step.blend_weight,
+                                );
+                            } else if let Some(recon) = decoded_canon {
+                                eng.publish_copy_pose(
+                                    slot,
+                                    copy.entity,
+                                    cache.header.skel,
+                                    remote.pose.topo_gen,
+                                    &cache.bind,
+                                    recon,
+                                    pose_step.blend_weight,
+                                );
+                            }
+                        } else {
+                            // All 31 network slots occupied: stay safely on TaskOnly.
+                            remote.pose.mode.reset();
+                            pose_step.mode = PoseMode::TaskOnly;
+                            pose_step.blend_weight = 0.0;
+                        }
+                    } else {
+                        // Hook engine unavailable: fall back cleanly to TaskOnly.
+                        remote.pose.release_slot_only(self.pose_engine.as_deref());
+                        remote.pose.mode.reset();
+                        pose_step.mode = PoseMode::TaskOnly;
+                        pose_step.blend_weight = 0.0;
+                    }
+                } else if remote.pose.slot.is_some() {
+                    remote.pose.release_slot_only(self.pose_engine.as_deref());
+                }
+
+                if pose_step.mode != remote.pose.last_mode_logged {
+                    let prev_logged = remote.pose.last_mode_logged;
+                    remote.pose.last_mode_logged = pose_step.mode;
+                    pose_log = Some(format!(
+                        "[players] pose mode for '{}' (#{player_id}): {prev_logged:?} -> {:?} (path={pose_path_label}, w={:.2}, slot={:?}, skels={}, bones={}, core_min={})",
+                        remote.name,
+                        pose_step.mode,
+                        pose_step.blend_weight,
+                        remote.pose.slot,
+                        remote.pose.skel_set.count,
+                        self.sampled_pose_scratch.bones.len(),
+                        CORE_BONE_COUNT,
+                    ));
+                }
+
+                if pose_sync_enabled {
+                    pose_sync_us_total =
+                        pose_sync_us_total.saturating_add(t_pose_rx.elapsed().as_micros() as u64);
+                }
+
+                let use_kinematic_root = pose_step.use_kinematic_root()
+                    && seat_decision.run_on_foot_movement()
+                    && !remote_is_dead;
+
                 // Discrete edges (jump/climb/vault/ragdoll/aim/stance/death); seat handled above.
                 // On first live observation after spawn, baseline takeoff/air flags from `target`
                 // so jumps/climbs that began before the copy spawned do not replay spuriously,
@@ -1697,6 +2371,8 @@ impl SyncModule for PlayerSyncModule {
                     ..RemotePedTarget::default()
                 });
                 let disc_opts = DiscreteApplyOptions {
+                    sync_jump: !use_kinematic_root,
+                    sync_ragdoll: !use_kinematic_root,
                     sync_vehicle_seat: false,
                     enable_unverified_natives: false,
                     ..DiscreteApplyOptions::default()
@@ -1729,23 +2405,97 @@ impl SyncModule for PlayerSyncModule {
                     ));
                 }
 
-                // On-foot locomotion movement within dedicated friend order budget.
+                // On-foot root motion:
+                // - `PoseDriven`: kinematic root placement on the exact same `t_play` target
+                //   (with physics frozen so gravity never fights jumps/climbs/vaults/ragdolls,
+                //   while `pelvis_delta_m` drives vertical hip shift inside the skeleton and the
+                //   copy's underlying task animation stays alive underneath).
+                // - `BlendingOut` / `TaskOnly`: unfreeze physics & hand straight back to
+                //   `apply_copy_movement` so the copy walks/runs smoothly as bones blend out.
                 if seat_decision.run_on_foot_movement() && !remote_is_dead {
-                    let mv = apply_copy_movement(
+                    if use_kinematic_root {
+                        if !remote.pose.ragdoll_disabled
+                            && set_ped_can_ragdoll(gt, &ped_ctx, copy.entity, false)
+                        {
+                            remote.pose.ragdoll_disabled = true;
+                        }
+                        if !remote.pose.phys_frozen
+                            && phys_freeze_entity(gt, &ped_ctx, copy.entity)
+                        {
+                            remote.pose.phys_frozen = true;
+                        }
+                        let want_no_col = dist_3d(local_pos, target.pos) < 1.2
+                            || target.discrete_flags.contains(DiscreteFlags::CLIMBING)
+                            || target.discrete_flags.contains(DiscreteFlags::VAULTING)
+                            || target.discrete_flags.contains(DiscreteFlags::RAGDOLL)
+                            || sampled_pose_ragdoll;
+                        if want_no_col != remote.pose.collision_disabled
+                            && set_entity_collision(gt, &ped_ctx, copy.entity, !want_no_col)
+                        {
+                            remote.pose.collision_disabled = want_no_col;
+                        }
+                        let here_pose = read_copy_pose(ped_slab, copy.entity, ctx.rvas);
+                        let w = pose_step.blend_weight.clamp(0.0, 1.0);
+                        let (place_pos, place_hdg) = if w < 0.999 {
+                            match here_pose {
+                                Some((hp, hh)) => (
+                                    vec3_lerp(hp, target.pos, w),
+                                    lerp_heading_deg(hh, target.heading_deg, w),
+                                ),
+                                None => (target.pos, target.heading_deg),
+                            }
+                        } else {
+                            (target.pos, target.heading_deg)
+                        };
+                        let handle = copy.ensure_script_handle(gt, &ped_ctx);
+                        let _ = place_ped_kinematic_root(
+                            gt,
+                            &ped_ctx,
+                            copy.entity,
+                            handle,
+                            here_pose.map(|(p, _)| p),
+                            place_pos,
+                            place_hdg,
+                        );
+                    } else {
+                        let was_pose_phys = remote.pose.phys_frozen
+                            || remote.pose.ragdoll_disabled
+                            || remote.pose.collision_disabled;
+                        if was_pose_phys {
+                            remote.pose.restore_physics(
+                                copy.entity,
+                                remote.hidden_for_vehicle,
+                                gt,
+                                &ped_ctx,
+                            );
+                            copy.walker.reset_handback();
+                        }
+                        let mv = apply_copy_movement(
+                            gt,
+                            &ped_ctx,
+                            copy,
+                            &target,
+                            &mut self.order_budget,
+                            ctx.dt_secs,
+                        );
+                        if let Some(reason) = mv.snapped {
+                            self.diag.teleports = self.diag.teleports.saturating_add(1);
+                            teleport_log = Some(format!(
+                                "[players] teleported copy {:#x} for '{}' (#{player_id}) err={:.2}m thresh={:.2}m ({reason:?})",
+                                copy.entity, remote.name, mv.err_m, mv.snap_threshold_m
+                            ));
+                        }
+                    }
+                } else if remote.pose.phys_frozen
+                    || remote.pose.ragdoll_disabled
+                    || remote.pose.collision_disabled
+                {
+                    remote.pose.restore_physics(
+                        copy.entity,
+                        remote.hidden_for_vehicle,
                         gt,
                         &ped_ctx,
-                        copy,
-                        &target,
-                        &mut self.order_budget,
-                        ctx.dt_secs,
                     );
-                    if let Some(reason) = mv.snapped {
-                        self.diag.teleports = self.diag.teleports.saturating_add(1);
-                        teleport_log = Some(format!(
-                            "[players] teleported copy {:#x} for '{}' (#{player_id}) err={:.2}m thresh={:.2}m ({reason:?})",
-                            copy.entity, remote.name, mv.err_m, mv.snap_threshold_m
-                        ));
-                    }
                 }
 
                 remote.prev_target = Some(target);
@@ -1766,6 +2516,15 @@ impl SyncModule for PlayerSyncModule {
                             outfit_hash,
                             item_count,
                         } => {
+                            // Unregister pose slot & invalidate skeleton cache BEFORE outfit swap.
+                            remote.pose.unregister_and_invalidate(
+                                self.pose_engine.as_deref(),
+                                copy_entity,
+                                remote.hidden_for_vehicle,
+                                Some(gt),
+                                Some(&ped_ctx),
+                                true,
+                            );
                             let res = apply_ped_outfit(gt, &ped_ctx, copy_entity, outfit_hash);
                             match res {
                                 OutfitApplyResult::Applied(_) => {
@@ -1808,6 +2567,17 @@ impl SyncModule for PlayerSyncModule {
                                 }
                             } else if let Some(worn) = read_worn_items(gt, &ped_ctx, copy_entity) {
                                 let plan = plan_dress(&want, &worn);
+                                if !plan.take_off.is_empty() || !plan.put_on.is_empty() {
+                                    // Unregister pose slot BEFORE mutating MetaPed items / clothing skeletons.
+                                    remote.pose.unregister_and_invalidate(
+                                        self.pose_engine.as_deref(),
+                                        copy_entity,
+                                        remote.hidden_for_vehicle,
+                                        Some(gt),
+                                        Some(&ped_ctx),
+                                        true,
+                                    );
+                                }
                                 if !plan.take_off.is_empty()
                                     && let Err(reason) = remove_ped_categories(
                                         gt,
@@ -1937,11 +2707,36 @@ impl SyncModule for PlayerSyncModule {
             if let Some(msg) = looks_log {
                 self.log_info(ctx.logger, msg);
             }
+            if let Some(msg) = pose_log {
+                self.log_info(ctx.logger, msg);
+            }
         }
 
-        // 7. Emit 5-second `sync_players` counters into `profile.log`.
+        // 7. Publish pose sync telemetry to the shared 5-second profiler and emit `sync_players`.
+        let copies_driven = self.active_pose_driven_copies();
+        let skin_hits = self
+            .pose_engine
+            .as_ref()
+            .map_or(0, |eng| eng.applied_calls());
+        crate::profiler::publish_pose_sync_frame(
+            pose_sync_us_total.min(u64::from(u32::MAX)) as u32,
+            copies_driven,
+            skin_hits,
+        );
         self.flush_diag_if_due(ctx.now, ctx.logger);
     }
+}
+
+/// Shortest-arc heading interpolation in degrees (`0..360`).
+#[inline]
+fn lerp_heading_deg(from_deg: f32, to_deg: f32, t: f32) -> f32 {
+    let mut delta = (to_deg - from_deg) % 360.0;
+    if delta > 180.0 {
+        delta -= 360.0;
+    } else if delta < -180.0 {
+        delta += 360.0;
+    }
+    (from_deg + delta * t.clamp(0.0, 1.0)).rem_euclid(360.0)
 }
 
 #[inline]
@@ -3939,5 +4734,246 @@ mod tests {
                 unhide_first: false,
             }
         );
+    }
+
+    #[test]
+    fn player_sync_pose_rx_drives_mode_transitions_vehicle_fallback_and_stale_timeout() {
+        use gottwoapples_mp_proto::{BoneRotation, RootPoseData, pose_flag};
+
+        crate::config::set_live_pose_sync(true);
+        let mut module = PlayerSyncModule::new(None);
+        let info = test_start_info(1);
+        module.on_session_start(&info);
+
+        let rvas = RvaTable::default();
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let session = SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: 1,
+            local_player_name: "Player1".into(),
+            ..SessionSnapshot::default()
+        };
+
+        let make_pose = |pose_seq: u16, ts_ms: u32, seated: bool| PlayerPoseMsg {
+            player_id: 2,
+            pose_seq,
+            sender_timestamp_ms: ts_ms,
+            model_hash: 0x6b13_b6b4_3f95_9856,
+            bone_set_id: 0x1234_5678,
+            flags: pose_flag::KEYFRAME
+                | if seated { pose_flag::SEATED } else { 0 },
+            root: RootPoseData {
+                pelvis_bind_z_mm: 950,
+                pelvis_delta_m: [0.0, 0.0, 0.25],
+                root_quat: [0.0, 0.0, 0.0, 1.0],
+            },
+            bones: vec![
+                BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0]),
+                BoneRotation::new(1, [0.0, 0.0, 0.1, 0.9949874]),
+            ],
+            clothing_parts: Vec::new(),
+        };
+
+        let t0 = Instant::now();
+        // 1. Pose arrives even BEFORE first PlayerState -> buffered and attached on state arrival.
+        module.on_message(&InboundMsg::PlayerPose {
+            seq: 1,
+            timestamp_ms: 1000,
+            msg: make_pose(1, 1000, false),
+        });
+        assert_eq!(module.diag().poses_in, 0, "buffered until PlayerState creates remote");
+
+        let on_foot = make_on_foot_state([10.0, 20.0, 5.0], [1.5, 0.0, 0.0], 90.0);
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 1000,
+            msg: PlayerStateMsg {
+                player_id: 2,
+                state: on_foot,
+            },
+        });
+        assert_eq!(module.diag().poses_in, 1, "buffered pose flushed into PoseTrack");
+
+        // Tick 1 (dt = 75 ms): transitions TaskOnly -> PoseDriven at ~0.5 blend weight.
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t0 + Duration::from_millis(75),
+            dt_secs: 0.075,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::PoseDriven));
+        let w1 = module.remote_pose_blend_weight(2).unwrap();
+        assert!((w1 - 0.5).abs() < 0.02, "expected ~0.5 ramp after 75 ms, got {w1}");
+        assert!(!module.pose_engine_attached(), "headless tick must install zero hooks");
+
+        // Tick 2 (+75 ms with fresh pose): reaches full 1.0 blend weight.
+        module.on_message(&InboundMsg::PlayerPose {
+            seq: 2,
+            timestamp_ms: 1150,
+            msg: make_pose(2, 1150, false),
+        });
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t0 + Duration::from_millis(150),
+            dt_secs: 0.075,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::PoseDriven));
+        assert!((module.remote_pose_blend_weight(2).unwrap() - 1.0).abs() < 1e-4);
+
+        // 2. Entering a vehicle immediately falls back to TaskOnly (Phase 4 out of scope).
+        let mut entering_veh = on_foot;
+        entering_veh.state_id = PlayerDiscreteState::EnteringVehicle;
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 2,
+            timestamp_ms: 1200,
+            msg: PlayerStateMsg {
+                player_id: 2,
+                state: entering_veh,
+            },
+        });
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t0 + Duration::from_millis(200),
+            dt_secs: 0.050,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::TaskOnly));
+        assert_eq!(module.remote_pose_blend_weight(2), Some(0.0));
+
+        // 3. Back on foot with fresh poses -> ramps back to PoseDriven, then > 250 ms silence
+        //    transitions to BlendingOut and finishes back at TaskOnly.
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 3,
+            timestamp_ms: 1300,
+            msg: PlayerStateMsg {
+                player_id: 2,
+                state: on_foot,
+            },
+        });
+        module.on_message(&InboundMsg::PlayerPose {
+            seq: 3,
+            timestamp_ms: 1300,
+            msg: make_pose(3, 1300, false),
+        });
+        let t_resume = module.last_tick_now.unwrap().max(Instant::now()) + Duration::from_millis(160);
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t_resume,
+            dt_secs: 0.160,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::PoseDriven));
+
+        // Wait 300 ms (> 250 ms stale timeout) with no new pose -> BlendingOut.
+        let t_stale = t_resume + Duration::from_millis(300);
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t_stale,
+            dt_secs: 0.075,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::BlendingOut));
+        assert!(module.remote_pose_blend_weight(2).unwrap() < 0.6);
+
+        // Another 100 ms -> fade finishes at TaskOnly.
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t_stale + Duration::from_millis(100),
+            dt_secs: 0.100,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::TaskOnly));
+        assert_eq!(module.remote_pose_blend_weight(2), Some(0.0));
+
+        module.on_session_end("test done");
+        world::clear();
+    }
+
+    #[test]
+    fn player_sync_pose_disabled_installs_zero_hooks_and_ignores_pose_packets() {
+        use gottwoapples_mp_proto::{BoneRotation, RootPoseData, pose_flag};
+
+        crate::config::set_live_pose_sync(false);
+        let mut module = PlayerSyncModule::new(None);
+        let mut info = test_start_info(1);
+        info.negotiated_caps &= !caps::PED_POSE;
+        module.on_session_start(&info);
+
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 1000,
+            msg: PlayerStateMsg {
+                player_id: 2,
+                state: make_on_foot_state([10.0, 20.0, 5.0], [0.0; 3], 0.0),
+            },
+        });
+        module.on_message(&InboundMsg::PlayerPose {
+            seq: 1,
+            timestamp_ms: 1000,
+            msg: PlayerPoseMsg {
+                player_id: 2,
+                pose_seq: 1,
+                sender_timestamp_ms: 1000,
+                model_hash: 0x6b13_b6b4_3f95_9856,
+                bone_set_id: 7,
+                flags: pose_flag::KEYFRAME,
+                root: RootPoseData::default(),
+                bones: vec![BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0])],
+                clothing_parts: Vec::new(),
+            },
+        });
+
+        assert_eq!(module.diag().poses_in, 0);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::TaskOnly));
+        assert!(!module.pose_engine_attached());
+        assert!(!crate::pose::has_installed_pose_hooks());
+
+        crate::config::set_live_pose_sync(true);
+        module.on_session_end("test done");
+        world::clear();
     }
 }

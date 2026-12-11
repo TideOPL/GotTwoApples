@@ -40,6 +40,14 @@ pub const MAX_SKELETON_BONES: usize = 1536;
 /// Maximum base-body (`part0`) bone count supported by [`LocalPoseFrame`] (`part0_bones <= 1024`).
 pub const MAX_PART0_BONES: usize = 1024;
 
+/// Maximum number of sparse `part0` bones selected for networked same-model `PlayerPoseMsg`
+/// transmission. Chosen so even a full keyframe on a worst-case 1024-bone skeleton (128 B
+/// bitmask) fits inside `MAX_PACKET_SIZE = 1200 B`: `53 + 3 + 128 + 168 * 6 = 1192 B <= 1200 B`.
+pub const MAX_NETWORK_PART0_BONES: usize = 168;
+
+/// Canonical palette index of `SKEL_Head`.
+pub const PALETTE_IDX_HEAD: usize = 11;
+
 /// Canonical palette index of `SKEL_L_Foot`.
 pub const PALETTE_IDX_L_FOOT: usize = 22;
 
@@ -1175,12 +1183,17 @@ pub struct ClothingBoneMap {
     pub total_parts: u16,
 }
 
-/// Builds a [`ClothingBoneMap`] matching destination MetaPed clothing sub-skeleton parts against
-/// source clothing parts by optional `(part, tag)` plus topological parent & bind-pose TRS
-/// signature (`< 5 mm` local bind position and `< 2°` local bind rotation).
+/// Builds a [`ClothingBoneMap`] mapping destination MetaPed clothing sub-skeleton bones
+/// (`dst.part0_bones..dst.total_bones`) to source clothing bones.
 ///
-/// Only parts with `>= 80%` bone coverage are treated as matching parts; any unmatched part falls
-/// back cleanly to rigid attachment (`obj_attach_new * inv(obj_attach_rest) * obj_clothing_rest`).
+/// **Safety rule (default LIVE-relative reattach):**
+/// - Every clothing bone defaults to `dst_to_src[d] = -1` so the pose applier reattaches it from
+///   the copy's own pre-override pose (`rel = inv(copy_orig_obj[parent]) * copy_orig_obj[bone]`,
+///   re-applied under the overridden parent). This works cleanly regardless of clothing part load
+///   order, slot aliasing, or collapsed parent bones.
+/// - Source clothing local TRS is ONLY copied when BOTH `src_tags` and `dst_tags` are provided
+///   **and** the bone's entire parent tag chain up to its matched `part0` attach bone is verified
+///   identical (with `>= 80%` verified coverage across the part and no cross-part mixing).
 pub fn build_clothing_bone_map(
     src: &SkeletonBindModel,
     dst: &SkeletonBindModel,
@@ -1208,6 +1221,18 @@ pub fn build_clothing_bone_map(
     }
 
     let dst_cloth_total = dst_nb.saturating_sub(dst_p0);
+    let (Some(stags), Some(dtags)) = (src_tags, dst_tags) else {
+        // Without verified bone tags on both skeletons, default EVERY clothing bone to
+        // LIVE-relative reattach (`dst_to_src[d] = -1`).
+        return ClothingBoneMap {
+            dst_to_src,
+            copied_clothing_bones: 0,
+            rigid_clothing_bones: dst_cloth_total,
+            matched_parts: 0,
+            total_parts: dst.part_count,
+        };
+    };
+
     if dst_cloth_total == 0 || src_nb <= src_p0 {
         return ClothingBoneMap {
             dst_to_src,
@@ -1218,39 +1243,58 @@ pub fn build_clothing_bone_map(
         };
     }
 
-    // Precompute source clothing local bind TRS `(q_bind_local, v_bind_local, valid)` once.
-    let mut src_q_loc = vec![QUAT_IDENTITY; src_nb];
-    let mut src_v_loc = vec![[0.0f32; 3]; src_nb];
-    let mut src_loc_valid = vec![false; src_nb];
-    for s in src_p0..src_nb {
-        let sp = src.parents[s] as i32;
-        if sp >= 0 && (sp as usize) < src_nb && sp != s as i32 {
-            let spu = sp as usize;
-            src_loc_valid[s] = src.bind_valid[s] && src.bind_valid[spu];
-            src_q_loc[s] = quat_normalize(quat_mul(
-                quat_conj(src.q_bind_obj[spu]),
-                src.q_bind_obj[s],
-            ));
-            src_v_loc[s] = quat_rot_inv(
-                src.q_bind_obj[spu],
-                vec3_sub(src.p_bind_obj[s], src.p_bind_obj[spu]),
-            );
-        }
-    }
-
-    let identical_sub_topology = part0_skeletons_match(src, dst)
-        && src_nb == dst_nb
-        && src.parents[src_p0..src_nb] == dst.parents[dst_p0..dst_nb];
-
     let mut src_claimed = vec![false; src_nb];
-
-    const MAX_BIND_POS_ERR_M: f32 = 0.005;
-    const MAX_BIND_ROT_ERR_DEG: f32 = 2.0;
 
     // Track which source clothing part each destination clothing part has bound to, so `(part, tag)`
     // matches never cross-match a generic tag name from a different clothing part.
     let dst_pc = dst.part_count as usize;
     let mut dst_part_to_src_part = vec![0u16; dst_pc + 1];
+
+    // Verify that walking `(d -> parent -> ... -> part0 attach)` and `(s -> parent -> ... -> part0
+    // attach)` produces an identical non-zero clothing tag chain terminating at the exact same
+    // matched `part0` attach bone.
+    let parent_tag_chain_identical =
+        |mut cur_d: usize, mut cur_s: usize, map: &[i16]| -> bool {
+            for _ in 0..64 {
+                let d_in_cloth = cur_d >= dst_p0;
+                let s_in_cloth = cur_s >= src_p0;
+                if d_in_cloth != s_in_cloth {
+                    return false;
+                }
+                if !d_in_cloth {
+                    // Reached `part0` attach bone: must be the matched `part0` bone, and if both
+                    // tag slices provide a non-zero tag for it, those tags must also match.
+                    if map.get(cur_d).copied().unwrap_or(-1) != cur_s as i16 {
+                        return false;
+                    }
+                    let dt = dtags.get(cur_d).copied().unwrap_or(0);
+                    let st = stags.get(cur_s).copied().unwrap_or(0);
+                    if dt != 0 && st != 0 && dt != st {
+                        return false;
+                    }
+                    return true;
+                }
+                let dt = dtags.get(cur_d).copied().unwrap_or(0);
+                let st = stags.get(cur_s).copied().unwrap_or(0);
+                if dt == 0 || dt != st {
+                    return false;
+                }
+                let dp = dst.parents[cur_d] as i32;
+                let sp = src.parents[cur_s] as i32;
+                if dp < 0
+                    || (dp as usize) >= dst_nb
+                    || dp == cur_d as i32
+                    || sp < 0
+                    || (sp as usize) >= src_nb
+                    || sp == cur_s as i32
+                {
+                    return false;
+                }
+                cur_d = dp as usize;
+                cur_s = sp as usize;
+            }
+            false
+        };
 
     // Walk destination bones in topological order so every clothing bone's parent is already
     // resolved in `dst_to_src`.
@@ -1271,90 +1315,30 @@ pub fn build_clothing_bone_map(
         let d_pid = dst.part_indices[d] as usize;
         let bound_src_part = dst_part_to_src_part.get(d_pid).copied().unwrap_or(0);
 
-        let d_tag = dst_tags
-            .and_then(|t| t.get(d).copied())
-            .filter(|&tag| tag != 0);
+        let d_tag = dtags.get(d).copied().unwrap_or(0);
+        if d_tag == 0 {
+            continue;
+        }
 
-        // 1) Exact `(part, tag)` match under the same matched parent (when bone tags are available).
-        if let (Some(dt), Some(stags)) = (d_tag, src_tags)
-            && let Some(s) = (src_p0..src_nb).find(|&s| {
-                !src_claimed[s]
-                    && src.parents[s] == sp
-                    && (bound_src_part == 0 || src.part_indices[s] == bound_src_part)
-                    && stags.get(s).copied().unwrap_or(0) == dt
-            })
-        {
+        // Source local TRS is ONLY allowed when the entire parent tag chain up to the matched
+        // `part0` attach bone is verified identical within the bound clothing part.
+        if let Some(s) = (src_p0..src_nb).find(|&s| {
+            !src_claimed[s]
+                && src.parents[s] == sp
+                && (bound_src_part == 0 || src.part_indices[s] == bound_src_part)
+                && stags.get(s).copied().unwrap_or(0) == d_tag
+                && parent_tag_chain_identical(d, s, &dst_to_src)
+        }) {
             src_claimed[s] = true;
             dst_to_src[d] = s as i16;
             if d_pid > 0 && d_pid <= dst_pc && dst_part_to_src_part[d_pid] == 0 {
                 dst_part_to_src_part[d_pid] = src.part_indices[s];
             }
-            continue;
-        }
-
-        // 2) Fast path: identical slot index `s == d` under the same matched parent.
-        if d >= src_p0
-            && d < src_nb
-            && !src_claimed[d]
-            && src.parents[d] == sp
-            && (bound_src_part == 0 || src.part_indices[d] == bound_src_part)
-        {
-            let bind_ok = if entry.has_valid_bind && src_loc_valid[d] {
-                vec3_dist(entry.v_bind_local, src_v_loc[d]) <= MAX_BIND_POS_ERR_M
-                    && quat_angle_deg(entry.q_bind_local, src_q_loc[d]) <= MAX_BIND_ROT_ERR_DEG
-            } else {
-                // If `inv_bind_sub` was unavailable on either ped, allow fast 1:1 match only when
-                // the entire clothing sub-skeleton parent layout is identical.
-                identical_sub_topology
-            };
-            if bind_ok {
-                src_claimed[d] = true;
-                dst_to_src[d] = d as i16;
-                if d_pid > 0 && d_pid <= dst_pc && dst_part_to_src_part[d_pid] == 0 {
-                    dst_part_to_src_part[d_pid] = src.part_indices[d];
-                }
-                continue;
-            }
-        }
-
-        // 3) General reordered / partial-overlap search by bind-local TRS signature.
-        if entry.has_valid_bind {
-            let mut best_s: Option<usize> = None;
-            let mut best_score = f32::INFINITY;
-            for s in src_p0..src_nb {
-                if src_claimed[s]
-                    || src.parents[s] != sp
-                    || (bound_src_part != 0 && src.part_indices[s] != bound_src_part)
-                    || !src_loc_valid[s]
-                {
-                    continue;
-                }
-                let p_err = vec3_dist(entry.v_bind_local, src_v_loc[s]);
-                if p_err > MAX_BIND_POS_ERR_M {
-                    continue;
-                }
-                let q_err = quat_angle_deg(entry.q_bind_local, src_q_loc[s]);
-                if q_err > MAX_BIND_ROT_ERR_DEG {
-                    continue;
-                }
-                let score = p_err * 200.0 + q_err;
-                if score < best_score {
-                    best_score = score;
-                    best_s = Some(s);
-                }
-            }
-            if let Some(s) = best_s {
-                src_claimed[s] = true;
-                dst_to_src[d] = s as i16;
-                if d_pid > 0 && d_pid <= dst_pc && dst_part_to_src_part[d_pid] == 0 {
-                    dst_part_to_src_part[d_pid] = src.part_indices[s];
-                }
-            }
         }
     }
 
     // Enforce part-level consistency: if a destination clothing part matched < 80% of its bones,
-    // clear its partial matches so the entire part falls back cleanly to rigid attach.
+    // clear its partial matches so the entire part falls back cleanly to LIVE-relative reattach.
     let pc = dst.part_count as usize;
     let mut part_total = vec![0usize; pc + 1];
     let mut part_matched = vec![0usize; pc + 1];
@@ -1496,6 +1480,382 @@ impl LocalPoseFrame {
         dst.local_pos.clear();
         dst.local_pos.extend_from_slice(&self.local_pos);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Networked Sparse `part0` Bone-Set Selection & Wire Encode/Decode Helpers
+// ---------------------------------------------------------------------------
+
+/// Deterministic, ancestor-closed sparse subset of `part0` bone indices (`< 1024`) selected from
+/// a [`SkeletonBindModel`] for networked same-model `PlayerPoseMsg` streaming.
+///
+/// - Both sender and receiver on the same model derive the exact same [`Self::bone_set_id`] from
+///   their `part0` skeleton topology (`part0_bones`, `parents[..part0_bones]`, `palette_bone_idx`).
+/// - [`Self::bone_indices`] is sorted strictly ascending and ancestor-closed (every selected bone's
+///   parent is also selected), guaranteeing single-pass capture of `<= MAX_NETWORK_PART0_BONES`
+///   bones with zero missing intermediate links in spine, neck, limb, or finger chains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part0BoneSet {
+    /// Deterministic FNV-1a fingerprint of the `part0` topology (`>= 2`, never `0` or
+    /// `POSE_BONE_SET_PALETTE_V1 = 1`).
+    pub bone_set_id: u32,
+    /// Strictly ascending raw `part0` bone indices (`len <= MAX_NETWORK_PART0_BONES`).
+    pub bone_indices: Vec<u16>,
+}
+
+impl Part0BoneSet {
+    /// Computes the deterministic `part0` topology fingerprint (`>= 2`).
+    pub fn fingerprint_part0(bind: &SkeletonBindModel) -> u32 {
+        let p0 = bind.part0_bones.min(bind.parents.len()).min(MAX_PART0_BONES);
+        let mut h: u32 = 0x811C_9DC5;
+        let mix = |h: &mut u32, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u32::from(b);
+                *h = h.wrapping_mul(0x0100_0193);
+            }
+        };
+        mix(&mut h, b"G2A_PART0_V1");
+        mix(&mut h, &(p0 as u32).to_le_bytes());
+        for &p in &bind.parents[..p0] {
+            mix(&mut h, &p.to_le_bytes());
+        }
+        for &pal in &bind.palette_bone_idx {
+            mix(&mut h, &pal.to_le_bytes());
+        }
+        // Reserve `0` (unset) and `1` (`POSE_BONE_SET_PALETTE_V1`).
+        if h <= 1 { 2 } else { h }
+    }
+
+    /// Deterministically selects an ancestor-closed sparse subset of `part0` bones up to
+    /// `max_bones.min(MAX_NETWORK_PART0_BONES)`:
+    /// 1. All mapped `POSE_PALETTE_V1` bones (core body + neck + fingers) + all their ancestors.
+    /// 2. Non-leaf body bones (bones with at least one `part0` child, excluding strict descendants
+    ///    of `SKEL_Head` so facial rig bones do not displace body/limb twist & corrective joints).
+    /// 3. Remaining shallow non-head body bones until the budget is reached.
+    pub fn from_bind_with_cap(bind: &SkeletonBindModel, max_bones: usize) -> Self {
+        let p0 = bind.part0_bones.min(bind.parents.len()).min(MAX_PART0_BONES);
+        let cap = max_bones.min(MAX_NETWORK_PART0_BONES).min(p0);
+        let bone_set_id = Self::fingerprint_part0(bind);
+        if p0 == 0 || cap == 0 {
+            return Self {
+                bone_set_id,
+                bone_indices: Vec::new(),
+            };
+        }
+
+        let mut selected = vec![false; p0];
+        let mut count = 0usize;
+
+        let collect_chain = |start: usize, selected: &[bool], out: &mut Vec<usize>| {
+            out.clear();
+            let mut cur = start;
+            for _ in 0..64 {
+                if cur >= p0 || selected[cur] || out.contains(&cur) {
+                    break;
+                }
+                out.push(cur);
+                let p = bind.parents[cur] as i32;
+                if p < 0 || (p as usize) >= p0 || p == cur as i32 {
+                    break;
+                }
+                cur = p as usize;
+            }
+        };
+
+        let mut chain = Vec::with_capacity(32);
+
+        // Priority 1: all mapped canonical palette bones + every ancestor along their chain.
+        for &b_raw in &bind.palette_bone_idx {
+            if b_raw >= 0 && (b_raw as usize) < p0 {
+                collect_chain(b_raw as usize, &selected, &mut chain);
+                if count + chain.len() <= cap {
+                    for &b in &chain {
+                        selected[b] = true;
+                        count += 1;
+                    }
+                }
+            }
+        }
+
+        // Precompute depth, head-descendant flag, and non-leaf flag over `0..p0`.
+        let head_idx = bind.palette_bone_idx[PALETTE_IDX_HEAD];
+        let mut depth = vec![0u16; p0];
+        let mut is_head_desc = vec![false; p0];
+        let mut has_child = vec![false; p0];
+        for b in 0..p0 {
+            let p = bind.parents[b] as i32;
+            if p >= 0 && (p as usize) < p0 && p != b as i32 {
+                has_child[p as usize] = true;
+            }
+            let mut cur = b;
+            let mut d = 0u16;
+            for _ in 0..64 {
+                let cp = bind.parents[cur] as i32;
+                if cp < 0 || (cp as usize) >= p0 || cp == cur as i32 {
+                    break;
+                }
+                d += 1;
+                if head_idx >= 0 && cp == head_idx as i32 {
+                    is_head_desc[b] = true;
+                }
+                cur = cp as usize;
+            }
+            depth[b] = d;
+        }
+
+        // Priority 2: non-leaf body bones (excluding strict facial descendants of SKEL_Head).
+        let mut prio2: Vec<usize> = (0..p0)
+            .filter(|&b| !selected[b] && !is_head_desc[b] && has_child[b])
+            .collect();
+        prio2.sort_by_key(|&b| (depth[b], b));
+        for b in prio2 {
+            if count >= cap {
+                break;
+            }
+            collect_chain(b, &selected, &mut chain);
+            if !chain.is_empty() && count + chain.len() <= cap {
+                for &idx in &chain {
+                    selected[idx] = true;
+                    count += 1;
+                }
+            }
+        }
+
+        // Priority 3: remaining shallow non-head body bones.
+        if count < cap {
+            let mut prio3: Vec<usize> = (0..p0)
+                .filter(|&b| !selected[b] && !is_head_desc[b])
+                .collect();
+            prio3.sort_by_key(|&b| (depth[b], b));
+            for b in prio3 {
+                if count >= cap {
+                    break;
+                }
+                collect_chain(b, &selected, &mut chain);
+                if !chain.is_empty() && count + chain.len() <= cap {
+                    for &idx in &chain {
+                        selected[idx] = true;
+                        count += 1;
+                    }
+                }
+            }
+        }
+
+        let bone_indices: Vec<u16> = (0..p0)
+            .filter(|&b| selected[b])
+            .map(|b| b as u16)
+            .collect();
+
+        Self {
+            bone_set_id,
+            bone_indices,
+        }
+    }
+
+    /// Selects the default sparse `part0` bone set (up to [`MAX_NETWORK_PART0_BONES`]).
+    #[inline]
+    pub fn from_bind(bind: &SkeletonBindModel) -> Self {
+        Self::from_bind_with_cap(bind, MAX_NETWORK_PART0_BONES)
+    }
+}
+
+/// Captures sparse parent-relative local rotations for `bone_set` plus `(pelvis_bind_z_mm,
+/// pelvis_delta_m, root_quat)` from live object-space transforms (`src_obj_bones`, `src_valid`),
+/// reusing `out_bones` with zero steady-state allocations.
+///
+/// Root tilt (`root_tilt`) is folded into root-level bone rotations and `pelvis_delta_m` so
+/// ragdolls, swims, dives, and climbs reproduce 3D orientation accurately while `CEntity` remains
+/// upright at interpolated `(pos, heading)`.
+pub fn capture_part0_sparse_rotations_into(
+    src_bind: &SkeletonBindModel,
+    bone_set: &Part0BoneSet,
+    src_obj_bones: &[BoneTransform],
+    src_valid: &[bool],
+    root_tilt: Quat,
+    out_bones: &mut Vec<(u16, Quat)>,
+) -> Option<(u16, Vec3, Quat)> {
+    let p0 = src_bind
+        .part0_bones
+        .min(src_obj_bones.len())
+        .min(src_valid.len())
+        .min(src_bind.parents.len())
+        .min(MAX_PART0_BONES);
+    if p0 < MIN_HUMANOID_CORE_BONES {
+        return None;
+    }
+
+    let tilt = quat_normalize(root_tilt);
+    out_bones.clear();
+    if out_bones.capacity() < bone_set.bone_indices.len() {
+        out_bones.reserve(bone_set.bone_indices.len() - out_bones.capacity());
+    }
+
+    for &b_u16 in &bone_set.bone_indices {
+        let b = b_u16 as usize;
+        if b >= p0 || !src_valid[b] {
+            continue;
+        }
+        let qb = quat_normalize(src_obj_bones[b].quat);
+        let p = src_bind.parents[b] as i32;
+        let lq = if p >= 0 && (p as usize) < p0 && p != b as i32 {
+            let pu = p as usize;
+            if !src_valid[pu] {
+                continue;
+            }
+            let qp = quat_normalize(src_obj_bones[pu].quat);
+            quat_normalize(quat_mul(quat_conj(qp), qb))
+        } else {
+            quat_normalize(quat_mul(tilt, qb))
+        };
+        out_bones.push((b_u16, lq));
+    }
+
+    if out_bones.len() < MIN_HUMANOID_CORE_BONES {
+        return None;
+    }
+
+    let pelvis_bind_z_mm = (src_bind.pelvis_bind_z * 1000.0)
+        .round()
+        .clamp(400.0, 3000.0) as u16;
+
+    // Prefer `SKEL_ROOT` for `pelvis_delta_m` because in GTA VI `SKEL_Pelvis` and `SKEL_Spine_Root`
+    // are siblings both parented to `SKEL_ROOT` with `local_pos = [0, 0, 0]`.
+    let root_b = src_bind.root_bone_idx;
+    let pelvis_b = src_bind.pelvis_bone_idx;
+    let (raw_delta, root_quat) = if root_b >= 0
+        && (root_b as usize) < p0
+        && src_valid[root_b as usize]
+    {
+        let ru = root_b as usize;
+        let rp = quat_rot(tilt, src_obj_bones[ru].pos);
+        let rq = quat_normalize(quat_mul(tilt, quat_normalize(src_obj_bones[ru].quat)));
+        (vec3_sub(rp, src_bind.root_bind_pos), rq)
+    } else if pelvis_b >= 0 && (pelvis_b as usize) < p0 && src_valid[pelvis_b as usize] {
+        let pu = pelvis_b as usize;
+        let pp = quat_rot(tilt, src_obj_bones[pu].pos);
+        let pq = quat_normalize(quat_mul(tilt, quat_normalize(src_obj_bones[pu].quat)));
+        (vec3_sub(pp, src_bind.pelvis_bind_pos), pq)
+    } else {
+        return None;
+    };
+
+    let pelvis_delta_m = [
+        if raw_delta[0].is_finite() { raw_delta[0].clamp(-16.0, 16.0) } else { 0.0 },
+        if raw_delta[1].is_finite() { raw_delta[1].clamp(-16.0, 16.0) } else { 0.0 },
+        if raw_delta[2].is_finite() { raw_delta[2].clamp(-16.0, 16.0) } else { 0.0 },
+    ];
+
+    Some((pelvis_bind_z_mm, pelvis_delta_m, root_quat))
+}
+
+/// Decodes a same-model sparse `part0` bone list + `pelvis_delta_m` + `root_quat` into a reusable
+/// [`LocalPoseFrame`] for [`apply_exact_local_pose_pure`] / `PoseHookEngine::publish_exact_local_pose`.
+///
+/// All MetaPed clothing bones (`part0_bones..total_bones`) and any omitted `part0` bones remain
+/// unset (`valid == false`), so the applier automatically drives them via LIVE-relative reattach
+/// (`rel = inv(copy_orig_obj[parent]) * copy_orig_obj[bone]` re-applied under the overridden parent).
+pub fn decode_part0_sparse_into_local_pose(
+    dst_bind: &SkeletonBindModel,
+    pelvis_delta_m: Vec3,
+    root_quat: Quat,
+    has_root_quat: bool,
+    bones: &[(u16, Quat)],
+    out: &mut LocalPoseFrame,
+) -> bool {
+    let p0 = dst_bind.part0_bones.min(MAX_PART0_BONES);
+    if p0 < MIN_HUMANOID_CORE_BONES || bones.is_empty() {
+        return false;
+    }
+    let dst_nb = dst_bind.total_bones.min(MAX_SKELETON_BONES).max(p0);
+
+    out.part0_bones = p0;
+    out.total_bones = dst_nb;
+    out.root_bone_idx = dst_bind.root_bone_idx;
+    out.pelvis_bone_idx = dst_bind.pelvis_bone_idx;
+    out.root_pos = vec3_add(dst_bind.root_bind_pos, pelvis_delta_m);
+    out.has_root_pos = dst_bind.root_bone_idx >= 0;
+    out.pelvis_pos = vec3_add(dst_bind.pelvis_bind_pos, pelvis_delta_m);
+    out.pelvis_local_pos = [0.0; 3];
+    // When `SKEL_ROOT` is present, `SKEL_Pelvis` inherits `root_pos` cleanly via its live local
+    // offset (`[0, 0, 0]`); only apply `pelvis_pos` directly when `SKEL_ROOT` is absent.
+    out.has_pelvis_local_pos = dst_bind.root_bone_idx < 0;
+    out.valid_bits = [0u64; MAX_SKELETON_BONES / 64];
+    out.pos_valid_bits = [0u64; MAX_SKELETON_BONES / 64];
+    out.local_quats.clear();
+    out.local_quats.resize(dst_nb, QUAT_IDENTITY);
+    out.local_pos.clear();
+    out.local_pos.resize(dst_nb, [0.0; 3]);
+
+    let mut valid_count = 0usize;
+    for &(b_u16, q) in bones {
+        let b = b_u16 as usize;
+        if b < p0 {
+            out.local_quats[b] = quat_normalize(q);
+            out.set_valid(b);
+            valid_count += 1;
+        }
+    }
+
+    if has_root_quat
+        && dst_bind.root_bone_idx >= 0
+        && (dst_bind.root_bone_idx as usize) < p0
+        && !out.is_valid(dst_bind.root_bone_idx as usize)
+    {
+        let ru = dst_bind.root_bone_idx as usize;
+        out.local_quats[ru] = quat_normalize(root_quat);
+        out.set_valid(ru);
+        valid_count += 1;
+    }
+
+    valid_count >= MIN_HUMANOID_CORE_BONES
+}
+
+/// Encodes a [`CanonicalPose`] into a sorted `(palette_idx, quat)` wire bone list for the
+/// cross-model `POSE_BONE_SET_PALETTE_V1` fallback format.
+pub fn encode_canonical_to_wire_bones(pose: &CanonicalPose, out: &mut Vec<(u16, Quat)>) {
+    out.clear();
+    for k in 0..PALETTE_LEN {
+        if (pose.bone_mask & (1u64 << k)) != 0 {
+            out.push((k as u16, quat_normalize(pose.q_local[k])));
+        }
+    }
+}
+
+/// Decodes a cross-model `POSE_BONE_SET_PALETTE_V1` wire bone list into a [`CanonicalPose`]
+/// (`RetargetMode::RestNormalized`) ready for [`reconstruct_canonical_rotations`].
+pub fn decode_palette_wire_into_canonical_pose(
+    pelvis_bind_z_mm: u16,
+    pelvis_delta_m: Vec3,
+    root_quat: Quat,
+    has_root_quat: bool,
+    bones: &[(u16, Quat)],
+) -> CanonicalPose {
+    let mut pose = CanonicalPose {
+        mode: RetargetMode::RestNormalized,
+        bone_mask: 0,
+        pelvis_bind_z: (f32::from(pelvis_bind_z_mm) / 1000.0).max(0.4),
+        root_delta: pelvis_delta_m,
+        has_root_delta: true,
+        pelvis_delta: pelvis_delta_m,
+        pelvis_root_quat: if has_root_quat {
+            quat_normalize(root_quat)
+        } else {
+            QUAT_IDENTITY
+        },
+        q_local: [QUAT_IDENTITY; PALETTE_LEN],
+    };
+    for &(k_u16, q) in bones {
+        let k = k_u16 as usize;
+        if k < PALETTE_LEN {
+            let nq = quat_normalize(q);
+            pose.q_local[k] = nq;
+            pose.bone_mask |= 1u64 << k;
+            if k == PALETTE_IDX_PELVIS {
+                pose.pelvis_root_quat = nq;
+            }
+        }
+    }
+    pose
 }
 
 /// Captures a full-skeleton [`LocalPoseFrame`] mapped onto destination `dst_bind` using
@@ -3036,7 +3396,28 @@ mod tests {
             pal,
         );
 
-        let cmap = build_clothing_bone_map(&src_bind, &dst_bind, None, None);
+        // Supply verified parent tag chains for the shirt (`0xAA01 -> 0xAA02` on Spine1=10),
+        // while shorts (`0xBB01..`) and hat (`0xCC01..`) do not match.
+        let mut src_tags = vec![0u32; 20];
+        src_tags[16] = 0xBB01;
+        src_tags[17] = 0xBB02;
+        src_tags[18] = 0xAA01;
+        src_tags[19] = 0xAA02;
+
+        let mut dst_tags = vec![0u32; 20];
+        dst_tags[16] = 0xAA01;
+        dst_tags[17] = 0xAA02;
+        dst_tags[18] = 0xCC01;
+        dst_tags[19] = 0xCC02;
+
+        // Without verified tags, EVERY clothing bone defaults to LIVE-relative reattach.
+        let cmap_unverified = build_clothing_bone_map(&src_bind, &dst_bind, None, None);
+        assert_eq!(cmap_unverified.matched_parts, 0);
+        assert_eq!(cmap_unverified.copied_clothing_bones, 0);
+        assert_eq!(cmap_unverified.rigid_clothing_bones, 4);
+        assert!(cmap_unverified.dst_to_src[16..20].iter().all(|&m| m == -1));
+
+        let cmap = build_clothing_bone_map(&src_bind, &dst_bind, Some(&src_tags), Some(&dst_tags));
         assert_eq!(cmap.matched_parts, 1);
         assert_eq!(cmap.total_parts, 2);
         assert_eq!(cmap.copied_clothing_bones, 2);
@@ -3192,5 +3573,139 @@ mod tests {
         assert_eq!(cmap.dst_to_src[17], 19);
         assert_eq!(cmap.dst_to_src[18], 16);
         assert_eq!(cmap.dst_to_src[19], 17);
+    }
+
+    #[test]
+    fn clothing_defaults_to_live_relative_reattach_when_part_orders_differ() {
+        // Regression test for Beta 12 same-model clothing misalignment:
+        // Source wears [Shorts (16..18 on Pelvis=1), Shirt (18..20 on Spine1=10)].
+        // Copy wears [Shirt (16..18 on Spine1=10), Shorts (18..20 on Pelvis=1)] — swapped order,
+        // AND even if bone slots share similar bind geometry, without verified identical parent tag
+        // chains EVERY clothing bone must default to LIVE-relative reattach:
+        //   rel = inv(copy_orig_obj[parent]) * copy_orig_obj[bone]
+        // re-applied under the overridden parent!
+        let part0 = 16usize;
+        let base_parents = vec![-1i16, 0, 1, 2, 3, 1, 5, 6, 0, 8, 9, 10, 11, 12, 10, 14];
+        let base_lq = vec![QUAT_IDENTITY; part0];
+        let base_lp: Vec<Vec3> = (0..part0).map(|i| [0.0, 0.0, i as f32 * 0.05]).collect();
+        let mut pal = [-1i16; PALETTE_LEN];
+        pal[PALETTE_IDX_ROOT] = 0;
+        pal[PALETTE_IDX_PELVIS] = 1;
+        pal[2] = 8;
+        pal[3] = 9;
+        pal[4] = 10;
+
+        // Source: 16..18 = Shorts (parent 1, rotated differently), 18..20 = Shirt (parent 10).
+        let mut src_parents = base_parents.clone();
+        src_parents.extend_from_slice(&[1, 16, 10, 18]);
+        let mut src_lq = base_lq.clone();
+        src_lq.extend_from_slice(&[
+            quat_from_axis_angle([0.0, 0.0, 1.0], 0.9),
+            quat_from_axis_angle([1.0, 0.0, 0.0], 0.3),
+            quat_from_axis_angle([0.0, 1.0, 0.0], -0.7),
+            quat_from_axis_angle([0.0, 0.0, 1.0], 0.4),
+        ]);
+        let mut src_lp = base_lp.clone();
+        src_lp.extend_from_slice(&[
+            [0.12, -0.04, -0.05],
+            [0.0, 0.0, -0.22],
+            [0.0, 0.14, -0.02],
+            [0.02, 0.03, -0.25],
+        ]);
+        let src_rest = fk_from_local_trs(&src_parents, &src_lq, &src_lp);
+        let src_bind = SkeletonBindModel::build_with_part0(
+            part0,
+            src_parents.clone(),
+            src_rest.iter().map(|t| t.quat).collect(),
+            src_rest.iter().map(|t| t.pos).collect(),
+            pal,
+        );
+
+        // Copy: swapped part order — 16..18 = Shirt (parent 10), 18..20 = Shorts (parent 1).
+        let mut dst_parents = base_parents;
+        dst_parents.extend_from_slice(&[10, 16, 1, 18]);
+        let mut dst_lq = base_lq;
+        dst_lq.extend_from_slice(&[
+            quat_from_axis_angle([1.0, 0.0, 0.0], 0.25),
+            quat_from_axis_angle([0.0, 1.0, 0.0], -0.15),
+            quat_from_axis_angle([0.0, 0.0, 1.0], -0.35),
+            quat_from_axis_angle([1.0, 0.0, 0.0], 0.10),
+        ]);
+        let mut dst_lp = base_lp;
+        dst_lp.extend_from_slice(&[
+            [0.0, 0.11, -0.03],
+            [0.0, 0.02, -0.20],
+            [0.08, 0.01, -0.04],
+            [0.0, 0.0, -0.18],
+        ]);
+        let dst_rest = fk_from_local_trs(&dst_parents, &dst_lq, &dst_lp);
+        let dst_bind = SkeletonBindModel::build_with_part0(
+            part0,
+            dst_parents.clone(),
+            dst_rest.iter().map(|t| t.quat).collect(),
+            dst_rest.iter().map(|t| t.pos).collect(),
+            pal,
+        );
+
+        // 1) Without tags -> every clothing bone defaults to LIVE-relative reattach.
+        let cmap_none = build_clothing_bone_map(&src_bind, &dst_bind, None, None);
+        assert_eq!(cmap_none.copied_clothing_bones, 0);
+        assert_eq!(cmap_none.rigid_clothing_bones, 4);
+        assert_eq!(cmap_none.matched_parts, 0);
+
+        // Animate source torso twist + jump; keep copy in its own live idle pose.
+        let mut src_live_lq = src_lq.clone();
+        let mut src_live_lp = src_lp.clone();
+        src_live_lp[0] = [0.0, 0.0, 0.35];
+        src_live_lq[1] = quat_from_axis_angle([0.0, 0.0, 1.0], 0.4);
+        src_live_lq[10] = quat_from_axis_angle([0.0, 1.0, 0.0], 0.55);
+        let src_live = fk_from_local_trs(&src_parents, &src_live_lq, &src_live_lp);
+        let dst_live = dst_rest.clone();
+
+        let src_valid = vec![true; src_live.len()];
+        let mut frame = LocalPoseFrame::default();
+        assert!(capture_exact_local_pose_for_dst_into(
+            &src_bind,
+            &dst_bind,
+            Some(&cmap_none),
+            &src_live,
+            &src_valid,
+            QUAT_IDENTITY,
+            &mut frame,
+        ));
+        let applied = apply_exact_local_pose_pure(&dst_bind, &frame, &dst_live, 1.0);
+
+        // Verify EVERY clothing bone (shirt 16..18 on Spine1=10, shorts 18..20 on Pelvis=1)
+        // preserved its exact copy-side LIVE-relative transform under its overridden parent!
+        for &(d, attach) in &[(16usize, 10usize), (17, 10), (18, 1), (19, 1)] {
+            let delta_q = quat_mul(applied[attach].quat, quat_conj(dst_live[attach].quat));
+            let want_q = quat_normalize(quat_mul(delta_q, dst_live[d].quat));
+            let want_p = vec3_add(
+                applied[attach].pos,
+                quat_rot(delta_q, vec3_sub(dst_live[d].pos, dst_live[attach].pos)),
+            );
+            assert!(
+                quat_angle_deg(applied[d].quat, want_q) < 0.05,
+                "clothing bone {d} live-relative quat err"
+            );
+            assert!(
+                vec3_dist(applied[d].pos, want_p) < 1e-4,
+                "clothing bone {d} live-relative pos err"
+            );
+        }
+
+        // 2) With mismatched parent tag chain (child tag matches, but parent tag differs) ->
+        //    must STILL refuse LocalTrsCopy and fall back to LIVE-relative reattach!
+        let mut src_tags = vec![0u32; 20];
+        let mut dst_tags = vec![0u32; 20];
+        src_tags[18] = 0x1001;
+        src_tags[19] = 0x1002;
+        dst_tags[16] = 0x9999; // different parent tag!
+        dst_tags[17] = 0x1002; // same child tag, but broken parent tag chain!
+        let cmap_bad_chain =
+            build_clothing_bone_map(&src_bind, &dst_bind, Some(&src_tags), Some(&dst_tags));
+        assert_eq!(cmap_bad_chain.copied_clothing_bones, 0);
+        assert_eq!(cmap_bad_chain.dst_to_src[16], -1);
+        assert_eq!(cmap_bad_chain.dst_to_src[17], -1);
     }
 }

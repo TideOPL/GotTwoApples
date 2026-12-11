@@ -4,7 +4,7 @@
 //!
 //! When disabled, every recording entry point exits after a single relaxed `AtomicBool` load.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,33 @@ pub const DEFAULT_TITLE_IMAGE_SIZE: u64 = 0x1000_0000;
 /// Process-wide last observed title image base (updated from game-thread sync ticks)
 /// used as a fallback when an [`MpProfiler`] instance has not been given an explicit base.
 static GLOBAL_TITLE_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Pointer to the process-wide `'static` [`MpProfiler`] registered by `runtime.rs` so
+/// `PlayerSyncModule` can publish per-frame `pose_sync` counters with zero locks when disabled.
+static ACTIVE_PROFILER_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers the process-wide `'static` [`MpProfiler`] for lock-free game-thread telemetry hooks.
+#[inline]
+pub fn register_active_profiler(prof: &'static MpProfiler) {
+    ACTIVE_PROFILER_PTR.store(prof as *const MpProfiler as usize, Ordering::Release);
+}
+
+/// Publishes one frame's `pose_sync` telemetry (`us`, `copies_driven`, cumulative `skin_hits`,
+/// and optional fallback `poses_in`/`poses_out` deltas when `NetQueues` are not attached) to the
+/// active process-wide [`MpProfiler`]. Zero cost when profiling is disabled.
+#[inline]
+pub fn publish_pose_sync_frame(us: u32, copies_driven: u32, skin_hits_total: u64) {
+    let ptr = ACTIVE_PROFILER_PTR.load(Ordering::Acquire);
+    if ptr == 0 {
+        return;
+    }
+    // SAFETY: registered strictly from a `&'static MpProfiler` (`OnceLock` in `runtime.rs`).
+    let prof = unsafe { &*(ptr as *const MpProfiler) };
+    if !prof.is_enabled() {
+        return;
+    }
+    prof.record_pose_sync_frame(us, copies_driven, skin_hits_total);
+}
 
 /// Publishes the live title image base for profiler fault-address RVA formatting.
 #[inline]
@@ -64,6 +91,7 @@ struct ProfilerInner {
     sections: SectionTimers,
     sync_sections: Vec<(&'static str, TimingRing)>,
     pose_mirror: TimingRing,
+    pose_sync: TimingRing,
     frame_us: TimingRing,
     last_frame_at: Option<Instant>,
     window_start: Instant,
@@ -79,8 +107,16 @@ struct ProfilerInner {
     net_queues: Option<Arc<NetQueues>>,
     last_net_bytes_in: u64,
     last_net_bytes_out: u64,
+    last_net_poses_in: u64,
+    last_net_poses_out: u64,
+    last_net_pose_bytes_in: u64,
+    last_net_pose_bytes_out: u64,
     last_net_in_drops: u64,
     last_net_out_drops: u64,
+    pose_copies_driven: u32,
+    pose_copies_max: u32,
+    cur_pose_skin_hits: u64,
+    last_pose_skin_hits: u64,
     scene_role: &'static str,
     scene_peers: usize,
     scratch: Vec<u32>,
@@ -92,6 +128,7 @@ impl ProfilerInner {
             sections: SectionTimers::new(DEFAULT_RING_CAPACITY),
             sync_sections: Vec::new(),
             pose_mirror: TimingRing::new(DEFAULT_RING_CAPACITY),
+            pose_sync: TimingRing::new(DEFAULT_RING_CAPACITY),
             frame_us: TimingRing::new(DEFAULT_RING_CAPACITY),
             last_frame_at: None,
             window_start: now,
@@ -107,8 +144,16 @@ impl ProfilerInner {
             net_queues: None,
             last_net_bytes_in: 0,
             last_net_bytes_out: 0,
+            last_net_poses_in: 0,
+            last_net_poses_out: 0,
+            last_net_pose_bytes_in: 0,
+            last_net_pose_bytes_out: 0,
             last_net_in_drops: 0,
             last_net_out_drops: 0,
+            pose_copies_driven: 0,
+            pose_copies_max: 0,
+            cur_pose_skin_hits: 0,
+            last_pose_skin_hits: 0,
             scene_role: "idle",
             scene_peers: 0,
             scratch: Vec::with_capacity(DEFAULT_RING_CAPACITY),
@@ -127,6 +172,7 @@ impl ProfilerInner {
             ring.clear();
         }
         self.pose_mirror.clear();
+        self.pose_sync.clear();
         self.frame_us.clear();
         self.window_start = now;
         self.hitches = 0;
@@ -135,18 +181,39 @@ impl ProfilerInner {
         self.deferred = 0;
         self.last_veh_faults = veh_faults_now;
         self.last_log_drops = log_drops_now;
+        self.pose_copies_max = self.pose_copies_driven;
+        self.last_pose_skin_hits = self.cur_pose_skin_hits;
         if let Some(ns) = net_now {
             self.last_net_bytes_in = ns.bytes_in;
             self.last_net_bytes_out = ns.bytes_out;
+            self.last_net_poses_in = ns.poses_in;
+            self.last_net_poses_out = ns.poses_out;
+            self.last_net_pose_bytes_in = ns.pose_bytes_in;
+            self.last_net_pose_bytes_out = ns.pose_bytes_out;
             self.last_net_in_drops = ns.inbound_drops;
             self.last_net_out_drops = ns.outbound_drops;
         } else {
             self.last_net_bytes_in = 0;
             self.last_net_bytes_out = 0;
+            self.last_net_poses_in = 0;
+            self.last_net_poses_out = 0;
+            self.last_net_pose_bytes_in = 0;
+            self.last_net_pose_bytes_out = 0;
             self.last_net_in_drops = 0;
             self.last_net_out_drops = 0;
         }
     }
+}
+
+/// 5-second networked pose sync counters reported in `profile.log`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoseSyncWindowSummary {
+    pub poses_in: u64,
+    pub poses_out: u64,
+    pub pose_bytes_in: u64,
+    pub pose_bytes_out: u64,
+    pub copies_driven: u32,
+    pub skin_hits: u64,
 }
 
 /// 5-second network traffic and queue-depth delta reported in `profile.log`.
@@ -183,6 +250,8 @@ pub struct ProfileSummary {
     pub mp_net: Percentiles,
     pub mp_overlay: Percentiles,
     pub pose_mirror: Percentiles,
+    pub pose_sync: Percentiles,
+    pub pose_sync_window: PoseSyncWindowSummary,
     pub sync_sections: Vec<(&'static str, Percentiles)>,
     pub net_window: NetWindowSummary,
     pub reads: u64,
@@ -256,6 +325,26 @@ impl ProfileSummary {
                 self.pose_mirror.p99_ms(),
                 self.pose_mirror.max_ms(),
                 self.pose_mirror.count,
+            ));
+        }
+
+        let ps = self.pose_sync_window;
+        if self.pose_sync.count > 0
+            || ps.poses_in > 0
+            || ps.poses_out > 0
+            || ps.copies_driven > 0
+            || ps.skin_hits > 0
+        {
+            out.push_str(&format!(
+                "  | pose_sync(5s): poses_in {}, poses_out {}, copies {}, skin_hits {}, us/frame p50 {} / p95 {} / max {} (n={})\r\n",
+                ps.poses_in,
+                ps.poses_out,
+                ps.copies_driven,
+                ps.skin_hits,
+                self.pose_sync.p50_us,
+                self.pose_sync.p95_us,
+                self.pose_sync.max_us,
+                self.pose_sync.count,
             ));
         }
 
@@ -385,11 +474,19 @@ impl MpProfiler {
             if let Some(ns) = snap {
                 g.last_net_bytes_in = ns.bytes_in;
                 g.last_net_bytes_out = ns.bytes_out;
+                g.last_net_poses_in = ns.poses_in;
+                g.last_net_poses_out = ns.poses_out;
+                g.last_net_pose_bytes_in = ns.pose_bytes_in;
+                g.last_net_pose_bytes_out = ns.pose_bytes_out;
                 g.last_net_in_drops = ns.inbound_drops;
                 g.last_net_out_drops = ns.outbound_drops;
             } else {
                 g.last_net_bytes_in = 0;
                 g.last_net_bytes_out = 0;
+                g.last_net_poses_in = 0;
+                g.last_net_poses_out = 0;
+                g.last_net_pose_bytes_in = 0;
+                g.last_net_pose_bytes_out = 0;
                 g.last_net_in_drops = 0;
                 g.last_net_out_drops = 0;
             }
@@ -413,6 +510,21 @@ impl MpProfiler {
             return;
         };
         g.pose_mirror.push(us);
+    }
+
+    /// Records one Phase 3 networked pose-sync frame sample (`us`, active `copies_driven`, and
+    /// cumulative `skin_hits_total` from [`crate::pose::hooks::PoseHookEngine`]).
+    pub fn record_pose_sync_frame(&self, us: u32, copies_driven: u32, skin_hits_total: u64) {
+        if !self.is_enabled() {
+            return;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return;
+        };
+        g.pose_sync.push(us);
+        g.pose_copies_driven = copies_driven;
+        g.pose_copies_max = g.pose_copies_max.max(copies_driven);
+        g.cur_pose_skin_hits = skin_hits_total;
     }
 
     /// Records one `sync_<name>` module tick duration in microseconds (non-blocking `try_lock`).
@@ -595,6 +707,7 @@ impl MpProfiler {
             .ring(MpSection::Overlay)
             .percentiles_with_scratch(&mut scratch);
         let pose_mirror = g.pose_mirror.percentiles_with_scratch(&mut scratch);
+        let pose_sync = g.pose_sync.percentiles_with_scratch(&mut scratch);
         let sync_sections: Vec<(&'static str, Percentiles)> = g
             .sync_sections
             .iter()
@@ -622,21 +735,41 @@ impl MpProfiler {
         let drops_delta = log_drops_now.saturating_sub(g.last_log_drops);
 
         let net_snap = g.net_queues.as_ref().map(|q| q.stats_snapshot());
-        let net_window = if let Some(ns) = net_snap {
-            NetWindowSummary {
-                bytes_in: ns.bytes_in.saturating_sub(g.last_net_bytes_in),
-                bytes_out: ns.bytes_out.saturating_sub(g.last_net_bytes_out),
-                inbound_event_depth: ns.inbound_event_depth,
-                inbound_state_depth: ns.inbound_state_depth,
-                outbound_event_depth: ns.outbound_event_depth,
-                outbound_state_depth: ns.outbound_state_depth,
-                inbound_state_high_water: ns.inbound_state_high_water,
-                outbound_state_high_water: ns.outbound_state_high_water,
-                inbound_drops: ns.inbound_drops.saturating_sub(g.last_net_in_drops),
-                outbound_drops: ns.outbound_drops.saturating_sub(g.last_net_out_drops),
-            }
+        let (net_window, pose_sync_window) = if let Some(ns) = net_snap {
+            (
+                NetWindowSummary {
+                    bytes_in: ns.bytes_in.saturating_sub(g.last_net_bytes_in),
+                    bytes_out: ns.bytes_out.saturating_sub(g.last_net_bytes_out),
+                    inbound_event_depth: ns.inbound_event_depth,
+                    inbound_state_depth: ns.inbound_state_depth,
+                    outbound_event_depth: ns.outbound_event_depth,
+                    outbound_state_depth: ns.outbound_state_depth,
+                    inbound_state_high_water: ns.inbound_state_high_water,
+                    outbound_state_high_water: ns.outbound_state_high_water,
+                    inbound_drops: ns.inbound_drops.saturating_sub(g.last_net_in_drops),
+                    outbound_drops: ns.outbound_drops.saturating_sub(g.last_net_out_drops),
+                },
+                PoseSyncWindowSummary {
+                    poses_in: ns.poses_in.saturating_sub(g.last_net_poses_in),
+                    poses_out: ns.poses_out.saturating_sub(g.last_net_poses_out),
+                    pose_bytes_in: ns.pose_bytes_in.saturating_sub(g.last_net_pose_bytes_in),
+                    pose_bytes_out: ns.pose_bytes_out.saturating_sub(g.last_net_pose_bytes_out),
+                    copies_driven: g.pose_copies_max.max(g.pose_copies_driven),
+                    skin_hits: g.cur_pose_skin_hits.saturating_sub(g.last_pose_skin_hits),
+                },
+            )
         } else {
-            NetWindowSummary::default()
+            (
+                NetWindowSummary::default(),
+                PoseSyncWindowSummary {
+                    poses_in: 0,
+                    poses_out: 0,
+                    pose_bytes_in: 0,
+                    pose_bytes_out: 0,
+                    copies_driven: g.pose_copies_max.max(g.pose_copies_driven),
+                    skin_hits: g.cur_pose_skin_hits.saturating_sub(g.last_pose_skin_hits),
+                },
+            )
         };
 
         let summary = ProfileSummary {
@@ -656,6 +789,8 @@ impl MpProfiler {
             mp_net,
             mp_overlay,
             pose_mirror,
+            pose_sync,
+            pose_sync_window,
             sync_sections,
             net_window,
             reads: g.reads,
@@ -848,5 +983,34 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("pose_mirror").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn profiler_reports_pose_sync_counters_only_when_active() {
+        let dir = tempdir().expect("tempdir");
+        let log = LogHandle::start(dir.path().join("mp.log"), dir.path().join("profile.log"));
+        let prof = MpProfiler::new(true);
+        let queues = Arc::new(NetQueues::new());
+        prof.set_net_queues(Some(Arc::clone(&queues)));
+
+        // Window 1: idle (no poses, no copies, no samples) -> `pose_sync(5s)` omitted.
+        let t0 = Instant::now();
+        prof.maybe_flush(t0 + Duration::from_secs(6), &log);
+
+        // Window 2: record 2 copies driven, 640 skin hits, and 10 per-frame µs timings (40..=400 µs).
+        for i in 1..=10u32 {
+            prof.record_pose_sync_frame(i * 40, 2, u64::from(i) * 64);
+        }
+        prof.maybe_flush(t0 + Duration::from_secs(12), &log);
+        log.shutdown();
+
+        let text = std::fs::read_to_string(dir.path().join("profile.log")).expect("profile.log");
+        assert!(
+            text.contains(
+                "pose_sync(5s): poses_in 0, poses_out 0, copies 2, skin_hits 640, us/frame p50 200 / p95 400 / max 400 (n=10)"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("pose_sync(5s)").count(), 1, "{text}");
     }
 }
