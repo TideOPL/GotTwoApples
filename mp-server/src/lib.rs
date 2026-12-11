@@ -15,8 +15,11 @@
 
 pub mod config;
 pub mod heartbeat;
+pub mod intake;
 pub mod logging;
 pub mod registry;
+#[cfg(windows)]
+mod rio;
 pub mod server;
 pub mod session_events;
 pub mod tunnel;
@@ -26,7 +29,7 @@ pub mod ws;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,9 +37,11 @@ use std::time::{Duration, Instant};
 use gottwoapples_mp_proto::MAX_PACKET_SIZE;
 
 pub use config::{
-    Config, DEFAULT_MAX_PLAYERS, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS, DistanceCuller, PoseRelayTier,
-    PoseRelayTiers, RelayFilter, RelayFilterSlot,
+    Config, DEFAULT_MAX_PLAYERS, DEFAULT_MAX_POSE_SENDERS_PER_RECIPIENT, DEFAULT_PORT,
+    DEFAULT_TIMEOUT_SECS, DistanceCuller, PoseRelayTier, PoseRelayTiers, RelayFilter,
+    RelayFilterSlot, StateRelayTier, StateRelayTiers,
 };
+pub use intake::{BurstCoalescer, PacketIntake};
 pub use logging::{LogCallback, LogLevel, Logger};
 pub use registry::{EntityRegistry, LeaveTransferOutcome, TrackedEntity};
 pub use server::{Client, Datagram, Server, ServerInfo};
@@ -54,6 +59,103 @@ const MAINTENANCE_TICK: Duration = Duration::from_millis(20);
 const MIN_WIRE_BYTES: usize = 5;
 /// UDP socket read timeout so reader threads notice shutdown promptly.
 const UDP_READ_TIMEOUT: Duration = Duration::from_millis(50);
+/// Maximum datagrams drained per socket in a single non-blocking burst.
+const MAX_BURST_RECV: usize = 256;
+/// Target OS UDP send/receive buffer size (4 MB) to absorb 64-player bursts without blocking.
+#[cfg(windows)]
+const UDP_SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024;
+
+#[cfg(windows)]
+pub(crate) fn tune_udp_socket(sock: &UdpSocket) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+            lp_completion_routine: *mut c_void,
+        ) -> i32;
+    }
+    let raw = sock.as_raw_socket() as usize;
+    let buf_sz = UDP_SOCKET_BUF_BYTES;
+    let disable_connreset: i32 = 0;
+    let mut bytes_ret: u32 = 0;
+    unsafe {
+        let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, (&buf_sz as *const i32).cast(), 4);
+        let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&buf_sz as *const i32).cast(), 4);
+        let _ = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&disable_connreset as *const i32).cast(),
+            4,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn tune_udp_socket(_sock: &UdpSocket) {}
+
+#[cfg(windows)]
+fn wait_udp_readable(socks: &Sockets, timeout: Duration) {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct FdSet {
+        fd_count: u32,
+        fd_array: [usize; 64],
+    }
+    #[repr(C)]
+    struct Timeval {
+        tv_sec: i32,
+        tv_usec: i32,
+    }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn select(
+            nfds: i32,
+            readfds: *mut FdSet,
+            writefds: *mut FdSet,
+            exceptfds: *mut FdSet,
+            timeout: *const Timeval,
+        ) -> i32;
+    }
+    let mut fds = FdSet { fd_count: 0, fd_array: [0; 64] };
+    if let Some(ref s) = socks.v4 {
+        fds.fd_array[fds.fd_count as usize] = s.as_raw_socket() as usize;
+        fds.fd_count += 1;
+    }
+    if let Some(ref s) = socks.v6 {
+        fds.fd_array[fds.fd_count as usize] = s.as_raw_socket() as usize;
+        fds.fd_count += 1;
+    }
+    if fds.fd_count == 0 {
+        std::thread::sleep(timeout);
+        return;
+    }
+    let tv = Timeval {
+        tv_sec: timeout.as_secs().min(i32::MAX as u64) as i32,
+        tv_usec: timeout.subsec_micros() as i32,
+    };
+    unsafe {
+        let _ = select(0, &mut fds, std::ptr::null_mut(), std::ptr::null_mut(), &tv);
+    }
+}
 
 /// Internal control messages sent from [`ServerHandle`] to the server thread.
 enum Control {
@@ -63,12 +165,15 @@ enum Control {
 }
 
 struct Sockets {
+    // Declared BEFORE `v4` so Rust drops RIO handles/buffers before closing the socket.
+    #[cfg(windows)]
+    rio_v4: Option<rio::RioUdp>,
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
 }
 
 impl Sockets {
-    fn bind(port: u16) -> io::Result<(Self, u16)> {
+    fn bind(port: u16, use_rio: bool) -> io::Result<(Self, u16)> {
         // Bind IPv6 first: on Linux dual-stack sockets also serve IPv4, so a follow-up IPv4 bind
         // on the same port may return EADDRINUSE, which is expected and safe.
         let v6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)).ok();
@@ -76,26 +181,74 @@ impl Sockets {
             .as_ref()
             .and_then(|s| s.local_addr().ok())
             .map_or(port, |a| a.port());
-        let v4 = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p)) {
-            Ok(s) => Some(s),
-            Err(e) if v6.is_none() => return Err(e),
-            Err(_) => None,
+        #[cfg(windows)]
+        let (v4, rio_v4) = if use_rio {
+            match rio::bind_rio_ipv4(p) {
+                Ok((s, r)) => (Some(s), r),
+                Err(e) if v6.is_none() => return Err(e),
+                Err(_) => (None, None),
+            }
+        } else {
+            match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p)) {
+                Ok(s) => (Some(s), None),
+                Err(e) if v6.is_none() => return Err(e),
+                Err(_) => (None, None),
+            }
+        };
+        #[cfg(not(windows))]
+        let v4 = {
+            let _ = use_rio;
+            match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p)) {
+                Ok(s) => Some(s),
+                Err(e) if v6.is_none() => return Err(e),
+                Err(_) => None,
+            }
         };
         let p = v4
             .as_ref()
             .or(v6.as_ref())
             .and_then(|s| s.local_addr().ok())
             .map_or(p, |a| a.port());
-        Ok((Self { v4, v6 }, p))
+        if let Some(ref s) = v4 {
+            tune_udp_socket(s);
+        }
+        if let Some(ref s) = v6 {
+            tune_udp_socket(s);
+        }
+        Ok((
+            Self {
+                #[cfg(windows)]
+                rio_v4,
+                v4,
+                v6,
+            },
+            p,
+        ))
     }
 
-    fn send(&self, (addr, bytes): &Datagram) {
+    #[inline]
+    fn send_bytes(&mut self, addr: SocketAddr, bytes: &[u8]) {
+        #[cfg(windows)]
+        if let SocketAddr::V4(v4_addr) = addr
+            && let Some(ref mut rio) = self.rio_v4
+        {
+            let _ = rio.enqueue_tx(v4_addr, bytes);
+            return;
+        }
         let sock = match addr {
             SocketAddr::V4(_) => self.v4.as_ref().or(self.v6.as_ref()),
             SocketAddr::V6(_) => self.v6.as_ref(),
         };
         if let Some(s) = sock {
             let _ = s.send_to(bytes, addr);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        #[cfg(windows)]
+        if let Some(ref mut rio) = self.rio_v4 {
+            rio.flush_tx();
         }
     }
 }
@@ -112,6 +265,7 @@ pub struct ServerHandle {
     v4: bool,
     v6: bool,
     ctrl_tx: Sender<Control>,
+    intake: Arc<PacketIntake>,
     stop: Arc<AtomicBool>,
     tunnel: TunnelState,
     upnp: UpnpState,
@@ -125,11 +279,13 @@ pub struct ServerHandle {
 /// UDP socket binding happens synchronously before returning so port-in-use errors are surfaced
 /// immediately to the caller.
 pub fn start(cfg: Config) -> io::Result<ServerHandle> {
-    let (socks, port) = Sockets::bind(cfg.port)?;
+    let use_rio = !(cfg.tunnel || cfg.ws_bridge);
+    let (socks, port) = Sockets::bind(cfg.port, use_rio)?;
     let (v4, v6) = (socks.v4.is_some(), socks.v6.is_some());
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
     let (ws_tx, ws_rx) = mpsc::channel::<Option<u16>>();
     let stop = Arc::new(AtomicBool::new(false));
+    let intake = Arc::new(PacketIntake::new());
 
     let tunnel = TunnelState::new(if cfg.tunnel {
         TunnelStatus::Starting
@@ -160,6 +316,7 @@ pub fn start(cfg: Config) -> io::Result<ServerHandle> {
 
     let thread = {
         let stop = stop.clone();
+        let intake = intake.clone();
         let tunnel = tunnel.clone();
         let upnp = upnp.clone();
         let info_snapshot = info_snapshot.clone();
@@ -172,6 +329,7 @@ pub fn start(cfg: Config) -> io::Result<ServerHandle> {
                     socks,
                     port,
                     ctrl_rx,
+                    intake,
                     stop,
                     tunnel,
                     upnp,
@@ -193,6 +351,7 @@ pub fn start(cfg: Config) -> io::Result<ServerHandle> {
         v4,
         v6,
         ctrl_tx,
+        intake,
         stop,
         tunnel,
         upnp,
@@ -268,6 +427,7 @@ impl ServerHandle {
     /// Kicks a connected player by `player_id` with an optional human-readable reason.
     pub fn kick(&self, player_id: u16, reason: Option<String>) {
         let _ = self.ctrl_tx.send(Control::KickId { player_id, reason });
+        self.intake.wake();
     }
 
     /// Kicks a connected player by case-insensitive display name.
@@ -275,6 +435,7 @@ impl ServerHandle {
         let _ = self
             .ctrl_tx
             .send(Control::KickName { name: name.into(), reason });
+        self.intake.wake();
     }
 
     /// Returns `true` while the server loop thread is alive.
@@ -291,6 +452,7 @@ impl ServerHandle {
     fn shutdown(&mut self) -> io::Result<()> {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.ctrl_tx.send(Control::Stop);
+        self.intake.wake();
         match self.thread.take().map(JoinHandle::join) {
             Some(Ok(r)) => r,
             Some(Err(_)) => Err(io::Error::other("mp-server thread panicked")),
@@ -308,9 +470,10 @@ impl Drop for ServerHandle {
 #[allow(clippy::too_many_arguments)]
 fn serve(
     cfg: Config,
-    socks: Sockets,
+    mut socks: Sockets,
     port: u16,
     ctrl_rx: Receiver<Control>,
+    intake: Arc<PacketIntake>,
     stop: Arc<AtomicBool>,
     tunnel: TunnelState,
     upnp: UpnpState,
@@ -339,12 +502,9 @@ fn serve(
         None
     };
 
-    let socks = Arc::new(socks);
-    let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>();
-
     let enable_ws = cfg.tunnel || cfg.ws_bridge;
     let (mut ws_hub, tunnel_runner) = if enable_ws {
-        match ws::WsHub::start_on(cfg.ws_port, pkt_tx.clone(), stop.clone()) {
+        match ws::WsHub::start_on(cfg.ws_port, intake.clone(), stop.clone()) {
             Ok(hub) => {
                 let ws_port = hub.port();
                 if let Some(tx) = ws_port_out {
@@ -389,42 +549,53 @@ fn serve(
         (None, None)
     };
 
-    let send_datagram = |d: &Datagram, socks: &Sockets, ws_hub: Option<&ws::WsHub>| {
-        if let Some(ws) = ws_hub
-            && ws.send(d.0, &d.1)
-        {
-            return;
-        }
-        if !ws::WsHub::is_ws_addr(d.0) {
-            socks.send(d);
-        }
-    };
+    // When WebSocket bridge is off on Windows, drain non-blocking UDP sockets directly on the
+    // server loop in bursts via `select()` + `BurstCoalescer` (zero reader-thread wakeup/mutex
+    // overhead). When WS bridge is active (or on non-Windows), use the shared `PacketIntake`.
+    #[cfg(windows)]
+    let direct_udp = ws_hub.is_none();
+    #[cfg(not(windows))]
+    let direct_udp = false;
 
     let mut readers = Vec::new();
-    for s in [socks.v4.as_ref(), socks.v6.as_ref()].into_iter().flatten() {
-        let s = s.try_clone()?;
-        let _ = s.set_read_timeout(Some(UDP_READ_TIMEOUT));
-        let tx = pkt_tx.clone();
-        let stop_r = stop.clone();
-        readers.push(
-            std::thread::Builder::new()
-                .name("g2a-mp-udp-rx".into())
-                .spawn(move || {
-                    let mut buf = [0u8; MAX_PACKET_SIZE + 1];
-                    while !stop_r.load(Ordering::Relaxed) {
-                        match s.recv_from(&mut buf) {
-                            Ok((n, src)) if (MIN_WIRE_BYTES..=MAX_PACKET_SIZE).contains(&n) => {
-                                if tx.send((src, buf[..n].to_vec())).is_err() {
-                                    break;
+    if direct_udp {
+        #[cfg(windows)]
+        let has_rio_v4 = socks.rio_v4.is_some();
+        #[cfg(not(windows))]
+        let has_rio_v4 = false;
+        if !has_rio_v4
+            && let Some(ref s) = socks.v4
+        {
+            let _ = s.set_nonblocking(true);
+        }
+        if let Some(ref s) = socks.v6 {
+            let _ = s.set_nonblocking(true);
+        }
+    } else {
+        for s in [socks.v4.as_ref(), socks.v6.as_ref()].into_iter().flatten() {
+            let s = s.try_clone()?;
+            let _ = s.set_read_timeout(Some(UDP_READ_TIMEOUT));
+            let intake_r = intake.clone();
+            let stop_r = stop.clone();
+            readers.push(
+                std::thread::Builder::new()
+                    .name("g2a-mp-udp-rx".into())
+                    .spawn(move || {
+                        let mut buf = [0u8; MAX_PACKET_SIZE + 1];
+                        while !stop_r.load(Ordering::Relaxed) {
+                            match s.recv_from(&mut buf) {
+                                Ok((n, src)) if (MIN_WIRE_BYTES..=MAX_PACKET_SIZE).contains(&n) => {
+                                    if !intake_r.push_slice(src, &buf[..n]) {
+                                        break;
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
-                    }
-                })?,
-        );
+                    })?,
+            );
+        }
     }
-    drop(pkt_tx);
 
     let ws_port_val = ws_hub.as_ref().map(ws::WsHub::port);
     let mut server = Server::new(cfg, Instant::now());
@@ -438,40 +609,125 @@ fn serve(
             *guard = server.roster();
         }
     };
+    let _ = server.take_snapshots_dirty();
     sync_snapshots(&server);
 
     let mut next_tick = Instant::now() + MAINTENANCE_TICK;
+    let mut reliable_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(64);
+    let mut state_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(256);
+    let mut local_coalescer = BurstCoalescer::new();
+    let mut rx_buf = [0u8; MAX_PACKET_SIZE + 1];
+    let mut v6_active = false;
+    let mut next_v6_poll = Instant::now();
+
+    let send_slice = |addr: SocketAddr, bytes: &[u8], socks: &mut Sockets, ws_hub: Option<&ws::WsHub>| {
+        if let Some(ws) = ws_hub
+            && ws.send(addr, bytes)
+        {
+            return;
+        }
+        if !ws::WsHub::is_ws_addr(addr) {
+            socks.send_bytes(addr, bytes);
+        }
+    };
 
     while !stop.load(Ordering::Relaxed) {
         let wait = next_tick
             .saturating_duration_since(Instant::now())
             .min(MAINTENANCE_TICK);
 
-        match pkt_rx.recv_timeout(wait) {
-            Ok((src, bytes)) => {
-                let now = Instant::now();
-                let out = server.on_datagram(src, &bytes, now);
-                sync_snapshots(&server);
-                for d in out {
-                    send_datagram(&d, &socks, ws_hub.as_ref());
-                }
-                // Drain burst immediately with zero sleep (capped per batch to keep control responsive).
-                for _ in 0..255 {
-                    match pkt_rx.try_recv() {
-                        Ok((src, bytes)) => {
-                            let now = Instant::now();
-                            let out = server.on_datagram(src, &bytes, now);
-                            sync_snapshots(&server);
-                            for d in out {
-                                send_datagram(&d, &socks, ws_hub.as_ref());
+        if direct_udp {
+            local_coalescer.recycle(&mut reliable_batch, &mut state_batch);
+            let mut drain_sockets = |socks: &mut Sockets,
+                                     coalescer: &mut BurstCoalescer,
+                                     poll_v6: bool,
+                                     v6_seen: &mut bool|
+             -> usize {
+                let mut got = 0usize;
+                #[cfg(windows)]
+                if let Some(ref mut rio) = socks.rio_v4 {
+                    got += rio.drain_rx(coalescer, MAX_BURST_RECV);
+                } else if let Some(ref s) = socks.v4 {
+                    for _ in 0..MAX_BURST_RECV {
+                        match s.recv_from(&mut rx_buf) {
+                            Ok((n, src)) if (MIN_WIRE_BYTES..=MAX_PACKET_SIZE).contains(&n) => {
+                                coalescer.push_slice(src, &rx_buf[..n]);
+                                got += 1;
                             }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
                 }
+                if poll_v6
+                    && let Some(ref s) = socks.v6
+                {
+                    for _ in 0..MAX_BURST_RECV {
+                        match s.recv_from(&mut rx_buf) {
+                            Ok((n, src)) if (MIN_WIRE_BYTES..=MAX_PACKET_SIZE).contains(&n) => {
+                                *v6_seen = true;
+                                coalescer.push_slice(src, &rx_buf[..n]);
+                                got += 1;
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                got
+            };
+
+            let now_poll = Instant::now();
+            let poll_v6_now = v6_active || now_poll >= next_v6_poll;
+            if poll_v6_now && !v6_active {
+                next_v6_poll = now_poll + Duration::from_millis(5);
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+
+            if drain_sockets(&mut socks, &mut local_coalescer, poll_v6_now, &mut v6_active) == 0 {
+                // Commit any deferred RIO sends before sleeping so zero packets ever wait on idle.
+                socks.flush();
+                if !wait.is_zero() {
+                    let sleep_cap = wait.min(Duration::from_millis(5));
+                    #[cfg(not(windows))]
+                    let _ = sleep_cap;
+                    #[cfg(windows)]
+                    if let Some(ref mut rio) = socks.rio_v4 {
+                        rio.wait_rx(sleep_cap);
+                    } else {
+                        wait_udp_readable(&socks, sleep_cap);
+                    }
+                    let poll_v6_after = v6_active;
+                    drain_sockets(&mut socks, &mut local_coalescer, poll_v6_after, &mut v6_active);
+                }
+            }
+            local_coalescer.drain_into(&mut reliable_batch, &mut state_batch);
+        } else {
+            intake.wait_and_drain(&mut reliable_batch, &mut state_batch, wait);
+        }
+
+        if !reliable_batch.is_empty() || !state_batch.is_empty() {
+            let now = Instant::now();
+            // 1. Control & reliable packets first (never dropped; sync snapshots on join/leave/rename).
+            for (src, bytes) in &reliable_batch {
+                let out = server.on_datagram(*src, bytes, now);
+                if server.take_snapshots_dirty() {
+                    sync_snapshots(&server);
+                }
+                for d in &out {
+                    send_slice(d.0, &d.1, &mut socks, ws_hub.as_ref());
+                }
+            }
+            // 2. Coalesced latest-wins unreliable state/pose packets (zero-alloc scratch relay).
+            for (src, bytes) in &state_batch {
+                server.on_datagram_with(*src, bytes, now, |addr, out_bytes| {
+                    send_slice(addr, out_bytes, &mut socks, ws_hub.as_ref());
+                });
+            }
+            if !direct_udp || !reliable_batch.is_empty() {
+                socks.flush();
+            }
         }
 
         // Process control commands from ServerHandle.
@@ -480,17 +736,23 @@ fn serve(
             match cmd {
                 Control::KickId { player_id, reason } => {
                     let out = server.kick(player_id, reason.as_deref(), now);
-                    sync_snapshots(&server);
-                    for d in out {
-                        send_datagram(&d, &socks, ws_hub.as_ref());
+                    if server.take_snapshots_dirty() {
+                        sync_snapshots(&server);
                     }
+                    for d in &out {
+                        send_slice(d.0, &d.1, &mut socks, ws_hub.as_ref());
+                    }
+                    socks.flush();
                 }
                 Control::KickName { name, reason } => {
                     let out = server.kick_by_name(&name, reason.as_deref(), now);
-                    sync_snapshots(&server);
-                    for d in out {
-                        send_datagram(&d, &socks, ws_hub.as_ref());
+                    if server.take_snapshots_dirty() {
+                        sync_snapshots(&server);
                     }
+                    for d in &out {
+                        send_slice(d.0, &d.1, &mut socks, ws_hub.as_ref());
+                    }
+                    socks.flush();
                 }
                 Control::Stop => {
                     stop.store(true, Ordering::Relaxed);
@@ -506,19 +768,25 @@ fn serve(
             }
             server.set_transport_meta(port, ws_port_val, tunnel.url());
             let out = server.tick(now);
-            sync_snapshots(&server);
-            for d in out {
-                send_datagram(&d, &socks, ws_hub.as_ref());
+            if server.take_snapshots_dirty() {
+                sync_snapshots(&server);
             }
+            for d in &out {
+                send_slice(d.0, &d.1, &mut socks, ws_hub.as_ref());
+            }
+            socks.flush();
         }
     }
 
     // Notify remaining clients and tear down transports cleanly.
     for d in server.stop_all(Instant::now()) {
-        send_datagram(&d, &socks, ws_hub.as_ref());
+        send_slice(d.0, &d.1, &mut socks, ws_hub.as_ref());
     }
+    socks.flush();
+    let _ = server.take_snapshots_dirty();
     sync_snapshots(&server);
     stop.store(true, Ordering::Relaxed);
+    intake.close();
 
     drop(tunnel_runner);
     if let Some(ref mut ws) = ws_hub {

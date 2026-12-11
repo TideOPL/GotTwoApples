@@ -10,12 +10,14 @@ use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gottwoapples_mp_proto::MAX_PACKET_SIZE;
+
+use crate::intake::PacketIntake;
 
 /// Minimum datagram bytes forwarded to the server (enough for `peek_version` on legacy/bad packets).
 const MIN_WIRE_BYTES: usize = 5;
@@ -47,16 +49,16 @@ pub struct WsHub {
 }
 
 impl WsHub {
-    /// Starts listening on `127.0.0.1:0`, forwarding binary frames to `pkt_tx`.
-    pub fn start(pkt_tx: Sender<(SocketAddr, Vec<u8>)>, stop: Arc<AtomicBool>) -> io::Result<Self> {
-        Self::start_on(0, pkt_tx, stop)
+    /// Starts listening on `127.0.0.1:0`, forwarding binary frames to `intake`.
+    pub fn start(intake: Arc<PacketIntake>, stop: Arc<AtomicBool>) -> io::Result<Self> {
+        Self::start_on(0, intake, stop)
     }
 
     /// Starts listening on `127.0.0.1:<port>` (`0` selects an ephemeral port), forwarding binary
-    /// frames to `pkt_tx`.
+    /// frames to `intake`.
     pub fn start_on(
         bind_port: u16,
-        pkt_tx: Sender<(SocketAddr, Vec<u8>)>,
+        intake: Arc<PacketIntake>,
         stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, bind_port))?;
@@ -75,12 +77,12 @@ impl WsHub {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let peers_c = peers_bg.clone();
-                            let tx_c = pkt_tx.clone();
+                            let intake_c = intake.clone();
                             let stop_c = stop_bg.clone();
                             let id_gen = next_id.clone();
                             let _ = std::thread::Builder::new()
                                 .name("g2a-mp-ws-peer".into())
-                                .spawn(move || handle_connection(stream, peers_c, tx_c, stop_c, id_gen));
+                                .spawn(move || handle_connection(stream, peers_c, intake_c, stop_c, id_gen));
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
@@ -172,7 +174,7 @@ fn alloc_virtual_addr(peers: &PeerMap, next_id: &AtomicU32) -> Option<SocketAddr
 fn handle_connection(
     mut stream: TcpStream,
     peers: PeerMap,
-    pkt_tx: Sender<(SocketAddr, Vec<u8>)>,
+    intake: Arc<PacketIntake>,
     stop: Arc<AtomicBool>,
     next_id: Arc<AtomicU32>,
 ) {
@@ -266,7 +268,7 @@ fn handle_connection(
                 0x2 => {
                     if fin && !in_frag {
                         if (MIN_WIRE_BYTES..=MAX_PACKET_SIZE).contains(&payload.len())
-                            && pkt_tx.send((virtual_addr, payload)).is_err()
+                            && !intake.push_vec(virtual_addr, payload)
                         {
                             break;
                         }
@@ -288,7 +290,7 @@ fn handle_connection(
                         let full = std::mem::take(&mut frag_buf);
                         in_frag = false;
                         if (MIN_WIRE_BYTES..=MAX_PACKET_SIZE).contains(&full.len())
-                            && pkt_tx.send((virtual_addr, full)).is_err()
+                            && !intake.push_vec(virtual_addr, full)
                         {
                             break;
                         }

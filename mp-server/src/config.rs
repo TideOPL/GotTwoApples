@@ -24,6 +24,87 @@ pub const MAX_PLAYERS_LIMIT: u8 = 64;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 /// Default server settings file name beside the standalone executable.
 pub const CONFIG_FILE_NAME: &str = "gottwoapples-mp-server.ini";
+/// Default maximum number of nearest pose senders relayed to any single recipient.
+pub const DEFAULT_MAX_POSE_SENDERS_PER_RECIPIENT: usize = 24;
+
+/// Distance tier assigned to a `(sender, recipient)` pair for
+/// [`gottwoapples_mp_proto::PacketType::PlayerState`] and
+/// [`gottwoapples_mp_proto::PacketType::VehicleState`] relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateRelayTier {
+    /// `0 ..= near_m` (default `<= 120 m`): full rate (`30 Hz`).
+    Near,
+    /// `near_m < d <= mid_m` (default `120..=300 m`): reduced rate (`10 Hz`).
+    Mid,
+    /// `mid_m < d <= far_m` (default `300..=800 m`): low rate (`2 Hz`).
+    Far,
+    /// `d > far_m` (default `> 800 m`): blip rate (`1 Hz`).
+    Distant,
+}
+
+/// Distance-tiered relay schedule for immediate unreliable `PlayerState` and `VehicleState`
+/// forwarding.
+///
+/// First state after join and states representing a teleport or vehicle/seat change bypass the
+/// tier interval and are relayed immediately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StateRelayTiers {
+    /// Near-range upper distance bound in metres (default `120.0 m`).
+    pub near_m: f32,
+    /// Mid-range upper distance bound in metres (default `300.0 m`).
+    pub mid_m: f32,
+    /// Far-range upper distance bound in metres (default `800.0 m`).
+    pub far_m: f32,
+    /// Minimum relay interval at near range (default `0 ms` = pass every packet up to 30 Hz).
+    pub near_interval: Duration,
+    /// Minimum relay interval at mid range (default `90 ms` -> `10 Hz` at `30 Hz` input with jitter margin).
+    pub mid_interval: Duration,
+    /// Minimum relay interval at far range (default `480 ms` -> `2 Hz` at `30 Hz` input with jitter margin).
+    pub far_interval: Duration,
+    /// Minimum relay interval beyond `far_m` (default `980 ms` -> `1 Hz` at `30 Hz` input with jitter margin).
+    pub distant_interval: Duration,
+}
+
+impl Default for StateRelayTiers {
+    fn default() -> Self {
+        Self {
+            near_m: 120.0,
+            mid_m: 300.0,
+            far_m: 800.0,
+            near_interval: Duration::ZERO,
+            mid_interval: Duration::from_millis(90),
+            far_interval: Duration::from_millis(480),
+            distant_interval: Duration::from_millis(980),
+        }
+    }
+}
+
+impl StateRelayTiers {
+    /// Classifies a Euclidean distance in metres into a [`StateRelayTier`].
+    #[inline]
+    pub fn classify(&self, distance_m: f32) -> StateRelayTier {
+        if !distance_m.is_finite() || distance_m <= self.near_m {
+            StateRelayTier::Near
+        } else if distance_m <= self.mid_m {
+            StateRelayTier::Mid
+        } else if distance_m <= self.far_m {
+            StateRelayTier::Far
+        } else {
+            StateRelayTier::Distant
+        }
+    }
+
+    /// Returns the minimum inter-packet relay interval for `tier`.
+    #[inline]
+    pub fn min_interval(&self, tier: StateRelayTier) -> Duration {
+        match tier {
+            StateRelayTier::Near => self.near_interval,
+            StateRelayTier::Mid => self.mid_interval,
+            StateRelayTier::Far => self.far_interval,
+            StateRelayTier::Distant => self.distant_interval,
+        }
+    }
+}
 
 /// Distance tier assigned to a `(sender, recipient)` pair for [`gottwoapples_mp_proto::PacketType::PlayerPose`] relay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +136,8 @@ pub struct PoseRelayTiers {
     pub far_interval: Duration,
     /// Minimum interval between keyframe-bypass forwards on mid/far tiers (default `400 ms`).
     pub keyframe_bypass_cooldown: Duration,
+    /// Maximum number of nearest pose senders relayed to any single recipient (default `24`).
+    pub max_senders_per_recipient: usize,
 }
 
 impl Default for PoseRelayTiers {
@@ -67,6 +150,7 @@ impl Default for PoseRelayTiers {
             mid_interval: Duration::from_millis(60),
             far_interval: Duration::from_millis(90),
             keyframe_bypass_cooldown: Duration::from_millis(400),
+            max_senders_per_recipient: DEFAULT_MAX_POSE_SENDERS_PER_RECIPIENT,
         }
     }
 }
@@ -214,7 +298,9 @@ pub struct Config {
     pub max_relay_distance_m: Option<f32>,
     /// Optional custom relay filter hook (`None` = no custom culling).
     pub relay_filter: RelayFilterSlot,
-    /// Distance-tiered relay schedule for `PlayerPose` (`30/15/10/0 Hz` at `25/60/120 m`).
+    /// Distance-tiered relay schedule for `PlayerState` / `VehicleState` (`30/10/2/1 Hz` at `120/300/800 m`).
+    pub state_tiers: StateRelayTiers,
+    /// Distance-tiered relay schedule for `PlayerPose` (`30/15/10/0 Hz` at `25/60/120 m`, top-24 nearest).
     pub pose_tiers: PoseRelayTiers,
     /// Logger sink (always emits via [`log`]; optional in-process callback).
     pub logger: Logger,
@@ -248,6 +334,7 @@ impl Default for Config {
             upnp: false,
             max_relay_distance_m: None,
             relay_filter: RelayFilterSlot::default(),
+            state_tiers: StateRelayTiers::default(),
             pose_tiers: PoseRelayTiers::default(),
             logger: Logger::new(),
         }

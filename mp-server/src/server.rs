@@ -10,14 +10,17 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use gottwoapples_mp_proto::{
-    Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, EventPayload, Header, Hello,
-    InfoRequest, InfoResponse, MAX_REASON_BYTES, MP_VERSION, PROTO_VERSION, Packet, PacketType,
-    Payload, PedLooksState, Ping, PlayerPoseMsg, PlayerState, PlayerStateMsg, Pong, Refuse,
-    RefuseReason, ReliableChannel, ReliableEventsMsg, VehicleLooksState, VehicleState, Welcome,
-    WorldState, caps, math::vec3_dist, seq_newer, version_mismatch_message,
+    Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, EventPayload, HEADER_SIZE, Header,
+    Hello, InfoRequest, InfoResponse, MAGIC, MAX_BONES_PER_PACKET, MAX_CLOTHING_BONES_PER_PART,
+    MAX_CLOTHING_PARTS, MAX_PACKET_SIZE, MAX_POSE_BONE_INDEX, MAX_REASON_BYTES, MP_VERSION,
+    PLAYER_POSE_FIXED_SIZE, PROTO_VERSION, Packet, PacketType, Payload, PedLooksState, Ping,
+    PlayerState, PlayerStateMsg, Pong, Refuse, RefuseReason, ReliableChannel, ReliableEventsMsg,
+    VehicleLooksState, VehicleState, Welcome, WorldState, caps,
+    math::{vec3_dist, vec3_len},
+    pose_flag, seq_newer, version_mismatch_message,
 };
 
-use crate::config::{Config, PoseRelayTier, sanitize_player_name, truncate_utf8};
+use crate::config::{Config, PoseRelayTier, StateRelayTier, sanitize_player_name, truncate_utf8};
 use crate::registry::EntityRegistry;
 use crate::session_events::{
     RosterEntry, encode_player_joined, encode_player_left, encode_roster_events,
@@ -30,6 +33,220 @@ pub type Datagram = (SocketAddr, Vec<u8>);
 const REFUSAL_COOLDOWN: Duration = Duration::from_millis(250);
 /// Hard cap on cached [`VehicleLooksState`] entries kept by the server for late joiners.
 const MAX_CACHED_VEHICLE_LOOKS: usize = 128;
+
+/// Wire-only bit in `PlayerPose` `flags` byte (`offset 38`) indicating a trailing clothing section.
+/// Matches `gottwoapples_mp_proto::pose::pose_flag::HAS_CLOTHING`.
+const POSE_WIRE_HAS_CLOTHING: u8 = 1 << 7;
+/// Mask of all valid wire flag bits in `PlayerPose` (`PUBLIC_MASK | HAS_CLOTHING`).
+const POSE_WIRE_ALLOWED_FLAGS: u8 = pose_flag::KEYFRAME
+    | pose_flag::DELTA
+    | pose_flag::CROSS_MODEL_PALETTE
+    | pose_flag::SEATED
+    | pose_flag::RAGDOLL
+    | pose_flag::HAS_ROOT_QUAT
+    | POSE_WIRE_HAS_CLOTHING;
+const POSE_BONE_ENC_INDEX_LIST: u8 = 0;
+const POSE_BONE_ENC_BITMASK: u8 = 1;
+const POSE_MAX_MASK_BYTES: usize = (MAX_POSE_BONE_INDEX as usize) / 8;
+const POSE_OFFSET_PLAYER_ID: usize = HEADER_SIZE;
+const POSE_OFFSET_SEQ: usize = HEADER_SIZE + 2;
+const POSE_OFFSET_FLAGS: usize = HEADER_SIZE + 20;
+const POSE_OFFSET_BONES: usize = HEADER_SIZE + PLAYER_POSE_FIXED_SIZE;
+
+/// Minimum teleport discontinuity distance (metres) for on-foot / player state bypass.
+const PLAYER_TELEPORT_MIN_M: f32 = 20.0;
+/// Minimum teleport discontinuity distance (metres) for vehicle state bypass.
+const VEHICLE_TELEPORT_MIN_M: f32 = 25.0;
+
+#[inline]
+fn is_seat_change(prev: &PlayerState, cur: &PlayerState) -> bool {
+    prev.in_vehicle() != cur.in_vehicle()
+        || prev.vehicle_net_id != cur.vehicle_net_id
+        || prev.seat != cur.seat
+}
+
+#[inline]
+fn is_teleport_jump(
+    prev_pos: [f32; 3],
+    prev_vel: [f32; 3],
+    cur_pos: [f32; 3],
+    cur_vel: [f32; 3],
+    dt_s: f32,
+    min_jump_m: f32,
+) -> bool {
+    let dt = dt_s.max(0.0);
+    let avg_speed = ((vec3_len(prev_vel) + vec3_len(cur_vel)) * 0.5).min(200.0);
+    let limit = (avg_speed * dt * 2.5 + 10.0).max(min_jump_m);
+    vec3_dist(prev_pos, cur_pos) > limit
+}
+
+#[inline]
+fn vec3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Validated wire metadata for a raw `PacketType::PlayerPose` datagram, parsed without decoding
+/// or re-encoding any bone quaternions.
+struct RawPoseMeta {
+    header: Header,
+    pose_seq: u16,
+    is_keyframe: bool,
+    has_clothing: bool,
+    clothing_offset: usize,
+}
+
+/// Validates a raw `PlayerPose` datagram and locates the optional trailing clothing section
+/// without decoding any 48-bit bone quaternions.
+fn parse_raw_player_pose(buf: &[u8]) -> Result<RawPoseMeta, DecodeError> {
+    if buf.len() > MAX_PACKET_SIZE {
+        return Err(DecodeError::Oversize { len: buf.len(), max: MAX_PACKET_SIZE });
+    }
+    if buf.len() < POSE_OFFSET_BONES + 2 {
+        return Err(DecodeError::Truncated);
+    }
+    let header = Header {
+        version: buf[4],
+        packet_type: PacketType::PlayerPose,
+        seq: u16::from_le_bytes([buf[6], buf[7]]),
+        ack: u16::from_le_bytes([buf[8], buf[9]]),
+        ack_bits: u32::from_le_bytes([buf[10], buf[11], buf[12], buf[13]]),
+        timestamp_ms: u32::from_le_bytes([buf[14], buf[15], buf[16], buf[17]]),
+    };
+    let pose_seq = u16::from_le_bytes([buf[POSE_OFFSET_SEQ], buf[POSE_OFFSET_SEQ + 1]]);
+    let wire_flags = buf[POSE_OFFSET_FLAGS];
+    if (wire_flags & !POSE_WIRE_ALLOWED_FLAGS) != 0 {
+        return Err(DecodeError::Malformed("unknown PlayerPose flags"));
+    }
+    if (wire_flags & pose_flag::KEYFRAME) != 0 && (wire_flags & pose_flag::DELTA) != 0 {
+        return Err(DecodeError::Malformed(
+            "PlayerPose sets both KEYFRAME and DELTA",
+        ));
+    }
+
+    let bone_encoding = buf[POSE_OFFSET_BONES];
+    let bones_end = match bone_encoding {
+        POSE_BONE_ENC_INDEX_LIST => {
+            let count = usize::from(buf[POSE_OFFSET_BONES + 1]);
+            if count > MAX_BONES_PER_PACKET {
+                return Err(DecodeError::Malformed("PlayerPose bone count exceeds limit"));
+            }
+            let indices_start = POSE_OFFSET_BONES + 2;
+            let end = indices_start + count * 8;
+            if end > buf.len() {
+                return Err(DecodeError::Truncated);
+            }
+            let mut prev: Option<u16> = None;
+            for k in 0..count {
+                let off = indices_start + k * 2;
+                let idx = u16::from_le_bytes([buf[off], buf[off + 1]]);
+                if idx >= MAX_POSE_BONE_INDEX {
+                    return Err(DecodeError::Malformed("PlayerPose bone index out of range"));
+                }
+                if let Some(p) = prev
+                    && idx <= p
+                {
+                    return Err(DecodeError::Malformed(
+                        "PlayerPose bone indices must be strictly ascending",
+                    ));
+                }
+                prev = Some(idx);
+            }
+            end
+        }
+        POSE_BONE_ENC_BITMASK => {
+            if buf.len() < POSE_OFFSET_BONES + 3 {
+                return Err(DecodeError::Truncated);
+            }
+            let base_byte = usize::from(buf[POSE_OFFSET_BONES + 1]);
+            let len_bytes = usize::from(buf[POSE_OFFSET_BONES + 2]);
+            if len_bytes == 0 || base_byte + len_bytes > POSE_MAX_MASK_BYTES {
+                return Err(DecodeError::Malformed("PlayerPose bitmask bounds invalid"));
+            }
+            let mask_start = POSE_OFFSET_BONES + 3;
+            let mask_end = mask_start + len_bytes;
+            if mask_end > buf.len() {
+                return Err(DecodeError::Truncated);
+            }
+            let count: usize = buf[mask_start..mask_end]
+                .iter()
+                .map(|b| b.count_ones() as usize)
+                .sum();
+            if count > MAX_BONES_PER_PACKET {
+                return Err(DecodeError::Malformed(
+                    "PlayerPose bitmask popcount exceeds limit",
+                ));
+            }
+            let end = mask_end + count * 6;
+            if end > buf.len() {
+                return Err(DecodeError::Truncated);
+            }
+            end
+        }
+        _ => return Err(DecodeError::Malformed("unknown PlayerPose bone encoding")),
+    };
+
+    let has_clothing = (wire_flags & POSE_WIRE_HAS_CLOTHING) != 0;
+    if has_clothing {
+        let mut pos = bones_end;
+        if pos >= buf.len() {
+            return Err(DecodeError::Truncated);
+        }
+        let part_count = usize::from(buf[pos]);
+        pos += 1;
+        if part_count == 0 || part_count > MAX_CLOTHING_PARTS {
+            return Err(DecodeError::Malformed("invalid PlayerPose clothing part count"));
+        }
+        for _ in 0..part_count {
+            if pos + 5 > buf.len() {
+                return Err(DecodeError::Truncated);
+            }
+            let bone_count = usize::from(buf[pos + 4]);
+            pos += 5;
+            if bone_count == 0 || bone_count > MAX_CLOTHING_BONES_PER_PART {
+                return Err(DecodeError::Malformed("invalid PlayerPose clothing bone count"));
+            }
+            let part_bytes = bone_count * 8;
+            if pos + part_bytes > buf.len() {
+                return Err(DecodeError::Truncated);
+            }
+            let mut prev: Option<u16> = None;
+            for k in 0..bone_count {
+                let off = pos + k * 2;
+                let idx = u16::from_le_bytes([buf[off], buf[off + 1]]);
+                if idx >= MAX_POSE_BONE_INDEX {
+                    return Err(DecodeError::Malformed(
+                        "PlayerPose clothing bone index out of range",
+                    ));
+                }
+                if let Some(p) = prev
+                    && idx <= p
+                {
+                    return Err(DecodeError::Malformed(
+                        "PlayerPose clothing bone indices must be strictly ascending",
+                    ));
+                }
+                prev = Some(idx);
+            }
+            pos += part_bytes;
+        }
+        if pos != buf.len() {
+            return Err(DecodeError::Malformed("trailing bytes after PlayerPose clothing"));
+        }
+    } else if bones_end != buf.len() {
+        return Err(DecodeError::Malformed("trailing bytes after PlayerPose bones"));
+    }
+
+    Ok(RawPoseMeta {
+        header,
+        pose_seq,
+        is_keyframe: (wire_flags & pose_flag::KEYFRAME) != 0,
+        has_clothing,
+        clothing_offset: bones_end,
+    })
+}
 
 /// Public server metadata snapshot returned by [`Server::info`] and [`crate::ServerHandle::info`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +271,15 @@ struct PoseRelayRecord {
     last_keyframe_at: Option<Instant>,
 }
 
+/// Compact cache-friendly position record kept parallel to [`Server::clients`] for fast
+/// nearest-K pose sender selection.
+#[derive(Clone, Copy, Debug)]
+struct ClientPosEntry {
+    id: u16,
+    has_pose: bool,
+    pos: Option<[f32; 3]>,
+}
+
 /// Connected client state tracked by [`Server`].
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -67,9 +293,13 @@ pub struct Client {
     pub last_rx: Instant,
     pub last_player_seq: Option<u16>,
     pub last_pose_seq: Option<u16>,
-    last_pose_relay: HashMap<u16, PoseRelayRecord>,
+    last_pose_relay: Vec<Option<PoseRelayRecord>>,
+    last_player_state_relay: Vec<Option<Instant>>,
+    last_vehicle_state_relay: HashMap<u32, Instant>,
     pub last_vehicle_seq: HashMap<u32, u16>,
+    last_vehicle_motion: HashMap<u32, ([f32; 3], [f32; 3], Instant)>,
     pub last_state: Option<PlayerState>,
+    last_state_rx: Option<Instant>,
     /// Latest versioned [`PedLooksState`] received from this client, replayed to late joiners.
     pub last_looks: Option<PedLooksState>,
     pub reliable: ReliableChannel,
@@ -92,6 +322,9 @@ impl Client {
 pub struct Server {
     pub cfg: Config,
     pub clients: Vec<Client>,
+    client_pos: Vec<ClientPosEntry>,
+    addr_index: HashMap<SocketAddr, usize>,
+    id_index: HashMap<u16, usize>,
     pub registry: EntityRegistry,
     pub started: Instant,
     next_player_id: u16,
@@ -107,6 +340,12 @@ pub struct Server {
     /// Latest versioned [`VehicleLooksState`] per vehicle `net_id`, keyed by `net_id` with
     /// `(owner_id, state)`, replayed to late joiners that negotiate [`caps::VEHICLE_LOOKS`].
     vehicle_looks: HashMap<u32, (u16, VehicleLooksState)>,
+    /// Reusable wire scratch buffer for zero-allocation per-recipient relay patching.
+    tx_scratch: [u8; MAX_PACKET_SIZE],
+    /// Reusable recipient index scratch buffer for mid/far stripped pose relays.
+    pose_stripped_targets: Vec<usize>,
+    /// Set when snapshots (`info` / `roster`) need refreshing (join, leave, rename, 1 Hz tick).
+    snapshots_dirty: bool,
 }
 
 impl Server {
@@ -115,9 +354,13 @@ impl Server {
         let next_roster_at = now + cfg.roster_interval;
         // Mix start address/time bits for non-predictable initial session tokens without extra crates.
         let seed = (now.elapsed().as_nanos() as u32) ^ 0x5A3C_91E7;
+        let cap = usize::from(cfg.max_players).max(8);
         Self {
             cfg,
-            clients: Vec::new(),
+            clients: Vec::with_capacity(cap),
+            client_pos: Vec::with_capacity(cap),
+            addr_index: HashMap::with_capacity(cap),
+            id_index: HashMap::with_capacity(cap),
             registry: EntityRegistry::new(),
             started: now,
             next_player_id: 0,
@@ -130,14 +373,26 @@ impl Server {
             tunnel_url: None,
             last_world: None,
             vehicle_looks: HashMap::new(),
+            tx_scratch: [0u8; MAX_PACKET_SIZE],
+            pose_stripped_targets: Vec::with_capacity(cap),
+            snapshots_dirty: true,
         }
+    }
+
+    /// Returns `true` and clears the flag if public info / roster snapshots should be refreshed.
+    #[inline]
+    pub fn take_snapshots_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.snapshots_dirty, false)
     }
 
     /// Updates transport runtime metadata (bound UDP port, loopback WS port, active tunnel URL).
     pub fn set_transport_meta(&mut self, port: u16, ws_port: Option<u16>, tunnel_url: Option<String>) {
-        self.cfg.port = port;
-        self.ws_port = ws_port;
-        self.tunnel_url = tunnel_url;
+        if self.cfg.port != port || self.ws_port != ws_port || self.tunnel_url != tunnel_url {
+            self.cfg.port = port;
+            self.ws_port = ws_port;
+            self.tunnel_url = tunnel_url;
+            self.snapshots_dirty = true;
+        }
     }
 
     /// Server monotonic clock in milliseconds (`u64` for [`ReliableChannel`]).
@@ -224,19 +479,34 @@ impl Server {
         entries
     }
 
+    #[inline]
     pub fn client(&self, id: u16) -> Option<&Client> {
-        self.clients.iter().find(|c| c.id == id)
+        self.id_index.get(&id).and_then(|&idx| self.clients.get(idx))
     }
 
+    #[inline]
     pub fn client_by_addr(&self, addr: SocketAddr) -> Option<usize> {
-        self.clients.iter().position(|c| c.addr == addr)
+        self.addr_index.get(&addr).copied()
+    }
+
+    #[inline]
+    fn client_idx_by_id(&self, id: u16) -> Option<usize> {
+        self.id_index.get(&id).copied()
+    }
+
+    fn rebuild_client_indices(&mut self) {
+        self.addr_index.clear();
+        self.id_index.clear();
+        for (idx, c) in self.clients.iter().enumerate() {
+            self.addr_index.insert(c.addr, idx);
+            self.id_index.insert(c.id, idx);
+        }
     }
 
     fn alloc_player_id(&mut self) -> u16 {
         loop {
             self.next_player_id = self.next_player_id.wrapping_add(1);
-            if self.next_player_id != 0 && !self.clients.iter().any(|c| c.id == self.next_player_id)
-            {
+            if self.next_player_id != 0 && !self.id_index.contains_key(&self.next_player_id) {
                 return self.next_player_id;
             }
         }
@@ -288,49 +558,115 @@ impl Server {
         base
     }
 
-    /// Processes one incoming datagram from `src` and returns all outbound datagrams to send
-    /// immediately (never delaying `PlayerState` or `VehicleState` for a periodic tick).
-    pub fn on_datagram(&mut self, src: SocketAddr, buf: &[u8], now: Instant) -> Vec<Datagram> {
+    /// Processes one incoming datagram from `src`, emitting outbound datagrams through `emit`
+    /// using an internal reusable scratch buffer on hot state/pose relay paths (zero per-recipient
+    /// heap allocation).
+    pub fn on_datagram_with<F>(&mut self, src: SocketAddr, buf: &[u8], now: Instant, mut emit: F)
+    where
+        F: FnMut(SocketAddr, &[u8]),
+    {
+        // Fast path for `PlayerPose` (19): validate structure and relay by patching header bytes
+        // (`player_id`, `ack`, `ack_bits`) and truncating trailing clothing without decoding or
+        // re-encoding any bone quaternions.
+        if buf.len() >= HEADER_SIZE
+            && buf[0..4] == MAGIC
+            && buf[4] == PROTO_VERSION
+            && buf[5] == PacketType::PlayerPose as u8
+        {
+            match parse_raw_player_pose(buf) {
+                Ok(meta) => {
+                    self.on_player_pose_raw(src, buf, meta, now, &mut emit);
+                }
+                Err(err) => {
+                    self.cfg
+                        .logger
+                        .debug(format!("Ignoring malformed pose packet from {src}: {err}"));
+                }
+            }
+            return;
+        }
+
         let pkt = match Packet::decode(buf) {
             Ok(p) => p,
             Err(DecodeError::VersionMismatch { found, expected }) => {
-                return self.refuse_wire_version(src, found, expected, now);
+                for (addr, bytes) in self.refuse_wire_version(src, found, expected, now) {
+                    emit(addr, &bytes);
+                }
+                return;
             }
             Err(err) => {
                 self.cfg.logger.debug(format!("Ignoring malformed packet from {src}: {err}"));
-                return Vec::new();
+                return;
             }
         };
 
         let header = pkt.header;
         match pkt.payload {
-            Payload::InfoRequest(req) => self.on_info_request(src, req, now),
-            Payload::Hello(hello) => self.on_hello(src, header, hello, now),
-            Payload::Ping(ping) => self.on_ping(src, header, ping, now),
+            Payload::PlayerState(msg) => {
+                self.on_player_state_with(src, header, msg, buf, now, &mut emit);
+            }
+            Payload::VehicleState(vstate) => {
+                self.on_vehicle_state_with(src, header, vstate, buf, now, &mut emit);
+            }
+            Payload::EntityState(msg) => {
+                self.on_entity_state_with(src, header, msg, now, &mut emit);
+            }
+            Payload::InfoRequest(req) => {
+                for (addr, bytes) in self.on_info_request(src, req, now) {
+                    emit(addr, &bytes);
+                }
+            }
+            Payload::Hello(hello) => {
+                for (addr, bytes) in self.on_hello(src, header, hello, now) {
+                    emit(addr, &bytes);
+                }
+            }
+            Payload::Ping(ping) => {
+                for (addr, bytes) in self.on_ping(src, header, ping, now) {
+                    emit(addr, &bytes);
+                }
+            }
             Payload::Pong(pong) => {
                 self.on_pong(src, header, pong, now);
-                Vec::new()
             }
-            Payload::Bye(bye) => self.on_bye(src, header, bye, now),
-            Payload::PlayerState(msg) => self.on_player_state(src, header, msg, now),
-            Payload::PlayerPose(msg) => self.on_player_pose(src, header, msg, now),
-            Payload::VehicleState(vstate) => self.on_vehicle_state(src, header, vstate, now),
-            Payload::ReliableEvents(msg) => self.on_reliable_events(src, header, msg, now),
+            Payload::Bye(bye) => {
+                for (addr, bytes) in self.on_bye(src, header, bye, now) {
+                    emit(addr, &bytes);
+                }
+            }
+            Payload::ReliableEvents(msg) => {
+                for (addr, bytes) in self.on_reliable_events(src, header, msg, now) {
+                    emit(addr, &bytes);
+                }
+            }
             Payload::AckOnly => {
                 self.on_ack_only(src, header, now);
-                Vec::new()
             }
-            Payload::EntityAdmitRequest(req) => self.on_entity_admit_request(src, header, req, now),
-            Payload::EntityState(msg) => self.on_entity_state(src, header, msg, now),
+            Payload::EntityAdmitRequest(req) => {
+                for (addr, bytes) in self.on_entity_admit_request(src, header, req, now) {
+                    emit(addr, &bytes);
+                }
+            }
             // Server-to-client packets ignored if received from a client.
-            Payload::Welcome(_)
+            Payload::PlayerPose(_)
+            | Payload::Welcome(_)
             | Payload::Refuse(_)
             | Payload::InfoResponse(_)
             | Payload::EntityAdmitted(_)
             | Payload::EntityOwnerChange(_)
             | Payload::EntityDespawn(_)
-            | Payload::EntityListDigest(_) => Vec::new(),
+            | Payload::EntityListDigest(_) => {}
         }
+    }
+
+    /// Processes one incoming datagram from `src` and returns all outbound datagrams to send
+    /// immediately (never delaying `PlayerState` or `VehicleState` for a periodic tick).
+    pub fn on_datagram(&mut self, src: SocketAddr, buf: &[u8], now: Instant) -> Vec<Datagram> {
+        let mut out = Vec::new();
+        self.on_datagram_with(src, buf, now, |addr, bytes| {
+            out.push((addr, bytes.to_vec()));
+        });
+        out
     }
 
     fn refuse_wire_version(
@@ -451,9 +787,8 @@ impl Server {
 
         // Idempotent resend of HELLO (e.g. WELCOME was dropped).
         if let Some(idx) = self
-            .clients
-            .iter()
-            .position(|c| c.addr == src && c.hello_nonce == hello.nonce)
+            .client_by_addr(src)
+            .filter(|&i| self.clients[i].hello_nonce == hello.nonce)
         {
             self.clients[idx].last_rx = now;
             self.clients[idx].reliable.process_header(&header, now_ms);
@@ -493,11 +828,16 @@ impl Server {
         let mut existing_veh_looks: Vec<(u16, VehicleLooksState)> = self
             .vehicle_looks
             .values()
-            .filter(|(owner, _)| self.clients.iter().any(|c| c.id == *owner))
+            .filter(|(owner, _)| self.id_index.contains_key(owner))
             .cloned()
             .collect();
         existing_veh_looks.sort_by_key(|(owner, l)| (*owner, l.net_id));
 
+        let new_idx = self.clients.len();
+        for existing in &mut self.clients {
+            existing.last_pose_relay.push(None);
+            existing.last_player_state_relay.push(None);
+        }
         self.clients.push(Client {
             id,
             session_token,
@@ -509,9 +849,13 @@ impl Server {
             last_rx: now,
             last_player_seq: None,
             last_pose_seq: None,
-            last_pose_relay: HashMap::new(),
+            last_pose_relay: vec![None; new_idx + 1],
+            last_player_state_relay: vec![None; new_idx + 1],
+            last_vehicle_state_relay: HashMap::new(),
             last_vehicle_seq: HashMap::new(),
+            last_vehicle_motion: HashMap::new(),
             last_state: None,
+            last_state_rx: None,
             last_looks: None,
             reliable,
             needs_reliable_ack: false,
@@ -521,7 +865,14 @@ impl Server {
             next_ping_at: now + self.cfg.ping_interval,
             packets_rx: 1,
         });
-        let new_idx = self.clients.len() - 1;
+        self.client_pos.push(ClientPosEntry {
+            id,
+            has_pose: (negotiated_caps & caps::PED_POSE) != 0,
+            pos: None,
+        });
+        self.addr_index.insert(src, new_idx);
+        self.id_index.insert(id, new_idx);
+        self.snapshots_dirty = true;
 
         self.cfg.logger.info(format!(
             "Player '{name}' (id={id}) joined from {src} ({}/{} players).",
@@ -725,113 +1076,236 @@ impl Server {
         Self::sync_reliable_rtt(c);
     }
 
-    /// Immediately relays a `PlayerState` to every other permitted client, preserving the
-    /// sender's `header.seq` and `header.timestamp_ms` verbatim.
-    fn on_player_state(
+    /// Relays a `PlayerState` with per-recipient distance tiering (`30 / 10 / 2 / 1 Hz` at
+    /// `120 / 300 / 800 m`), preserving `header.seq` and `header.timestamp_ms` verbatim and
+    /// reusing `self.tx_scratch` with zero per-recipient heap allocation.
+    ///
+    /// First state after join, teleports, and seat changes bypass the tier interval and relay at once.
+    fn on_player_state_with<F>(
         &mut self,
         src: SocketAddr,
         header: Header,
-        mut msg: PlayerStateMsg,
+        msg: PlayerStateMsg,
+        raw_buf: &[u8],
         now: Instant,
-    ) -> Vec<Datagram> {
-        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        emit: &mut F,
+    ) where
+        F: FnMut(SocketAddr, &[u8]),
+    {
+        let Some(idx) = self.client_by_addr(src) else { return };
         let now_ms = self.server_time_ms_u64(now);
-        let sender_id = {
+        let (sender_id, force_immediate) = {
             let c = &mut self.clients[idx];
             c.last_rx = now;
             c.packets_rx += 1;
             c.reliable.process_header(&header, now_ms);
             Self::sync_reliable_rtt(c);
             if c.last_player_seq.is_some_and(|last| !seq_newer(header.seq, last)) {
-                return Vec::new();
+                return;
             }
+            let force = match (c.last_state, c.last_state_rx) {
+                (None, _) => true,
+                (Some(prev), prev_rx) => {
+                    let dt_s = prev_rx
+                        .map_or(0.033, |t| now.saturating_duration_since(t).as_secs_f32());
+                    is_seat_change(&prev, &msg.state)
+                        || is_teleport_jump(
+                            prev.pos,
+                            prev.vel,
+                            msg.state.pos,
+                            msg.state.vel,
+                            dt_s,
+                            PLAYER_TELEPORT_MIN_M,
+                        )
+                }
+            };
             c.last_player_seq = Some(header.seq);
             c.last_state = Some(msg.state);
-            c.id
+            c.last_state_rx = Some(now);
+            (c.id, force)
         };
+        self.client_pos[idx].pos = Some(msg.state.pos);
 
-        msg.player_id = sender_id;
-        let relay_pkt = Packet {
-            header: Header::new(
-                PacketType::PlayerState,
-                header.seq,
-                0,
-                0,
-                header.timestamp_ms,
-            ),
-            payload: Payload::PlayerState(msg),
-        };
-        let Ok(base_bytes) = relay_pkt.encode() else {
-            return Vec::new();
-        };
+        let pkt_len = raw_buf.len();
+        if pkt_len < HEADER_SIZE + 2 || pkt_len > MAX_PACKET_SIZE {
+            return;
+        }
+        self.tx_scratch[..pkt_len].copy_from_slice(raw_buf);
+        self.tx_scratch[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(&sender_id.to_le_bytes());
 
-        self.relay_state_bytes(sender_id, msg.state.pos, &base_bytes)
+        let tiers = self.cfg.state_tiers;
+        let near_sq = tiers.near_m * tiers.near_m;
+        let mid_sq = tiers.mid_m * tiers.mid_m;
+        let far_sq = tiers.far_m * tiers.far_m;
+        let subject_pos = msg.state.pos;
+        let has_filter = self.cfg.max_relay_distance_m.is_some() || self.cfg.relay_filter.is_some();
+
+        for i in 0..self.clients.len() {
+            if i == idx {
+                continue;
+            }
+            let rpos = self.client_pos[i].pos;
+            if has_filter && !self.cfg.should_relay(sender_id, self.clients[i].id, subject_pos, rpos) {
+                continue;
+            }
+            let tier = match rpos {
+                Some(rp) => {
+                    let d2 = vec3_dist_sq(subject_pos, rp);
+                    if !d2.is_finite() || d2 <= near_sq {
+                        StateRelayTier::Near
+                    } else if d2 <= mid_sq {
+                        StateRelayTier::Mid
+                    } else if d2 <= far_sq {
+                        StateRelayTier::Far
+                    } else {
+                        StateRelayTier::Distant
+                    }
+                }
+                None => StateRelayTier::Near,
+            };
+            let min_interval = tiers.min_interval(tier);
+            let slot = &mut self.clients[i].last_player_state_relay[idx];
+            let allow = if force_immediate || min_interval.is_zero() {
+                true
+            } else {
+                match *slot {
+                    None => true,
+                    Some(last_sent) => now.saturating_duration_since(last_sent) >= min_interval,
+                }
+            };
+            if !allow {
+                continue;
+            }
+            *slot = Some(now);
+            let (ack, ack_bits) = self.clients[i].reliable.ack_state();
+            let addr = self.clients[i].addr;
+            self.tx_scratch[8..10].copy_from_slice(&ack.to_le_bytes());
+            self.tx_scratch[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            emit(addr, &self.tx_scratch[..pkt_len]);
+        }
     }
 
-    /// Immediately relays a `PlayerPose` (unreliable, latest-wins) only to peers that negotiated
-    /// [`caps::PED_POSE`], rate-tiered by distance (`30 / 15 / 10 / 0 Hz` at `25 / 60 / 120 m`)
-    /// using the positions tracked from `PlayerState`. Optional clothing rotations are preserved
-    /// at close range (`<= 25 m`) and stripped beyond `25 m`.
-    fn on_player_pose(
+    /// Returns `true` if `sender_id` is among the `max_senders` nearest `PED_POSE`-capable peers
+    /// to `recipient_idx` (tie-breaking deterministically by smaller `player_id`).
+    #[inline]
+    fn is_within_nearest_pose_cap(
+        &self,
+        recipient_idx: usize,
+        sender_id: u16,
+        sender_dist_sq: f32,
+        max_senders: usize,
+    ) -> bool {
+        if max_senders == 0 {
+            return false;
+        }
+        if self.client_pos.len().saturating_sub(1) <= max_senders {
+            return true;
+        }
+        let r_entry = self.client_pos[recipient_idx];
+        let r_id = r_entry.id;
+        let r_pos = r_entry.pos;
+        let mut closer = 0usize;
+        for p in &self.client_pos {
+            if !p.has_pose || p.id == r_id || p.id == sender_id {
+                continue;
+            }
+            let d2 = match (r_pos, p.pos) {
+                (Some(rp), Some(pp)) => vec3_dist_sq(pp, rp),
+                _ => 0.0,
+            };
+            if d2 < sender_dist_sq || (d2 == sender_dist_sq && p.id < sender_id) {
+                closer += 1;
+                if closer >= max_senders {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Relays a validated raw `PlayerPose` datagram by patching header bytes (`player_id` and
+    /// per-recipient `(ack, ack_bits)`) without decoding or re-encoding any bone quaternions,
+    /// truncating trailing clothing bytes for Mid/Far recipients, and capping each recipient to
+    /// its nearest `pose_tiers.max_senders_per_recipient` (default 24) pose senders.
+    fn on_player_pose_raw<F>(
         &mut self,
         src: SocketAddr,
-        header: Header,
-        mut msg: PlayerPoseMsg,
+        raw_buf: &[u8],
+        meta: RawPoseMeta,
         now: Instant,
-    ) -> Vec<Datagram> {
-        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        emit: &mut F,
+    ) where
+        F: FnMut(SocketAddr, &[u8]),
+    {
+        let Some(idx) = self.client_by_addr(src) else { return };
         let now_ms = self.server_time_ms_u64(now);
         let (sender_id, sender_pos) = {
             let c = &mut self.clients[idx];
             c.last_rx = now;
             c.packets_rx += 1;
-            c.reliable.process_header(&header, now_ms);
+            c.reliable.process_header(&meta.header, now_ms);
             Self::sync_reliable_rtt(c);
             if (c.caps & caps::PED_POSE) == 0 {
-                return Vec::new();
+                return;
             }
-            if c.last_pose_seq.is_some_and(|last| !seq_newer(msg.pose_seq, last)) {
-                return Vec::new();
+            if c.last_pose_seq.is_some_and(|last| !seq_newer(meta.pose_seq, last)) {
+                return;
             }
-            c.last_pose_seq = Some(msg.pose_seq);
+            c.last_pose_seq = Some(meta.pose_seq);
             (c.id, c.pos())
         };
 
-        msg.player_id = sender_id;
-        let is_keyframe = msg.is_keyframe();
-        let has_clothing = msg.has_clothing();
+        let full_len = raw_buf.len();
         let tiers = self.cfg.pose_tiers;
+        let close_sq = tiers.close_m * tiers.close_m;
+        let mid_sq = tiers.mid_m * tiers.mid_m;
+        let far_sq = tiers.far_m * tiers.far_m;
+        let max_senders = tiers.max_senders_per_recipient;
+        let has_filter = self.cfg.max_relay_distance_m.is_some() || self.cfg.relay_filter.is_some();
+        let mut scratch_loaded = false;
+        self.pose_stripped_targets.clear();
 
-        // Decide which recipients receive this pose (and whether clothing should be stripped).
-        let mut targets: Vec<(usize, bool)> =
-            Vec::with_capacity(self.clients.len().saturating_sub(1));
         for i in 0..self.clients.len() {
-            if self.clients[i].id == sender_id {
+            if i == idx {
                 continue;
             }
             // Capability isolation: old clients without PED_POSE never receive packet type 19.
-            if (self.clients[i].caps & caps::PED_POSE) == 0 {
+            if !self.client_pos[i].has_pose {
                 continue;
             }
-            let rpos = self.clients[i].pos();
-            if let Some(spos) = sender_pos
+            let rpos = self.client_pos[i].pos;
+            if has_filter
+                && let Some(spos) = sender_pos
                 && !self.cfg.should_relay(sender_id, self.clients[i].id, spos, rpos)
             {
                 continue;
             }
-            let tier = match (sender_pos, rpos) {
-                (Some(spos), Some(rpos)) => tiers.classify(vec3_dist(spos, rpos)),
+            let (dist_sq, tier) = match (sender_pos, rpos) {
+                (Some(spos), Some(rp)) => {
+                    let d2 = vec3_dist_sq(spos, rp);
+                    let t = if !d2.is_finite() || d2 <= close_sq {
+                        PoseRelayTier::Close
+                    } else if d2 <= mid_sq {
+                        PoseRelayTier::Mid
+                    } else if d2 <= far_sq {
+                        PoseRelayTier::Far
+                    } else {
+                        PoseRelayTier::Culled
+                    };
+                    (d2, t)
+                }
                 // Before both peers report an initial PlayerState position, treat as close range.
-                _ => PoseRelayTier::Close,
+                _ => (0.0, PoseRelayTier::Close),
             };
             let Some(min_interval) = tiers.min_interval(tier) else {
                 continue;
             };
-            let allow = match self.clients[i].last_pose_relay.get(&sender_id) {
+            let allow = match self.clients[i].last_pose_relay[idx] {
                 None => true,
                 Some(rec) => {
-                    now.saturating_duration_since(rec.last_sent_at) >= min_interval
-                        || (is_keyframe
+                    min_interval.is_zero()
+                        || now.saturating_duration_since(rec.last_sent_at) >= min_interval
+                        || (meta.is_keyframe
                             && rec.last_keyframe_at.is_none_or(|t| {
                                 now.saturating_duration_since(t) >= tiers.keyframe_bypass_cooldown
                             }))
@@ -840,96 +1314,71 @@ impl Server {
             if !allow {
                 continue;
             }
-            let prev_kf = self.clients[i]
-                .last_pose_relay
-                .get(&sender_id)
-                .and_then(|r| r.last_keyframe_at);
-            self.clients[i].last_pose_relay.insert(
-                sender_id,
-                PoseRelayRecord {
-                    last_sent_at: now,
-                    last_keyframe_at: if is_keyframe { Some(now) } else { prev_kf },
-                },
-            );
-            let strip_clothing = has_clothing && tier != PoseRelayTier::Close;
-            targets.push((i, strip_clothing));
-        }
-
-        if targets.is_empty() {
-            return Vec::new();
-        }
-
-        let need_full = targets.iter().any(|&(_, strip)| !strip);
-        let need_stripped = targets.iter().any(|&(_, strip)| strip);
-
-        let full_bytes = if need_full {
-            let pkt = Packet {
-                header: Header::new(
-                    PacketType::PlayerPose,
-                    header.seq,
-                    0,
-                    0,
-                    header.timestamp_ms,
-                ),
-                payload: Payload::PlayerPose(msg.clone()),
-            };
-            match pkt.encode() {
-                Ok(b) => Some(b),
-                Err(_) => return Vec::new(),
-            }
-        } else {
-            None
-        };
-
-        let stripped_bytes = if need_stripped {
-            let mut stripped = msg;
-            stripped.strip_clothing();
-            let pkt = Packet {
-                header: Header::new(
-                    PacketType::PlayerPose,
-                    header.seq,
-                    0,
-                    0,
-                    header.timestamp_ms,
-                ),
-                payload: Payload::PlayerPose(stripped),
-            };
-            match pkt.encode() {
-                Ok(b) => Some(b),
-                Err(_) => return Vec::new(),
-            }
-        } else {
-            None
-        };
-
-        let mut out = Vec::with_capacity(targets.len());
-        for (i, strip) in targets {
-            let Some(base) = (if strip { stripped_bytes.as_deref() } else { full_bytes.as_deref() })
-            else {
+            if !self.is_within_nearest_pose_cap(i, sender_id, dist_sq, max_senders) {
                 continue;
-            };
-            let other = &self.clients[i];
-            let mut bytes = base.to_vec();
-            let (ack, ack_bits) = other.reliable.ack_state();
-            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
-            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
-            out.push((other.addr, bytes));
+            }
+
+            let prev_kf = self.clients[i].last_pose_relay[idx].and_then(|r| r.last_keyframe_at);
+            self.clients[i].last_pose_relay[idx] = Some(PoseRelayRecord {
+                last_sent_at: now,
+                last_keyframe_at: if meta.is_keyframe { Some(now) } else { prev_kf },
+            });
+
+            let strip_clothing = meta.has_clothing && tier != PoseRelayTier::Close;
+            if strip_clothing {
+                self.pose_stripped_targets.push(i);
+            } else {
+                if !scratch_loaded {
+                    self.tx_scratch[..full_len].copy_from_slice(raw_buf);
+                    self.tx_scratch[POSE_OFFSET_PLAYER_ID..POSE_OFFSET_PLAYER_ID + 2]
+                        .copy_from_slice(&sender_id.to_le_bytes());
+                    scratch_loaded = true;
+                }
+                let (ack, ack_bits) = self.clients[i].reliable.ack_state();
+                let addr = self.clients[i].addr;
+                self.tx_scratch[8..10].copy_from_slice(&ack.to_le_bytes());
+                self.tx_scratch[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+                emit(addr, &self.tx_scratch[..full_len]);
+            }
         }
-        out
+
+        if !self.pose_stripped_targets.is_empty() {
+            let stripped_len = meta.clothing_offset;
+            if !scratch_loaded {
+                self.tx_scratch[..stripped_len].copy_from_slice(&raw_buf[..stripped_len]);
+                self.tx_scratch[POSE_OFFSET_PLAYER_ID..POSE_OFFSET_PLAYER_ID + 2]
+                    .copy_from_slice(&sender_id.to_le_bytes());
+            }
+            // Clear wire-only HAS_CLOTHING bit and truncate at `clothing_offset`.
+            self.tx_scratch[POSE_OFFSET_FLAGS] &= !POSE_WIRE_HAS_CLOTHING;
+            for k in 0..self.pose_stripped_targets.len() {
+                let i = self.pose_stripped_targets[k];
+                let (ack, ack_bits) = self.clients[i].reliable.ack_state();
+                let addr = self.clients[i].addr;
+                self.tx_scratch[8..10].copy_from_slice(&ack.to_le_bytes());
+                self.tx_scratch[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+                emit(addr, &self.tx_scratch[..stripped_len]);
+            }
+        }
     }
 
-    /// Immediately relays a `VehicleState` to every other permitted client, preserving the
-    /// sender's `header.seq` and `header.timestamp_ms` verbatim.
-    fn on_vehicle_state(
+    /// Relays a `VehicleState` with per-recipient distance tiering (`30 / 10 / 2 / 1 Hz` at
+    /// `120 / 300 / 800 m`), preserving `header.seq` and `header.timestamp_ms` verbatim and
+    /// reusing `self.tx_scratch` with zero per-recipient heap allocation.
+    fn on_vehicle_state_with<F>(
         &mut self,
         src: SocketAddr,
         header: Header,
-        mut vstate: VehicleState,
+        vstate: VehicleState,
+        raw_buf: &[u8],
         now: Instant,
-    ) -> Vec<Datagram> {
-        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        emit: &mut F,
+    ) where
+        F: FnMut(SocketAddr, &[u8]),
+    {
+        let Some(idx) = self.client_by_addr(src) else { return };
         let now_ms = self.server_time_ms_u64(now);
-        let sender_id = {
+        let (sender_id, force_immediate) = {
             let c = &mut self.clients[idx];
             c.last_rx = now;
             c.packets_rx += 1;
@@ -939,56 +1388,87 @@ impl Server {
                 .get(&vstate.net_id)
                 .is_some_and(|&last| !seq_newer(header.seq, last))
             {
-                return Vec::new();
+                return;
             }
+            let force = match c.last_vehicle_motion.get(&vstate.net_id) {
+                None => true,
+                Some(&(prev_pos, prev_vel, prev_rx)) => {
+                    let dt_s = now.saturating_duration_since(prev_rx).as_secs_f32();
+                    is_teleport_jump(
+                        prev_pos,
+                        prev_vel,
+                        vstate.pos,
+                        vstate.lin_vel,
+                        dt_s,
+                        VEHICLE_TELEPORT_MIN_M,
+                    )
+                }
+            };
             c.last_vehicle_seq.insert(vstate.net_id, header.seq);
-            c.id
+            c.last_vehicle_motion
+                .insert(vstate.net_id, (vstate.pos, vstate.lin_vel, now));
+            (c.id, force)
         };
 
-        vstate.owner_id = sender_id;
-        let relay_pkt = Packet {
-            header: Header::new(
-                PacketType::VehicleState,
-                header.seq,
-                0,
-                0,
-                header.timestamp_ms,
-            ),
-            payload: Payload::VehicleState(vstate),
-        };
-        let Ok(base_bytes) = relay_pkt.encode() else {
-            return Vec::new();
-        };
-
-        self.relay_state_bytes(sender_id, vstate.pos, &base_bytes)
-    }
-
-    /// Fans out an already-encoded state datagram to all other clients that pass the optional
-    /// distance culling hook, patching each recipient's `(ack, ack_bits)` into header bytes `8..14`.
-    fn relay_state_bytes(
-        &self,
-        sender_id: u16,
-        subject_pos: [f32; 3],
-        base_bytes: &[u8],
-    ) -> Vec<Datagram> {
-        let mut out = Vec::with_capacity(self.clients.len().saturating_sub(1));
-        for other in &self.clients {
-            if other.id == sender_id {
-                continue;
-            }
-            if !self
-                .cfg
-                .should_relay(sender_id, other.id, subject_pos, other.pos())
-            {
-                continue;
-            }
-            let mut bytes = base_bytes.to_vec();
-            let (ack, ack_bits) = other.reliable.ack_state();
-            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
-            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
-            out.push((other.addr, bytes));
+        let pkt_len = raw_buf.len();
+        if pkt_len < HEADER_SIZE + 6 || pkt_len > MAX_PACKET_SIZE {
+            return;
         }
-        out
+        self.tx_scratch[..pkt_len].copy_from_slice(raw_buf);
+        // VehicleState payload layout: net_id[4] at 18..22, owner_id[2] at 22..24.
+        self.tx_scratch[HEADER_SIZE + 4..HEADER_SIZE + 6]
+            .copy_from_slice(&sender_id.to_le_bytes());
+
+        let tiers = self.cfg.state_tiers;
+        let near_sq = tiers.near_m * tiers.near_m;
+        let mid_sq = tiers.mid_m * tiers.mid_m;
+        let far_sq = tiers.far_m * tiers.far_m;
+        let has_filter = self.cfg.max_relay_distance_m.is_some() || self.cfg.relay_filter.is_some();
+        let subject_pos = vstate.pos;
+        for i in 0..self.clients.len() {
+            if i == idx {
+                continue;
+            }
+            let rpos = self.client_pos[i].pos;
+            if has_filter && !self.cfg.should_relay(sender_id, self.clients[i].id, subject_pos, rpos) {
+                continue;
+            }
+            let tier = match rpos {
+                Some(rp) => {
+                    let d2 = vec3_dist_sq(subject_pos, rp);
+                    if !d2.is_finite() || d2 <= near_sq {
+                        StateRelayTier::Near
+                    } else if d2 <= mid_sq {
+                        StateRelayTier::Mid
+                    } else if d2 <= far_sq {
+                        StateRelayTier::Far
+                    } else {
+                        StateRelayTier::Distant
+                    }
+                }
+                None => StateRelayTier::Near,
+            };
+            let min_interval = tiers.min_interval(tier);
+            if !force_immediate && !min_interval.is_zero() {
+                if let Some(&last_sent) = self.clients[i].last_vehicle_state_relay.get(&vstate.net_id)
+                    && now.saturating_duration_since(last_sent) < min_interval
+                {
+                    continue;
+                }
+                self.clients[i]
+                    .last_vehicle_state_relay
+                    .insert(vstate.net_id, now);
+            } else if !min_interval.is_zero() {
+                self.clients[i]
+                    .last_vehicle_state_relay
+                    .insert(vstate.net_id, now);
+            }
+            let (ack, ack_bits) = self.clients[i].reliable.ack_state();
+            let addr = self.clients[i].addr;
+            self.tx_scratch[8..10].copy_from_slice(&ack.to_le_bytes());
+            self.tx_scratch[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            emit(addr, &self.tx_scratch[..pkt_len]);
+        }
     }
 
     fn on_reliable_events(
@@ -1134,14 +1614,17 @@ impl Server {
         out
     }
 
-    fn on_entity_state(
+    fn on_entity_state_with<F>(
         &mut self,
         src: SocketAddr,
         header: Header,
         msg: EntityStateMsg,
         now: Instant,
-    ) -> Vec<Datagram> {
-        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        emit: &mut F,
+    ) where
+        F: FnMut(SocketAddr, &[u8]),
+    {
+        let Some(idx) = self.client_by_addr(src) else { return };
         let now_ms = self.server_time_ms_u64(now);
         let sender_id = {
             let c = &mut self.clients[idx];
@@ -1154,7 +1637,7 @@ impl Server {
 
         let accepted = self.registry.update_states(sender_id, &msg, now);
         if accepted.is_empty() {
-            return Vec::new();
+            return;
         }
         let relay = EntityStateMsg { entries: accepted };
         let base_pkt = Packet {
@@ -1162,20 +1645,23 @@ impl Server {
             payload: Payload::EntityState(relay),
         };
         let Ok(base_bytes) = base_pkt.encode() else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::with_capacity(self.clients.len().saturating_sub(1));
-        for other in &self.clients {
-            if other.id == sender_id {
+        let pkt_len = base_bytes.len();
+        if pkt_len > MAX_PACKET_SIZE {
+            return;
+        }
+        self.tx_scratch[..pkt_len].copy_from_slice(&base_bytes);
+        for i in 0..self.clients.len() {
+            if self.clients[i].id == sender_id {
                 continue;
             }
-            let mut bytes = base_bytes.clone();
-            let (ack, ack_bits) = other.reliable.ack_state();
-            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
-            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
-            out.push((other.addr, bytes));
+            let (ack, ack_bits) = self.clients[i].reliable.ack_state();
+            let addr = self.clients[i].addr;
+            self.tx_scratch[8..10].copy_from_slice(&ack.to_le_bytes());
+            self.tx_scratch[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            emit(addr, &self.tx_scratch[..pkt_len]);
         }
-        out
     }
 
     fn flush_reliable_for(&mut self, idx: usize, now: Instant) -> Vec<Datagram> {
@@ -1195,6 +1681,9 @@ impl Server {
     /// any traffic entities owned by that player.
     fn remove_client(&mut self, idx: usize, reason: ByeReason, now: Instant) -> Vec<Datagram> {
         let leaving = self.clients.remove(idx);
+        self.client_pos.remove(idx);
+        self.rebuild_client_indices();
+        self.snapshots_dirty = true;
         if self.last_world.is_some_and(|(sid, _)| sid == leaving.id) {
             self.last_world = None;
         }
@@ -1212,7 +1701,11 @@ impl Server {
         let mut out = Vec::new();
         let leave_ev = encode_player_left(leaving.id, &leaving.name, reason);
         for i in 0..self.clients.len() {
-            self.clients[i].last_pose_relay.remove(&leaving.id);
+            self.clients[i].last_pose_relay.remove(idx);
+            self.clients[i].last_player_state_relay.remove(idx);
+            for net_id in leaving.last_vehicle_seq.keys() {
+                self.clients[i].last_vehicle_state_relay.remove(net_id);
+            }
             self.clients[i].reliable.forget_sender(leaving.id);
             self.clients[i].reliable.enqueue(0, leave_ev.clone());
             out.extend(self.flush_reliable_for(i, now));
@@ -1257,7 +1750,7 @@ impl Server {
         reason: Option<&str>,
         now: Instant,
     ) -> Vec<Datagram> {
-        let Some(idx) = self.clients.iter().position(|c| c.id == player_id) else {
+        let Some(idx) = self.client_idx_by_id(player_id) else {
             return Vec::new();
         };
         let now_ms = self.server_time_ms_u64(now);
@@ -1330,7 +1823,7 @@ impl Server {
             .map(|c| c.id)
             .collect();
         for pid in timed_out_ids {
-            if let Some(idx) = self.clients.iter().position(|c| c.id == pid) {
+            if let Some(idx) = self.client_idx_by_id(pid) {
                 let addr = self.clients[idx].addr;
                 let hdr = self.clients[idx]
                     .reliable
@@ -1360,6 +1853,7 @@ impl Server {
         if !self.clients.is_empty() && now >= self.next_roster_at {
             self.next_roster_at = now + self.cfg.roster_interval;
             self.roster_generation = self.roster_generation.wrapping_add(1);
+            self.snapshots_dirty = true;
             let roster = self.roster();
             let payloads = encode_roster_events(self.roster_generation, &roster);
             for i in 0..self.clients.len() {
@@ -1401,9 +1895,13 @@ impl Server {
             }
         }
         self.clients.clear();
+        self.client_pos.clear();
+        self.addr_index.clear();
+        self.id_index.clear();
         self.registry.clear();
         self.last_world = None;
         self.vehicle_looks.clear();
+        self.snapshots_dirty = true;
         out
     }
 }
@@ -1412,7 +1910,7 @@ impl Server {
 mod tests {
     use super::*;
     use crate::session_events::{SessionEvent, decode_session_event};
-    use gottwoapples_mp_proto::{EventPayload, caps};
+    use gottwoapples_mp_proto::{EventPayload, PlayerPoseMsg, caps};
 
     fn addr(n: u8) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], 30_000 + u16::from(n)))
@@ -2476,5 +2974,500 @@ mod tests {
             rx_bytes_per_client[7],
             rx_bytes_per_client[0]
         );
+    }
+
+    #[test]
+    fn player_state_and_vehicle_state_distance_tiering_and_immediate_bypasses() {
+        use gottwoapples_mp_proto::pflag;
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config { max_players: 8, ..Config::default() }, t0);
+
+        // Sender at origin; 4 recipients at 50 m (Near <=120m -> 30 Hz),
+        // 200 m (Mid 120-300m -> 10 Hz), 500 m (Far 300-800m -> 2 Hz),
+        // and 1200 m (Distant >800m -> 1 Hz).
+        for (i, name) in [(1u8, "Sender"), (2, "Near"), (3, "Mid"), (4, "Far"), (5, "Distant")] {
+            let _ = srv.on_datagram(addr(i), &hello_bytes(u32::from(i), name), t0);
+        }
+        for (i, x) in [(2u8, 50.0f32), (3, 200.0), (4, 500.0), (5, 1200.0)] {
+            let st = Packet::new(
+                10,
+                0,
+                0,
+                10,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(addr(i), &st, t0 + Duration::from_millis(5));
+        }
+
+        // 1. First PlayerState after join MUST relay immediately to ALL recipients (even 1200 m).
+        let first_st = Packet::new(
+            10,
+            0,
+            0,
+            10,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [0.0, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let first_out = srv.on_datagram(addr(1), &first_st, t0 + Duration::from_millis(10));
+        for i in 2..=5u8 {
+            assert_eq!(
+                decode_for(&first_out, addr(i)).len(),
+                1,
+                "first PlayerState after join must relay immediately to peer {i}"
+            );
+        }
+
+        // 2. Stream 1 full second (30 frames @ 33 ms) of normal slow walking movement (0.1 m/frame).
+        let mut near_rx = 0usize;
+        let mut mid_rx = 0usize;
+        let mut far_rx = 0usize;
+        let mut distant_rx = 0usize;
+        for frame in 1..=30u16 {
+            let now = t0 + Duration::from_millis(10 + u64::from(frame) * 33);
+            let raw = Packet::new(
+                10 + frame,
+                0,
+                0,
+                10 + u32::from(frame) * 33,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState {
+                        pos: [0.0, f32::from(frame) * 0.1, 0.0],
+                        vel: [0.0, 3.0, 0.0],
+                        ..PlayerState::default()
+                    },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let out = srv.on_datagram(addr(1), &raw, now);
+            near_rx += decode_for(&out, addr(2)).len();
+            mid_rx += decode_for(&out, addr(3)).len();
+            far_rx += decode_for(&out, addr(4)).len();
+            distant_rx += decode_for(&out, addr(5)).len();
+        }
+        assert_eq!(near_rx, 30, "Near (<=120 m) must receive full 30 Hz, got {near_rx}");
+        assert!(
+            (9..=11).contains(&mid_rx),
+            "Mid (120-300 m) must receive ~10 Hz, got {mid_rx}"
+        );
+        assert!(
+            (2..=3).contains(&far_rx),
+            "Far (300-800 m) must receive ~2 Hz, got {far_rx}"
+        );
+        assert!(
+            (1..=2).contains(&distant_rx),
+            "Distant (>800 m) must receive ~1 Hz, got {distant_rx}"
+        );
+
+        // 3. Seat change at 1200 m (just 33 ms after last Distant relay!) MUST bypass tier interval.
+        let t_seat = t0 + Duration::from_millis(10 + 31 * 33);
+        let seat_raw = Packet::new(
+            41,
+            0,
+            0,
+            10 + 31 * 33,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState {
+                    pos: [0.0, 3.1, 0.0],
+                    vel: [0.0, 3.0, 0.0],
+                    flags: pflag::IN_VEHICLE,
+                    vehicle_net_id: 777,
+                    seat: 0,
+                    ..PlayerState::default()
+                },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let seat_out = srv.on_datagram(addr(1), &seat_raw, t_seat);
+        assert_eq!(
+            decode_for(&seat_out, addr(5)).len(),
+            1,
+            "seat change must relay immediately to Distant peer"
+        );
+
+        // 4. Teleport (+100 m jump 33 ms later) MUST bypass tier interval for Distant peer too.
+        let t_tp = t_seat + Duration::from_millis(33);
+        let tp_raw = Packet::new(
+            42,
+            0,
+            0,
+            10 + 32 * 33,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState {
+                    pos: [0.0, 103.1, 0.0],
+                    vel: [0.0, 0.0, 0.0],
+                    flags: pflag::IN_VEHICLE,
+                    vehicle_net_id: 777,
+                    seat: 0,
+                    ..PlayerState::default()
+                },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let tp_out = srv.on_datagram(addr(1), &tp_raw, t_tp);
+        assert_eq!(
+            decode_for(&tp_out, addr(5)).len(),
+            1,
+            "teleport jump must relay immediately to Distant peer"
+        );
+
+        // 5. VehicleState distance tiering: first state relays immediately, then 30/10/2/1 Hz.
+        let first_vs = Packet::new(
+            1,
+            0,
+            0,
+            2000,
+            Payload::VehicleState(VehicleState {
+                net_id: 777,
+                pos: [0.0, 0.0, 0.0],
+                ..VehicleState::default()
+            }),
+        )
+        .encode()
+        .unwrap();
+        let v_first_out = srv.on_datagram(addr(1), &first_vs, t_tp + Duration::from_millis(33));
+        for i in 2..=5u8 {
+            assert_eq!(
+                decode_for(&v_first_out, addr(i)).len(),
+                1,
+                "first VehicleState must relay immediately to peer {i}"
+            );
+        }
+
+        let mut v_near = 0usize;
+        let mut v_mid = 0usize;
+        let mut v_far = 0usize;
+        let mut v_distant = 0usize;
+        let v_base = t_tp + Duration::from_millis(33);
+        for frame in 1..=30u16 {
+            let now = v_base + Duration::from_millis(u64::from(frame) * 33);
+            let raw = Packet::new(
+                1 + frame,
+                0,
+                0,
+                2000 + u32::from(frame) * 33,
+                Payload::VehicleState(VehicleState {
+                    net_id: 777,
+                    pos: [0.0, f32::from(frame) * 0.2, 0.0],
+                    lin_vel: [0.0, 6.0, 0.0],
+                    ..VehicleState::default()
+                }),
+            )
+            .encode()
+            .unwrap();
+            let out = srv.on_datagram(addr(1), &raw, now);
+            v_near += decode_for(&out, addr(2)).len();
+            v_mid += decode_for(&out, addr(3)).len();
+            v_far += decode_for(&out, addr(4)).len();
+            v_distant += decode_for(&out, addr(5)).len();
+        }
+        assert_eq!(v_near, 30, "VehicleState Near must be 30 Hz, got {v_near}");
+        assert!((9..=11).contains(&v_mid), "VehicleState Mid must be ~10 Hz, got {v_mid}");
+        assert!((2..=3).contains(&v_far), "VehicleState Far must be ~2 Hz, got {v_far}");
+        assert!((1..=2).contains(&v_distant), "VehicleState Distant must be ~1 Hz, got {v_distant}");
+    }
+
+    #[test]
+    fn player_pose_nearest_24_cap_and_dynamic_replacement() {
+        use gottwoapples_mp_proto::{BoneRotation, pose_flag};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config { max_players: 40, ..Config::default() }, t0);
+
+        // Recipient at origin (addr 1).
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Recipient"), t0);
+        let r_st = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [0.0, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &r_st, t0 + Duration::from_millis(1));
+
+        // 3 legacy clients without PED_POSE standing very close (0.5 m): must NOT consume pose cap slots!
+        let legacy_caps = caps::ALL_V3 & !caps::PED_POSE;
+        for leg in 0..3u8 {
+            let a = addr(200 + leg);
+            let h = Packet::new(
+                1,
+                0,
+                0,
+                10,
+                Payload::Hello(Hello {
+                    nonce: 200 + u32::from(leg),
+                    mp_version: "1.0.1".into(),
+                    player_name: format!("Legacy{leg}"),
+                    caps: legacy_caps,
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(a, &h, t0);
+            let st = Packet::new(
+                2,
+                0,
+                0,
+                10,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState { pos: [0.5, 0.0, 0.0], ..PlayerState::default() },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(a, &st, t0 + Duration::from_millis(1));
+        }
+
+        // 30 modern PED_POSE senders placed at distances 1.0, 2.0, ..., 30.0 m (all within Close/Mid).
+        let mut sender_ids = Vec::new();
+        for s in 1..=30u8 {
+            let a = addr(10 + s);
+            let _ = srv.on_datagram(a, &hello_bytes(10 + u32::from(s), &format!("S{s}")), t0);
+            let sid = srv.clients.last().unwrap().id;
+            sender_ids.push((s, a, sid));
+            let st = Packet::new(
+                2,
+                0,
+                0,
+                10,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState { pos: [f32::from(s), 0.0, 0.0], ..PlayerState::default() },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(a, &st, t0 + Duration::from_millis(2));
+        }
+
+        let make_pose = |seq: u16| {
+            Packet::new(
+                seq,
+                0,
+                0,
+                100 + u32::from(seq),
+                Payload::PlayerPose(PlayerPoseMsg {
+                    pose_seq: seq,
+                    flags: pose_flag::KEYFRAME,
+                    bones: vec![BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0])],
+                    ..PlayerPoseMsg::default()
+                }),
+            )
+            .encode()
+            .unwrap()
+        };
+
+        // All 30 senders send a pose -> Recipient receives ONLY from the 24 nearest (s = 1..=24).
+        let mut received_from = Vec::new();
+        let t1 = t0 + Duration::from_millis(20);
+        for &(s, a, _sid) in &sender_ids {
+            let out = srv.on_datagram(a, &make_pose(10), t1);
+            if !decode_for(&out, addr(1)).is_empty() {
+                received_from.push(s);
+            }
+        }
+        assert_eq!(
+            received_from,
+            (1..=24u8).collect::<Vec<_>>(),
+            "recipient must receive poses from exactly the 24 nearest PED_POSE senders"
+        );
+
+        // Move sender #28 (at 28 m) to 1.5 m -> it enters top 24 and evicts sender #24 (at 24 m).
+        let move_28 = Packet::new(
+            3,
+            0,
+            0,
+            50,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [1.5, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(10 + 28), &move_28, t1 + Duration::from_millis(5));
+
+        let t2 = t1 + Duration::from_millis(200);
+        let out_28 = srv.on_datagram(addr(10 + 28), &make_pose(11), t2);
+        let out_24 = srv.on_datagram(addr(10 + 24), &make_pose(11), t2);
+        assert_eq!(decode_for(&out_28, addr(1)).len(), 1, "closer sender #28 must now be relayed");
+        assert_eq!(decode_for(&out_24, addr(1)).len(), 0, "evicted 25th sender #24 must be capped");
+    }
+
+    #[test]
+    fn player_pose_raw_header_patch_and_clothing_truncation_matches_reencode() {
+        use gottwoapples_mp_proto::{BoneRotation, ClothingPartPose, pose_flag};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Sender"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "ClosePeer"), t0);
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "MidPeer"), t0);
+        let sender_id = srv.clients[0].id;
+
+        for (i, x) in [(1u8, 0.0f32), (2, 10.0), (3, 45.0)] {
+            let st = Packet::new(
+                5,
+                0,
+                0,
+                50,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(addr(i), &st, t0 + Duration::from_millis(5));
+        }
+
+        // Test both IndexList (few sparse bones) and Bitmask (dense 136 bones) with 2 clothing parts.
+        let cases: [(u16, Vec<BoneRotation>); 2] = [
+            (
+                1,
+                vec![
+                    BoneRotation::new(2, [0.1, 0.2, 0.3, 0.927_361_85]),
+                    BoneRotation::new(40, [0.0, 0.5, 0.0, 0.866_025_4]),
+                    BoneRotation::new(300, [0.0, 0.0, 0.707_106_77, 0.707_106_77]),
+                ],
+            ),
+            (
+                2,
+                (0..136u16)
+                    .map(|b| BoneRotation::new(b, [0.0, 0.0, 0.0, 1.0]))
+                    .collect(),
+            ),
+        ];
+
+        for (seq, bones) in cases {
+            let pose_msg = PlayerPoseMsg {
+                player_id: 0,
+                pose_seq: seq,
+                sender_timestamp_ms: 5000 + u32::from(seq) * 33,
+                model_hash: 0xFBF1_DAE4_1545_B75D,
+                bone_set_id: 0x560,
+                flags: pose_flag::KEYFRAME | pose_flag::HAS_ROOT_QUAT,
+                bones,
+                clothing_parts: vec![
+                    ClothingPartPose {
+                        part_hash: 0xAA01,
+                        bones: vec![
+                            BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0]),
+                            BoneRotation::new(3, [0.0, 0.5, 0.0, 0.866_025_4]),
+                        ],
+                    },
+                    ClothingPartPose {
+                        part_hash: 0xBB02,
+                        bones: vec![BoneRotation::new(1, [0.0, 0.0, 0.0, 1.0])],
+                    },
+                ],
+                ..PlayerPoseMsg::default()
+            };
+            let raw = Packet::new(100 + seq, 0, 0, 5000 + u32::from(seq), Payload::PlayerPose(pose_msg.clone()))
+                .encode()
+                .unwrap();
+
+            let now = t0 + Duration::from_millis(50 + u64::from(seq) * 500);
+            let out = srv.on_datagram(addr(1), &raw, now);
+
+            let close_raw = out.iter().find(|(a, _)| *a == addr(2)).expect("Close relay");
+            let mid_raw = out.iter().find(|(a, _)| *a == addr(3)).expect("Mid relay");
+
+            let close_pkt = Packet::decode(&close_raw.1).expect("Close packet must decode cleanly");
+            let mid_pkt = Packet::decode(&mid_raw.1).expect("Mid truncated packet must decode cleanly");
+
+            let mut expected_close = pose_msg.quantized();
+            expected_close.player_id = sender_id;
+            let mut expected_mid = expected_close.clone();
+            expected_mid.strip_clothing();
+
+            assert_eq!(close_pkt.payload, Payload::PlayerPose(expected_close));
+            assert_eq!(mid_pkt.payload, Payload::PlayerPose(expected_mid.clone()));
+
+            // Verify truncated Mid bytes match a fresh re-encode byte-for-byte!
+            let reencoded_mid = Packet {
+                header: mid_pkt.header,
+                payload: Payload::PlayerPose(expected_mid),
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(mid_raw.1, reencoded_mid, "truncated clothing bytes must match re-encode byte-for-byte");
+        }
+    }
+
+    #[test]
+    fn snapshots_dirty_only_on_join_leave_and_1hz_roster_tick() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        assert!(srv.take_snapshots_dirty(), "initial server state is dirty");
+        assert!(!srv.take_snapshots_dirty());
+
+        // Join sets dirty.
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        assert!(srv.take_snapshots_dirty(), "join must mark snapshots dirty");
+
+        // Regular PlayerState, Ping, AckOnly, and 20 ms maintenance ticks must NOT mark dirty.
+        let st = Packet::new(
+            2,
+            0,
+            0,
+            20,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [1.0, 2.0, 3.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &st, t0 + Duration::from_millis(20));
+        assert!(!srv.take_snapshots_dirty(), "PlayerState must not dirty snapshots");
+
+        let ping = Packet::new(3, 0, 0, 40, Payload::Ping(Ping { client_time_ms: 40, nonce: 1 }))
+            .encode()
+            .unwrap();
+        let _ = srv.on_datagram(addr(1), &ping, t0 + Duration::from_millis(40));
+        assert!(!srv.take_snapshots_dirty(), "Ping must not dirty snapshots");
+
+        let _ = srv.tick(t0 + Duration::from_millis(100));
+        assert!(!srv.take_snapshots_dirty(), "sub-1Hz tick without timeout must not dirty snapshots");
+
+        // 1 Hz roster tick marks dirty so updated ping_ms propagates.
+        let _ = srv.tick(t0 + Duration::from_secs(1));
+        assert!(srv.take_snapshots_dirty(), "1 Hz roster tick must dirty snapshots");
+
+        // Leave marks dirty.
+        let bye = Packet::new(
+            4,
+            0,
+            0,
+            1100,
+            Payload::Bye(Bye { reason: ByeReason::Leaving, session_token: 0 }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &bye, t0 + Duration::from_millis(1100));
+        assert!(srv.take_snapshots_dirty(), "Bye/leave must dirty snapshots");
     }
 }

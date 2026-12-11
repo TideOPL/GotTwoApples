@@ -194,3 +194,49 @@ Ordered by highest impact per engineering effort:
 | **32 players** | **CPU OK (43%, 0.17 ms RTT)**, high TX (**173 Mbps**) | **Ready** (<15% CPU) | Dedicated host (~175 Mbps @ 1 KB pose; ~50 Mbps @ sparse/tiered) |
 | **64 players** | **Fails** (100% CPU, 29–51 s lag, unbounded RSS) | **Viable on 1 core** (~30–50% CPU) | Dedicated host (~100–150 Mbps with state tiering + top-16 pose cap) |
 | **100+ players** | **Hard-capped at 64** (`ServerFull`) | **Viable** (raise `MAX_PLAYERS_LIMIT`, add spatial grid + packet coalescing) | Dedicated 1 Gbps server + interest management + client top-K copy cap |
+
+
+---
+
+## After fixes
+
+Server-side fixes #1–#5 from §3 and §4.2 were implemented in `mp-server` with zero wire-format changes (existing v3 clients remain 100% compatible):
+
+1. **Dirty-only & 1 Hz `sync_snapshots` (`mp-server/src/lib.rs`, `server.rs`)** — `info_snapshot` and `roster_snapshot` refresh only on join, leave/kick/timeout, transport metadata changes, and the 1 Hz roster tick instead of on every incoming datagram.
+2. **Bounded latest-wins burst intake (`mp-server/src/intake.rs`, `lib.rs`, `ws.rs`)** — replaced the unbounded `mpsc::channel` with `BurstCoalescer` / `PacketIntake`: drains UDP sockets in bursts, coalesces unreliable state streams (`PlayerState = 9`, `VehicleState = 10`, `EntityState = 14`, `PlayerPose = 19`) latest-wins per `(sender, type)`, and preserves all `Hello`, `Ping`, `Pong`, `ReliableEvents`, `Bye`, `InfoRequest`, `AckOnly`, and version-mismatch packets in a separate FIFO queue ahead of bulk state updates.
+3. **Configurable distance tiers for `PlayerState` / `VehicleState` (`mp-server/src/config.rs`, `server.rs`)** — added `StateRelayTiers` (`30 Hz` `<= 120 m`, `10 Hz` `120–300 m`, `2 Hz` `300–800 m`, `1 Hz` `> 800 m`) with immediate bypass on first state after join, teleport discontinuities, and vehicle/seat changes.
+4. **Zero-decode `PlayerPose` header patching, clothing truncation & nearest-24 cap (`mp-server/src/server.rs`, `config.rs`)** — caps each recipient to its nearest `24` `PED_POSE`-capable senders (`PoseRelayTiers::max_senders_per_recipient = 24`), validates and relays `PlayerPose` directly by patching `player_id` and per-recipient `(ack, ack_bits)` without decoding/re-encoding bone quaternions, and strips Mid/Far clothing by clearing wire bit `HAS_CLOTHING` and truncating at the clothing byte offset.
+5. **Zero-allocation scratch relay, O(1) lookups & batched Windows UDP I/O (`mp-server/src/server.rs`, `lib.rs`, `rio.rs`)** — reuses a single `[u8; MAX_PACKET_SIZE]` scratch buffer per send, replaces `Vec<Client>` linear scans with `HashMap<SocketAddr, usize>` + `HashMap<u16, usize>` and flat index-aligned per-peer relay tables, raises UDP `SO_SNDBUF`/`SO_RCVBUF` to `4 MB`, and batches IPv4 UDP RX/TX on Windows via Winsock Registered I/O (`RIOSendEx` / `RIOReceiveEx`, with automatic `UdpSocket` fallback).
+
+### Measured Results After Fixes (Local `127.0.0.1`, `MP_MAX_PLAYERS=64`, Pose ON, 120 s)
+
+| Metric | **64 bots · 120 s** *(before)* | **64 bots · 120 s** *(after)* | **100 bots · 120 s** *(before)* | **100 bots · 120 s** *(after)* |
+| :--- | ---: | ---: | ---: | ---: |
+| **Joins admitted / refused** | 64 / 0 | **64 / 0** | 64 / 36 | **64 / 36** (`36× ServerFull`) |
+| **Join latency (p50 / p99 / max)** | 0.51 / 14.67 / 17.35 ms | **0.35 / 1.44 / 1.44 ms** | 0.88 / 28.88 / 37.76 ms | **0.36 / 1.88 / 2.16 ms** |
+| **Server CPU (1-core median / max)** | 99.6% / 102.9% | **57.2% / 68.0%** *(user ~0.8%)* | 93.6% / 102.9% | **59.0% / 74.4%** |
+| **Server CPU (16-core system median)** | 6.22% | **3.58%** | 5.85% | **3.69%** |
+| **Server RSS (start → end / peak)** | 10.1 → 94.3 / 98.5 MB | **9.21 → 8.47 / 9.25 MB** *(flat)* | 13.6 → 161.7 / 166.5 MB | **9.15 → 8.45 / 9.19 MB** *(flat)* |
+| **Server Private Mem (start → end)** | 91.7 MB (end) | **4.29 → 3.64 MB** *(flat)* | 158.9 MB (end) | **4.20 → 3.61 MB** *(flat)* |
+| **Handles / Steady threads** | 84–85 / 4 | **77 / 2** | 84–85 / 4 | **77 / 2** |
+| **Aggregate Server RX** | 2.00 MB/s · 6.12 kpps | **1.98 MB/s · 5.12 kpps** | 2.02 MB/s · 6.84 kpps | **1.98 MB/s · 5.12 kpps** |
+| **Aggregate Server TX** | 30.97 MB/s (260 Mbps) · 149.7 kpps | **26.16 MB/s (219.5 Mbps) · 113.8 kpps** | 27.06 MB/s (227 Mbps) · 118.1 kpps | **26.16 MB/s (219.5 Mbps) · 113.8 kpps** |
+| **Client RX bytes/s (p50 / p99)** | 538.0 / 788.4 KB/s | **467.1 / 752.0 KB/s** (3.83 / 6.16 Mbps) | 475.0 / 657.8 KB/s | **467.1 / 752.0 KB/s** (3.83 / 6.16 Mbps) |
+| **Outer spread (`160–480 m`) Client RX** | 175.2 KB/s · 1,960 pps | **45.4 KB/s · 435.3 pps** *(4.5× lower)* | — | **45.4 KB/s · 435.3 pps** |
+| **Ping RTT (p50 / p99 / max)** | 8,469 / 27,736 / 28,687 ms | **0.07 / 1.90 / 3.55 ms** | 26,660 / 50,238 / 50,656 ms | **0.06 / 1.84 / 4.52 ms** |
+| **PlayerState relay lat (p50 / p99 / max)** | 8,344 / 27,701 ms | **1 / 3 / 9 ms** *(0.00% late >50 ms)* | 25,684 / 50,263 ms | **1 / 3 / 19 ms** *(0.00% late >50 ms)* |
+| **VehicleState relay lat (p50 / p99 / max)** | — | **1 / 3 / 9 ms** *(0.00% late >50 ms)* | — | **1 / 3 / 19 ms** *(0.00% late >50 ms)* |
+| **PlayerPose relay lat (p50 / p99 / max)** | — | **1 / 3 / 9 ms** *(0.00% late >50 ms)* | — | **1 / 3 / 19 ms** *(0.00% late >50 ms)* |
+| **Close-core (`<= 20 m`) pose seq drops** | 0.00% (0 / 1,070,589) | **0.00%** (0 / 1,425,431) | 0.00% (0 / 809,393) | **0.00%** (0 / 1,425,413) |
+| **Close (`<= 25 m`) pose rate & clothing** | 22.55 Hz · 100.0% | **29.99 Hz · 100.0%** (968.5 B avg) | 17.05 Hz · 100.0% | **29.99 Hz · 100.0%** (968.5 B avg) |
+| **Mid (`25–60 m`) pose rate & clothing** | 12.70 Hz · 0.0% | **11.33 Hz · 0.1%** (803.4 B avg)\* | 10.98 Hz · 0.0% | **11.33 Hz · 0.1%** (803.4 B avg)\* |
+| **Far (`60–120 m`) pose rate & clothing** | 8.50 Hz · 0.0% | **3.14 Hz · 0.0%** (810.4 B avg)\* | 9.23 Hz · 0.0% | **3.14 Hz · 0.0%** (810.4 B avg)\* |
+| **Culled (`> 120 m`) pose rate** | 0.00 Hz | **0.00 Hz** (117 / 242k pair-s) | 0.00 Hz | **0.00 Hz** (125 / 242k pair-s) |
+| **Out-of-order / Decode / Send errors** | 0 / 0 / 0 | **0 / 0 / 0** | 0 / 0 / 0 | **0 / 0 / 0** |
+| **Kicks / Server TO / Client TO** | 0 / 0 / 0 | **0 / 0 / 0** | 0 / 0 / 0 | **0 / 0 / 0** |
+| **Reliable client retransmits** | 3,441 (on 863 enq) | **0** (on 863 enq) | 8,629 (on 863 enq) | **0** (on 863 enq) |
+| **Server log WARN/ERROR/panics** | 0 (stderr empty) | **0** (stderr empty) | 0 (stderr empty) | **0** (stderr empty) |
+
+*\*Mid (`11.33 Hz`) and Far (`3.14 Hz`) aggregate pair-second rates reflect the intentional nearest-24 pose sender cap per recipient (each CloseCluster recipient keeps all 19 CloseCluster peers at 29.99 Hz plus its 5 nearest MidRing peers, culling the remaining 21 farther Mid/Far pose streams). Likewise, `loadtest`'s `PlayerState`/`VehicleState` `undelivered` ratios (`42.38%` / `49.25%`) compare against an unculled 30 Hz × 63 fan-out and reflect intentional `StateRelayTiers` throttling (`69.7 kpps` `PlayerState` + `21.1 kpps` `VehicleState` vs. `162.5 kpps` unculled).*
+
+**Verdict after fixes:** One `gottwoapples-mp-server` instance now holds **64 simultaneous players with 30 Hz ~1 KB `PlayerPose` sync enabled** comfortably on a single CPU core (**57.2% median**, **0.07 ms median / 1.90 ms p99 ping RTT**, **flat 9.2 MB RSS**, **0 retransmits**, **29.99 Hz Close-tier pose** with **0.00% drops**) and cleanly refuses excess connections (`64 admitted / 36 ServerFull`) under a 100-bot burst.
