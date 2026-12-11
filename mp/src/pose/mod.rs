@@ -5,10 +5,13 @@
 //! (the default): zero HookHub `skin_mtx_*` hooks, zero `MainTick` callbacks, and zero per-frame
 //! overhead.
 
+pub mod dump;
 pub mod hooks;
 pub mod mirror;
 pub mod probe;
 
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -23,6 +26,8 @@ use gottwoapples_hookhub::{
 
 use crate::config::MpConfig;
 use crate::logger::LogHandle;
+use crate::paths::MpPaths;
+use crate::pose::dump::SkeletonDumper;
 use crate::pose::hooks::{PoseHookEngine, install_skin_mtx_hooks};
 use crate::pose::mirror::MirrorPedController;
 use crate::pose::probe::SkeletonProbe;
@@ -36,6 +41,8 @@ pub struct PoseDebugConfig {
     pub mirror_model: String,
     pub skeleton_probe_key: u32,
     pub mirror_model_key: u32,
+    pub skeleton_dump_key: u32,
+    pub pose_rest_normalized: bool,
 }
 
 impl PoseDebugConfig {
@@ -46,6 +53,8 @@ impl PoseDebugConfig {
             mirror_model: cfg.mirror_model.clone(),
             skeleton_probe_key: cfg.skeleton_probe_key,
             mirror_model_key: cfg.mirror_model_key,
+            skeleton_dump_key: cfg.skeleton_dump_key,
+            pose_rest_normalized: cfg.pose_rest_normalized,
         }
     }
 
@@ -59,6 +68,7 @@ struct PoseTickState {
     pools: WorldPools,
     probe: SkeletonProbe,
     mirror: MirrorPedController,
+    dumper: SkeletonDumper,
 }
 
 struct PoseTickContext {
@@ -98,6 +108,7 @@ impl PoseTickContext {
             ref mut pools,
             ref mut probe,
             ref mut mirror,
+            ref mut dumper,
         } = *st;
         pools.refresh_frame(self.title_base, &self.rvas);
         let ped_slab = pools.peds.as_ref().map(|p| &p.slab);
@@ -126,6 +137,8 @@ impl PoseTickContext {
             &self.logger,
             now,
         );
+
+        dumper.tick(&gt, &ctx, local_ped, &self.logger);
     }
 }
 
@@ -196,6 +209,10 @@ impl PoseDebugRuntime {
             logger.warn(format!("[POSE] skin_mtx group install note: {err}"));
         }
 
+        let dump_dir = MpPaths::resolve_from_hmodule(crate::runtime::DLL_HMODULE.load(Ordering::Acquire))
+            .map(|p| p.data_dir)
+            .unwrap_or_else(|| PathBuf::from("GotTwoApplesMP"));
+
         let tick_ctx = Box::new(PoseTickContext {
             title_base,
             rvas: rvas.clone(),
@@ -209,7 +226,9 @@ impl PoseDebugRuntime {
                     cfg.mirror_ped,
                     &cfg.mirror_model,
                     cfg.mirror_model_key,
+                    cfg.pose_rest_normalized,
                 ),
+                dumper: SkeletonDumper::new(cfg.skeleton_dump_key, dump_dir),
             }),
         });
 

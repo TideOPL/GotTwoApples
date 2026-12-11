@@ -14,9 +14,9 @@ use gottwoapples_game::ped::pose::{
     QUAT_IDENTITY, SkeletonBindModel, entity_tilt_quat, quat_angle_deg, vec3_dist,
 };
 use gottwoapples_game::ped::skeleton::{
-    RawTrs, SkeletonCache, build_skeleton_cache, cache_matches_live, classify_region_a,
+    RawTrs, SkeletonCache, SkeletonRefresh, build_skeleton_cache, classify_region_a,
     compare_bind_axes, probe_candidate_bones, read_bone_object_transform, read_bone_slot,
-    read_slot_trs_raw, resolve_ped_skeleton_chain,
+    read_slot_trs_raw, refresh_skeleton_cache, resolve_ped_skeleton_chain,
 };
 use gottwoapples_game::ped::{PedContext, read_ped_model_hash64};
 
@@ -149,13 +149,17 @@ impl SkeletonProbe {
         }
 
         let local_skel = local_chain.skel;
-        let cache_valid = self
-            .local_cache
-            .as_ref()
-            .and_then(|c| cache_matches_live(c, local_skel))
-            .is_some();
-        if !cache_valid {
-            self.local_cache = build_skeleton_cache(gt, ctx.base, ctx.rvas, local_skel);
+        let local_model = read_ped_model_hash64(ctx, local_ped);
+        let need_rebuild = match self.local_cache.as_mut() {
+            Some(c) => {
+                refresh_skeleton_cache(c, local_skel, local_model)
+                    == SkeletonRefresh::RebuildRequired
+            }
+            None => true,
+        };
+        if need_rebuild {
+            self.local_cache =
+                build_skeleton_cache(gt, ctx.base, ctx.rvas, local_skel, local_model);
         }
 
         if let Some(ref cache) = self.local_cache {
@@ -217,7 +221,6 @@ impl SkeletonProbe {
         }
 
         // 5. Check R6 automatic cross-model comparison if local player swapped models (zero alloc steady-state).
-        let local_model = read_ped_model_hash64(ctx, local_ped);
         if local_model != 0
             && self.baseline_model.as_ref().is_none_or(|(m, _)| *m != local_model)
             && !self.r6_compared_models.contains(&local_model)
@@ -291,7 +294,7 @@ impl SkeletonProbe {
                 ch.ped, mh, ch.ent_id, ch.slot_tbl, ch.anim_owner, ch.skel_wrap, ch.skel
             ));
             if ch.is_valid()
-                && let Some(c) = build_skeleton_cache(gt, ctx.base, ctx.rvas, ch.skel)
+                && let Some(c) = build_skeleton_cache(gt, ctx.base, ctx.rvas, ch.skel, mh)
             {
                 probed_extra_caches.push((label, mh, c));
             }

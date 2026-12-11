@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 
 use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
 use gottwoapples_game::ped::pose::{
-    BoneTransform, MAX_SKELETON_BONES, PALETTE_LEN, QUAT_IDENTITY, Quat, ReconstructedCanonical,
-    SkeletonBindModel, TopoBoneEntry, Vec3, quat_conj, quat_mul, quat_nlerp, quat_normalize,
-    quat_rot, quat_rot_inv, vec3_add, vec3_lerp, vec3_sub,
+    BoneTransform, LocalPoseFrame, MAX_SKELETON_BONES, PALETTE_LEN, QUAT_IDENTITY, Quat,
+    ReconstructedCanonical, SkeletonBindModel, TopoBoneEntry, Vec3, quat_conj, quat_mul,
+    quat_nlerp, quat_normalize, quat_rot, quat_rot_inv, vec3_add, vec3_lerp, vec3_sub,
 };
 use gottwoapples_game::ped::rvas::resolve_rva;
 use gottwoapples_game::ped::skeleton::{
@@ -81,24 +81,38 @@ impl SkinMtxHitStats {
     }
 }
 
-/// Pre-computed canonical pose + topological propagation table published on `MainTick` into one
+/// Which pose reconstruction path a [`PreparedPoseFrame`] carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PreparedPoseMode {
+    /// Cross-model / network canonical 51-bone palette (`DirectLocal` or `RestNormalized`).
+    #[default]
+    Canonical,
+    /// Exact same-model full-`part0` local rotations + copy local translations + full hierarchy FK.
+    ExactLocal,
+}
+
+/// Pre-computed pose + topological propagation table published on `MainTick` into one
 /// buffer of a copy's 3-slot triple buffer.
 #[derive(Clone)]
 struct PreparedPoseFrame {
-    expected_n_bones: i32,
-    expected_n_slots: i32,
+    mode: PreparedPoseMode,
+    topo_gen: u64,
+    expected_part0_bones: i32,
     blend_weight: f32,
     recon: ReconstructedCanonical,
+    exact: LocalPoseFrame,
     entries: Vec<TopoBoneEntry>,
 }
 
 impl Default for PreparedPoseFrame {
     fn default() -> Self {
         Self {
-            expected_n_bones: 0,
-            expected_n_slots: 0,
+            mode: PreparedPoseMode::Canonical,
+            topo_gen: 0,
+            expected_part0_bones: 0,
             blend_weight: 0.0,
             recon: ReconstructedCanonical::default(),
+            exact: LocalPoseFrame::default(),
             entries: Vec::new(),
         }
     }
@@ -147,8 +161,6 @@ struct PoseCopySlot {
     published_idx: AtomicUsize,
     /// Next writer index (`0..3`) owned exclusively by `MainTick`.
     next_write_idx: AtomicUsize,
-    /// Cached topology generation so `MainTick` only clones `entries` on skeleton rebuild.
-    topo_gen: AtomicU64,
     frames: [UnsafeCell<PreparedPoseFrame>; 3],
     /// Lazily allocated only for slots that are actually activated (zero RAM waste for unused slots).
     scratch: UnsafeCell<Option<Box<PoseWorkerScratch>>>,
@@ -166,7 +178,6 @@ impl PoseCopySlot {
             skel_spin: AtomicBool::new(false),
             published_idx: AtomicUsize::new(0),
             next_write_idx: AtomicUsize::new(1),
-            topo_gen: AtomicU64::new(0),
             frames: [
                 UnsafeCell::new(PreparedPoseFrame::default()),
                 UnsafeCell::new(PreparedPoseFrame::default()),
@@ -354,16 +365,15 @@ impl PoseHookEngine {
         (snap.seq != 0 && snap.valid_mask != 0).then_some(snap)
     }
 
-    /// Publishes a copy ped's pre-computed canonical pose into slot `slot_idx` (`0..MAX_POSE_COPIES`)
-    /// using lock-free triple buffering. Must be called exclusively from `MainTick`.
+    /// Publishes a copy ped's pre-computed canonical pose (cross-model / network path) into slot
+    /// `slot_idx` (`0..MAX_POSE_COPIES`) using lock-free triple buffering. Must be called
+    /// exclusively from `MainTick`.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_copy_pose(
         &self,
         slot_idx: usize,
         ped: u64,
         skel: u64,
-        n_bones: i32,
-        n_slots: i32,
         topo_gen: u64,
         bind: &SkeletonBindModel,
         recon: ReconstructedCanonical,
@@ -373,8 +383,65 @@ impl PoseHookEngine {
             return;
         }
         let slot = &self.slots[slot_idx];
+        self.ensure_slot_scratch(slot);
 
-        // Lazily allocate the slot's worker scratch buffer once before activating.
+        let w_idx = self.pick_write_buf(slot);
+        // SAFETY: `MainTick` is the sole writer, and workers only read `published_idx` (never `w_idx`).
+        unsafe {
+            let dst = &mut *slot.frames[w_idx].get();
+            let need_topo = dst.topo_gen != topo_gen || dst.mode != PreparedPoseMode::Canonical;
+            dst.mode = PreparedPoseMode::Canonical;
+            dst.expected_part0_bones = bind.part0_bones as i32;
+            dst.blend_weight = blend_weight;
+            dst.recon = recon;
+            if need_topo {
+                dst.entries.clear();
+                dst.entries.extend_from_slice(&bind.topo_entries);
+                dst.topo_gen = topo_gen;
+            }
+        }
+        self.commit_slot_publish(slot, w_idx, ped, skel);
+    }
+
+    /// Publishes an exact same-model full-`part0` local-rotation pose into slot `slot_idx`
+    /// (`0..MAX_POSE_COPIES`) using lock-free triple buffering (zero steady-state heap allocs).
+    /// Must be called exclusively from `MainTick`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_exact_local_pose(
+        &self,
+        slot_idx: usize,
+        ped: u64,
+        skel: u64,
+        topo_gen: u64,
+        bind: &SkeletonBindModel,
+        local_pose: &LocalPoseFrame,
+        blend_weight: f32,
+    ) {
+        if slot_idx >= MAX_POSE_COPIES || ped == 0 || skel == 0 {
+            return;
+        }
+        let slot = &self.slots[slot_idx];
+        self.ensure_slot_scratch(slot);
+
+        let w_idx = self.pick_write_buf(slot);
+        // SAFETY: `MainTick` is the sole writer, and workers only read `published_idx` (never `w_idx`).
+        unsafe {
+            let dst = &mut *slot.frames[w_idx].get();
+            let need_topo = dst.topo_gen != topo_gen || dst.mode != PreparedPoseMode::ExactLocal;
+            dst.mode = PreparedPoseMode::ExactLocal;
+            dst.expected_part0_bones = bind.part0_bones as i32;
+            dst.blend_weight = blend_weight;
+            local_pose.copy_into(&mut dst.exact);
+            if need_topo {
+                dst.entries.clear();
+                dst.entries.extend_from_slice(&bind.full_topo_entries);
+                dst.topo_gen = topo_gen;
+            }
+        }
+        self.commit_slot_publish(slot, w_idx, ped, skel);
+    }
+
+    fn ensure_slot_scratch(&self, slot: &PoseCopySlot) {
         if !slot.active.load(Ordering::Acquire) {
             slot.acquire_spin();
             unsafe {
@@ -385,31 +452,20 @@ impl PoseHookEngine {
             }
             slot.release_spin();
         }
+    }
 
-        // Pick a back buffer strictly different from `published_idx`.
+    #[inline]
+    fn pick_write_buf(&self, slot: &PoseCopySlot) -> usize {
         let pub_idx = slot.published_idx.load(Ordering::Acquire) % 3;
         let mut w_idx = slot.next_write_idx.load(Ordering::Relaxed) % 3;
         if w_idx == pub_idx {
             w_idx = (w_idx + 1) % 3;
         }
+        w_idx
+    }
 
-        let need_topo_copy = slot.topo_gen.load(Ordering::Relaxed) != topo_gen;
-        // SAFETY: `MainTick` is the sole writer, and workers only read `published_idx` (never `w_idx`).
-        unsafe {
-            let dst = &mut *slot.frames[w_idx].get();
-            dst.expected_n_bones = n_bones;
-            dst.expected_n_slots = n_slots;
-            dst.blend_weight = blend_weight;
-            dst.recon = recon;
-            if need_topo_copy || dst.entries.len() != bind.topo_entries.len() {
-                dst.entries.clear();
-                dst.entries.extend_from_slice(&bind.topo_entries);
-            }
-        }
-        if need_topo_copy {
-            slot.topo_gen.store(topo_gen, Ordering::Relaxed);
-        }
-
+    #[inline]
+    fn commit_slot_publish(&self, slot: &PoseCopySlot, w_idx: usize, ped: u64, skel: u64) {
         slot.published_idx.store(w_idx, Ordering::Release);
         slot.next_write_idx.store((w_idx + 1) % 3, Ordering::Relaxed);
         slot.ped.store(ped, Ordering::Release);
@@ -606,9 +662,9 @@ impl PoseHookEngine {
 
             if buf < USER_MIN_ADDR
                 || n_bones <= 0
-                || n_bones != frame.expected_n_bones
+                || n_bones < frame.expected_part0_bones
+                || n_bones > MAX_SKELETON_BONES as i32
                 || n_slots <= 0
-                || n_slots != frame.expected_n_slots
                 || n_slots > 4096
                 || frame.blend_weight <= 0.0
                 || frame.entries.is_empty()
@@ -621,6 +677,7 @@ impl PoseHookEngine {
                 let map_base = buf + ns * 0x60 + TRS_STRIDE;
                 let count = frame.entries.len().min(MAX_SKELETON_BONES);
                 let w = frame.blend_weight.clamp(0.0, 1.0);
+                let is_exact = frame.mode == PreparedPoseMode::ExactLocal;
 
                 // Pass 1 (read-only on `obj_base`): compute all transforms cleanly without
                 // aliased-slot mutation hazards!
@@ -652,7 +709,77 @@ impl PoseHookEngine {
                     let pe = entry.parent_entry;
                     let has_parent = pe >= 0 && (pe as usize) < i && scratch.valid[pe as usize];
 
-                    let (nq, np) = if entry.palette_idx >= 0
+                    let (nq, np) = if is_exact {
+                        if frame.exact.is_valid(b_idx) {
+                            let src_lq = frame.exact.local_quats[b_idx];
+                            if has_parent {
+                                let pi = pe as usize;
+                                let copy_lq =
+                                    quat_normalize(quat_mul(quat_conj(scratch.orig_q[pi]), oq));
+                                let copy_lp = quat_rot_inv(
+                                    scratch.orig_q[pi],
+                                    vec3_sub(op, scratch.orig_pos[pi]),
+                                );
+                                let eff_lq = if w >= 0.999 {
+                                    src_lq
+                                } else {
+                                    quat_nlerp(copy_lq, src_lq, w)
+                                };
+                                let eff_lp =
+                                    if entry.is_pelvis && frame.exact.has_pelvis_local_pos {
+                                        if w >= 0.999 {
+                                            frame.exact.pelvis_local_pos
+                                        } else {
+                                            vec3_lerp(copy_lp, frame.exact.pelvis_local_pos, w)
+                                        }
+                                    } else {
+                                        copy_lp
+                                    };
+                                (
+                                    quat_normalize(quat_mul(scratch.new_q[pi], eff_lq)),
+                                    vec3_add(
+                                        scratch.new_pos[pi],
+                                        quat_rot(scratch.new_q[pi], eff_lp),
+                                    ),
+                                )
+                            } else {
+                                let q = if w >= 0.999 {
+                                    src_lq
+                                } else {
+                                    quat_nlerp(oq, src_lq, w)
+                                };
+                                let p = if entry.is_root && frame.exact.has_root_pos {
+                                    if w >= 0.999 {
+                                        frame.exact.root_pos
+                                    } else {
+                                        vec3_lerp(op, frame.exact.root_pos, w)
+                                    }
+                                } else if entry.is_pelvis && frame.exact.has_pelvis_local_pos {
+                                    if w >= 0.999 {
+                                        frame.exact.pelvis_pos
+                                    } else {
+                                        vec3_lerp(op, frame.exact.pelvis_pos, w)
+                                    }
+                                } else {
+                                    op
+                                };
+                                (q, p)
+                            }
+                        } else if has_parent {
+                            let pi = pe as usize;
+                            let copy_lq = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
+                            let copy_lp = quat_rot_inv(
+                                scratch.orig_q[pi],
+                                vec3_sub(op, scratch.orig_pos[pi]),
+                            );
+                            (
+                                quat_normalize(quat_mul(scratch.new_q[pi], copy_lq)),
+                                vec3_add(scratch.new_pos[pi], quat_rot(scratch.new_q[pi], copy_lp)),
+                            )
+                        } else {
+                            (oq, op)
+                        }
+                    } else if entry.palette_idx >= 0
                         && (frame.recon.valid_mask & (1u64 << (entry.palette_idx as usize))) != 0
                     {
                         let target_q = frame.recon.q_obj[entry.palette_idx as usize];
@@ -669,10 +796,11 @@ impl PoseHookEngine {
                             }
                         } else if has_parent {
                             let pi = pe as usize;
-                            vec3_add(
-                                scratch.new_pos[pi],
-                                quat_rot(scratch.new_q[pi], entry.v_bind_local),
-                            )
+                            let v_rel = quat_rot_inv(
+                                scratch.orig_q[pi],
+                                vec3_sub(op, scratch.orig_pos[pi]),
+                            );
+                            vec3_add(scratch.new_pos[pi], quat_rot(scratch.new_q[pi], v_rel))
                         } else {
                             op
                         };
@@ -1047,7 +1175,7 @@ mod tests {
         recon.valid_mask = (1u64 << PALETTE_IDX_PELVIS) | (1u64 << 2);
 
         let engine = PoseHookEngine::new();
-        engine.publish_copy_pose(0, 0xDEAD_BEEF, skel_addr, n_bones, n_slots, 1, &bind, recon, 1.0);
+        engine.publish_copy_pose(0, 0xDEAD_BEEF, skel_addr, 1, &bind, recon, 1.0);
 
         // Execute Save + Overwrite.
         let tok = engine.begin_pose_overwrite(0);
@@ -1091,6 +1219,175 @@ mod tests {
                 let p = [*pp, *pp.add(1), *pp.add(2)];
                 assert!(quat_angle_deg(q, init_q[s]) < 1e-4);
                 assert!(vec3_dist(p, init_p[s]) < 1e-5);
+            }
+        }
+
+        engine.unregister_copy_slot(0);
+    }
+
+    #[test]
+    fn exact_local_sandwich_reproduces_r2_fk_clothing_and_tolerates_slot_count_fluctuation() {
+        use gottwoapples_game::ped::pose::{capture_exact_local_pose, fk_from_local_trs};
+
+        let _veh = VehGuard::install().expect("install VEH");
+
+        // 12 part0 bones + 2 clothing sub-skeleton bones (bone 12 = unique slot, bone 13 = aliased onto slot 2).
+        // First 4 bones match the live R2 fixture convention (`SKEL_ROOT`, `SKEL_Pelvis`, `Thigh`, `Calf`).
+        let part0_bones = 12usize;
+        let total_bones = 14usize;
+        let n_slots = 13i32;
+
+        let parents: Vec<i16> = vec![
+            -1, 0, 1, 2, 3, 1, 5, 6, 1, 8, 9, 10, // part0 (0..12)
+            9, 2, // clothing: 12 child of bone 9, 13 aliases bone 2
+        ];
+        let copy_lq: Vec<Quat> = vec![
+            [0.0, 0.0, 1.0, 0.0],
+            quat_normalize([0.0, 0.70710677, 0.0, 0.70710677]),
+            quat_normalize([-0.023, 0.039, -0.016, 0.999]),
+            quat_normalize([0.0, 0.0, -0.050, 0.999]),
+            QUAT_IDENTITY,
+            QUAT_IDENTITY,
+            QUAT_IDENTITY,
+            QUAT_IDENTITY,
+            QUAT_IDENTITY,
+            QUAT_IDENTITY,
+            QUAT_IDENTITY,
+            QUAT_IDENTITY,
+            quat_from_axis_angle([0.0, 1.0, 0.0], 0.25), // clothing
+            QUAT_IDENTITY,
+        ];
+        let copy_lp: Vec<Vec3> = vec![
+            [0.000, 0.012, 0.056],
+            [0.000, 0.000, 0.000],
+            [0.094, 0.020, -0.093],
+            [0.446, 0.000, 0.000],
+            [0.420, 0.000, 0.000],
+            [0.094, 0.020, 0.093],
+            [0.446, 0.000, 0.000],
+            [0.420, 0.000, 0.000],
+            [-0.10, 0.0, 0.0],
+            [-0.15, 0.0, 0.0],
+            [-0.15, 0.0, 0.0],
+            [-0.12, 0.0, 0.0],
+            [0.0, 0.14, 0.0], // clothing offset from bone 9
+            [0.0, 0.0, 0.0],
+        ];
+        let copy_init_obj = fk_from_local_trs(&parents, &copy_lq, &copy_lp);
+
+        // Source (same model) jumps + bends leg + rotates torso (bone 9) + non-palette bone 11!
+        let mut src_lq = copy_lq[..part0_bones].to_vec();
+        let mut src_lp = copy_lp[..part0_bones].to_vec();
+        src_lp[0] = [0.02, 0.01, 0.40];
+        src_lq[2] = quat_mul(src_lq[2], quat_from_axis_angle([0.0, 0.0, 1.0], 0.8));
+        src_lq[3] = quat_mul(src_lq[3], quat_from_axis_angle([0.0, 0.0, 1.0], -1.2));
+        src_lq[9] = quat_from_axis_angle([0.0, 1.0, 0.0], 0.55);
+        src_lq[11] = quat_from_axis_angle([1.0, 0.0, 0.0], -0.7);
+        let src_obj = fk_from_local_trs(&parents[..part0_bones], &src_lq, &src_lp);
+        let src_valid = vec![true; part0_bones];
+
+        let mut pal = [-1i16; PALETTE_LEN];
+        pal[PALETTE_IDX_ROOT] = 0;
+        pal[PALETTE_IDX_PELVIS] = 1;
+        let src_bind = SkeletonBindModel::build_with_part0(
+            part0_bones,
+            parents[..part0_bones].to_vec(),
+            vec![QUAT_IDENTITY; part0_bones],
+            vec![[0.0; 3]; part0_bones],
+            pal,
+        );
+        let dst_bind = SkeletonBindModel::build_with_part0(
+            part0_bones,
+            parents.clone(),
+            vec![QUAT_IDENTITY; total_bones],
+            vec![[0.0; 3]; total_bones],
+            pal,
+        );
+        let captured = capture_exact_local_pose(&src_bind, &src_obj, &src_valid, QUAT_IDENTITY)
+            .expect("capture exact local");
+
+        // Allocate synthetic crSkeleton buffer with `n_slots = 13` (and later test `n_slots` change!).
+        let buf_len = (n_slots as usize) * 0x60 + TRS_STRIDE + total_bones * 2 + 128;
+        let mut buf = vec![0u8; buf_len];
+        let buf_addr = buf.as_mut_ptr() as usize;
+        let obj_base = buf_addr + ((n_slots as usize) + 1) * TRS_STRIDE;
+        let map_base = buf_addr + (n_slots as usize) * 0x60 + TRS_STRIDE;
+
+        // Bone 0..13 -> slots 0..13; bone 13 aliases slot 2.
+        let slot_map: [i16; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 2];
+        unsafe {
+            for (b, &s) in slot_map.iter().enumerate() {
+                *((map_base + b * 2) as *mut i16) = s;
+            }
+            for s in 0..(n_slots as usize) {
+                let tptr = obj_base + s * TRS_STRIDE;
+                let qp = tptr as *mut f32;
+                let pp = (tptr + 0x10) as *mut f32;
+                let sp = (tptr + 0x20) as *mut f32;
+                for k in 0..4 {
+                    *qp.add(k) = copy_init_obj[s].quat[k];
+                }
+                for k in 0..3 {
+                    *pp.add(k) = copy_init_obj[s].pos[k];
+                    *sp.add(k) = 1.0;
+                }
+            }
+        }
+
+        let mut skel_mem = vec![0u8; 0x200];
+        let skel_addr = skel_mem.as_mut_ptr() as u64;
+        unsafe {
+            *(skel_addr as *mut u64) = buf_addr as u64;
+            *((skel_addr + OFF_SKEL_TOTAL_BONES) as *mut i32) = total_bones as i32;
+            *((skel_addr + OFF_SKEL_N_SLOTS) as *mut i32) = n_slots;
+        }
+
+        let engine = PoseHookEngine::new();
+        engine.publish_exact_local_pose(0, 0xCAFE_BABE, skel_addr, 1, &dst_bind, &captured, 1.0);
+
+        let tok = engine.begin_pose_overwrite(0);
+        assert_eq!(tok, 1);
+
+        // Verify ALL 12 part0 bones match `src_obj` within 0.05 deg / 0.1 mm, AND clothing bone 12
+        // followed posed bone 9 cleanly!
+        unsafe {
+            let read_slot = |s: usize| -> (Quat, Vec3) {
+                let tptr = obj_base + s * TRS_STRIDE;
+                let qp = tptr as *const f32;
+                let pp = (tptr + 0x10) as *const f32;
+                ([*qp, *qp.add(1), *qp.add(2), *qp.add(3)], [*pp, *pp.add(1), *pp.add(2)])
+            };
+            for b in 0..part0_bones {
+                let (q, p) = read_slot(b);
+                assert!(
+                    quat_angle_deg(q, src_obj[b].quat) < 0.05,
+                    "slot {b} quat err {}",
+                    quat_angle_deg(q, src_obj[b].quat)
+                );
+                assert!(
+                    vec3_dist(p, src_obj[b].pos) < 1e-4,
+                    "slot {b} pos err {}",
+                    vec3_dist(p, src_obj[b].pos)
+                );
+            }
+            let (q12, p12) = read_slot(12);
+            let want_q12 = quat_normalize(quat_mul(src_obj[9].quat, copy_lq[12]));
+            let want_p12 = vec3_add(src_obj[9].pos, quat_rot(src_obj[9].quat, copy_lp[12]));
+            assert!(quat_angle_deg(q12, want_q12) < 0.05);
+            assert!(vec3_dist(p12, want_p12) < 1e-4);
+        }
+
+        // Restore must match exact initial transforms.
+        engine.end_pose_overwrite(tok);
+        unsafe {
+            for s in 0..(n_slots as usize) {
+                let tptr = obj_base + s * TRS_STRIDE;
+                let qp = tptr as *const f32;
+                let pp = (tptr + 0x10) as *const f32;
+                let q = [*qp, *qp.add(1), *qp.add(2), *qp.add(3)];
+                let p = [*pp, *pp.add(1), *pp.add(2)];
+                assert!(quat_angle_deg(q, copy_init_obj[s].quat) < 1e-4);
+                assert!(vec3_dist(p, copy_init_obj[s].pos) < 1e-5);
             }
         }
 

@@ -218,9 +218,12 @@ pub fn resolve_ped_skeleton_ptr(
 // `crSkeleton` Header, Buffer Layout & Raw TRS Reader
 // ---------------------------------------------------------------------------
 
-/// Cache key invalidating a [`SkeletonCache`] whenever the skeleton pointer or bone/slot counts
-/// change (spawn, model swap, or MetaPed outfit change).
-pub type SkeletonCacheKey = (u64, i32, i32);
+/// Primary cache key for a [`SkeletonCache`]: `(skel, part0_bones, model_hash)`.
+///
+/// Deliberately excludes `buf`, `total_bones`, and `n_slots`: RAGE dynamically swaps `buf`
+/// and fluctuates MetaPed clothing sub-skeleton slot counts (`884/878`, `812/806`, LOD `70`)
+/// every few frames while `part0` remains constant for the ped's lifetime.
+pub type SkeletonCacheKey = (u64, i32, u64);
 
 /// Validated metadata and buffer pointers read from a live `rage::crSkeleton*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,8 +246,13 @@ pub struct SkeletonHeader {
 
 impl SkeletonHeader {
     #[inline]
-    pub const fn cache_key(&self) -> SkeletonCacheKey {
-        (self.skel, self.total_bones, self.n_slots)
+    pub const fn cache_key(&self, model_hash: u64) -> SkeletonCacheKey {
+        (self.skel, self.part0_bones, model_hash)
+    }
+
+    #[inline]
+    pub const fn part0_bones_usize(&self) -> usize {
+        self.part0_bones as usize
     }
 
     #[inline]
@@ -366,6 +374,57 @@ pub fn read_all_object_transforms(hdr: &SkeletonHeader, out: &mut Vec<BoneTransf
     ok_count >= 16
 }
 
+/// Fast per-frame capture helper for the exact same-model path: reads ALL `part0` object-space
+/// bone transforms (`0..hdr.part0_bones`) using a single 32-byte `veh_read` per slot (`quat` +
+/// `pos`) into reusable caller scratch buffers. Returns the count of valid bones read.
+pub fn read_part0_object_transforms(
+    hdr: &SkeletonHeader,
+    out: &mut Vec<BoneTransform>,
+    valid_out: &mut Vec<bool>,
+) -> usize {
+    let p0_nb = hdr.part0_bones_usize();
+    let ns = hdr.n_slots;
+    if out.len() < p0_nb {
+        out.resize(p0_nb, BoneTransform::default());
+    }
+    valid_out.clear();
+    valid_out.resize(p0_nb, false);
+
+    let mut count = 0usize;
+    for b_idx in 0..p0_nb {
+        let Some(slot_addr) = hdr.map_base.checked_add(b_idx * 2) else {
+            break;
+        };
+        let Some(slot) = veh_read::<i16>(slot_addr) else {
+            continue;
+        };
+        if slot < 0 || (slot as i32) >= ns {
+            continue;
+        }
+        let Some(tptr) = hdr.obj_base.checked_add((slot as usize) * TRS_STRIDE) else {
+            continue;
+        };
+        if tptr < USER_MIN_ADDR {
+            continue;
+        }
+        // Single 32-byte read covers `quat [f32;4]` @ +0x00 and `pos [f32;3]` @ +0x10.
+        let Some(qp) = veh_read::<[f32; 8]>(tptr) else {
+            continue;
+        };
+        let q = [qp[0], qp[1], qp[2], qp[3]];
+        let pos = [qp[4], qp[5], qp[6]];
+        if q.iter().chain(&pos).all(|v| v.is_finite()) {
+            out[b_idx] = BoneTransform {
+                quat: quat_normalize(q),
+                pos,
+            };
+            valid_out[b_idx] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Fast per-frame capture helper: reads ONLY the mapped canonical palette bones (`<= 51` reads)
 /// into a sparse `total_bones`-sized scratch buffer (for `capture_canonical_pose`).
 pub fn read_canonical_object_transforms(
@@ -454,23 +513,42 @@ fn read_inv_bind_cols(inv_bind_arr: u64, idx: usize) -> Option<(Vec3, Vec3, Vec3
     }
 }
 
-/// Cached live skeleton header + bind-pose retargeting model (`(skel, total_bones, n_slots)`).
+/// Cached live skeleton header + `part0` bind-pose model, keyed on `(skel, part0_bones, model)`.
+///
+/// Dynamic `buf` pointer swaps and MetaPed clothing sub-skeleton fluctuations are refreshed
+/// cheaply via [`refresh_skeleton_cache`] without re-running `skel_bone_id_to_idx` or
+/// re-reading `invBindPose`.
 #[derive(Clone, Debug)]
 pub struct SkeletonCache {
     pub key: SkeletonCacheKey,
+    pub model_hash: u64,
     pub header: SkeletonHeader,
     pub bind: SkeletonBindModel,
+    pub cached_total_bones: i32,
+    pub cached_parents_sub: u64,
 }
 
-/// Builds a [`SkeletonCache`] for `skel` on the game thread (called once per spawn/outfit change).
+/// Outcome of [`refresh_skeleton_cache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkeletonRefresh {
+    /// Same `(skel, part0_bones, model_hash)` and clothing sub-skeleton unchanged (`header` refreshed).
+    Unchanged,
+    /// Same `part0`, but MetaPed clothing sub-skeleton parent mapping was cheaply rebuilt.
+    ClothingUpdated,
+    /// `skel`, `part0_bones`, or `model_hash` changed (or header unreadable): full rebuild needed.
+    RebuildRequired,
+}
+
+/// Builds a [`SkeletonCache`] for `(skel, model_hash)` on the game thread (called once per spawn / model swap).
 pub fn build_skeleton_cache(
     gt: &GameThread,
     base: u64,
     rvas: &RvaTable,
     skel: u64,
+    model_hash: u64,
 ) -> Option<SkeletonCache> {
     let header = read_skeleton_header(skel)?;
-    let p0_nb = header.part0_bones as usize;
+    let p0_nb = header.part0_bones_usize();
     let nb = header.total_bones_usize();
 
     // 1. Read parent bone indices (`part0+0x40` + `skel+0x198`).
@@ -511,23 +589,191 @@ pub fn build_skeleton_cache(
         }
     }
 
-    let bind = SkeletonBindModel::build(parents, q_bind_obj, p_bind_obj, palette_bone_idx);
+    let bind =
+        SkeletonBindModel::build_with_part0(p0_nb, parents, q_bind_obj, p_bind_obj, palette_bone_idx);
     Some(SkeletonCache {
-        key: header.cache_key(),
+        key: header.cache_key(model_hash),
+        model_hash,
+        cached_total_bones: header.total_bones,
+        cached_parents_sub: header.parents_sub,
         header,
         bind,
     })
 }
 
-/// Checks whether an existing cached skeleton still matches `(skel, total_bones, n_slots)` and
-/// `buf` pointer without calling any game functions.
-pub fn cache_matches_live(cache: &SkeletonCache, skel: u64) -> Option<SkeletonHeader> {
-    let hdr = read_skeleton_header(skel)?;
-    if hdr.cache_key() == cache.key && hdr.buf == cache.header.buf {
-        Some(hdr)
-    } else {
-        None
+/// Refreshes a cached skeleton's live buffer pointers (`buf`, `obj_base`, `map_base`, `n_slots`)
+/// without calling any game functions, and cheaply updates the MetaPed clothing sub-skeleton
+/// parent mapping if `total_bones` or `parents_sub` changed.
+pub fn refresh_skeleton_cache(
+    cache: &mut SkeletonCache,
+    skel: u64,
+    model_hash: u64,
+) -> SkeletonRefresh {
+    let Some(live) = read_skeleton_header(skel) else {
+        return SkeletonRefresh::RebuildRequired;
+    };
+    if live.cache_key(model_hash) != cache.key {
+        return SkeletonRefresh::RebuildRequired;
     }
+    cache.header = live;
+
+    if live.total_bones != cache.cached_total_bones || live.parents_sub != cache.cached_parents_sub {
+        let p0_nb = live.part0_bones_usize();
+        let nb = live.total_bones_usize();
+        let sub_len = nb.saturating_sub(p0_nb);
+        let mut sub_parents = vec![-1i16; sub_len];
+        if sub_len > 0 && (live.parents_sub as usize) >= USER_MIN_ADDR {
+            for (i, slot) in sub_parents.iter_mut().enumerate() {
+                *slot = veh_read::<i16>((live.parents_sub as usize) + i * 2).unwrap_or(-1);
+            }
+        }
+        cache.bind.update_sub_skeleton(&sub_parents);
+        cache.cached_total_bones = live.total_bones;
+        cache.cached_parents_sub = live.parents_sub;
+        return SkeletonRefresh::ClothingUpdated;
+    }
+
+    SkeletonRefresh::Unchanged
+}
+
+// ---------------------------------------------------------------------------
+// F10 Live `part0` Skeleton Dump Collector (Real-Data Fixture Capture)
+// ---------------------------------------------------------------------------
+
+/// Raw column vectors of one RAGE 4x4 `invBindPose` entry (`part0 + 0x30`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InvBindCols {
+    pub c0: Vec3,
+    pub c1: Vec3,
+    pub c2: Vec3,
+    pub c3: Vec3,
+}
+
+/// Complete snapshot of one `part0` bone for real-data JSON dumps (`F10`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoneDumpEntry {
+    pub index: usize,
+    pub parent: i16,
+    pub slot: i16,
+    pub tag_hash: Option<u32>,
+    pub tag_name: Option<&'static str>,
+    pub reg_a: Option<RawTrs>,
+    pub reg_b: Option<RawTrs>,
+    pub inv_bind: Option<InvBindCols>,
+    pub bind_quat: Option<Quat>,
+    pub bind_pos: Option<Vec3>,
+}
+
+/// Complete `part0` skeleton snapshot captured on demand (default `F10`) for offline unit tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkeletonPart0Dump {
+    pub model_hash: u64,
+    pub skel: u64,
+    pub part0: u64,
+    pub buf: usize,
+    pub part0_bones: i32,
+    pub total_bones: i32,
+    pub n_slots: i32,
+    pub entity_pos: Vec3,
+    pub entity_heading_deg: f32,
+    pub entity_up: Vec3,
+    pub known_tags: Vec<(&'static str, u32, usize)>,
+    pub bones: Vec<BoneDumpEntry>,
+}
+
+/// Captures the local player's entire `part0` skeleton (tags, parent indices, Region A, Region B,
+/// raw `invBindPose` columns + derived bind quat/pos, and slot counts) on the game thread.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_part0_skeleton_dump(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    skel: u64,
+    model_hash: u64,
+    entity_pos: Vec3,
+    entity_heading_deg: f32,
+    entity_up: Vec3,
+) -> Option<SkeletonPart0Dump> {
+    let hdr = read_skeleton_header(skel)?;
+    let p0_nb = hdr.part0_bones_usize();
+    let nb = hdr.total_bones_usize();
+
+    // Reverse-map all known candidate bone tags via verified `skel_bone_id_to_idx`.
+    let mut tag_by_bone: Vec<Option<(&'static str, u32)>> = vec![None; p0_nb];
+    let mut known_tags = Vec::with_capacity(PROBE_CANDIDATE_BONES.len());
+    for &name in PROBE_CANDIDATE_BONES {
+        let hash = joaat_lower_const(name.as_bytes());
+        if let Some(idx) = lookup_bone_index_hash(gt, base, rvas, skel, nb, hash) {
+            known_tags.push((name, hash, idx));
+            if idx < p0_nb && tag_by_bone[idx].is_none() {
+                tag_by_bone[idx] = Some((name, hash));
+            }
+        }
+    }
+
+    let mut bones = Vec::with_capacity(p0_nb);
+    for b in 0..p0_nb {
+        let parent = if (hdr.parents_p0 as usize) >= USER_MIN_ADDR {
+            veh_read::<i16>((hdr.parents_p0 as usize) + b * 2).unwrap_or(-1)
+        } else {
+            -1
+        };
+        let slot = hdr
+            .map_base
+            .checked_add(b * 2)
+            .and_then(veh_read::<i16>)
+            .unwrap_or(-1);
+        let (reg_a, reg_b) = if slot >= 0 && (slot as i32) < hdr.n_slots {
+            let su = slot as usize;
+            (
+                read_slot_trs_raw(hdr.buf, su),
+                read_slot_trs_raw(hdr.obj_base, su),
+            )
+        } else {
+            (None, None)
+        };
+        let (inv_bind, bind_quat, bind_pos) =
+            if let Some((c0, c1, c2, c3)) = read_inv_bind_cols(hdr.inv_bind_p0, b) {
+                (
+                    Some(InvBindCols { c0, c1, c2, c3 }),
+                    Some(bind_quat_from_inv(c0, c1, c2)),
+                    Some(bind_pos_from_inv(c0, c1, c2, c3)),
+                )
+            } else {
+                (None, None, None)
+            };
+        let (tag_name, tag_hash) = match tag_by_bone[b] {
+            Some((name, hash)) => (Some(name), Some(hash)),
+            None => (None, None),
+        };
+        bones.push(BoneDumpEntry {
+            index: b,
+            parent,
+            slot,
+            tag_hash,
+            tag_name,
+            reg_a,
+            reg_b,
+            inv_bind,
+            bind_quat,
+            bind_pos,
+        });
+    }
+
+    Some(SkeletonPart0Dump {
+        model_hash,
+        skel: hdr.skel,
+        part0: hdr.part0,
+        buf: hdr.buf,
+        part0_bones: hdr.part0_bones,
+        total_bones: hdr.total_bones,
+        n_slots: hdr.n_slots,
+        entity_pos,
+        entity_heading_deg,
+        entity_up,
+        known_tags,
+        bones,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -739,5 +985,94 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    #[test]
+    fn skeleton_cache_key_ignores_buf_and_slot_fluctuations_and_refreshes_clothing_cheaply() {
+        use crate::mem::VehGuard;
+        let _veh = VehGuard::install().expect("install VEH");
+
+        // Build a synthetic crSkeleton + part0 + two buffers + sub-skeleton parents.
+        let p0_bones: i32 = 20;
+        let mut parents_p0 = vec![0i16; p0_bones as usize];
+        parents_p0[0] = -1;
+        for b in 1..p0_bones as usize {
+            parents_p0[b] = (b - 1) as i16;
+        }
+        let inv_bind_p0 = vec![0u8; (p0_bones as usize) * 64];
+
+        let mut part0_mem = vec![0u8; 0x80];
+        let part0_addr = part0_mem.as_mut_ptr() as u64;
+        unsafe {
+            *((part0_addr + OFF_PART0_INV_BIND) as *mut u64) = inv_bind_p0.as_ptr() as u64;
+            *((part0_addr + OFF_PART0_PARENTS) as *mut u64) = parents_p0.as_ptr() as u64;
+        }
+
+        let buf_a = vec![0u8; 0x8000];
+        let buf_b = vec![0u8; 0x8000];
+        let sub_parents_1: [i16; 3] = [5, 20, 21];
+        let sub_parents_2: [i16; 5] = [5, 20, 21, 10, 23];
+
+        let mut skel_mem = vec![0u8; 0x200];
+        let skel_addr = skel_mem.as_mut_ptr() as u64;
+        unsafe {
+            *((skel_addr + OFF_SKEL_BUF) as *mut u64) = buf_a.as_ptr() as u64;
+            *((skel_addr + OFF_SKEL_PART0) as *mut u64) = part0_addr;
+            *((skel_addr + OFF_SKEL_PART0_BONES) as *mut i32) = p0_bones;
+            *((skel_addr + OFF_SKEL_TOTAL_BONES) as *mut i32) = p0_bones + 3;
+            *((skel_addr + OFF_SKEL_N_SLOTS) as *mut i32) = 23;
+            *((skel_addr + OFF_SKEL_PARENTS_SUB) as *mut u64) = sub_parents_1.as_ptr() as u64;
+        }
+
+        let model_a = 0x6B13_B6B4_3F95_9856u64;
+        let hdr0 = read_skeleton_header(skel_addr).expect("initial header");
+        let bind0 = SkeletonBindModel::build_with_part0(
+            p0_bones as usize,
+            parents_p0.iter().copied().chain(sub_parents_1).collect(),
+            vec![QUAT_IDENTITY; (p0_bones + 3) as usize],
+            vec![[0.0; 3]; (p0_bones + 3) as usize],
+            [-1i16; PALETTE_LEN],
+        );
+        let mut cache = SkeletonCache {
+            key: hdr0.cache_key(model_a),
+            model_hash: model_a,
+            cached_total_bones: hdr0.total_bones,
+            cached_parents_sub: hdr0.parents_sub,
+            header: hdr0,
+            bind: bind0,
+        };
+
+        // 1. Swap `buf` pointer AND fluctuate `n_slots` (simulating RAGE double-buffering + MetaPed slot flip):
+        //    must stay `Unchanged` (NO rebuild!) and update `cache.header`.
+        unsafe {
+            *((skel_addr + OFF_SKEL_BUF) as *mut u64) = buf_b.as_ptr() as u64;
+            *((skel_addr + OFF_SKEL_N_SLOTS) as *mut i32) = 19;
+        }
+        assert_eq!(
+            refresh_skeleton_cache(&mut cache, skel_addr, model_a),
+            SkeletonRefresh::Unchanged
+        );
+        assert_eq!(cache.header.buf, buf_b.as_ptr() as usize);
+        assert_eq!(cache.header.n_slots, 19);
+
+        // 2. Change MetaPed clothing sub-skeleton (`total_bones` + `parents_sub`):
+        //    must return `ClothingUpdated` and update `bind.total_bones` without full rebuild!
+        unsafe {
+            *((skel_addr + OFF_SKEL_TOTAL_BONES) as *mut i32) = p0_bones + 5;
+            *((skel_addr + OFF_SKEL_PARENTS_SUB) as *mut u64) = sub_parents_2.as_ptr() as u64;
+        }
+        assert_eq!(
+            refresh_skeleton_cache(&mut cache, skel_addr, model_a),
+            SkeletonRefresh::ClothingUpdated
+        );
+        assert_eq!(cache.bind.total_bones, (p0_bones + 5) as usize);
+        assert_eq!(cache.bind.parents[23], 10);
+        assert_eq!(cache.bind.parents[24], 23);
+
+        // 3. Model swap invalidates cache key -> `RebuildRequired`.
+        assert_eq!(
+            refresh_skeleton_cache(&mut cache, skel_addr, 0xFBF1_DAE4_1545_B75D),
+            SkeletonRefresh::RebuildRequired
+        );
     }
 }
