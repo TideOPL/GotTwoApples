@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
 use gottwoapples_game::ped::pose::{
     BoneTransform, LocalPoseFrame, MAX_SKELETON_BONES, PALETTE_LEN, QUAT_IDENTITY, Quat,
-    ReconstructedCanonical, SkeletonBindModel, TopoBoneEntry, Vec3, quat_conj, quat_mul,
-    quat_nlerp, quat_normalize, quat_rot, quat_rot_inv, vec3_add, vec3_lerp, vec3_sub,
+    ReconstructedCanonical, RetargetMode, SkeletonBindModel, TopoBoneEntry, Vec3, quat_conj,
+    quat_mul, quat_nlerp, quat_normalize, quat_rot, quat_rot_inv, vec3_add, vec3_lerp, vec3_sub,
 };
 use gottwoapples_game::ped::rvas::resolve_rva;
 use gottwoapples_game::ped::skeleton::{
@@ -732,6 +732,13 @@ impl PoseHookEngine {
                                         } else {
                                             vec3_lerp(copy_lp, frame.exact.pelvis_local_pos, w)
                                         }
+                                    } else if frame.exact.is_pos_valid(b_idx) {
+                                        let src_lp = frame.exact.local_pos[b_idx];
+                                        if w >= 0.999 {
+                                            src_lp
+                                        } else {
+                                            vec3_lerp(copy_lp, src_lp, w)
+                                        }
                                     } else {
                                         copy_lp
                                     };
@@ -760,6 +767,13 @@ impl PoseHookEngine {
                                     } else {
                                         vec3_lerp(op, frame.exact.pelvis_pos, w)
                                     }
+                                } else if frame.exact.is_pos_valid(b_idx) {
+                                    let src_rp = frame.exact.local_pos[b_idx];
+                                    if w >= 0.999 {
+                                        src_rp
+                                    } else {
+                                        vec3_lerp(op, src_rp, w)
+                                    }
                                 } else {
                                     op
                                 };
@@ -767,14 +781,19 @@ impl PoseHookEngine {
                             }
                         } else if has_parent {
                             let pi = pe as usize;
-                            let copy_lq = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
-                            let copy_lp = quat_rot_inv(
-                                scratch.orig_q[pi],
-                                vec3_sub(op, scratch.orig_pos[pi]),
-                            );
+                            let (rel_q, rel_p) = if entry.is_clothing && entry.has_valid_bind {
+                                (entry.q_bind_local, entry.v_bind_local)
+                            } else {
+                                let copy_lq = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
+                                let copy_lp = quat_rot_inv(
+                                    scratch.orig_q[pi],
+                                    vec3_sub(op, scratch.orig_pos[pi]),
+                                );
+                                (copy_lq, copy_lp)
+                            };
                             (
-                                quat_normalize(quat_mul(scratch.new_q[pi], copy_lq)),
-                                vec3_add(scratch.new_pos[pi], quat_rot(scratch.new_q[pi], copy_lp)),
+                                quat_normalize(quat_mul(scratch.new_q[pi], rel_q)),
+                                vec3_add(scratch.new_pos[pi], quat_rot(scratch.new_q[pi], rel_p)),
                             )
                         } else {
                             (oq, op)
@@ -788,7 +807,13 @@ impl PoseHookEngine {
                         } else {
                             quat_nlerp(oq, target_q, w)
                         };
-                        let p = if entry.is_pelvis {
+                        let p = if entry.is_root && frame.recon.has_root_pos {
+                            if w >= 0.999 {
+                                frame.recon.root_pos
+                            } else {
+                                vec3_lerp(op, frame.recon.root_pos, w)
+                            }
+                        } else if entry.is_pelvis {
                             if w >= 0.999 {
                                 frame.recon.pelvis_pos
                             } else {
@@ -807,11 +832,24 @@ impl PoseHookEngine {
                         (q, p)
                     } else if has_parent {
                         let pi = pe as usize;
-                        let q_rel = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
-                        let v_rel = quat_rot_inv(
-                            scratch.orig_q[pi],
-                            vec3_sub(op, scratch.orig_pos[pi]),
-                        );
+                        let (q_rel, v_rel) = if entry.is_clothing && entry.has_valid_bind {
+                            (entry.q_bind_local, entry.v_bind_local)
+                        } else if frame.recon.mode == RetargetMode::RestNormalized
+                            && entry.has_valid_bind
+                        {
+                            let live_v = quat_rot_inv(
+                                scratch.orig_q[pi],
+                                vec3_sub(op, scratch.orig_pos[pi]),
+                            );
+                            (entry.q_bind_local, live_v)
+                        } else {
+                            let live_q = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
+                            let live_v = quat_rot_inv(
+                                scratch.orig_q[pi],
+                                vec3_sub(op, scratch.orig_pos[pi]),
+                            );
+                            (live_q, live_v)
+                        };
                         (
                             quat_normalize(quat_mul(scratch.new_q[pi], q_rel)),
                             vec3_add(scratch.new_pos[pi], quat_rot(scratch.new_q[pi], v_rel)),
@@ -1292,15 +1330,15 @@ mod tests {
         let src_bind = SkeletonBindModel::build_with_part0(
             part0_bones,
             parents[..part0_bones].to_vec(),
-            vec![QUAT_IDENTITY; part0_bones],
-            vec![[0.0; 3]; part0_bones],
+            copy_init_obj[..part0_bones].iter().map(|t| t.quat).collect(),
+            copy_init_obj[..part0_bones].iter().map(|t| t.pos).collect(),
             pal,
         );
         let dst_bind = SkeletonBindModel::build_with_part0(
             part0_bones,
             parents.clone(),
-            vec![QUAT_IDENTITY; total_bones],
-            vec![[0.0; 3]; total_bones],
+            copy_init_obj.iter().map(|t| t.quat).collect(),
+            copy_init_obj.iter().map(|t| t.pos).collect(),
             pal,
         );
         let captured = capture_exact_local_pose(&src_bind, &src_obj, &src_valid, QUAT_IDENTITY)
@@ -1391,6 +1429,134 @@ mod tests {
             }
         }
 
+        engine.unregister_copy_slot(0);
+    }
+
+    #[test]
+    fn exact_local_sandwich_copies_matched_clothing_trs_and_restores_cleanly() {
+        use gottwoapples_game::ped::pose::{
+            build_clothing_bone_map, capture_exact_local_pose_for_dst_into, fk_from_local_trs,
+        };
+
+        let _veh = VehGuard::install().expect("install VEH");
+
+        let part0_bones = 16usize;
+        let total_bones = 18usize;
+        let n_slots = 18i32;
+
+        // Bones 0..16 = part0, bones 16..18 = matched shirt chain attached to bone 9.
+        let parents: Vec<i16> = vec![
+            -1, 0, 1, 2, 3, 1, 5, 6, 0, 8, 9, 10, 11, 12, 10, 14, 9, 16,
+        ];
+        let mut rest_lq = vec![QUAT_IDENTITY; total_bones];
+        rest_lq[0] = [0.0, 0.0, 1.0, 0.0];
+        rest_lq[16] = quat_from_axis_angle([0.0, 1.0, 0.0], 0.15);
+        rest_lq[17] = quat_from_axis_angle([1.0, 0.0, 0.0], -0.10);
+        let rest_lp: Vec<Vec3> = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.10, 0.0, -0.10],
+            [0.44, 0.0, 0.0],
+            [0.42, 0.0, 0.0],
+            [0.10, 0.0, 0.10],
+            [0.44, 0.0, 0.0],
+            [0.42, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.25],
+            [0.0, 0.0, 0.25],
+            [0.0, 0.0, 0.15],
+            [0.0, 0.0, 0.08],
+            [0.0, 0.0, 0.10],
+            [-0.15, 0.0, 0.05],
+            [0.14, 0.0, 0.0],
+            [0.0, 0.12, -0.02], // shirt collar
+            [0.0, 0.04, -0.24], // shirt hem
+        ];
+        let rest_obj = fk_from_local_trs(&parents, &rest_lq, &rest_lp);
+
+        let mut pal = [-1i16; PALETTE_LEN];
+        pal[PALETTE_IDX_ROOT] = 0;
+        pal[PALETTE_IDX_PELVIS] = 1;
+        let bind = SkeletonBindModel::build_with_part0(
+            part0_bones,
+            parents.clone(),
+            rest_obj.iter().map(|t| t.quat).collect(),
+            rest_obj.iter().map(|t| t.pos).collect(),
+            pal,
+        );
+        let cmap = build_clothing_bone_map(&bind, &bind, None, None);
+        assert_eq!(cmap.copied_clothing_bones, 2);
+        assert_eq!(cmap.rigid_clothing_bones, 0);
+
+        // Source jumps + shirt billows upward/outward via cloth sim (both rotation & translation!).
+        let mut src_lq = rest_lq.clone();
+        let mut src_lp = rest_lp.clone();
+        src_lp[0] = [0.0, 0.0, 0.42];
+        src_lq[9] = quat_from_axis_angle([0.0, 0.0, 1.0], 0.45);
+        src_lq[16] = quat_from_axis_angle([1.0, 0.0, 0.0], 0.60);
+        src_lp[17] = [0.03, 0.11, -0.16];
+        let src_obj = fk_from_local_trs(&parents, &src_lq, &src_lp);
+        let src_valid = vec![true; total_bones];
+
+        let mut frame = LocalPoseFrame::default();
+        assert!(capture_exact_local_pose_for_dst_into(
+            &bind,
+            &bind,
+            Some(&cmap),
+            &src_obj,
+            &src_valid,
+            QUAT_IDENTITY,
+            &mut frame,
+        ));
+
+        let buf_len = (n_slots as usize) * 0x60 + TRS_STRIDE + total_bones * 2 + 128;
+        let mut buf = vec![0u8; buf_len];
+        let buf_addr = buf.as_mut_ptr() as usize;
+        let obj_base = buf_addr + ((n_slots as usize) + 1) * TRS_STRIDE;
+        let map_base = buf_addr + (n_slots as usize) * 0x60 + TRS_STRIDE;
+        unsafe {
+            for b in 0..total_bones {
+                *((map_base + b * 2) as *mut i16) = b as i16;
+                let tptr = obj_base + b * TRS_STRIDE;
+                let qp = tptr as *mut f32;
+                let pp = (tptr + 0x10) as *mut f32;
+                let sp = (tptr + 0x20) as *mut f32;
+                for k in 0..4 {
+                    *qp.add(k) = rest_obj[b].quat[k];
+                }
+                for k in 0..3 {
+                    *pp.add(k) = rest_obj[b].pos[k];
+                    *sp.add(k) = 1.0;
+                }
+            }
+        }
+        let mut skel_mem = vec![0u8; 0x200];
+        let skel_addr = skel_mem.as_mut_ptr() as u64;
+        unsafe {
+            *(skel_addr as *mut u64) = buf_addr as u64;
+            *((skel_addr + OFF_SKEL_TOTAL_BONES) as *mut i32) = total_bones as i32;
+            *((skel_addr + OFF_SKEL_N_SLOTS) as *mut i32) = n_slots;
+        }
+
+        let engine = PoseHookEngine::new();
+        engine.publish_exact_local_pose(0, 0xFACE_B00C, skel_addr, 1, &bind, &frame, 1.0);
+        let tok = engine.begin_pose_overwrite(0);
+        assert_eq!(tok, 1);
+
+        // Both shirt bones (12 and 13) must match `src_obj` 1:1 (including cloth translation)!
+        unsafe {
+            for b in 0..total_bones {
+                let tptr = obj_base + b * TRS_STRIDE;
+                let qp = tptr as *const f32;
+                let pp = (tptr + 0x10) as *const f32;
+                let q = [*qp, *qp.add(1), *qp.add(2), *qp.add(3)];
+                let p = [*pp, *pp.add(1), *pp.add(2)];
+                assert!(quat_angle_deg(q, src_obj[b].quat) < 0.05, "bone {b} quat err");
+                assert!(vec3_dist(p, src_obj[b].pos) < 1e-4, "bone {b} pos err");
+            }
+        }
+
+        engine.end_pose_overwrite(tok);
         engine.unregister_copy_slot(0);
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! Logs Checks **R1–R6** and **W4** from `docs/research/mp2/anim-sync.md` §9 to
 //! `GotTwoApplesMP.log` once per session automatically (as soon as the local player ped is live)
-//! and on demand whenever the configured `skeleton_probe_key` (default `F8`) is pressed.
+//! and on demand whenever the configured `skeleton_probe_key` (default `Home` / `0x24`) is pressed.
 
 use std::time::{Duration, Instant};
 

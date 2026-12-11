@@ -382,16 +382,36 @@ pub fn read_part0_object_transforms(
     out: &mut Vec<BoneTransform>,
     valid_out: &mut Vec<bool>,
 ) -> usize {
-    let p0_nb = hdr.part0_bones_usize();
+    read_object_transforms_range(hdr, hdr.part0_bones_usize(), out, valid_out)
+}
+
+/// Fast per-frame capture helper for the full skeleton (`0..hdr.total_bones`, including MetaPed
+/// clothing sub-skeletons): reads object-space `(quat, pos)` using a single 32-byte `veh_read` per
+/// bone into reusable caller scratch buffers (zero heap allocations in steady state).
+pub fn read_all_object_transforms_fast(
+    hdr: &SkeletonHeader,
+    out: &mut Vec<BoneTransform>,
+    valid_out: &mut Vec<bool>,
+) -> usize {
+    read_object_transforms_range(hdr, hdr.total_bones_usize(), out, valid_out)
+}
+
+fn read_object_transforms_range(
+    hdr: &SkeletonHeader,
+    count_limit: usize,
+    out: &mut Vec<BoneTransform>,
+    valid_out: &mut Vec<bool>,
+) -> usize {
+    let nb = count_limit.min(hdr.total_bones_usize());
     let ns = hdr.n_slots;
-    if out.len() < p0_nb {
-        out.resize(p0_nb, BoneTransform::default());
+    if out.len() < nb {
+        out.resize(nb, BoneTransform::default());
     }
     valid_out.clear();
-    valid_out.resize(p0_nb, false);
+    valid_out.resize(nb, false);
 
     let mut count = 0usize;
-    for b_idx in 0..p0_nb {
+    for b_idx in 0..nb {
         let Some(slot_addr) = hdr.map_base.checked_add(b_idx * 2) else {
             break;
         };
@@ -497,6 +517,19 @@ pub fn lookup_bone_index(
     )
 }
 
+fn inv_bind_cols_are_valid(c0: Vec3, c1: Vec3, c2: Vec3) -> bool {
+    let n0 = (c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]).sqrt();
+    let n1 = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt();
+    let n2 = (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt();
+    if !(0.5..=1.5).contains(&n0) || !(0.5..=1.5).contains(&n1) || !(0.5..=1.5).contains(&n2) {
+        return false;
+    }
+    let det = c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
+        - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
+        + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1]);
+    det.is_finite() && det.abs() > 0.25
+}
+
 fn read_inv_bind_cols(inv_bind_arr: u64, idx: usize) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
     let addr = (inv_bind_arr as usize).checked_add(idx.checked_mul(64)?)?;
     if addr < USER_MIN_ADDR {
@@ -506,18 +539,21 @@ fn read_inv_bind_cols(inv_bind_arr: u64, idx: usize) -> Option<(Vec3, Vec3, Vec3
     let c1 = veh_read::<[f32; 3]>(addr + 0x10)?;
     let c2 = veh_read::<[f32; 3]>(addr + 0x20)?;
     let c3 = veh_read::<[f32; 3]>(addr + 0x30)?;
-    if c0.iter().chain(&c1).chain(&c2).chain(&c3).all(|v| v.is_finite()) {
+    if c0.iter().chain(&c1).chain(&c2).chain(&c3).all(|v| v.is_finite())
+        && inv_bind_cols_are_valid(c0, c1, c2)
+    {
         Some((c0, c1, c2, c3))
     } else {
         None
     }
 }
 
-/// Cached live skeleton header + `part0` bind-pose model, keyed on `(skel, part0_bones, model)`.
+/// Cached live skeleton header + `part0` & clothing bind-pose model, keyed on
+/// `(skel, part0_bones, model)`.
 ///
 /// Dynamic `buf` pointer swaps and MetaPed clothing sub-skeleton fluctuations are refreshed
 /// cheaply via [`refresh_skeleton_cache`] without re-running `skel_bone_id_to_idx` or
-/// re-reading `invBindPose`.
+/// re-reading `part0` `invBindPose`.
 #[derive(Clone, Debug)]
 pub struct SkeletonCache {
     pub key: SkeletonCacheKey,
@@ -526,6 +562,7 @@ pub struct SkeletonCache {
     pub bind: SkeletonBindModel,
     pub cached_total_bones: i32,
     pub cached_parents_sub: u64,
+    pub cached_inv_bind_sub: u64,
 }
 
 /// Outcome of [`refresh_skeleton_cache`].
@@ -533,7 +570,7 @@ pub struct SkeletonCache {
 pub enum SkeletonRefresh {
     /// Same `(skel, part0_bones, model_hash)` and clothing sub-skeleton unchanged (`header` refreshed).
     Unchanged,
-    /// Same `part0`, but MetaPed clothing sub-skeleton parent mapping was cheaply rebuilt.
+    /// Same `part0`, but MetaPed clothing sub-skeleton parent/bind mapping was cheaply rebuilt.
     ClothingUpdated,
     /// `skel`, `part0_bones`, or `model_hash` changed (or header unreadable): full rebuild needed.
     RebuildRequired,
@@ -564,9 +601,10 @@ pub fn build_skeleton_cache(
         }
     }
 
-    // 2. Read inverse bind-pose matrices (`part0+0x30` + `skel+0x1A0`).
+    // 2. Read inverse bind-pose matrices (`part0+0x30` + `skel+0x1A0`) with validity flags.
     let mut q_bind_obj = vec![QUAT_IDENTITY; nb];
     let mut p_bind_obj = vec![[0.0f32; 3]; nb];
+    let mut bind_valid = vec![false; nb];
     for b_idx in 0..nb {
         let cols = if b_idx < p0_nb {
             read_inv_bind_cols(header.inv_bind_p0, b_idx)
@@ -578,6 +616,7 @@ pub fn build_skeleton_cache(
         if let Some((c0, c1, c2, c3)) = cols {
             q_bind_obj[b_idx] = bind_quat_from_inv(c0, c1, c2);
             p_bind_obj[b_idx] = bind_pos_from_inv(c0, c1, c2, c3);
+            bind_valid[b_idx] = true;
         }
     }
 
@@ -589,13 +628,20 @@ pub fn build_skeleton_cache(
         }
     }
 
-    let bind =
-        SkeletonBindModel::build_with_part0(p0_nb, parents, q_bind_obj, p_bind_obj, palette_bone_idx);
+    let bind = SkeletonBindModel::build_with_part0_and_validity(
+        p0_nb,
+        parents,
+        q_bind_obj,
+        p_bind_obj,
+        bind_valid,
+        palette_bone_idx,
+    );
     Some(SkeletonCache {
         key: header.cache_key(model_hash),
         model_hash,
         cached_total_bones: header.total_bones,
         cached_parents_sub: header.parents_sub,
+        cached_inv_bind_sub: header.inv_bind_sub,
         header,
         bind,
     })
@@ -603,7 +649,7 @@ pub fn build_skeleton_cache(
 
 /// Refreshes a cached skeleton's live buffer pointers (`buf`, `obj_base`, `map_base`, `n_slots`)
 /// without calling any game functions, and cheaply updates the MetaPed clothing sub-skeleton
-/// parent mapping if `total_bones` or `parents_sub` changed.
+/// parent & `invBindPose` mapping if `total_bones`, `parents_sub`, or `inv_bind_sub` changed.
 pub fn refresh_skeleton_cache(
     cache: &mut SkeletonCache,
     skel: u64,
@@ -617,19 +663,42 @@ pub fn refresh_skeleton_cache(
     }
     cache.header = live;
 
-    if live.total_bones != cache.cached_total_bones || live.parents_sub != cache.cached_parents_sub {
+    if live.total_bones != cache.cached_total_bones
+        || live.parents_sub != cache.cached_parents_sub
+        || live.inv_bind_sub != cache.cached_inv_bind_sub
+    {
         let p0_nb = live.part0_bones_usize();
         let nb = live.total_bones_usize();
         let sub_len = nb.saturating_sub(p0_nb);
         let mut sub_parents = vec![-1i16; sub_len];
-        if sub_len > 0 && (live.parents_sub as usize) >= USER_MIN_ADDR {
-            for (i, slot) in sub_parents.iter_mut().enumerate() {
-                *slot = veh_read::<i16>((live.parents_sub as usize) + i * 2).unwrap_or(-1);
+        let mut sub_q_bind = vec![QUAT_IDENTITY; sub_len];
+        let mut sub_p_bind = vec![[0.0f32; 3]; sub_len];
+        let mut sub_bind_valid = vec![false; sub_len];
+        if sub_len > 0 {
+            if (live.parents_sub as usize) >= USER_MIN_ADDR {
+                for (i, slot) in sub_parents.iter_mut().enumerate() {
+                    *slot = veh_read::<i16>((live.parents_sub as usize) + i * 2).unwrap_or(-1);
+                }
+            }
+            if (live.inv_bind_sub as usize) >= USER_MIN_ADDR {
+                for i in 0..sub_len {
+                    if let Some((c0, c1, c2, c3)) = read_inv_bind_cols(live.inv_bind_sub, i) {
+                        sub_q_bind[i] = bind_quat_from_inv(c0, c1, c2);
+                        sub_p_bind[i] = bind_pos_from_inv(c0, c1, c2, c3);
+                        sub_bind_valid[i] = true;
+                    }
+                }
             }
         }
-        cache.bind.update_sub_skeleton(&sub_parents);
+        cache.bind.update_sub_skeleton_with_bind(
+            &sub_parents,
+            &sub_q_bind,
+            &sub_p_bind,
+            &sub_bind_valid,
+        );
         cache.cached_total_bones = live.total_bones;
         cache.cached_parents_sub = live.parents_sub;
+        cache.cached_inv_bind_sub = live.inv_bind_sub;
         return SkeletonRefresh::ClothingUpdated;
     }
 
@@ -637,10 +706,10 @@ pub fn refresh_skeleton_cache(
 }
 
 // ---------------------------------------------------------------------------
-// F10 Live `part0` Skeleton Dump Collector (Real-Data Fixture Capture)
+// Live Full-Skeleton Dump Collector (Real-Data Fixture Capture, default Insert)
 // ---------------------------------------------------------------------------
 
-/// Raw column vectors of one RAGE 4x4 `invBindPose` entry (`part0 + 0x30`).
+/// Raw column vectors of one RAGE 4x4 `invBindPose` entry (`part0 + 0x30` or `skel + 0x1A0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InvBindCols {
     pub c0: Vec3,
@@ -649,12 +718,17 @@ pub struct InvBindCols {
     pub c3: Vec3,
 }
 
-/// Complete snapshot of one `part0` bone for real-data JSON dumps (`F10`).
+/// Complete snapshot of one skeleton bone (`part0` or MetaPed clothing sub-skeleton) for real-data
+/// JSON dumps (default `Insert`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoneDumpEntry {
     pub index: usize,
     pub parent: i16,
     pub slot: i16,
+    /// `0` = base body (`part0`), `1..=N` = connected MetaPed clothing sub-skeleton part.
+    pub part_index: u16,
+    /// Nearest `part0` ancestor bone index (`index` for `part0`, `-1` if detached).
+    pub attach_bone: i16,
     pub tag_hash: Option<u32>,
     pub tag_name: Option<&'static str>,
     pub reg_a: Option<RawTrs>,
@@ -664,7 +738,8 @@ pub struct BoneDumpEntry {
     pub bind_pos: Option<Vec3>,
 }
 
-/// Complete `part0` skeleton snapshot captured on demand (default `F10`) for offline unit tests.
+/// Complete skeleton snapshot (`0..total_bones`: `part0` + all MetaPed clothing parts) captured on
+/// demand (default `Insert`) for offline unit tests and cross-model retargeting verification.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkeletonPart0Dump {
     pub model_hash: u64,
@@ -674,6 +749,8 @@ pub struct SkeletonPart0Dump {
     pub part0_bones: i32,
     pub total_bones: i32,
     pub n_slots: i32,
+    /// Number of MetaPed clothing sub-skeleton parts (`0` when `total_bones == part0_bones`).
+    pub part_count: u16,
     pub entity_pos: Vec3,
     pub entity_heading_deg: f32,
     pub entity_up: Vec3,
@@ -681,10 +758,14 @@ pub struct SkeletonPart0Dump {
     pub bones: Vec<BoneDumpEntry>,
 }
 
-/// Captures the local player's entire `part0` skeleton (tags, parent indices, Region A, Region B,
+/// Alias highlighting that [`SkeletonPart0Dump`] captures all parts (`0..total_bones`).
+pub type SkeletonFullDump = SkeletonPart0Dump;
+
+/// Captures the local player's FULL skeleton (`0..total_bones`: `part0` + all MetaPed clothing
+/// sub-skeleton parts — tags, parent indices, part indices, attach bones, Region A, Region B,
 /// raw `invBindPose` columns + derived bind quat/pos, and slot counts) on the game thread.
 #[allow(clippy::too_many_arguments)]
-pub fn collect_part0_skeleton_dump(
+pub fn collect_full_skeleton_dump(
     gt: &GameThread,
     base: u64,
     rvas: &RvaTable,
@@ -693,31 +774,80 @@ pub fn collect_part0_skeleton_dump(
     entity_pos: Vec3,
     entity_heading_deg: f32,
     entity_up: Vec3,
-) -> Option<SkeletonPart0Dump> {
+) -> Option<SkeletonFullDump> {
     let hdr = read_skeleton_header(skel)?;
     let p0_nb = hdr.part0_bones_usize();
     let nb = hdr.total_bones_usize();
 
-    // Reverse-map all known candidate bone tags via verified `skel_bone_id_to_idx`.
-    let mut tag_by_bone: Vec<Option<(&'static str, u32)>> = vec![None; p0_nb];
+    // 1. Read all parent indices (`part0+0x40` + `skel+0x198`) so we can resolve `part_index` and
+    //    `attach_bone` for every MetaPed clothing bone.
+    let mut parents = vec![-1i16; nb];
+    if (hdr.parents_p0 as usize) >= USER_MIN_ADDR {
+        for (b, slot) in parents.iter_mut().enumerate().take(p0_nb) {
+            *slot = veh_read::<i16>((hdr.parents_p0 as usize) + b * 2).unwrap_or(-1);
+        }
+    }
+    if (hdr.parents_sub as usize) >= USER_MIN_ADDR && nb > p0_nb {
+        for (b, slot) in parents.iter_mut().enumerate().skip(p0_nb) {
+            *slot = veh_read::<i16>((hdr.parents_sub as usize) + (b - p0_nb) * 2).unwrap_or(-1);
+        }
+    }
+
+    let mut part_indices = vec![0u16; nb];
+    let mut attach_bones = vec![-1i16; nb];
+    for (b, slot) in attach_bones.iter_mut().enumerate().take(p0_nb) {
+        *slot = b as i16;
+    }
+    let mut sub_root_to_part: Vec<(usize, u16)> = Vec::new();
+    let mut next_part = 1u16;
+    for b in p0_nb..nb {
+        let mut cur = b;
+        let mut sub_root = b;
+        let mut attach = -1i16;
+        for _ in 0..64 {
+            let p = parents[cur] as i32;
+            if p < 0 || (p as usize) >= nb || p == cur as i32 {
+                break;
+            }
+            let pu = p as usize;
+            if pu < p0_nb {
+                attach = pu as i16;
+                break;
+            }
+            sub_root = pu;
+            cur = pu;
+        }
+        attach_bones[b] = attach;
+        let part_id = if let Some(&(_, pid)) =
+            sub_root_to_part.iter().find(|&&(sr, _)| sr == sub_root)
+        {
+            pid
+        } else {
+            let pid = next_part;
+            next_part = next_part.saturating_add(1);
+            sub_root_to_part.push((sub_root, pid));
+            pid
+        };
+        part_indices[b] = part_id;
+    }
+    let part_count = next_part.saturating_sub(1);
+
+    // 2. Reverse-map all known candidate bone tags via verified `skel_bone_id_to_idx`.
+    let mut tag_by_bone: Vec<Option<(&'static str, u32)>> = vec![None; nb];
     let mut known_tags = Vec::with_capacity(PROBE_CANDIDATE_BONES.len());
     for &name in PROBE_CANDIDATE_BONES {
         let hash = joaat_lower_const(name.as_bytes());
         if let Some(idx) = lookup_bone_index_hash(gt, base, rvas, skel, nb, hash) {
             known_tags.push((name, hash, idx));
-            if idx < p0_nb && tag_by_bone[idx].is_none() {
+            if idx < nb && tag_by_bone[idx].is_none() {
                 tag_by_bone[idx] = Some((name, hash));
             }
         }
     }
 
-    let mut bones = Vec::with_capacity(p0_nb);
-    for b in 0..p0_nb {
-        let parent = if (hdr.parents_p0 as usize) >= USER_MIN_ADDR {
-            veh_read::<i16>((hdr.parents_p0 as usize) + b * 2).unwrap_or(-1)
-        } else {
-            -1
-        };
+    // 3. Read Region A, Region B, and `invBindPose` (`inv_bind_p0` + `inv_bind_sub`) for ALL bones.
+    let mut bones = Vec::with_capacity(nb);
+    for b in 0..nb {
         let slot = hdr
             .map_base
             .checked_add(b * 2)
@@ -732,24 +862,32 @@ pub fn collect_part0_skeleton_dump(
         } else {
             (None, None)
         };
-        let (inv_bind, bind_quat, bind_pos) =
-            if let Some((c0, c1, c2, c3)) = read_inv_bind_cols(hdr.inv_bind_p0, b) {
-                (
-                    Some(InvBindCols { c0, c1, c2, c3 }),
-                    Some(bind_quat_from_inv(c0, c1, c2)),
-                    Some(bind_pos_from_inv(c0, c1, c2, c3)),
-                )
-            } else {
-                (None, None, None)
-            };
+        let inv_cols = if b < p0_nb {
+            read_inv_bind_cols(hdr.inv_bind_p0, b)
+        } else if (hdr.inv_bind_sub as usize) >= USER_MIN_ADDR {
+            read_inv_bind_cols(hdr.inv_bind_sub, b - p0_nb)
+        } else {
+            None
+        };
+        let (inv_bind, bind_quat, bind_pos) = if let Some((c0, c1, c2, c3)) = inv_cols {
+            (
+                Some(InvBindCols { c0, c1, c2, c3 }),
+                Some(bind_quat_from_inv(c0, c1, c2)),
+                Some(bind_pos_from_inv(c0, c1, c2, c3)),
+            )
+        } else {
+            (None, None, None)
+        };
         let (tag_name, tag_hash) = match tag_by_bone[b] {
             Some((name, hash)) => (Some(name), Some(hash)),
             None => (None, None),
         };
         bones.push(BoneDumpEntry {
             index: b,
-            parent,
+            parent: parents[b],
             slot,
+            part_index: part_indices[b],
+            attach_bone: attach_bones[b],
             tag_hash,
             tag_name,
             reg_a,
@@ -760,7 +898,7 @@ pub fn collect_part0_skeleton_dump(
         });
     }
 
-    Some(SkeletonPart0Dump {
+    Some(SkeletonFullDump {
         model_hash,
         skel: hdr.skel,
         part0: hdr.part0,
@@ -768,12 +906,37 @@ pub fn collect_part0_skeleton_dump(
         part0_bones: hdr.part0_bones,
         total_bones: hdr.total_bones,
         n_slots: hdr.n_slots,
+        part_count,
         entity_pos,
         entity_heading_deg,
         entity_up,
         known_tags,
         bones,
     })
+}
+
+/// Compatibility wrapper delegating to [`collect_full_skeleton_dump`].
+#[allow(clippy::too_many_arguments)]
+pub fn collect_part0_skeleton_dump(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    skel: u64,
+    model_hash: u64,
+    entity_pos: Vec3,
+    entity_heading_deg: f32,
+    entity_up: Vec3,
+) -> Option<SkeletonPart0Dump> {
+    collect_full_skeleton_dump(
+        gt,
+        base,
+        rvas,
+        skel,
+        model_hash,
+        entity_pos,
+        entity_heading_deg,
+        entity_up,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,6 +1201,7 @@ mod tests {
             model_hash: model_a,
             cached_total_bones: hdr0.total_bones,
             cached_parents_sub: hdr0.parents_sub,
+            cached_inv_bind_sub: hdr0.inv_bind_sub,
             header: hdr0,
             bind: bind0,
         };
@@ -1055,11 +1219,23 @@ mod tests {
         assert_eq!(cache.header.buf, buf_b.as_ptr() as usize);
         assert_eq!(cache.header.n_slots, 19);
 
-        // 2. Change MetaPed clothing sub-skeleton (`total_bones` + `parents_sub`):
-        //    must return `ClothingUpdated` and update `bind.total_bones` without full rebuild!
+        // 2. Change MetaPed clothing sub-skeleton (`total_bones` + `parents_sub` + `inv_bind_sub`):
+        //    must return `ClothingUpdated` and populate valid clothing bind transforms without full rebuild!
+        let mut sub_inv_bind = vec![0f32; 5 * 16];
+        for i in 0..5 {
+            let base = i * 16;
+            sub_inv_bind[base] = 1.0; // c0 = [1,0,0]
+            sub_inv_bind[base + 5] = 1.0; // c1 = [0,1,0]
+            sub_inv_bind[base + 10] = 1.0; // c2 = [0,0,1]
+            // c3 = -p_bind -> p_bind = [0.1 * i, 0.2, 1.3]
+            sub_inv_bind[base + 12] = -(0.1 * i as f32);
+            sub_inv_bind[base + 13] = -0.2;
+            sub_inv_bind[base + 14] = -1.3;
+        }
         unsafe {
             *((skel_addr + OFF_SKEL_TOTAL_BONES) as *mut i32) = p0_bones + 5;
             *((skel_addr + OFF_SKEL_PARENTS_SUB) as *mut u64) = sub_parents_2.as_ptr() as u64;
+            *((skel_addr + OFF_SKEL_INV_BIND_SUB) as *mut u64) = sub_inv_bind.as_ptr() as u64;
         }
         assert_eq!(
             refresh_skeleton_cache(&mut cache, skel_addr, model_a),
@@ -1068,6 +1244,10 @@ mod tests {
         assert_eq!(cache.bind.total_bones, (p0_bones + 5) as usize);
         assert_eq!(cache.bind.parents[23], 10);
         assert_eq!(cache.bind.parents[24], 23);
+        assert_eq!(cache.bind.part_count, 2);
+        assert!(cache.bind.bind_valid[23]);
+        assert!((cache.bind.p_bind_obj[23][0] - 0.3).abs() < 1e-5);
+        assert!((cache.bind.p_bind_obj[23][2] - 1.3).abs() < 1e-5);
 
         // 3. Model swap invalidates cache key -> `RebuildRequired`.
         assert_eq!(

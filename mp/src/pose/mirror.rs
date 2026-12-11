@@ -6,14 +6,16 @@
 //! kinematically (`ENTITY::_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET`, `bWarp = 0`), and writes
 //! its pose through HookHub's shared `skin_mtx_*` Save -> Overwrite -> Upload -> Restore
 //! sandwich:
-//! - **Same model (`part0` match):** exact full-`part0` local rotations + copy local translations
-//!   (except root/pelvis delta) + verified RAGE FK over `part0` and all MetaPed clothing parts.
-//! - **Cross-model (F9 / `mirror_model`):** canonical 51-bone palette (`DirectLocal` by default,
-//!   applied on top of the copy's own live local pose for bones outside the palette; optional
-//!   `RestNormalized` behind `[debug] pose_rest_normalized = true`).
+//! - **Same model (`part0` match):** exact full-`part0` local rotations + matched MetaPed clothing
+//!   local TRS copy `(local_q, local_p)` + rigid rest-relative attach for any unmatched clothing
+//!   parts (`obj_attach_new * inv(obj_attach_rest) * obj_clothing_rest`).
+//! - **Cross-model (`Delete` / `mirror_model`):** canonical 51-bone palette (`RestNormalized` by
+//!   default, walking the destination's real parent chain with identity deltas for extra
+//!   intermediate bones, height-scaled root/pelvis delta, and rigid clothing attach; legacy
+//!   `DirectLocal` behind `[debug] pose_direct_local = true`).
 //!
 //! Supports switching the mirror ped's model via `[debug] mirror_model = <name|hash>` in
-//! `mp.ini` AND cycling live via `[debug] mirror_model_key` (default `F9`).
+//! `mp.ini` AND cycling live via `[debug] mirror_model_key` (default `Delete` / `0x2E`).
 
 use std::time::{Duration, Instant};
 
@@ -21,13 +23,13 @@ use gottwoapples_game::entity::{GameThread, read_matrix_veh};
 use gottwoapples_game::mem::{PoolSlab, USER_MIN_ADDR};
 use gottwoapples_game::ped::model_req::ModelRequestBook;
 use gottwoapples_game::ped::pose::{
-    BoneTransform, CORE_BONE_COUNT, LocalPoseFrame, PALETTE_LEN, RetargetMode,
-    capture_canonical_pose, capture_exact_local_pose_into, entity_tilt_quat, part0_skeletons_match,
-    reconstruct_canonical_rotations,
+    BoneTransform, CORE_BONE_COUNT, ClothingBoneMap, LocalPoseFrame, PALETTE_LEN, RetargetMode,
+    build_clothing_bone_map, capture_canonical_pose, capture_exact_local_pose_for_dst_into,
+    entity_tilt_quat, part0_skeletons_match, reconstruct_canonical_rotations,
 };
 use gottwoapples_game::ped::skeleton::{
-    SkeletonCache, SkeletonRefresh, build_skeleton_cache, read_canonical_object_transforms,
-    read_part0_object_transforms, refresh_skeleton_cache, resolve_ped_skeleton_chain,
+    SkeletonCache, SkeletonRefresh, build_skeleton_cache, read_all_object_transforms_fast,
+    read_canonical_object_transforms, refresh_skeleton_cache, resolve_ped_skeleton_chain,
 };
 use gottwoapples_game::ped::{
     AiLockOptions, CopyHandle, CopySpawnOptions, EnqueueResult, InvincibilityMode,
@@ -245,6 +247,8 @@ pub struct MirrorPedController {
     local_cache: Option<SkeletonCache>,
     copy_cache: Option<SkeletonCache>,
     copy_topo_gen: u64,
+    clothing_map: ClothingBoneMap,
+    clothing_map_dirty: bool,
     local_obj_scratch: Vec<BoneTransform>,
     local_valid_scratch: Vec<bool>,
     exact_pose_scratch: LocalPoseFrame,
@@ -273,17 +277,17 @@ impl MirrorPedController {
         enabled: bool,
         mirror_model_raw: &str,
         cycle_key_vk: u32,
-        pose_rest_normalized: bool,
+        pose_direct_local: bool,
     ) -> Self {
         let initial_spec = MirrorModelSpec::parse(mirror_model_raw);
         let custom_ini_spec = match &initial_spec {
             MirrorModelSpec::Hash(_) => Some(initial_spec.clone()),
             _ => None,
         };
-        let cross_model_mode = if pose_rest_normalized {
-            RetargetMode::RestNormalized
-        } else {
+        let cross_model_mode = if pose_direct_local {
             RetargetMode::DirectLocal
+        } else {
+            RetargetMode::RestNormalized
         };
         let now = Instant::now();
         Self {
@@ -300,8 +304,10 @@ impl MirrorPedController {
             local_cache: None,
             copy_cache: None,
             copy_topo_gen: 0,
-            local_obj_scratch: Vec::with_capacity(640),
-            local_valid_scratch: Vec::with_capacity(640),
+            clothing_map: ClothingBoneMap::default(),
+            clothing_map_dirty: true,
+            local_obj_scratch: Vec::with_capacity(1024),
+            local_valid_scratch: Vec::with_capacity(1024),
             exact_pose_scratch: LocalPoseFrame::default(),
             tick_count: 0,
             last_looks_poll_at: now - MIRROR_LOOKS_POLL_INTERVAL,
@@ -341,6 +347,8 @@ impl MirrorPedController {
     ) {
         engine.unregister_copy_slot(MIRROR_COPY_SLOT);
         self.copy_cache = None;
+        self.clothing_map = ClothingBoneMap::default();
+        self.clothing_map_dirty = true;
         self.applied_looks_entity = 0;
         self.applied_looks_snapshot = None;
         self.looks_phase = MirrorLooksPhase::Idle;
@@ -379,7 +387,7 @@ impl MirrorPedController {
         self.tick_count = self.tick_count.wrapping_add(1);
         let now_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
 
-        // 1. Poll live model-cycle debug key (default F9).
+        // 1. Poll live model-cycle debug key (default Delete / 0x2E).
         if self.cycle_key_vk != 0 {
             let down = crate::input::foreground_is_our_process()
                 && crate::input::key_down(self.cycle_key_vk as i32);
@@ -409,33 +417,40 @@ impl MirrorPedController {
             return;
         }
         let local_skel = local_chain.skel;
-        let local_need_rebuild = match self.local_cache.as_mut() {
-            Some(c) => {
-                refresh_skeleton_cache(c, local_skel, local_model)
-                    == SkeletonRefresh::RebuildRequired
-            }
-            None => true,
+        let local_refresh = match self.local_cache.as_mut() {
+            Some(c) => refresh_skeleton_cache(c, local_skel, local_model),
+            None => SkeletonRefresh::RebuildRequired,
         };
-        if local_need_rebuild {
-            if let Some(c) =
-                build_skeleton_cache(gt, ctx.base, ctx.rvas, local_skel, local_model)
-            {
-                logger.important(format!(
-                    "[POSE-MIRROR] Local skeleton cached: ped=0x{:X} skel=0x{:X} model=0x{:016X} bones={}/{} slots={} palette_core={}/{} extra={}/{}",
-                    local_ped,
-                    c.header.skel,
-                    local_model,
-                    c.header.part0_bones,
-                    c.header.total_bones,
-                    c.header.n_slots,
-                    c.bind.mapped_core_count,
-                    CORE_BONE_COUNT,
-                    c.bind.mapped_extra_count,
-                    PALETTE_LEN - CORE_BONE_COUNT,
-                ));
-                self.local_cache = Some(c);
-            } else {
-                return;
+        match local_refresh {
+            SkeletonRefresh::Unchanged => {}
+            SkeletonRefresh::ClothingUpdated => {
+                self.clothing_map_dirty = true;
+            }
+            SkeletonRefresh::RebuildRequired => {
+                if let Some(c) =
+                    build_skeleton_cache(gt, ctx.base, ctx.rvas, local_skel, local_model)
+                {
+                    logger.important(format!(
+                        "[POSE-MIRROR] Local skeleton cached: ped=0x{:X} skel=0x{:X} model=0x{:016X} bones={}/{} (clothing={} parts={}) slots={} palette_core={}/{} extra={}/{} unmapped_part0={}",
+                        local_ped,
+                        c.header.skel,
+                        local_model,
+                        c.header.part0_bones,
+                        c.header.total_bones,
+                        c.bind.clothing_bone_count(),
+                        c.bind.part_count,
+                        c.header.n_slots,
+                        c.bind.mapped_core_count,
+                        CORE_BONE_COUNT,
+                        c.bind.mapped_extra_count,
+                        PALETTE_LEN - CORE_BONE_COUNT,
+                        c.bind.unmapped_part0_count(),
+                    ));
+                    self.local_cache = Some(c);
+                    self.clothing_map_dirty = true;
+                } else {
+                    return;
+                }
             }
         }
 
@@ -580,43 +595,22 @@ impl MirrorPedController {
             Some(c) => refresh_skeleton_cache(c, copy_skel, copy_model),
             None => SkeletonRefresh::RebuildRequired,
         };
+        let mut log_bone_groups_reason: Option<&'static str> = None;
         match copy_refresh {
             SkeletonRefresh::Unchanged => {}
             SkeletonRefresh::ClothingUpdated => {
-                // Clothing parts changed; bump topo_gen silently so worker refreshes sub-bones.
+                // Clothing parts changed; bump topo_gen and refresh clothing bone map.
                 self.copy_topo_gen = self.copy_topo_gen.wrapping_add(1).max(1);
+                self.clothing_map_dirty = true;
+                log_bone_groups_reason = Some("clothing_updated");
             }
             SkeletonRefresh::RebuildRequired => {
                 if let Some(c) =
                     build_skeleton_cache(gt, ctx.base, ctx.rvas, copy_skel, copy_model)
                 {
                     self.copy_topo_gen = self.copy_topo_gen.wrapping_add(1).max(1);
-                    let same_model = self.local_cache.as_ref().is_some_and(|lc| {
-                        lc.header.part0 == c.header.part0
-                            || part0_skeletons_match(&lc.bind, &c.bind)
-                    });
-                    let path = if same_model {
-                        ActivePosePath::ExactSameModel
-                    } else {
-                        ActivePosePath::CrossModel(self.cross_model_mode)
-                    };
-                    logger.important(format!(
-                        "[POSE-MIRROR] Copy skeleton cached: ped=0x{:X} skel=0x{:X} model=0x{:016X} bones={}/{} slots={} full_topo={} pal_topo={} palette_core={}/{} extra={}/{} humanoid={} path={}",
-                        copy_ped,
-                        c.header.skel,
-                        copy_model,
-                        c.header.part0_bones,
-                        c.header.total_bones,
-                        c.header.n_slots,
-                        c.bind.full_topo_entries.len(),
-                        c.bind.topo_entries.len(),
-                        c.bind.mapped_core_count,
-                        CORE_BONE_COUNT,
-                        c.bind.mapped_extra_count,
-                        PALETTE_LEN - CORE_BONE_COUNT,
-                        c.bind.is_humanoid(),
-                        path.label(),
-                    ));
+                    self.clothing_map_dirty = true;
+                    log_bone_groups_reason = Some("spawn");
                     if let Some(p) = probe.as_deref_mut() {
                         p.maybe_compare_r6(copy_model, &c.bind, "mirror_copy", logger);
                     }
@@ -626,6 +620,75 @@ impl MirrorPedController {
                     return;
                 }
             }
+        }
+
+        // 5b. Rebuild clothing map & log bone-group routing whenever spawn / clothing changed.
+        if self.clothing_map_dirty
+            && let (Some(lc), Some(cc)) = (self.local_cache.as_ref(), self.copy_cache.as_ref())
+        {
+            self.clothing_map_dirty = false;
+            let same_model =
+                lc.header.part0 == cc.header.part0 || part0_skeletons_match(&lc.bind, &cc.bind);
+            self.clothing_map = if same_model {
+                build_clothing_bone_map(&lc.bind, &cc.bind, None, None)
+            } else {
+                ClothingBoneMap {
+                    dst_to_src: Vec::new(),
+                    copied_clothing_bones: 0,
+                    rigid_clothing_bones: cc.bind.clothing_bone_count(),
+                    matched_parts: 0,
+                    total_parts: cc.bind.part_count,
+                }
+            };
+            let part0_path = if same_model {
+                ActivePosePath::ExactSameModel
+            } else {
+                ActivePosePath::CrossModel(self.cross_model_mode)
+            };
+            let unmapped_part0 = if same_model {
+                0
+            } else {
+                cc.bind.unmapped_part0_count()
+            };
+            let clothing_total = cc.bind.clothing_bone_count();
+            let clothing_path = if clothing_total == 0 {
+                "None".to_owned()
+            } else if same_model {
+                format!(
+                    "LocalTrsCopy({})+RigidAttach({}) parts={}/{}",
+                    self.clothing_map.copied_clothing_bones,
+                    self.clothing_map.rigid_clothing_bones,
+                    self.clothing_map.matched_parts,
+                    self.clothing_map.total_parts,
+                )
+            } else {
+                format!(
+                    "RigidAttach({}) parts=0/{}",
+                    clothing_total, cc.bind.part_count
+                )
+            };
+            let reason = log_bone_groups_reason.unwrap_or("local_clothing_updated");
+            logger.important(format!(
+                "[POSE-MIRROR] Copy skeleton ({reason}): ped=0x{:X} skel=0x{:X} model=0x{:016X} bones={}/{} slots={} full_topo={} pal_topo={} palette_core={}/{} extra={}/{} humanoid={} | part0_path={} clothing_path={} unmapped_part0={} (pal_unmapped={}) unmapped_clothing={}",
+                copy_ped,
+                cc.header.skel,
+                copy_model,
+                cc.header.part0_bones,
+                cc.header.total_bones,
+                cc.header.n_slots,
+                cc.bind.full_topo_entries.len(),
+                cc.bind.topo_entries.len(),
+                cc.bind.mapped_core_count,
+                CORE_BONE_COUNT,
+                cc.bind.mapped_extra_count,
+                PALETTE_LEN - CORE_BONE_COUNT,
+                cc.bind.is_humanoid(),
+                part0_path.label(),
+                clothing_path,
+                unmapped_part0,
+                cc.bind.unmapped_part0_count(),
+                self.clothing_map.rigid_clothing_bones,
+            ));
         }
 
         // 6. Capture local pose directly from `local_skel` (R4 confirmed `skin_mtx_ped` never
@@ -649,14 +712,16 @@ impl MirrorPedController {
 
             if same_model {
                 self.last_pose_path = ActivePosePath::ExactSameModel;
-                let populated = read_part0_object_transforms(
+                let populated = read_all_object_transforms_fast(
                     &local_cache.header,
                     &mut self.local_obj_scratch,
                     &mut self.local_valid_scratch,
                 );
                 if populated >= 12
-                    && capture_exact_local_pose_into(
+                    && capture_exact_local_pose_for_dst_into(
                         &local_cache.bind,
+                        &copy_cache.bind,
+                        Some(&self.clothing_map),
                         &self.local_obj_scratch,
                         &self.local_valid_scratch,
                         root_tilt,
@@ -745,7 +810,7 @@ impl MirrorPedController {
     }
 
     /// Applies the local player's MetaPed outfit + additive (mode 1) clothing items onto the
-    /// mirror copy whenever the copy spawns, switches model (F9), or the player changes clothes.
+    /// mirror copy whenever the copy spawns, switches model (`Delete`), or the player changes clothes.
     #[allow(clippy::too_many_arguments)]
     fn step_mirror_looks(
         &mut self,
@@ -932,7 +997,7 @@ impl MirrorPedController {
     }
 }
 
-/// Finds the first live non-protagonist NPC model hash in `ped_slab` so F9 cycling can also
+/// Finds the first live non-protagonist NPC model hash in `ped_slab` so `Delete` cycling can also
 /// test cross-model retargeting against an already-loaded ambient NPC model in the world.
 fn find_live_non_protag_npc_hash(
     ctx: &PedContext<'_>,

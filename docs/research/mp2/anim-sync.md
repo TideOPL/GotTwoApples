@@ -135,20 +135,21 @@ buf + 0x00
   - *(Note: `ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME` handler `0x03C09B00`, hash `0x3893EDB145357016` in `docs/research/vise/leonida-natives-refresh-proposal.tsv:41` is the script-native wrapper, unnecessary since `0x000746E0` takes `skel` directly with zero handle lookup.)*
 - **Bone counts across models:**
   - `hook.rs:14468` bounds `part0_bones` to `16..=1024` and `total_bones` to `16..=1536`, reflecting GTA VI's high-detail MetaPed skeletons (story protagonists Jason `0xfbf1dae41545b75d` & Lucia `0x6b13b6b43f959856` carry facial rigs, corrective/twist bones, and MetaPed clothing sub-skeletons, whereas ambient NPCs carry lighter rigs and animals carry non-humanoid skeletons).
-  - **Verified (in-game — Check R3, session 15:48:53):**
-    - Lucia (`0x6B13B6B43F959856`): `part0_bones = 596`, `total_bones = 884 / 812` (fluctuates as MetaPed clothing parts stream), `n_slots = 884 / 878 / 812 / 806` (and `70` on distant LOD), `palette_core = 30/30`, `palette_extra = 21/21`, `candidates = 66/68` (only `IK_Root` and `IK_Head` absent).
-    - Placeholder / secondary ped (`0xB7B4FC806678D5D2`): `part0_bones = 560`, `total_bones = 560`, `palette_core = 30/30`, `palette_extra = 21/21`.
-    - Still pending in-game R3 capture: Jason (`0xFBF1DAE41545B75D`), 2 ambient NPCs, and 1 animal (use `F10` skeleton dump in `[debug]` mode to capture full `part0` JSON fixtures).
+  - **Verified (in-game — Check R3 & real skeleton dumps):**
+    - Lucia (`0x6B13B6B43F959856` / `0x7993ED5CA8978529`): `part0_bones = 596`, `total_bones = 812–918` (fluctuates as MetaPed clothing parts stream), `palette_core = 30/30`, `palette_extra = 21/21`, `candidates = 66/68` (`IK_Root`/`IK_Head` absent).
+    - Jason (`0xFBF1DAE41545B75D`): `part0_bones = 560`, `total_bones = 851` (291 MetaPed clothing bones), `palette_core = 30/30`, `palette_extra = 21/21`.
+    - Ambient NPC (`0x1EB9238F686A8FFC`): `total_bones = 131`, `palette_core = 21/30`, with `SKEL_Pelvis` bind axes rotated `~180°` relative to Jason/Lucia.
+    - **Verified real parent topology (`1.0.2.1` dumps of Jason & Lucia):** `SKEL_Pelvis` and `SKEL_Spine_Root` are **siblings both parented to `SKEL_ROOT`** (`local_p = [0, 0, 0]`), `SKEL_L_Clavicle` / `SKEL_R_Clavicle` are children of `SKEL_Spine6`, and `SKEL_Head` descends through `SKEL_Neck0 -> SKEL_Neck1 -> SKEL_Neck2 -> SKEL_Head`. Trimmed real fixtures live in `crates/gottwoapples-game/tests/fixtures/{jason_standing,jason_midjump,lucia_standing,lucia_midjump}.json` (all 4 verified against `fk_from_local_trs_scaled` to `< 0.1°` / `< 1 mm`).
 
 ### 1.4 Cheap Per-Frame Read Strategy & Frame Timing
 
 - **Stable Skeleton Cache Key — `(skel, part0_bones, model_hash)` (NOT `buf`, `total_bones`, or `n_slots`!):**
   - **Live finding (session 15:48:53):** Keying the cache on `(skel, buf, total_bones, n_slots)` caused full cache rebuilds every 15–150 ms (`mirror_ms max = 6.8 ms`) because RAGE dynamically swaps `skel->buf` and fluctuates `n_slots` (`884/878`, `812/806`, LOD `70`) as MetaPed clothing parts and LODs stream.
-  - **Fix:** Key `SkeletonCache` strictly on `(skel, part0_bones, model_hash)`. On steady-state frames, `refresh_skeleton_cache` silently updates `header.buf` / `header.n_slots` (`Unchanged`) with zero log spam and zero `0x000746E0` calls; when MetaPed clothing sub-skeletons change (`total_bones` or `parents_sub` changes), it cheaply re-reads only `parents_sub[0..sub_count]` and updates the sub-skeleton topological list (`ClothingUpdated`) without re-resolving `part0` bone tags or `invBindPose`.
+  - **Fix:** Key `SkeletonCache` strictly on `(skel, part0_bones, model_hash)`. On steady-state frames, `refresh_skeleton_cache` silently updates `header.buf` / `header.n_slots` (`Unchanged`) with zero log spam and zero `0x000746E0` calls; when MetaPed clothing sub-skeletons change (`total_bones`, `parents_sub`, or `inv_bind_sub` changes), it cheaply re-reads `parents_sub[0..sub_count]` and `inv_bind_sub[0..sub_count]` and rebuilds the sub-skeleton topological list & `ClothingBoneMap` (`ClothingUpdated`) without re-resolving `part0` bone tags or `part0` `invBindPose`.
   - Likewise, `begin_pose_overwrite` inside the `skin_mtx_*` hooks validates `n_bones >= expected_part0_bones && n_bones <= MAX_SKELETON_BONES && (1..=4096).contains(&n_slots)` instead of requiring exact `n_slots` equality (which previously rejected ~30% of skinning hits during slot fluctuations).
 - **Frame Timing — `MainTick` (`0x00B0C9BD`) vs. `skin_mtx_ped_callsite` (`0x035AC160`):**
   - **Verified (in-game — Check R4 / W4, session 15:48:53):** `skin_mtx_ped_callsite` (`0x035AC160`) **never fires** (`ped = 0, local_ped = 0` over all 5 s windows); all live ped skinning hits arrive via `base` (`0x04E3334B`, ~490/5 s) and `mp_3x4` (`0x0534D620`, ~165/5 s), plus occasional `lod`.
-  - **Consequence:** Do **not** rely on `skin_mtx_ped_callsite` for local-player pose capture. Reading the local player's `obj_base` directly inside `MainTick` (`0x00B0C9BD`) via `read_part0_object_transforms` (1 × 32-byte `veh_read` per `part0` bone, ~596 bones ≈ ~15–30 µs) is simple, reliable, and works on every ped model.
+  - **Consequence:** Do **not** rely on `skin_mtx_ped_callsite` for local-player pose capture. Reading the local player's full `obj_base` (`0..total_bones`, including MetaPed clothing sub-skeletons) directly inside `MainTick` (`0x00B0C9BD`) via `read_all_object_transforms_fast` (1 × 32-byte `veh_read` per bone, ~851–918 bones ≈ ~25–45 µs) is simple, reliable, and captures both body and clothing bones on every ped model.
 
 ---
 
@@ -281,43 +282,49 @@ Every bone on the wire is addressed by its fixed index `0..K` in a versioned can
 - **Tier 2 — Close-Range Fingers & Extras (up to 22 bones, bits `32..54`, sent only when `<= 25 m`):**
   - Left & Right fingers (`SKEL_{L,R}_Finger{0..4}{0..1}` = 20 proximal/middle phalanges — tips follow rigidly or curl analytically; exact GTA VI finger names confirmed in Check R3), plus `IK_Head` / jaw if useful.
 
-### 4.3 Exact Same-Model Path vs. Cross-Model FK Reconstruction (Updated After Phase 1 Live Test)
+### 4.3 Exact Same-Model Path (with Clothing Bones) vs. Cross-Model `RestNormalized` Retargeting
 
-**What broke in the initial Phase 1 mirror test (commit `9158dbe`, session 15:48:53):**
-1. The mirror forced `RetargetMode::RestNormalized` (using `invBindPose`-derived `q_bind_local` deltas and `v_bind_local` translations) even when the copy was the **same model** as the player, and only drove the 51-bone palette while leaving ~545 other `part0` bones (twist, shoulder/hip correctives, secondary spine/neck helpers) out of sync.
-2. `apply_reconstructed_pose_pure` used `v_bind_local` from `invBindPose` instead of the copy's live local bone translations (`v_rel` from `obj_base`), and `pelvis_bind_z` fell back to `.max(0.4)` (`0.400 m`) because GTA VI's entity origin sits near the pelvis (`z ≈ 0.056 m`), not at the feet.
-3. Result: the mirror appeared hunched and folded, with limbs bent wrong during jumps/animations.
+**What broke in the 6e8516a live test (session 16:20:28) and how real dumps resolved both issues:**
+1. **Static clothing on same-model mirror (`Jason -> Jason` with shirt on, `bones=560/851`):** `read_part0_object_transforms` and `LocalPoseFrame` only captured `part0` (`0..560`), leaving all 291 MetaPed clothing bones (`560..851`) in the frozen copy's static idle drape, and `refresh_skeleton_cache` never read `inv_bind_sub` (`skel + 0x1A0`).
+2. **Broken cross-model retargeting (`Jason -> Lucia` legs folded into chest; NPC `0x1EB9238F686A8FFC` twisted):**
+   - Real GTA VI `1.0.2.1` dumps revealed that **`SKEL_Pelvis` and `SKEL_Spine_Root` are siblings both parented to `SKEL_ROOT`**, and `SKEL_L/R_Clavicle` are children of `SKEL_Spine6`. Because `reconstruct_canonical_rotations` previously skipped `SKEL_ROOT` and moved only `SKEL_Pelvis`, jumping lifted Lucia's pelvis/legs (`+0.30 m`) while leaving `SKEL_ROOT` + `SKEL_Spine_Root` + upper torso stuck at ground height (`-0.035 m`), shoving her legs straight into her chest!
+   - Meanwhile, `DirectLocal` carried Jason's raw rest-axis offsets (up to `10.1°` vs Lucia and **`179.7°`** on NPC `0x1EB9238F686A8FFC`'s `SKEL_Pelvis`), twisting limbs whenever rest axes differed.
 
-**Corrected Two-Path Pose Pipeline:**
+**Verified Two-Path Pose Pipeline:**
 
-#### Path A — Exact Same-Model Path (Local Mirror & Same-Model Full-Rig)
-When source and copy share the same `part0` skeleton (`model_hash` equal or `part0_skeletons_match`: identical `part0_bones`, identical `part0` parent hierarchy, and matching core palette bone indices):
-1. **Capture all `part0` bones (`0..part0_bones`):** Read `obj_base` for every `part0` bone (`read_part0_object_transforms`), compute each bone's parent-relative local rotation `q_local[b] = conj(obj[p].q) * obj[b].q`, and capture the root/pelvis world-aligned local orientation (`q_root_obj`) plus pelvis offset relative to entity origin (`root_pos_obj`, `pelvis_delta`).
-2. **Apply to copy over full hierarchy (`0..total_bones`):**
-   - For root (`SKEL_ROOT` / `parent < 0`): write the source's root orientation and root position (preserving copy's vertical offset if needed).
-   - For every tag-matched `part0` bone (`0..part0_bones`): write the source's **exact local rotation `q_local[b]`**, while **keeping the copy's own live local translation** `v_rel = quat_rot_inv(orig_q[p], orig_pos[b] - orig_pos[p])` (except pelvis/root translation delta).
-   - For every MetaPed clothing / hair / accessory sub-skeleton bone (`part0_bones..total_bones`, mapped via `map_base` i16 indirection): preserve its live local rotation & translation `(q_rel, v_rel)` relative to its parent and propagate via the verified RAGE FK convention:
-     ```rust
-     new_q[b]   = quat_mul(new_q[p], local_q);
-     new_pos[b] = add(new_pos[p], quat_rot(new_q[p], v_rel));
-     ```
-3. **Result:** Same-model mirror matches the player **1:1 across all ~596 `part0` bones + all MetaPed clothing parts** (unit-tested round-trip error `< 0.5° / < 1 mm`), with zero hunched/folded limbs when jumping or animating.
+#### Path A — Exact Same-Model Path (Base Body + MetaPed Clothing Sub-Skeletons)
+When source and copy share the same `part0` skeleton (`part0` pointer equal or `part0_skeletons_match`: identical `part0_bones`, identical `part0` parent hierarchy, and matching core palette bone indices):
+1. **Capture full skeleton (`0..total_bones`):** Read `obj_base` for all `0..total_bones` via `read_all_object_transforms_fast` (zero steady-state allocs).
+2. **Match clothing parts (`ClothingBoneMap` via `build_clothing_bone_map`):** On spawn or `ClothingUpdated`, partition `part0_bones..total_bones` into connected clothing sub-trees (`part_index >= 1`, `attach_bone` in `part0`) and match destination parts to source parts by optional `(part, tag)` and topological parent + bind-local TRS signature (`< 5 mm` pos, `< 2°` rot, `>= 80%` part coverage).
+3. **Apply full local TRS + rigid clothing fallback (`apply_exact_local_pose_pure` & `hooks.rs`):**
+   - **`part0` bones (`0..part0_bones`):** Copy full parent-relative local TRS `(local_q, local_p)` (including root-level `part0` bones and facial/corrective translations) so all 560 Jason / 596 Lucia `part0` bones match **1:1** (`< 0.05° / < 1 mm` on real dumps).
+   - **Matched MetaPed clothing parts:** Copy full local TRS `(local_q, local_p)` from the matched source bone `s = clothing_map.dst_to_src[d]` (preserving cloth/hair physics drape, bounce, and flutter 1:1 even if parts loaded in a different order).
+   - **Unmatched MetaPed clothing parts:** Follow their `part0` attach bone rigidly via rest geometry `obj_new = obj_attach_new * inv(obj_attach_rest) * obj_clothing_rest` (walked through the part's parent map with `(q_bind_local, v_bind_local)` from `inv_bind_sub`, falling back to live `orig_bones` FK if `inv_bind_sub` is invalid/unavailable).
 
-#### Path B — Cross-Model / Network Path (`DirectLocal` Default vs. `RestNormalized` Flag)
+#### Path B — Cross-Model / Network Path (`RestNormalized` Default)
 When source and copy have different skeletons (Jason ↔ Lucia ↔ NPC) or arrive over the compact 51-bone network palette (`POSE_PALETTE_V1`):
-1. **Default mode is `RetargetMode::DirectLocal` (NOT `RestNormalized`):**
-   - **Why `DirectLocal` for Jason ↔ Lucia ↔ NPC:** Live Check R6 (session 15:48:53) showed `invBindPose` rest axes differ by up to `10.11°` between models (`SKEL_L_Clavicle = 10.11°`, `SKEL_Head = 7.6°`, `SKEL_Spine0..6 = 2.2..5.2°`), yet applying `RestNormalized` (`invBindPose` basis delta) produced visibly warped limbs in-game while `DirectLocal` respects the live RAGE animation convention verified in Check R2 (`obj[c].q = obj[p].q * local[c].q`).
-   - **Live-pose composition:** For mapped palette bones, apply the sender's `DirectLocal` rotation `q_local[k]` (composing any missing intermediate canonical bone such as `SKEL_Spine5` into its nearest present descendant: `q_eff = q_missing * q_child`) and **always preserve the copy's own live local bone translation `v_rel`** from `orig_bones` (instead of `invBindPose`'s `v_bind_local`, so bone lengths remain exact to the copy's model and body proportions).
-   - **Unmapped bones stay live (never frozen at rest):** Every bone outside the 51-bone palette — forearm/thigh twist helpers, muscle correctives, facial bones, and MetaPed clothing sub-skeletons (`part0_bones..total_bones`) — keeps its **current live local `(q_rel, v_rel)`** relative to its parent from the copy's `obj_base`, then propagates rigidly via verified FK:
+1. **Default mode is `RetargetMode::RestNormalized`** (legacy `DirectLocal` kept opt-in behind `[debug] pose_direct_local = true`):
+   - **Verified palette parent chain:** `SKEL_Pelvis` and `SKEL_Spine_Root` both parent to `SKEL_ROOT`; `SKEL_L_Clavicle` and `SKEL_R_Clavicle` parent to `SKEL_Spine6`.
+   - **Rest-relative object-space delta:** Per canonical bone `k` (including `SKEL_ROOT`), compute the source's object-space rotation delta from its own `invBindPose` rest orientation:
      ```rust
-     let q_rel = quat_mul(quat_conj(orig_q[p]), orig_q[u]);
-     let v_rel = quat_rot_inv(orig_q[p], sub(orig_pos[u], orig_pos[p]));
-     new_q[u]   = quat_mul(new_q[p], q_rel);
-     new_pos[u] = add(new_pos[p], quat_rot(new_q[p], v_rel));
+     D_obj_src[k] = q_tilted_src[k] * conj(q_bind_obj_src[k]);
+     D_rel[k]     = conj(D_obj_src[cp]) * D_obj_src[k];
      ```
-   - **Leg-height pelvis scaling:** `pelvis_bind_z` is computed from standing leg height (`pelvis.z - min(l_foot.z, r_foot.z)` in `invBindPose`, falling back to `0.95 m` if feet are absent) rather than raw `pelvis.z` (which is only `~0.056 m` above the entity origin).
-   - **`RestNormalized` behind a debug flag:** `[debug] pose_rest_normalized = true` (default `false`) keeps the `invBindPose` rest-axis delta path available for A/B testing once `F10` real-data skeleton dumps across Jason, Lucia, and NPCs prove its exact matrix convention in unit tests.
-2. **Non-Humanoid / Animal Guard:**
+   - **Apply onto destination bind pose:** Reconstruct virtual chain `D_obj_virtual[k]` (automatically composing missing intermediate canonical bones such as `SKEL_Spine5`/`SKEL_Spine6` on lighter NPCs) and apply onto the receiver's bind pose:
+     ```rust
+     q_obj_dst[k] = D_obj_virtual[k] * q_bind_obj_dst[k];
+     ```
+   - **Walk destination's real parent chain:**
+     - Position `SKEL_ROOT` at `dst_root_bind_pos + root_delta * height_ratio` and `SKEL_Pelvis` at `dst_pelvis_bind_pos + pelvis_delta * height_ratio` (where `height_ratio = (dst_pelvis_bind_z / src_pelvis_bind_z).clamp(0.75, 1.35)` uses standing pelvis-to-foot bind leg height). Keeping `SKEL_ROOT` moving with `SKEL_Pelvis` ensures `SKEL_Spine_Root` and the upper torso move cleanly with the hips on jumps/crouches!
+     - Extra/unmapped intermediate `part0` bones (e.g. `SKEL_Neck2`, forearm twist helpers) receive **identity deltas** from their bind pose (`new_q[u] = new_q[p] * q_bind_local[u]`), preserving the receiver's own live scaled bone lengths `v_rel`.
+     - MetaPed clothing sub-skeleton bones (`is_clothing`) follow their `part0` attach bone rigidly via `(q_bind_local, v_bind_local)` (`obj_attach_new * inv(obj_attach_rest) * obj_clothing_rest`, falling back to live FK when `inv_bind_sub` is unavailable).
+2. **Offline Real-Dump Verification (`crates/gottwoapples-game/tests/pose_retarget.rs`):**
+   - Verified on trimmed real Jason (`_1` standing, `_9` mid-jump) and Lucia (`_15` standing, `_16` mid-jump) dumps plus a synthetic NPC with 180°-flipped Pelvis bind axes, 90°-rotated arm axes, missing `Spine5..6`, and extra unmapped chain bones with stale 45° idle twists:
+     - Foot/hand/head directions vs. pelvis: **`1.0°–6.8°`** across Jason ↔ Lucia standing & mid-jump (all `< 10°`).
+     - Knee flexion match: **`0.4°`** error with identical bend-plane hinge sign.
+     - Mid-jump pelvis height prediction: Jason → Lucia predicts `+0.294 m` vs real Lucia mid-jump `+0.298 m` (`4 mm` error); Lucia → Jason predicts `+0.412 m` vs real Jason mid-jump `+0.408 m` (`4 mm` error).
+     - Rest-pose sanity: when source is at bind rest, every mapped & unmapped destination bone stays within **`< 1.0°`** of rest (zero bones flip `> 90°`).
+3. **Non-Humanoid / Animal Guard:**
    - If `mapped_core_bones < 12` (e.g., player swapped to a dog/alligator/bird via `Play As Animals`), mark the copy as non-humanoid and stay in `TaskOnly` fallback automatically.
 
 ---
@@ -515,8 +522,8 @@ Every phase produces a self-contained, testable milestone without breaking exist
 
 ### Phase 0: Read-Only Skeleton Diagnostic Probe — **VERIFIED IN-GAME (Session 15:48:53)**
 - **Implemented:**
-  - `crates/gottwoapples-game/src/ped/skeleton.rs`: resolves `CPed* -> crSkeleton*` (`ResolvedSkeletonChain`), reads validated `SkeletonHeader` (`buf`, `part0`, `part0_bones`, `total_bones`, `n_slots`, `obj_base`, `map_base`, `invBindPose`, `parents`), resolves bone tags via `skel_bone_id_to_idx` (`0x000746E0`, lowercase JOAAT), probes all 68 candidate names (`PROBE_CANDIDATE_BONES`), classifies Region A (`classify_region_a`), compares rest-pose bind axes (`compare_bind_axes`), and collects full `part0` skeleton dumps (`collect_part0_skeleton_dump`). Zero `config/rvas.json` edits.
-  - `mp/src/pose/probe.rs` + `mp/src/pose/dump.rs`: logs Checks **R1–R6** & **W4** (`[POSE-PROBE]`) to `GotTwoApplesMP.log` via `[debug] skeleton_probe_key` (default `F8`) and dumps the local player's full `part0` skeleton (tags, parent indices, Region A, Region B, `invBindPose`, slot count) to `mods\GotTwoApplesMP\skeleton_dump_<model>_<n>.json` via `[debug] skeleton_dump_key` (default `F10`), behind debug flags (default `false`).
+  - `crates/gottwoapples-game/src/ped/skeleton.rs`: resolves `CPed* -> crSkeleton*` (`ResolvedSkeletonChain`), reads validated `SkeletonHeader` (`buf`, `part0`, `part0_bones`, `total_bones`, `n_slots`, `obj_base`, `map_base`, `invBindPose`, `parents`), resolves bone tags via `skel_bone_id_to_idx` (`0x000746E0`, lowercase JOAAT), probes all 68 candidate names (`PROBE_CANDIDATE_BONES`), classifies Region A (`classify_region_a`), compares rest-pose bind axes (`compare_bind_axes`), and collects full-skeleton (`0..total_bones`, all parts) dumps (`collect_full_skeleton_dump`). Zero `config/rvas.json` edits.
+  - `mp/src/pose/probe.rs` + `mp/src/pose/dump.rs`: logs Checks **R1–R6** & **W4** (`[POSE-PROBE]`) to `GotTwoApplesMP.log` via `[debug] skeleton_probe_key` (default `Home` / `0x24`, off LarpCity's `F5/F7/F8/F9/F10`) and dumps the local player's full skeleton (all parts: tags, parent indices, `part_index`, `attach_bone`, Region A, Region B, `invBindPose`, model hash) to compact JSON `< 2 MB` at `mods\GotTwoApplesMP\skeleton_dump_<model>_<n>.json` via `[debug] skeleton_dump_key` (default `Insert` / `0x2D`), behind debug flags (default `false`).
 - **Live results (session 15:48:53):**
   - **R1 PASS:** `resolve_ped_skeleton_ptr` resolves both local player and spawned copy peds.
   - **R2 VERIFIED:** Region A = `local-space TRS` (`vs_local = 0.00 deg`); Hamilton xyzw FK (`obj[c].q = obj[p].q * local[c].q`, `obj[c].p = obj[p].p + rotate(obj[p].q, local[c].p)`) reproduces Region B exactly (locked in unit test fixture).
@@ -524,21 +531,23 @@ Every phase produces a self-contained, testable milestone without breaking exist
   - **R4 / W4 VERIFIED:** `skin_mtx_ped` never fires (`ped=0, local_ped=0`); skinning hits arrive via `base` and `mp_3x4` (+ occasional `lod`). Local capture reads `obj_base` directly on `MainTick`.
   - **R6 VERIFIED:** `0xB7B4FC806678D5D2` vs Lucia `invBindPose` rest axes differ up to `10.11°` (`SKEL_L_Clavicle`, `SKEL_Head=7.6°`, `SKEL_Spine0..6=2.2..5.2°`).
 
-### Phase 1: Local "Mirror-Bones" Prototype — No Networking — **POSE FIX IMPLEMENTED**
-- **Initial in-game test (commit `9158dbe`) findings & fixes applied:**
-  1. **Exact same-model path (`pose.rs`, `hooks.rs`, `mirror.rs`):** When source & copy `part0` skeletons match (same model / bone tags + hierarchy), captures and writes the source's **local rotations for every `part0` bone** (`0..part0_bones`, not just the 51-bone palette), preserves the copy's own live local translations except root/pelvis delta, and recomputes object space via verified RAGE FK over the copy's full bone hierarchy including MetaPed clothing sub-skeletons (`part0_bones..total_bones` via `map_base`).
-  2. **Cross-model / network path (`DirectLocal` default):** Switched default `RetargetMode` from `RestNormalized` to **`DirectLocal`** applied on top of the copy's live local pose for unmapped twist/corrective/clothing bones, preserving copy live local translations (`v_rel`) and standing leg-height `pelvis_bind_z`. Kept `RestNormalized` opt-in behind `[debug] pose_rest_normalized = true` (default `false`).
-  3. **Real-data F10 skeleton dump & unit-test fixtures (`dump.rs`, `skeleton.rs`, `pose.rs`):** Added `F10` (`[debug] skeleton_dump_key`) dumping `mods\GotTwoApplesMP\skeleton_dump_<model>_<n>.json` on a background thread (active only when debug flags are enabled). Added unit tests verifying `FK(Region A) == Region B` on the logged R2 fixture and same-model capture->apply round-trip within `< 0.5° / < 1 mm`.
-  4. **Zero-thrash skeleton cache (`skeleton.rs`, `hooks.rs`, `mirror.rs`):** Keyed skeleton caches on `(skel, part0_bones, model_hash)` instead of `(buf, total_bones, n_slots)`, with silent cheap clothing sub-skeleton refresh (`refresh_skeleton_cache`) and slot-count tolerance in `begin_pose_overwrite` (eliminating 15–150 ms cache thrashing, log spam, and ~30% rejected skinning hits; targeting `mirror_ms avg < 0.3, max < 2`).
-  5. **Mirror outfit sync (`mirror.rs`):** Reads the player's looks via `ped/looks.rs` public API (`read_ped_looks`, `apply_ped_outfit`, `MetaPedItemQueue` mode 1 additive) so the mirror wears the player's outfit/MetaPed items (no random inmate outfit or untextured white arms/feet), re-applying cleanly on spawn, wardrobe change, and `F9` model switch (unregistering from `skin_mtx_*` before any MetaPed mutation).
-  6. **Valid spawn guard (`mirror.rs`):** Defers mirror spawn until the local player's position is valid (rejecting the `[0, 0, 1]` loading placeholder that previously spawned the mirror at `[1.50, 0.00, 1.00]`), spawning 1.5 m to the player's actual right using their live position and heading.
-  - **Default-off zero-cost guarantee:** when `[debug]` flags are off (default: `skeleton_probe = false`, `mirror_ped = false`, `pose_rest_normalized = false`), `PoseDebugRuntime::try_start` is never invoked, installing **zero** `skin_mtx_*` hooks and **zero** extra `MainTick` callbacks.
+### Phase 1: Local "Mirror-Bones" Prototype — No Networking — **CLOTHING & CROSS-MODEL RETARGET IMPLEMENTED**
+- **Implemented & offline-verified against real Jason & Lucia dumps:**
+  1. **Full-skeleton same-model path + MetaPed clothing bones (`pose.rs`, `skeleton.rs`, `hooks.rs`, `mirror.rs`):** Captures all `0..total_bones` via `read_all_object_transforms_fast`. Copies full local TRS `(local_q, local_p)` for all `part0` bones and every matched MetaPed clothing part (`ClothingBoneMap`), and drives unmatched clothing parts rigidly from their `part0` attach bone (`obj_attach_new * inv(obj_attach_rest) * obj_clothing_rest` via `inv_bind_sub`, with live-FK fallback).
+  2. **Cross-model `RestNormalized` default (`pose.rs`, `hooks.rs`, `mirror.rs`, `tests/pose_retarget.rs`):** Replaced `DirectLocal` with rest-relative `RestNormalized` as the default (fixing `SKEL_ROOT` / `SKEL_Pelvis` / `SKEL_Spine_Root` sibling alignment, `SKEL_Spine6` -> clavicle topology, identity deltas on extra intermediate destination bones, leg-height pelvis scaling, and rigid clothing attach). Legacy `DirectLocal` remains opt-in via `[debug] pose_direct_local = true` (default `false`).
+  3. **Full-skeleton dump & debug key defaults off LarpCity F5/F7–F10 (`dump.rs`, `skeleton.rs`, `config.rs`):**
+     - `skeleton_probe_key = Home (0x24)`
+     - `mirror_model_key = Delete (0x2E)`
+     - `skeleton_dump_key = Insert (0x2D)` — writes schema v2 compact JSON (`< 2 MB`) covering ALL parts (`0..total_bones`, per-bone `part_index`, `attach_bone`, tag, parent, Region A, Region B, `invBindPose`, bind quat/pos, and `model_hash`) to `mods\GotTwoApplesMP\skeleton_dump_<model>_<n>.json` on a background thread.
+  4. **Zero-thrash skeleton cache + spawn bone-group logging (`skeleton.rs`, `hooks.rs`, `mirror.rs`):** Keyed skeleton caches on `(skel, part0_bones, model_hash)`, refreshing both `parents_sub` and `inv_bind_sub` on `ClothingUpdated`, and logging on spawn / clothing change the exact path per bone group (`part0_path`, `clothing_path`) and unmapped bone counts (`unmapped_part0`, `unmapped_clothing`).
+  5. **Mirror outfit sync & valid spawn guard (`mirror.rs`):** Mirrors player MetaPed looks via `ped/looks.rs` (mode 1 additive), defers spawn past `[0, 0, 1]` loading placeholder, and unregisters from `skin_mtx_*` before any MetaPed mutation or model switch (`Delete`).
+  - **Default-off zero-cost guarantee:** when `[debug]` flags are off (default: `skeleton_probe = false`, `mirror_ped = false`, `pose_direct_local = false`), `PoseDebugRuntime::try_start` is never invoked, installing **zero** `skin_mtx_*` hooks and **zero** extra `MainTick` callbacks.
 - **In-game test checklist (for person):**
   1. Set `[debug] skeleton_probe = true` and `[debug] mirror_ped = true` in `mp.ini` (plus `profile = true` in `[mp]` for `profile.log`).
-  2. Walk, jog, sprint, sharp turns, crouch, jump, stumble/ragdoll, **climb onto a van roof**, jump off, enter/exit vehicles — verify 1:1 zero-flicker same-model mirror with matching outfit and zero hunched/warped limbs.
-  3. Press `F10` on Jason, Lucia, and an NPC to capture `skeleton_dump_<model>_<n>.json` files for additional real-data fixtures.
+  2. Wear full clothes (shirt, jacket, pants, shoes) as Jason and as Lucia; walk, sprint, crouch, jump, climb, ragdoll — verify 1:1 zero-flicker body **and** clothing sync on same-model mirror.
+  3. Press `Insert` (`0x2D`) to capture full-skeleton (all parts, `< 2 MB`) `skeleton_dump_<model>_<n>.json` files; press `Home` (`0x24`) to re-run Phase 0 checks.
   4. Equip weapons and aim/shoot (Check **W1**), check sunlight shadows & LODs (Check **W2**), check TAA/DLSS ghosting (Check **W3**).
-  5. Press `F9` (or set `mirror_model = lucia` / `jason` / `<hash>`) to swap the mirror copy to a different model — verify clean `DirectLocal` cross-model retargeting, outfit re-application, and zero clothing explosion.
+  5. Press `Delete` (`0x2E`) (or set `mirror_model = lucia` / `jason` / `<hash>`) to swap the mirror copy to another model — verify clean `RestNormalized` cross-model retargeting (no folded legs/chest, knees bending properly, clothing following rigidly) and check the spawn log line (`part0_path=... clothing_path=... unmapped_part0=... unmapped_clothing=...`).
   6. Check `profile.log` (`pose_mirror` line: target avg `< 0.3 ms`, max `< 2 ms`) and `GotTwoApplesMP.log` (verify zero skeleton-cache thrashing spam).
 
 ### Phase 2: Wire Protocol v3 (`caps::PED_POSE`) & `mp-server` Distance-Tiered Relay (~1–2 days)

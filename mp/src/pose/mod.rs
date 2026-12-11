@@ -42,7 +42,7 @@ pub struct PoseDebugConfig {
     pub skeleton_probe_key: u32,
     pub mirror_model_key: u32,
     pub skeleton_dump_key: u32,
-    pub pose_rest_normalized: bool,
+    pub pose_direct_local: bool,
 }
 
 impl PoseDebugConfig {
@@ -54,7 +54,7 @@ impl PoseDebugConfig {
             skeleton_probe_key: cfg.skeleton_probe_key,
             mirror_model_key: cfg.mirror_model_key,
             skeleton_dump_key: cfg.skeleton_dump_key,
-            pose_rest_normalized: cfg.pose_rest_normalized,
+            pose_direct_local: cfg.pose_direct_local,
         }
     }
 
@@ -226,7 +226,7 @@ impl PoseDebugRuntime {
                     cfg.mirror_ped,
                     &cfg.mirror_model,
                     cfg.mirror_model_key,
-                    cfg.pose_rest_normalized,
+                    cfg.pose_direct_local,
                 ),
                 dumper: SkeletonDumper::new(cfg.skeleton_dump_key, dump_dir),
             }),

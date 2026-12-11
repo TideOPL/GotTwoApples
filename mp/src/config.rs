@@ -12,12 +12,12 @@ use gottwoapples_mp_ui::{MAX_OFFSET_PCT, MIN_OFFSET_PCT, MenuAnchor, MenuPlaceme
 pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
 /// Default chat key: `]` (`VK_OEM_6`; T opens the phone).
 pub const DEFAULT_CHAT_KEY_VK: u32 = 0xDD;
-/// Default debug key for re-running the Phase 0 skeleton diagnostic probe (`VK_F8`).
-pub const DEFAULT_SKELETON_PROBE_KEY_VK: u32 = 0x77;
-/// Default debug key for cycling the Phase 1 mirror ped model (`VK_F9`).
-pub const DEFAULT_MIRROR_MODEL_KEY_VK: u32 = 0x78;
-/// Default debug key for dumping the local player's `part0` skeleton JSON (`VK_F10`).
-pub const DEFAULT_SKELETON_DUMP_KEY_VK: u32 = 0x79;
+/// Default debug key for re-running the Phase 0 skeleton diagnostic probe (`VK_HOME`, off LarpCity F5/F7-F10).
+pub const DEFAULT_SKELETON_PROBE_KEY_VK: u32 = 0x24;
+/// Default debug key for cycling the Phase 1 mirror ped model (`VK_DELETE`, off LarpCity F5/F7-F10).
+pub const DEFAULT_MIRROR_MODEL_KEY_VK: u32 = 0x2E;
+/// Default debug key for dumping the local player's full skeleton JSON (`VK_INSERT`, off LarpCity F5/F7-F10).
+pub const DEFAULT_SKELETON_DUMP_KEY_VK: u32 = 0x2D;
 /// Default player display name.
 pub const DEFAULT_PLAYER_NAME: &str = "Player";
 /// Default public server list (master) base URL.
@@ -171,14 +171,14 @@ pub struct MpConfig {
     /// `[debug]` Optional model override for the mirror ped (`""` / `"same"`, `"jason"`,
     /// `"lucia"`, `"other"`, or hex/decimal 64-bit model hash `0x...`).
     pub mirror_model: String,
-    /// `[debug]` Virtual-key code to re-run Phase 0 skeleton checks on demand (default `F8`).
+    /// `[debug]` Virtual-key code to re-run Phase 0 skeleton checks on demand (default `Home` / `0x24`).
     pub skeleton_probe_key: u32,
-    /// `[debug]` Virtual-key code to cycle the mirror ped's model live (default `F9`).
+    /// `[debug]` Virtual-key code to cycle the mirror ped's model live (default `Delete` / `0x2E`).
     pub mirror_model_key: u32,
-    /// `[debug]` Virtual-key code to dump local player's `part0` skeleton JSON (default `F10`).
+    /// `[debug]` Virtual-key code to dump local player's full skeleton JSON (default `Insert` / `0x2D`).
     pub skeleton_dump_key: u32,
-    /// `[debug]` Opt-in to `RestNormalized` invBindPose cross-model retargeting (default `false` = `DirectLocal`).
-    pub pose_rest_normalized: bool,
+    /// `[debug]` Opt-in to legacy `DirectLocal` cross-model retargeting (default `false` = `RestNormalized`).
+    pub pose_direct_local: bool,
 }
 
 impl Default for MpConfig {
@@ -208,7 +208,7 @@ impl Default for MpConfig {
             skeleton_probe_key: DEFAULT_SKELETON_PROBE_KEY_VK,
             mirror_model_key: DEFAULT_MIRROR_MODEL_KEY_VK,
             skeleton_dump_key: DEFAULT_SKELETON_DUMP_KEY_VK,
-            pose_rest_normalized: false,
+            pose_direct_local: false,
         }
     }
 }
@@ -360,9 +360,9 @@ impl MpConfig {
                         cfg.skeleton_dump_key = vk;
                     }
                 }
-                "pose_rest_normalized" | "mirror_rest_normalized" => {
+                "pose_direct_local" | "mirror_direct_local" => {
                     if let Some(b) = parse_bool(val) {
-                        cfg.pose_rest_normalized = b;
+                        cfg.pose_direct_local = b;
                     }
                 }
                 _ => {}
@@ -435,8 +435,8 @@ impl MpConfig {
             vk_display_name(self.skeleton_dump_key)
         ));
         out.push_str(&format!(
-            "pose_rest_normalized = {}\r\n",
-            self.pose_rest_normalized
+            "pose_direct_local = {}\r\n",
+            self.pose_direct_local
         ));
         out
     }
@@ -722,10 +722,10 @@ mod tests {
             skeleton_probe: true,
             mirror_ped: true,
             mirror_model: "0x6b13b6b43f959856".into(),
-            skeleton_probe_key: 0x75, // F6
-            mirror_model_key: 0x76,   // F7
-            skeleton_dump_key: 0x79,  // F10
-            pose_rest_normalized: true,
+            skeleton_probe_key: 0x21, // PageUp
+            mirror_model_key: 0x22,   // PageDown
+            skeleton_dump_key: 0x23,  // End
+            pose_direct_local: true,
         };
         edited.save(&ini_path).expect("save mp.ini");
 
@@ -829,30 +829,33 @@ mod tests {
         assert!(!def.mirror_ped);
         assert!(!def.any_pose_debug_enabled());
         assert!(def.mirror_model.is_empty());
+        assert_eq!(def.skeleton_probe_key, 0x24); // Home
+        assert_eq!(def.mirror_model_key, 0x2E); // Delete
+        assert_eq!(def.skeleton_dump_key, 0x2D); // Insert
         assert_eq!(def.skeleton_probe_key, DEFAULT_SKELETON_PROBE_KEY_VK);
         assert_eq!(def.mirror_model_key, DEFAULT_MIRROR_MODEL_KEY_VK);
         assert_eq!(def.skeleton_dump_key, DEFAULT_SKELETON_DUMP_KEY_VK);
-        assert!(!def.pose_rest_normalized);
+        assert!(!def.pose_direct_local);
 
         let raw = r#"
             [debug]
             skeleton_probe = true
             mirror_ped = on
             mirror_model = lucia ; switch to Lucia
-            skeleton_probe_key = F6
-            mirror_model_key = F7
-            skeleton_dump_key = F10
-            pose_rest_normalized = true
+            skeleton_probe_key = Home
+            mirror_model_key = Delete
+            skeleton_dump_key = Insert
+            pose_direct_local = true
         "#;
         let parsed = MpConfig::parse_ini(raw);
         assert!(parsed.skeleton_probe);
         assert!(parsed.mirror_ped);
         assert!(parsed.any_pose_debug_enabled());
         assert_eq!(parsed.mirror_model, "lucia");
-        assert_eq!(parsed.skeleton_probe_key, 0x75);
-        assert_eq!(parsed.mirror_model_key, 0x76);
-        assert_eq!(parsed.skeleton_dump_key, 0x79);
-        assert!(parsed.pose_rest_normalized);
+        assert_eq!(parsed.skeleton_probe_key, 0x24);
+        assert_eq!(parsed.mirror_model_key, 0x2E);
+        assert_eq!(parsed.skeleton_dump_key, 0x2D);
+        assert!(parsed.pose_direct_local);
 
         let reparsed = MpConfig::parse_ini(&parsed.to_ini_string());
         assert_eq!(reparsed, parsed);
