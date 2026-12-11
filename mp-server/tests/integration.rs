@@ -1076,3 +1076,83 @@ fn wss_bridge_connects_ws_and_udp_clients_in_same_session() {
 
     handle.stop().unwrap();
 }
+
+#[test]
+fn udp_player_pose_relay_and_capability_isolation() {
+    use gottwoapples_mp_proto::{BoneRotation, PlayerPoseMsg, pose_flag};
+
+    let handle = start(Config {
+        name: "Pose Relay E2E".into(),
+        port: alloc_test_port(),
+        max_players: 4,
+        ..Config::default()
+    })
+    .expect("start pose relay server");
+
+    let mut alice = TestClient::new(handle.port());
+    let mut bob_modern = TestClient::new(handle.port());
+    let mut carol_legacy = TestClient::new(handle.port());
+
+    let w_alice = alice.join(101, "Alice", caps::ALL_V3);
+    let w_bob = bob_modern.join(102, "Bob", caps::ALL_V3);
+    let w_carol = carol_legacy.join(103, "CarolLegacy", caps::ALL_V3 & !caps::PED_POSE);
+
+    assert_ne!(w_alice.caps & caps::PED_POSE, 0);
+    assert_ne!(w_bob.caps & caps::PED_POSE, 0);
+    assert_eq!(w_carol.caps & caps::PED_POSE, 0);
+
+    // Report close positions via PlayerState.
+    for (c, x) in [(&mut alice, 0.0f32), (&mut bob_modern, 5.0), (&mut carol_legacy, 6.0)] {
+        c.send_packet(Payload::PlayerState(PlayerStateMsg {
+            player_id: 0,
+            state: PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() },
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Alice sends a 155-bone PlayerPose.
+    let pose = PlayerPoseMsg {
+        player_id: 0,
+        pose_seq: 1,
+        sender_timestamp_ms: 7777,
+        model_hash: 0xFBF1_DAE4_1545_B75D,
+        bone_set_id: 0x560,
+        flags: pose_flag::KEYFRAME,
+        bones: (0..155u16)
+            .map(|i| BoneRotation::new(i, [0.0, 0.0, 0.0, 1.0]))
+            .collect(),
+        ..PlayerPoseMsg::default()
+    };
+    let sent_seq = alice.send_packet(Payload::PlayerPose(pose.clone()));
+
+    // Bob (modern) must receive Alice's pose with authoritative player_id == w_alice.player_id.
+    let mut bob_got_pose = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !bob_got_pose {
+        if let Some(pkt) = bob_modern.recv_one(Duration::from_millis(50))
+            && let Payload::PlayerPose(got) = pkt.payload
+        {
+            assert_eq!(pkt.header.seq, sent_seq);
+            assert_eq!(got.player_id, w_alice.player_id);
+            assert_eq!(got.pose_seq, 1);
+            assert_eq!(got.sender_timestamp_ms, 7777);
+            assert_eq!(got.bones.len(), 155);
+            bob_got_pose = true;
+        }
+    }
+    assert!(bob_got_pose, "modern peer Bob did not receive Alice's PlayerPose over UDP");
+
+    // Carol (legacy without PED_POSE) must NEVER receive any PlayerPose packet.
+    let check_end = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < check_end {
+        if let Some(pkt) = carol_legacy.recv_one(Duration::from_millis(30)) {
+            assert_ne!(
+                pkt.header.packet_type,
+                PacketType::PlayerPose,
+                "legacy peer without PED_POSE received PlayerPose!"
+            );
+        }
+    }
+
+    handle.stop().unwrap();
+}

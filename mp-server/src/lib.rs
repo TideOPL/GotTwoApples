@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 use gottwoapples_mp_proto::MAX_PACKET_SIZE;
 
 pub use config::{
-    Config, DEFAULT_MAX_PLAYERS, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS, DistanceCuller, RelayFilter,
-    RelayFilterSlot,
+    Config, DEFAULT_MAX_PLAYERS, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS, DistanceCuller, PoseRelayTier,
+    PoseRelayTiers, RelayFilter, RelayFilterSlot,
 };
 pub use logging::{LogCallback, LogLevel, Logger};
 pub use registry::{EntityRegistry, LeaveTransferOutcome, TrackedEntity};

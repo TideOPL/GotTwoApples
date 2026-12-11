@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use gottwoapples_mp_proto::{
     Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, EventPayload, Header, Hello,
     InfoRequest, InfoResponse, MAX_REASON_BYTES, MP_VERSION, PROTO_VERSION, Packet, PacketType,
-    Payload, PedLooksState, Ping, PlayerState, PlayerStateMsg, Pong, Refuse, RefuseReason,
-    ReliableChannel, ReliableEventsMsg, VehicleLooksState, VehicleState, Welcome, WorldState, caps,
-    seq_newer, version_mismatch_message,
+    Payload, PedLooksState, Ping, PlayerPoseMsg, PlayerState, PlayerStateMsg, Pong, Refuse,
+    RefuseReason, ReliableChannel, ReliableEventsMsg, VehicleLooksState, VehicleState, Welcome,
+    WorldState, caps, math::vec3_dist, seq_newer, version_mismatch_message,
 };
 
-use crate::config::{Config, sanitize_player_name, truncate_utf8};
+use crate::config::{Config, PoseRelayTier, sanitize_player_name, truncate_utf8};
 use crate::registry::EntityRegistry;
 use crate::session_events::{
     RosterEntry, encode_player_joined, encode_player_left, encode_roster_events,
@@ -47,6 +47,13 @@ pub struct ServerInfo {
     pub tunnel_url: Option<String>,
 }
 
+/// Per-(sender -> recipient) pose relay timestamps for distance-tiered rate limiting.
+#[derive(Clone, Copy, Debug)]
+struct PoseRelayRecord {
+    last_sent_at: Instant,
+    last_keyframe_at: Option<Instant>,
+}
+
 /// Connected client state tracked by [`Server`].
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -59,6 +66,8 @@ pub struct Client {
     pub joined: Instant,
     pub last_rx: Instant,
     pub last_player_seq: Option<u16>,
+    pub last_pose_seq: Option<u16>,
+    last_pose_relay: HashMap<u16, PoseRelayRecord>,
     pub last_vehicle_seq: HashMap<u32, u16>,
     pub last_state: Option<PlayerState>,
     /// Latest versioned [`PedLooksState`] received from this client, replayed to late joiners.
@@ -304,6 +313,7 @@ impl Server {
             }
             Payload::Bye(bye) => self.on_bye(src, header, bye, now),
             Payload::PlayerState(msg) => self.on_player_state(src, header, msg, now),
+            Payload::PlayerPose(msg) => self.on_player_pose(src, header, msg, now),
             Payload::VehicleState(vstate) => self.on_vehicle_state(src, header, vstate, now),
             Payload::ReliableEvents(msg) => self.on_reliable_events(src, header, msg, now),
             Payload::AckOnly => {
@@ -498,6 +508,8 @@ impl Server {
             joined: now,
             last_rx: now,
             last_player_seq: None,
+            last_pose_seq: None,
+            last_pose_relay: HashMap::new(),
             last_vehicle_seq: HashMap::new(),
             last_state: None,
             last_looks: None,
@@ -754,6 +766,156 @@ impl Server {
         };
 
         self.relay_state_bytes(sender_id, msg.state.pos, &base_bytes)
+    }
+
+    /// Immediately relays a `PlayerPose` (unreliable, latest-wins) only to peers that negotiated
+    /// [`caps::PED_POSE`], rate-tiered by distance (`30 / 15 / 10 / 0 Hz` at `25 / 60 / 120 m`)
+    /// using the positions tracked from `PlayerState`. Optional clothing rotations are preserved
+    /// at close range (`<= 25 m`) and stripped beyond `25 m`.
+    fn on_player_pose(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        mut msg: PlayerPoseMsg,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let (sender_id, sender_pos) = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            if (c.caps & caps::PED_POSE) == 0 {
+                return Vec::new();
+            }
+            if c.last_pose_seq.is_some_and(|last| !seq_newer(msg.pose_seq, last)) {
+                return Vec::new();
+            }
+            c.last_pose_seq = Some(msg.pose_seq);
+            (c.id, c.pos())
+        };
+
+        msg.player_id = sender_id;
+        let is_keyframe = msg.is_keyframe();
+        let has_clothing = msg.has_clothing();
+        let tiers = self.cfg.pose_tiers;
+
+        // Decide which recipients receive this pose (and whether clothing should be stripped).
+        let mut targets: Vec<(usize, bool)> =
+            Vec::with_capacity(self.clients.len().saturating_sub(1));
+        for i in 0..self.clients.len() {
+            if self.clients[i].id == sender_id {
+                continue;
+            }
+            // Capability isolation: old clients without PED_POSE never receive packet type 19.
+            if (self.clients[i].caps & caps::PED_POSE) == 0 {
+                continue;
+            }
+            let rpos = self.clients[i].pos();
+            if let Some(spos) = sender_pos
+                && !self.cfg.should_relay(sender_id, self.clients[i].id, spos, rpos)
+            {
+                continue;
+            }
+            let tier = match (sender_pos, rpos) {
+                (Some(spos), Some(rpos)) => tiers.classify(vec3_dist(spos, rpos)),
+                // Before both peers report an initial PlayerState position, treat as close range.
+                _ => PoseRelayTier::Close,
+            };
+            let Some(min_interval) = tiers.min_interval(tier) else {
+                continue;
+            };
+            let allow = match self.clients[i].last_pose_relay.get(&sender_id) {
+                None => true,
+                Some(rec) => {
+                    now.saturating_duration_since(rec.last_sent_at) >= min_interval
+                        || (is_keyframe
+                            && rec.last_keyframe_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= tiers.keyframe_bypass_cooldown
+                            }))
+                }
+            };
+            if !allow {
+                continue;
+            }
+            let prev_kf = self.clients[i]
+                .last_pose_relay
+                .get(&sender_id)
+                .and_then(|r| r.last_keyframe_at);
+            self.clients[i].last_pose_relay.insert(
+                sender_id,
+                PoseRelayRecord {
+                    last_sent_at: now,
+                    last_keyframe_at: if is_keyframe { Some(now) } else { prev_kf },
+                },
+            );
+            let strip_clothing = has_clothing && tier != PoseRelayTier::Close;
+            targets.push((i, strip_clothing));
+        }
+
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let need_full = targets.iter().any(|&(_, strip)| !strip);
+        let need_stripped = targets.iter().any(|&(_, strip)| strip);
+
+        let full_bytes = if need_full {
+            let pkt = Packet {
+                header: Header::new(
+                    PacketType::PlayerPose,
+                    header.seq,
+                    0,
+                    0,
+                    header.timestamp_ms,
+                ),
+                payload: Payload::PlayerPose(msg.clone()),
+            };
+            match pkt.encode() {
+                Ok(b) => Some(b),
+                Err(_) => return Vec::new(),
+            }
+        } else {
+            None
+        };
+
+        let stripped_bytes = if need_stripped {
+            let mut stripped = msg;
+            stripped.strip_clothing();
+            let pkt = Packet {
+                header: Header::new(
+                    PacketType::PlayerPose,
+                    header.seq,
+                    0,
+                    0,
+                    header.timestamp_ms,
+                ),
+                payload: Payload::PlayerPose(stripped),
+            };
+            match pkt.encode() {
+                Ok(b) => Some(b),
+                Err(_) => return Vec::new(),
+            }
+        } else {
+            None
+        };
+
+        let mut out = Vec::with_capacity(targets.len());
+        for (i, strip) in targets {
+            let Some(base) = (if strip { stripped_bytes.as_deref() } else { full_bytes.as_deref() })
+            else {
+                continue;
+            };
+            let other = &self.clients[i];
+            let mut bytes = base.to_vec();
+            let (ack, ack_bits) = other.reliable.ack_state();
+            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
+            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            out.push((other.addr, bytes));
+        }
+        out
     }
 
     /// Immediately relays a `VehicleState` to every other permitted client, preserving the
@@ -1050,6 +1212,7 @@ impl Server {
         let mut out = Vec::new();
         let leave_ev = encode_player_left(leaving.id, &leaving.name, reason);
         for i in 0..self.clients.len() {
+            self.clients[i].last_pose_relay.remove(&leaving.id);
             self.clients[i].reliable.forget_sender(leaving.id);
             self.clients[i].reliable.enqueue(0, leave_ev.clone());
             out.extend(self.flush_reliable_for(i, now));
@@ -1982,6 +2145,336 @@ mod tests {
         assert!(
             !frank_has_alice_vlooks,
             "departed player's cached vehicle looks must be dropped"
+        );
+    }
+
+    #[test]
+    fn player_pose_relays_immediately_enforces_latest_wins_and_isolates_legacy_clients() {
+        use gottwoapples_mp_proto::{BoneRotation, ClothingPartPose, pose_flag};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        // Alice (modern), LegacyBob (no PED_POSE), ModernCarol (modern) join.
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        let legacy_caps = caps::ALL_V3 & !caps::PED_POSE;
+        let legacy_hello = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 2,
+                mp_version: "1.0.1".into(),
+                player_name: "LegacyBob".into(),
+                caps: legacy_caps,
+            }),
+        )
+        .encode()
+        .unwrap();
+        let bob_out = srv.on_datagram(addr(2), &legacy_hello, t0 + Duration::from_millis(5));
+        let bob_welcome = decode_for(&bob_out, addr(2))
+            .into_iter()
+            .find_map(|p| match p.payload {
+                Payload::Welcome(w) => Some(w),
+                _ => None,
+            })
+            .expect("LegacyBob must receive Welcome");
+        assert_eq!(bob_welcome.caps & caps::PED_POSE, 0);
+
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "ModernCarol"), t0 + Duration::from_millis(10));
+        let alice_id = srv.clients[0].id;
+
+        // Place all three within 10 m via PlayerState.
+        for (idx, x) in [(1u8, 0.0f32), (2, 5.0), (3, 10.0)] {
+            let st = Packet::new(
+                10,
+                0,
+                0,
+                100,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(addr(idx), &st, t0 + Duration::from_millis(20));
+        }
+
+        let make_pose = |hdr_seq: u16, pose_seq: u16| {
+            Packet::new(
+                hdr_seq,
+                0,
+                0,
+                1000 + u32::from(pose_seq) * 33,
+                Payload::PlayerPose(PlayerPoseMsg {
+                    player_id: 0,
+                    pose_seq,
+                    sender_timestamp_ms: 1000 + u32::from(pose_seq) * 33,
+                    model_hash: 0xFBF1_DAE4_1545_B75D,
+                    bone_set_id: 0x560,
+                    flags: pose_flag::KEYFRAME,
+                    bones: (0..155u16)
+                        .map(|i| BoneRotation::new(i, [0.0, 0.0, 0.0, 1.0]))
+                        .collect(),
+                    clothing_parts: vec![ClothingPartPose {
+                        part_hash: 0xCAFE,
+                        bones: vec![BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0])],
+                    }],
+                    ..PlayerPoseMsg::default()
+                }),
+            )
+            .encode()
+            .unwrap()
+        };
+
+        // Alice sends pose_seq = 5 -> ModernCarol receives it immediately with stamped player_id,
+        // preserved header seq/timestamp, and clothing intact; LegacyBob gets NOTHING.
+        let out = srv.on_datagram(addr(1), &make_pose(20, 5), t0 + Duration::from_millis(30));
+        let carol_pkts = decode_for(&out, addr(3));
+        assert_eq!(carol_pkts.len(), 1);
+        assert_eq!(carol_pkts[0].header.seq, 20);
+        assert_eq!(carol_pkts[0].header.timestamp_ms, 1000 + 5 * 33);
+        let Payload::PlayerPose(got) = &carol_pkts[0].payload else {
+            panic!("expected PlayerPose");
+        };
+        assert_eq!(got.player_id, alice_id);
+        assert_eq!(got.pose_seq, 5);
+        assert_eq!(got.bones.len(), 155);
+        assert!(got.has_clothing(), "close peer must keep optional clothing");
+
+        assert!(
+            decode_for(&out, addr(2)).is_empty(),
+            "legacy client without PED_POSE must never receive PlayerPose"
+        );
+
+        // Latest-wins: stale pose_seq = 4 and duplicate pose_seq = 5 are dropped.
+        assert!(srv.on_datagram(addr(1), &make_pose(21, 4), t0 + Duration::from_millis(40)).is_empty());
+        assert!(srv.on_datagram(addr(1), &make_pose(22, 5), t0 + Duration::from_millis(50)).is_empty());
+
+        // Newer pose_seq = 6 relays immediately.
+        let out2 = srv.on_datagram(addr(1), &make_pose(23, 6), t0 + Duration::from_millis(63));
+        assert_eq!(decode_for(&out2, addr(3)).len(), 1);
+        assert!(decode_for(&out2, addr(2)).is_empty());
+
+        // Spoofed pose from LegacyBob (who never negotiated PED_POSE) is ignored.
+        let spoof_out = srv.on_datagram(addr(2), &make_pose(30, 1), t0 + Duration::from_millis(70));
+        assert!(spoof_out.is_empty());
+    }
+
+    #[test]
+    fn player_pose_distance_tiered_rates_and_clothing_stripping() {
+        use gottwoapples_mp_proto::{BoneRotation, ClothingPartPose, pose_flag};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        // Sender at origin; 4 modern recipients at 15 m (Close), 40 m (Mid), 90 m (Far), 150 m (Culled).
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Sender"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "ClosePeer"), t0);
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "MidPeer"), t0);
+        let _ = srv.on_datagram(addr(4), &hello_bytes(4, "FarPeer"), t0);
+        let _ = srv.on_datagram(addr(5), &hello_bytes(5, "CulledPeer"), t0);
+
+        for (idx, x) in [(1u8, 0.0f32), (2, 15.0), (3, 40.0), (4, 90.0), (5, 150.0)] {
+            let st = Packet::new(
+                10,
+                0,
+                0,
+                100,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(addr(idx), &st, t0 + Duration::from_millis(10));
+        }
+
+        let mut close_rx = 0usize;
+        let mut mid_rx = 0usize;
+        let mut far_rx = 0usize;
+        let mut culled_rx = 0usize;
+        let mut close_clothing_seen = 0usize;
+        let mut mid_clothing_seen = 0usize;
+        let mut far_clothing_seen = 0usize;
+
+        // Stream 1 second of 30 Hz poses (frames 0..30, keyframe every 15 frames).
+        for frame in 0..30u16 {
+            let is_kf = frame % 15 == 0;
+            let flags = if is_kf { pose_flag::KEYFRAME } else { pose_flag::DELTA };
+            let bones: Vec<BoneRotation> = (0..(if is_kf { 150u16 } else { 50u16 }))
+                .map(|i| BoneRotation::new(i, [0.0, 0.0, 0.0, 1.0]))
+                .collect();
+            let raw = Packet::new(
+                100 + frame,
+                0,
+                0,
+                u32::from(frame) * 33,
+                Payload::PlayerPose(PlayerPoseMsg {
+                    player_id: 0,
+                    pose_seq: frame + 1,
+                    sender_timestamp_ms: u32::from(frame) * 33,
+                    model_hash: 0xFBF1_DAE4_1545_B75D,
+                    bone_set_id: 0x560,
+                    flags,
+                    bones,
+                    clothing_parts: vec![ClothingPartPose {
+                        part_hash: 0x1111,
+                        bones: vec![BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0])],
+                    }],
+                    ..PlayerPoseMsg::default()
+                }),
+            )
+            .encode()
+            .unwrap();
+
+            let now = t0 + Duration::from_millis(20 + u64::from(frame) * 33);
+            let out = srv.on_datagram(addr(1), &raw, now);
+
+            for p in decode_for(&out, addr(2)) {
+                close_rx += 1;
+                if let Payload::PlayerPose(m) = p.payload
+                    && m.has_clothing()
+                {
+                    close_clothing_seen += 1;
+                }
+            }
+            for p in decode_for(&out, addr(3)) {
+                mid_rx += 1;
+                if let Payload::PlayerPose(m) = p.payload
+                    && m.has_clothing()
+                {
+                    mid_clothing_seen += 1;
+                }
+            }
+            for p in decode_for(&out, addr(4)) {
+                far_rx += 1;
+                if let Payload::PlayerPose(m) = p.payload
+                    && m.has_clothing()
+                {
+                    far_clothing_seen += 1;
+                }
+            }
+            culled_rx += decode_for(&out, addr(5)).len();
+        }
+
+        assert_eq!(close_rx, 30, "Close (<= 25 m) must receive full 30 Hz");
+        assert!(
+            (15..=16).contains(&mid_rx),
+            "Mid (25..60 m) must receive ~15 Hz (+ keyframe guarantee), got {mid_rx}"
+        );
+        assert!(
+            (10..=11).contains(&far_rx),
+            "Far (60..120 m) must receive ~10 Hz, got {far_rx}"
+        );
+        assert_eq!(culled_rx, 0, "Culled (> 120 m) must receive 0 Hz");
+        assert_eq!(close_clothing_seen, 30, "Close peer must retain optional clothing");
+        assert_eq!(mid_clothing_seen, 0, "Mid peer must have clothing stripped");
+        assert_eq!(far_clothing_seen, 0, "Far peer must have clothing stripped");
+    }
+
+    #[test]
+    fn player_pose_8_player_byte_budget() {
+        use gottwoapples_mp_proto::{BoneRotation, POSE_KEYFRAME_INTERVAL, pose_flag};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config { max_players: 8, ..Config::default() }, t0);
+
+        // 8 modern players spread along a realistic street:
+        // cluster A at x = 0, 8, 16, 22 m; mid group at x = 45, 55, 65 m; far player at x = 105 m.
+        let positions: [f32; 8] = [0.0, 8.0, 16.0, 22.0, 45.0, 55.0, 65.0, 105.0];
+        for i in 0..8u8 {
+            let _ = srv.on_datagram(addr(i + 1), &hello_bytes(u32::from(i + 1), &format!("P{}", i + 1)), t0);
+            let st = Packet::new(
+                10,
+                0,
+                0,
+                100,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState {
+                        pos: [positions[i as usize], 0.0, 0.0],
+                        ..PlayerState::default()
+                    },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(addr(i + 1), &st, t0 + Duration::from_millis(5));
+        }
+
+        // Simulate 1 full second (30 frames @ 33 ms) of all 8 players actively streaming
+        // 160-bone keyframes every 15 frames (2 Hz) + 55-bone sparse deltas (28 Hz).
+        let mut rx_bytes_per_client = [0usize; 8];
+        let mut total_server_tx_bytes = 0usize;
+        let mut total_client_tx_bytes = 0usize;
+
+        for frame in 0..30u16 {
+            let is_kf = frame % POSE_KEYFRAME_INTERVAL == 0;
+            let bone_count = if is_kf { 160u16 } else { 55u16 };
+            let flags = if is_kf { pose_flag::KEYFRAME } else { pose_flag::DELTA };
+            let bones: Vec<BoneRotation> = (0..bone_count)
+                .map(|b| BoneRotation::new(b, [0.0, 0.0, 0.0, 1.0]))
+                .collect();
+
+            let now = t0 + Duration::from_millis(20 + u64::from(frame) * 33);
+            for sender_i in 0..8u8 {
+                let raw = Packet::new(
+                    100 + frame,
+                    0,
+                    0,
+                    u32::from(frame) * 33,
+                    Payload::PlayerPose(PlayerPoseMsg {
+                        player_id: 0,
+                        pose_seq: frame + 1,
+                        sender_timestamp_ms: u32::from(frame) * 33,
+                        model_hash: 0xFBF1_DAE4_1545_B75D,
+                        bone_set_id: 0x560,
+                        flags,
+                        bones: bones.clone(),
+                        ..PlayerPoseMsg::default()
+                    }),
+                )
+                .encode()
+                .unwrap();
+                assert!(raw.len() <= gottwoapples_mp_proto::MAX_PACKET_SIZE);
+                if sender_i == 0 {
+                    total_client_tx_bytes += raw.len();
+                }
+
+                let out = srv.on_datagram(addr(sender_i + 1), &raw, now);
+                for (dst, bytes) in out {
+                    total_server_tx_bytes += bytes.len();
+                    let dst_idx = (dst.port() - 30_001) as usize;
+                    rx_bytes_per_client[dst_idx] += bytes.len();
+                }
+            }
+        }
+
+        let max_client_rx_bytes = *rx_bytes_per_client.iter().max().unwrap();
+        // Single-player TX (~14 kB/s) is less than half of the reference mod's ~31 kB/s.
+        assert!(
+            total_client_tx_bytes <= 18_000,
+            "single player 160-bone TX {total_client_tx_bytes} B/s exceeded 18 kB/s"
+        );
+        // With 8 players and distance-tiered 30/15/10/0 Hz relay, peak client RX stays <= 80 kB/s
+        // and total server egress stays <= 550 kB/s (< 4.5 Mbps, comfortable on home upload / Tunnel).
+        assert!(
+            max_client_rx_bytes <= 80_000,
+            "8-player peak client RX {max_client_rx_bytes} B/s exceeded 80 kB/s"
+        );
+        assert!(
+            total_server_tx_bytes <= 550_000,
+            "8-player server TX {total_server_tx_bytes} B/s exceeded 550 kB/s"
+        );
+        assert!(
+            rx_bytes_per_client[7] < rx_bytes_per_client[0],
+            "far player at 105 m ({} B/s) must receive less pose data than clustered player ({} B/s)",
+            rx_bytes_per_client[7],
+            rx_bytes_per_client[0]
         );
     }
 }

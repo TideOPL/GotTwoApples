@@ -352,75 +352,83 @@ Reuses the existing v3 capability & packet extension pattern (`crates/gottwoappl
 
 ### 5.2 Smallest-Three Quantised Quaternion Encoding
 
-For any unit quaternion `q = (x, y, z, w)`:
+Every bone and root rotation in `PlayerPoseMsg` uses `crates/gottwoapples-mp-proto/src/wire.rs`'s **48-bit smallest-three** encoding (`quantize_quat_48` / `dequantize_quat_48`):
 1. Find `max_idx = argmax_i |q[i]|` (`0..=3`). Because `|q| = 1`, `|q[max_idx]| >= 0.5` and all three remaining components lie strictly inside `[-1/sqrt(2), +1/sqrt(2)]` (`±0.70710678`).
 2. Canonicalize hemisphere: if `q[max_idx] < 0.0`, negate all 4 components (`-q` is the identical rotation).
-3. Pack `max_idx` (2 bits) + the 3 remaining components `(a, b, c)`:
+3. Pack `max_idx` (2 bits) + 3 × 15-bit quantized components (`0..=32767`) + 1 spare bit = **6 bytes/bone**.
+4. Decode reconstructs `q[max_idx] = (1.0 - a*a - b*b - c*c).max(0.0).sqrt()` and normalizes defensively.
 
-| Tier | Bit Layout | Size / Bone | Quant Steps | Max Angular Error | Use Case |
-|---|---|---:|---:|---:|---|
-| **Core (Recommended)** | `2b idx + 3 × 15b signed + 1b spare` | **6 B** | `32,767` | **`~0.005°`** | All 30 Tier-1 core body bones (visually lossless even on long limbs / rifles; fast byte-aligned `u64` mask pack/unpack) |
-| **Compact (Fingers / Far LOD)** | `2b idx + 3 × 10b signed` (`u32`) | **4 B** | `1,023` | **`~0.16°`** | Optional Tier-2 fingers (`<= 25 m`) or far LOD re-quantization |
+- **Worst-case angular reconstruction error:** **`< 0.009°`** (analytical bound `0.0086°` at the `(±0.5, ±0.5, ±0.5, ±0.5)` corner, verified across 2,000+ random & corner quaternions to be well below the `< 0.05°` target).
 
-Decode reconstructs `q[max_idx] = (1.0 - a*a - b*b - c*c).max(0.0).sqrt()` and normalizes defensively.
+### 5.3 Exact `PlayerPose` Wire Layout (`crates/gottwoapples-mp-proto/src/pose.rs`, MTU-Safe `<= 1200 B`)
 
-### 5.3 Exact `PlayerPose` Wire Layout (MTU-Safe `<= 1200 B`)
+Because networked copies are spawned with the sender's own `model_hash`, the primary network path is the **exact same-model `part0` local-rotation path** (aiming for **150+ bones** up to **`MAX_BONES_PER_PACKET = 186`** at 48-bit smallest-three inside one 1200 B datagram). Cross-model `RestNormalized` (`POSE_BONE_SET_PALETTE_V1 = 1`, `pose_flag::CROSS_MODEL_PALETTE`) remains supported over the exact same wire format as a fallback.
 
 ```text
 Offset  Size   Field
 ------  ----   -------------------------------------------------------------------------
  0      18 B   G2MP v3 common Header (packet_type = 19, seq, ack, ack_bits, timestamp_ms)
-18       2 B   player_id: u16         (stamped by server on relay; matches PlayerStateMsg)
-20       1 B   palette_ver: u8        (= 1 for POSE_PALETTE_V1)
-21       1 B   pose_flags: u8         (bit 0: KEYFRAME, bit 1: HAS_FINGERS, bit 2: SEATED,
-                                       bit 3: HAS_ROOT_QUAT, bit 4: RAGDOLL_POSE)
-22       2 B   pelvis_bind_z_mm: u16  (sender neutral pelvis height in mm, e.g. 960)
-24       6 B   pelvis_delta_q16: [i16; 3]  (pelvis offset from bind in 0.5 mm units, ±16.38 m)
-30       6 B   root_quat_48: [u8; 6]  (smallest-three 48-bit root/pelvis orientation w/ tilt)
-36       8 B   bone_mask: u64         (bit k = 1 -> canonical bone k follows in ascending order)
-44       N B   core_quats:  popcount(bone_mask & CORE_MASK)   * 6 bytes  (48-bit quats)
-44+N     M B   finger_quats: popcount(bone_mask & FINGER_MASK) * 4 bytes (32-bit quats, optional)
+18       2 B   player_id: u16           (stamped by server on relay; matches PlayerStateMsg)
+20       2 B   pose_seq: u16            (monotonic per-sender pose sequence; wrapping u16)
+22       4 B   sender_timestamp_ms: u32 (sender pose capture timestamp in ms)
+26       8 B   model_hash: u64          (ped model hash; matches PlayerState::model_hash)
+34       4 B   bone_set_id: u32         (canonical bone-order id agreed per model_hash;
+                                         1 = POSE_BONE_SET_PALETTE_V1 cross-model fallback)
+38       1 B   flags: u8                (bit 0: KEYFRAME, bit 1: DELTA, bit 2: CROSS_MODEL_PALETTE,
+                                         bit 3: SEATED, bit 4: RAGDOLL, bit 5: HAS_ROOT_QUAT,
+                                         bit 7: wire-only HAS_CLOTHING)
+39       2 B   pelvis_bind_z_mm: u16    (sender neutral pelvis height in mm, e.g. 960)
+41       6 B   pelvis_delta_q16: [i16; 3] (pelvis offset from bind in 0.5 mm ticks, ±16.3835 m)
+47       6 B   root_quat_48: [u8; 6]    (48-bit smallest-three root/pelvis orientation w/ tilt)
+53       1 B   bone_encoding: u8        (0 = IndexList, 1 = Bitmask — auto-selected per packet)
+-- If bone_encoding == 0 (IndexList — optimal for tiny/widely spaced sparse deltas):
+54       1 B   bone_count: u8           (0..=186)
+55     2*N B   bone_indices: [u16; N]   (strictly ascending, each < 1024)
+55+2N  6*N B   bone_quats: [[u8; 6]; N] (48-bit smallest-three local rotations)
+-- If bone_encoding == 1 (Bitmask — optimal for dense sets / 150+ bone keyframes):
+54       1 B   mask_base_byte: u8       (0..=127; bit 0 of mask[0] is bone mask_base_byte * 8)
+55       1 B   mask_len_bytes: u8       (1..=128; base + len <= 128, covering indices 0..1024)
+56       M B   mask: [u8; M]            (LSB-first bitmask; popcount N <= 186)
+56+M   6*N B   bone_quats: [[u8; 6]; N] (48-bit smallest-three local rotations in ascending bit order)
+-- Optional trailing clothing-parts section (present iff wire HAS_CLOTHING bit is set):
++0       1 B   part_count: u8           (1..=16)
+For each part:
+  +0     4 B   part_hash: u32           (stable clothing sub-skeleton signature)
+  +4     1 B   bone_count: u8           (1..=128)
+  +5   2*K B   bone_indices: [u16; K]   (strictly ascending part-local indices < 1024)
+  +5+2K 6*K B  bone_quats: [[u8; 6]; K] (48-bit smallest-three local rotations)
 ```
 
-**Why Stateless Sparse-Bone Absolute Masks beat Stateful Deltas over Unreliable UDP:**
-- **Never send relative `q_diff = inv(q_prev) * q_cur` on unreliable UDP:** A single dropped packet desyncs every subsequent delta until the next keyframe, and per-recipient loss patterns prevent zero-copy server fan-out!
-- **Instead, send absolute bone orientations with a sparse `bone_mask: u64`:** Omit any bone whose angle changed by `< 0.5°` since the last transmitted packet; every **15th packet (0.5 s)** (and on state transitions / peer join) set `pose_flags::KEYFRAME` and include all 30 core bones.
-- **Benefits:** 100% packet-loss self-healing on the very next packet; zero ACK bookkeeping; identical bytes can be fanned out by `mp-server` to all close peers (matching `relay_state_bytes` in `mp-server/src/server.rs:785`).
+**Why Hybrid Bitmask / IndexList + Stateless Sparse Deltas + Optional Clothing Budget:**
+- **Never send relative `q_diff = inv(q_prev) * q_cur` on unreliable UDP:** Every bone rotation is an **absolute** local rotation. Periodic keyframes (`pose_flag::KEYFRAME`, default every 15 frames / 0.5 s via `POSE_KEYFRAME_INTERVAL`) carry the sender's full chosen bone set, while intermediate frames (`pose_flag::DELTA`, built via `PlayerPoseMsg::build_delta_bones`) omit bones changed `< 0.5°` — giving 100% single-packet self-healing on UDP loss and zero-copy server fan-out.
+- **Auto-selected `IndexList` vs `Bitmask`:** The encoder automatically picks whichever representation is strictly smaller per packet (`IndexList` wins for small/widely-spaced deltas like 6 bones across `0..596`, while `Bitmask` fits up to **186 bones** in `0..186` or **160+ bones** even across raw Lucia `0..596` indices inside `1200 B`).
+- **Optional clothing-part rotations (`trim_clothing_to_budget`):** Senders include clothing sub-skeleton rotations only while they fit within `MAX_PACKET_SIZE = 1200 B`; any omitted or trimmed clothing parts fall back cleanly to the receiver's rigid-follow against their `part0` attach bone.
 
-**Packet Size Breakdown:**
+**Packet Size Breakdown (48-bit smallest-three, incl. 18 B Header + 35 B fixed pose header = 53 B):**
 
-| Pose State | Core Bones Sent | Finger Bones Sent | Total UDP Payload (incl. 18 B Header) | vs. Video (`1,006 B`) |
-|---|---:|---:|---:|---:|
-| Idle / standing (`10 Hz`) | 4–6 | 0 | **68 – 80 B** | **13x smaller** |
-| Seated in car (`15 Hz`, upper body) | 12–16 | 0 | **116 – 140 B** | **7.5x smaller** |
-| Moving sparse (`30 Hz`, typical) | 20–24 | 0 | **164 – 188 B** | **5.5x smaller** |
-| Full Core Keyframe (`2 Hz` or burst) | 30 | 0 | **224 B** | **4.5x smaller** |
-| Full Core + Fingers (`<= 25 m`) | 30 | 20 | **304 B** | **3.3x smaller** |
-
-*(Well below `MAX_PACKET_SIZE = 1200 B` in `crates/gottwoapples-mp-proto/src/lib.rs:90`.)*
-
-### 5.4 Scaling to 8, 16, and 32 Players (Distance-Tiered Server Relay)
-
-`mp-server` uses star topology (and supports Cloudflare Tunnel WebSocket bridging). Adding distance-tiered pose relay in `mp-server/src/server.rs` (extending `RelayFilter` / `client.pos()`, which the server already tracks on every `PlayerState` at `server.rs:716`) keeps bandwidth tiny at any lobby size:
-
-| Distance (`sender` <-> `recipient`) | Server Relay Rate | Pose Detail | Avg Payload | Per-Peer Stream |
+| Pose State | `part0` Bones | Encoding | Optional Clothing | Total UDP Datagram |
 |---|---:|---|---:|---:|
-| **0 – 25 m (Close)** | **30 Hz** (every pkt) | Core 30 (+ optional fingers) | ~200 B (260 B w/ fingers) | **6.0 kB/s** (7.8 kB/s) |
-| **25 – 60 m (Mid)** | **15 Hz** (even `seq` + keyframes) | Core 30 (strip fingers) | ~200 B | **3.0 kB/s** |
-| **60 – 120 m (Far)** | **10 Hz** (1 of 3 + keyframes) | Core 30 (or 18-bone subset) | ~180 B | **1.8 kB/s** |
-| **> 120 m (Distant)** | **0 Hz** (culled) | None (client uses `PlayerState` task fallback) | 0 B | **0.0 kB/s** |
+| Idle sparse delta (6 bones across `0..596`) | 6 | `IndexList` | 0 | **103 B** |
+| Cross-model `POSE_PALETTE_V1` full | 51 | `Bitmask` | 0 | **369 B** |
+| Moving sparse delta (~55 active `part0` bones) | 55 | `Bitmask` | 0 | **~410 B** |
+| Close-range keyframe (160 `part0` bones in `0..192`) | 160 | `Bitmask` | 0–18 bones | **1,040 – 1,199 B** |
+| Close-range max keyframe (186 `part0` bones in `0..186`) | 186 | `Bitmask` | 0 (rigid-follow) | **1,196 B** |
 
-**Aggregate Bandwidth Budget (Core 30 bones, active movement, excluding 42 B IP/UDP framing):**
+*(All strictly `<= MAX_PACKET_SIZE = 1200 B`. A 30 Hz close-range stream of 2 Hz 160-bone keyframes + 28 Hz 55-bone sparse deltas averages **~13.5–17 kB/s** — roughly half the reference mod's `~31 kB/s` while carrying 150–186 `part0` bones at `< 0.009°` precision.)*
 
-| Lobby Size & Spatial Distribution | Client TX (Up) | Client RX (Down) | Server TX (Total Out) | Cloudflare Tunnel / Home Upload OK? |
-|---|---:|---:|---:|---|
-| **2 players** (co-op, side-by-side) | 6.0 kB/s | **6.0 kB/s** | **12.0 kB/s** | Trivial |
-| **8 players** (realistic: 3 close, 3 mid, 1 far) | 6.0 kB/s | **28.8 kB/s** | **230 kB/s** (1.8 Mbps) | Easily |
-| **8 players** (worst case: ALL 8 within 25 m) | 6.0 kB/s | **42.0 kB/s** | **336 kB/s** (2.7 Mbps) | Easily |
-| **16 players** (realistic: 4 close, 6 mid, 5 far) | 6.0 kB/s | **51.0 kB/s** | **816 kB/s** (6.5 Mbps) | Good (add adaptive 20 Hz cap > 10 close) |
-| **16 players** (worst case: ALL 16 within 25 m, 20 Hz adaptive cap) | 4.0 kB/s | **60.0 kB/s** | **960 kB/s** (7.7 Mbps) | Good |
+### 5.4 Scaling to 8+ Players (`mp-server` Distance-Tiered Immediate Relay)
 
-*(Compare to streaming the reference video's `1,006 B` at 30 Hz without LOD: 8 clustered players would consume `211 kB/s` client RX and **`1.69 MB/s` (13.5 Mbps)** server TX — 5x higher!)*
+`mp-server/src/server.rs` (`Server::on_player_pose`, configured by `Config::pose_tiers: PoseRelayTiers`) relays `PlayerPose` immediately (unreliable, latest-wins via `Client::last_pose_seq`, never delayed for `tick()`) only to recipients that negotiated `caps::PED_POSE`, using the positions already tracked from `PlayerState`:
+
+| Distance (`sender` <-> `recipient`) | Server Relay Rate | Clothing Section |
+|---|---:|---|
+| **0 – 25 m (`Close`)** | **30 Hz** (`0 ms` min interval) | Preserved as sent |
+| **25 – 60 m (`Mid`)** | **15 Hz** (`60 ms` min interval, 400 ms keyframe bypass cooldown) | Stripped (receiver rigid-follow) |
+| **60 – 120 m (`Far`)** | **10 Hz** (`90 ms` min interval, 400 ms keyframe bypass cooldown) | Stripped (receiver rigid-follow) |
+| **> 120 m (`Culled`)** | **0 Hz** (not sent) | Receiver uses `PlayerState` task fallback |
+
+**Measured 8-Player Budget (`server::tests::player_pose_8_player_byte_budget`):**
+With 8 players streaming 160-bone keyframes (2 Hz) + 55-bone sparse deltas (28 Hz) at 30 Hz across a realistic street spread (`0, 8, 16, 22, 45, 55, 65, 105 m`), single-player TX is **~13.6 kB/s** (`<= 18 kB/s`), peak client RX is **< 80 kB/s**, and total server egress stays **< 550 kB/s** (`< 4.5 Mbps`, comfortable over home upload / Cloudflare Tunnel).
 
 ---
 
@@ -550,12 +558,12 @@ Every phase produces a self-contained, testable milestone without breaking exist
   5. Press `Delete` (`0x2E`) (or set `mirror_model = lucia` / `jason` / `<hash>`) to swap the mirror copy to another model — verify clean `RestNormalized` cross-model retargeting (no folded legs/chest, knees bending properly, clothing following rigidly) and check the spawn log line (`part0_path=... clothing_path=... unmapped_part0=... unmapped_clothing=...`).
   6. Check `profile.log` (`pose_mirror` line: target avg `< 0.3 ms`, max `< 2 ms`) and `GotTwoApplesMP.log` (verify zero skeleton-cache thrashing spam).
 
-### Phase 2: Wire Protocol v3 (`caps::PED_POSE`) & `mp-server` Distance-Tiered Relay (~1–2 days)
-- **Scope:**
-  - `crates/gottwoapples-mp-proto`: add `caps::PED_POSE = 1 << 8` (`1 << 7` is taken by `caps::VEHICLE_LOOKS`), `PacketType::PlayerPose = 19`, `PlayerPoseMsg` (48-bit smallest-three core quats, optional 32-bit fingers, sparse `bone_mask: u64`, pelvis delta & bind height, root tilt quat), encode/decode + round-trip precision tests (`< 0.01°` error) + fuzz/malformed-input tests.
-  - `mp-server`: handle `Payload::PlayerPose` in `Server::on_datagram` with immediate capability-gated (`other.caps & caps::PED_POSE != 0`) and distance-tiered (`30 / 15 / 10 / 0 Hz` at `25 / 60 / 120 m`) fan-out, stripping finger bytes beyond `25 m`.
-  - `mp/src/net/`: add `OutboundState::PlayerPose` and `InboundMsg::PlayerPose` on the existing drop-oldest `BoundedRingQueue`s (zero game-thread socket work!).
-- **Test:** Full workspace test suite (`cargo test --release --workspace -- --test-threads=1`) verifying encode/decode, cap negotiation, old-client isolation, and 8-player relay rate/byte budgets headlessly.
+### Phase 2: Wire Protocol v3 (`caps::PED_POSE`), `mp-server` Relay & `mp/src/net/` Queues — **IMPLEMENTED & VERIFIED HEADLESSLY**
+- **Implemented:**
+  - `crates/gottwoapples-mp-proto/src/{lib.rs,pose.rs,tests.rs}`: added `caps::PED_POSE = 1 << 8` (in `caps::ALL_V3`), `PacketType::PlayerPose = 19`, `Payload::PlayerPose(PlayerPoseMsg)`, `RootPoseData`, `BoneRotation`, `ClothingPartPose`, and `pose_flag`. Supports sender-chosen sparse `part0` bone sets (up to `MAX_BONES_PER_PACKET = 186` bones at 48-bit smallest-three `< 0.009°` precision, auto-switching between compact `IndexList` and `Bitmask` encodings within `MAX_PACKET_SIZE = 1200 B`), periodic keyframes + stateless sparse deltas (`build_delta_bones` / `apply_onto_bones`), cross-model `POSE_BONE_SET_PALETTE_V1` fallback, and optional clothing-part rotations (`trim_clothing_to_budget`). Verified with encode/decode round-trip, `< 0.05°` (`< 0.01°` actual) precision, budget, malformed-wire, and 5,000+ randomized fuzz tests.
+  - `mp-server/src/{config.rs,lib.rs,server.rs}` & `mp-server/tests/integration.rs`: added `PoseRelayTier` / `PoseRelayTiers` (`30 / 15 / 10 / 0 Hz` at `25 / 60 / 120 m`) and immediate unreliable latest-wins `Server::on_player_pose` relay gated strictly on `caps::PED_POSE` (old clients never receive packet type 19), preserving clothing at `<= 25 m` and stripping it beyond `25 m`. Verified with unit and UDP integration tests covering relay, latest-wins, cap isolation, distance tiers, and an 8-player byte budget.
+  - `mp/src/net/mod.rs`: added `OutboundState::PlayerPose`, `InboundMsg::PlayerPose`, `OutboundSender::send_player_pose` on the existing bounded drop-oldest `BoundedRingQueue`s (zero socket work on the game thread), off-thread `caps::PED_POSE` suppression against older servers, and atomic profiler counters (`poses_in`, `poses_out`, `pose_bytes_in`, `pose_bytes_out`) on `NetQueues` / `NetStatsSnapshot`.
+- **Verified:** `cargo +stable-x86_64-pc-windows-msvc test --release --workspace -- --test-threads=1` and release builds of `gottwoapples-mp` and `gottwoapples-mp-server`.
 
 ### Phase 3: Networked On-Foot Pose Sync, `PoseTrack` Interpolation & Fallback (~2–3 days)
 - **Scope:**

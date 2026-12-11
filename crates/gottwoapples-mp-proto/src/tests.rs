@@ -1217,7 +1217,7 @@ fn randomized_bytes_never_panic() {
         if case % 5 != 0 && buf.len() >= HEADER_SIZE {
             buf[0..4].copy_from_slice(&MAGIC);
             buf[4] = PROTO_VERSION;
-            buf[5] = ((case % 18) + 1) as u8;
+            buf[5] = ((case % 19) + 1) as u8;
         }
         let _ = Packet::decode(&buf);
     }
@@ -1451,4 +1451,478 @@ fn vehicle_looks_caps_clamping_and_wire_validation() {
         }),
     );
     assert!(matches!(overlap_unk.encode(), Err(EncodeError::InvalidValue(_))));
+}
+
+fn deterministic_unit_quat(seed: u64) -> [f32; 4] {
+    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_f = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        ((x >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    };
+    normalize_quat([next_f(), next_f(), next_f(), next_f()])
+}
+
+fn sample_pose_bones(indices: impl IntoIterator<Item = u16>, seed_base: u64) -> Vec<BoneRotation> {
+    indices
+        .into_iter()
+        .map(|idx| BoneRotation::new(idx, deterministic_unit_quat(seed_base + u64::from(idx) * 31)))
+        .collect()
+}
+
+#[test]
+fn player_pose_caps_roundtrip_and_precision_under_0_05_deg() {
+    // 1. Capability bit PED_POSE = 1 << 8 is distinct from bits 0..=7 and included in ALL_V3.
+    assert_eq!(caps::PED_POSE, 1 << 8);
+    assert_eq!(PacketType::PlayerPose as u8, 19);
+    assert_eq!(PacketType::from_u8(19), Some(PacketType::PlayerPose));
+    let pre_pose_caps = caps::RELIABLE_EVENTS
+        | caps::TRAFFIC_REGISTRY
+        | caps::AIRCRAFT_SYNC
+        | caps::VEHICLE_RADIO
+        | caps::CHAT
+        | caps::WORLD_SYNC
+        | caps::PED_LOOKS
+        | caps::VEHICLE_LOOKS;
+    assert_eq!(pre_pose_caps & caps::PED_POSE, 0);
+    assert_ne!(caps::ALL_V3 & caps::PED_POSE, 0);
+
+    // 2. Same-model close-range keyframe with 160 part0 bones + optional clothing parts.
+    let pose_full = PlayerPoseMsg {
+        player_id: 3,
+        pose_seq: 42,
+        sender_timestamp_ms: 123_456,
+        model_hash: 0xFBF1_DAE4_1545_B75D, // Jason
+        bone_set_id: 0x4A53_0230,
+        flags: pose_flag::KEYFRAME | pose_flag::HAS_ROOT_QUAT,
+        root: RootPoseData {
+            pelvis_bind_z_mm: 975,
+            pelvis_delta_m: [0.012, -0.034, 0.315],
+            root_quat: deterministic_unit_quat(777),
+        },
+        bones: sample_pose_bones(0..160u16, 1000),
+        clothing_parts: vec![
+            ClothingPartPose {
+                part_hash: 0xAA11_BB22,
+                bones: sample_pose_bones(0..8u16, 5000),
+            },
+            ClothingPartPose {
+                part_hash: 0xCC33_DD44,
+                bones: sample_pose_bones([0, 2, 5, 9], 6000),
+            },
+        ],
+    };
+    let raw = Packet::new(10, 9, 0xFF, 123_456, Payload::PlayerPose(pose_full.clone()))
+        .encode()
+        .expect("160-bone pose with clothing should fit <= 1200 B");
+    assert_eq!(raw.len(), pose_full.wire_packet_size());
+    assert!(raw.len() <= MAX_PACKET_SIZE, "len={} > {MAX_PACKET_SIZE}", raw.len());
+
+    let decoded = Packet::decode(&raw).expect("decode 160-bone pose");
+    let Payload::PlayerPose(got) = decoded.payload else {
+        panic!("expected PlayerPose");
+    };
+    assert_eq!(got, pose_full.quantized());
+    assert_eq!(got.player_id, 3);
+    assert_eq!(got.pose_seq, 42);
+    assert_eq!(got.sender_timestamp_ms, 123_456);
+    assert_eq!(got.model_hash, 0xFBF1_DAE4_1545_B75D);
+    assert_eq!(got.bone_set_id, 0x4A53_0230);
+    assert_eq!(got.bones.len(), 160);
+    assert_eq!(got.clothing_parts.len(), 2);
+
+    // Verify precision < 0.05° on root, every part0 bone, and every clothing bone, and < 0.5 mm on pelvis delta.
+    let root_err = quat_angle_deg(pose_full.root.root_quat, got.root.root_quat);
+    assert!(root_err < 0.05, "root quat error {root_err}° >= 0.05°");
+    for axis in 0..3 {
+        let pos_err = (pose_full.root.pelvis_delta_m[axis] - got.root.pelvis_delta_m[axis]).abs();
+        assert!(pos_err <= 0.0005, "pelvis delta axis {axis} error {pos_err} m > 0.5 mm");
+    }
+    let mut max_bone_err = 0.0f32;
+    for (orig, dec) in pose_full.bones.iter().zip(&got.bones) {
+        assert_eq!(orig.bone_idx, dec.bone_idx);
+        let err = quat_angle_deg(orig.quat, dec.quat);
+        max_bone_err = max_bone_err.max(err);
+        assert!(err < 0.05, "bone {} error {err}° >= 0.05°", orig.bone_idx);
+    }
+    for (op, dp) in pose_full.clothing_parts.iter().zip(&got.clothing_parts) {
+        assert_eq!(op.part_hash, dp.part_hash);
+        for (orig, dec) in op.bones.iter().zip(&dp.bones) {
+            assert_eq!(orig.bone_idx, dec.bone_idx);
+            let err = quat_angle_deg(orig.quat, dec.quat);
+            max_bone_err = max_bone_err.max(err);
+            assert!(err < 0.05, "clothing bone {} error {err}° >= 0.05°", orig.bone_idx);
+        }
+    }
+    assert!(max_bone_err < 0.01, "expected 48-bit smallest-three < 0.01°, got {max_bone_err}°");
+
+    // 3. Stress-test 2,000 arbitrary + corner quaternions through wire roundtrip for < 0.05° bound.
+    let corners: &[[f32; 4]] = &[
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.5, 0.5, 0.5, 0.5],
+        [-0.5, 0.5, -0.5, 0.5],
+        [0.5, -0.5, 0.5, -0.5],
+    ];
+    let mut worst_deg = 0.0f32;
+    for batch in 0..20u64 {
+        let mut bones = Vec::with_capacity(100);
+        for i in 0..100u16 {
+            let q = if batch == 0 && (i as usize) < corners.len() {
+                corners[i as usize]
+            } else {
+                deterministic_unit_quat(batch * 1000 + u64::from(i))
+            };
+            bones.push(BoneRotation::new(i * 3, q));
+        }
+        let msg = PlayerPoseMsg {
+            pose_seq: batch as u16,
+            bones: bones.clone(),
+            ..PlayerPoseMsg::default()
+        };
+        let bytes = Packet::new(1, 0, 0, 0, Payload::PlayerPose(msg)).encode().unwrap();
+        let Payload::PlayerPose(dec) = Packet::decode(&bytes).unwrap().payload else {
+            panic!("expected PlayerPose");
+        };
+        for (orig, got_b) in bones.iter().zip(&dec.bones) {
+            let err = quat_angle_deg(orig.quat, got_b.quat);
+            worst_deg = worst_deg.max(err);
+            assert!(err < 0.05, "quat error {err}° >= 0.05°");
+        }
+    }
+    assert!(worst_deg < 0.01, "48-bit worst-case error was {worst_deg}°");
+
+    // 4. Sparse delta with widely spaced Lucia part0 indices (uses compact IndexList encoding),
+    //    cross-model 51-bone palette fallback, and empty bone delta all roundtrip cleanly.
+    let sparse_delta = PlayerPoseMsg {
+        player_id: 4,
+        pose_seq: 43,
+        sender_timestamp_ms: 123_489,
+        model_hash: 0x6B13_B6B4_3F95_9856, // Lucia
+        bone_set_id: 0x4C55_0254,
+        flags: pose_flag::DELTA | pose_flag::SEATED,
+        root: RootPoseData::default(),
+        bones: sample_pose_bones([1, 14, 72, 210, 440, 595], 9000),
+        clothing_parts: Vec::new(),
+    };
+    let raw_sparse = roundtrip(Payload::PlayerPose(sparse_delta.quantized()));
+    assert_eq!(raw_sparse.len(), sparse_delta.wire_packet_size());
+    assert!(raw_sparse.len() < 120, "6-bone sparse delta should be tiny, got {} B", raw_sparse.len());
+
+    let cross_model = PlayerPoseMsg {
+        player_id: 5,
+        pose_seq: 1,
+        sender_timestamp_ms: 500,
+        model_hash: 0x1EB9_238F_686A_8FFC,
+        bone_set_id: POSE_BONE_SET_PALETTE_V1,
+        flags: pose_flag::KEYFRAME | pose_flag::CROSS_MODEL_PALETTE | pose_flag::RAGDOLL,
+        root: RootPoseData::default(),
+        bones: sample_pose_bones(0..51u16, 4000),
+        clothing_parts: Vec::new(),
+    };
+    let raw_cross = roundtrip(Payload::PlayerPose(cross_model.quantized()));
+    assert_eq!(raw_cross.len(), cross_model.wire_packet_size());
+
+    let empty_delta = PlayerPoseMsg {
+        pose_seq: 44,
+        flags: pose_flag::DELTA,
+        bones: Vec::new(),
+        ..PlayerPoseMsg::default()
+    };
+    let raw_empty = roundtrip(Payload::PlayerPose(empty_delta.quantized()));
+    assert_eq!(raw_empty.len(), HEADER_SIZE + PLAYER_POSE_FIXED_SIZE + 2);
+}
+
+#[test]
+fn player_pose_budget_150_plus_bones_keyframes_deltas_and_clothing_trim() {
+    // 1. 186 bones (hard ceiling) in canonical 0..186 ordering fits inside 1200 B.
+    let max_pose = PlayerPoseMsg {
+        flags: pose_flag::KEYFRAME,
+        bones: sample_pose_bones(0..MAX_BONES_PER_PACKET as u16, 100),
+        ..PlayerPoseMsg::default()
+    };
+    let raw_max = Packet::new(1, 0, 0, 0, Payload::PlayerPose(max_pose.clone()))
+        .encode()
+        .expect("MAX_BONES_PER_PACKET (186) must fit in 1200 B");
+    assert!(raw_max.len() <= MAX_PACKET_SIZE);
+    assert_eq!(raw_max.len(), max_pose.wire_packet_size());
+    assert!(max_pose.bones.len() >= 150);
+
+    // 2. 160 bones spread across raw Lucia part0 indices (0..596) also fit inside 1200 B.
+    let lucia_160 = PlayerPoseMsg {
+        model_hash: 0x6B13_B6B4_3F95_9856,
+        bone_set_id: 0x596,
+        flags: pose_flag::KEYFRAME,
+        bones: sample_pose_bones((0..160u16).map(|i| i * 3 + (i % 2)), 200),
+        ..PlayerPoseMsg::default()
+    };
+    let raw_lucia = Packet::new(2, 0, 0, 0, Payload::PlayerPose(lucia_160.clone()))
+        .encode()
+        .expect("160 bones across raw Lucia 0..596 indices must fit in 1200 B");
+    assert!(raw_lucia.len() <= MAX_PACKET_SIZE);
+
+    // 3. Optional clothing parts trim cleanly to budget without dropping part0 bones.
+    let mut with_heavy_clothing = PlayerPoseMsg {
+        flags: pose_flag::KEYFRAME,
+        bones: sample_pose_bones(0..155u16, 300),
+        clothing_parts: vec![
+            ClothingPartPose { part_hash: 0x1111, bones: sample_pose_bones(0..20u16, 400) },
+            ClothingPartPose { part_hash: 0x2222, bones: sample_pose_bones(0..20u16, 500) },
+        ],
+        ..PlayerPoseMsg::default()
+    };
+    assert!(with_heavy_clothing.wire_packet_size() > MAX_PACKET_SIZE);
+    assert!(matches!(
+        Packet::new(3, 0, 0, 0, Payload::PlayerPose(with_heavy_clothing.clone())).encode(),
+        Err(EncodeError::Oversize { .. })
+    ));
+    let kept_clothing_bones = with_heavy_clothing.trim_clothing_to_budget(MAX_PACKET_SIZE);
+    assert!(kept_clothing_bones > 0, "155 part0 bones should leave room for some clothing bones");
+    assert_eq!(with_heavy_clothing.bones.len(), 155, "part0 bones must never be dropped");
+    assert!(with_heavy_clothing.wire_packet_size() <= MAX_PACKET_SIZE);
+    let raw_trimmed = Packet::new(3, 0, 0, 0, Payload::PlayerPose(with_heavy_clothing))
+        .encode()
+        .expect("trimmed pose must encode within 1200 B");
+    assert!(raw_trimmed.len() <= MAX_PACKET_SIZE);
+
+    // When part0 already consumes almost the whole datagram (186 bones = 1196 B), clothing is
+    // dropped completely (receiver uses rigid-follow).
+    let mut full_body_plus_cloth = max_pose.clone();
+    full_body_plus_cloth.clothing_parts.push(ClothingPartPose {
+        part_hash: 0x3333,
+        bones: sample_pose_bones(0..5u16, 600),
+    });
+    assert_eq!(full_body_plus_cloth.trim_clothing_to_budget(MAX_PACKET_SIZE), 0);
+    assert!(!full_body_plus_cloth.has_clothing());
+
+    // 4. Periodic keyframe + stateless sparse delta flow (30 Hz close-range bandwidth check).
+    let kf_bones = sample_pose_bones(0..160u16, 700);
+    let mut receiver_state = Vec::new();
+    let mut total_bytes_1s = 0usize;
+    let mut prev_sent = kf_bones.clone();
+
+    for frame in 0..30u16 {
+        let mut cur = kf_bones.clone();
+        // Simulate ~55 active bones moving each frame while ~105 minor bones stay steady.
+        for b in cur.iter_mut().take(55) {
+            let angle = f32::from(frame) * 0.08 + f32::from(b.bone_idx) * 0.01;
+            let half = angle * 0.5;
+            b.quat = normalize_quat([half.sin(), 0.0, 0.0, half.cos()]);
+        }
+        let is_kf = frame % POSE_KEYFRAME_INTERVAL == 0;
+        let msg = if is_kf {
+            PlayerPoseMsg {
+                pose_seq: frame,
+                sender_timestamp_ms: u32::from(frame) * 33,
+                flags: pose_flag::KEYFRAME,
+                bones: cur.clone(),
+                ..PlayerPoseMsg::default()
+            }
+        } else {
+            let delta = PlayerPoseMsg::build_delta_bones(
+                &prev_sent,
+                &cur,
+                DEFAULT_BONE_DELTA_THRESHOLD_DEG,
+            );
+            PlayerPoseMsg {
+                pose_seq: frame,
+                sender_timestamp_ms: u32::from(frame) * 33,
+                flags: pose_flag::DELTA,
+                bones: delta,
+                ..PlayerPoseMsg::default()
+            }
+        };
+        prev_sent = cur.clone();
+        let raw = Packet::new(frame, 0, 0, u32::from(frame) * 33, Payload::PlayerPose(msg))
+            .encode()
+            .unwrap();
+        assert!(raw.len() <= MAX_PACKET_SIZE);
+        total_bytes_1s += raw.len();
+
+        // Simulate dropping frame 5 to verify stateless self-healing on frame 6.
+        if frame != 5 {
+            let Payload::PlayerPose(dec) = Packet::decode(&raw).unwrap().payload else {
+                panic!("expected PlayerPose");
+            };
+            dec.apply_onto_bones(&mut receiver_state);
+        }
+    }
+    assert_eq!(receiver_state.len(), 160);
+    // 1 second of 160-bone 30 Hz close-range stream stays well below the 31 kB/s reference mod budget.
+    assert!(
+        total_bytes_1s <= 20_000,
+        "30 Hz 160-bone keyframe+delta stream took {total_bytes_1s} B/s (expected <= 20 kB/s)"
+    );
+}
+
+#[test]
+fn player_pose_malformed_and_fuzz_inputs_never_panic() {
+    // 1. Validation failures on encode.
+    let bad_flags = PlayerPoseMsg { flags: 0x40, ..PlayerPoseMsg::default() };
+    assert!(matches!(
+        Packet::new(1, 0, 0, 0, Payload::PlayerPose(bad_flags)).encode(),
+        Err(EncodeError::InvalidValue(_))
+    ));
+
+    let conflicting = PlayerPoseMsg {
+        flags: pose_flag::KEYFRAME | pose_flag::DELTA,
+        ..PlayerPoseMsg::default()
+    };
+    assert!(matches!(
+        Packet::new(1, 0, 0, 0, Payload::PlayerPose(conflicting)).encode(),
+        Err(EncodeError::InvalidValue(_))
+    ));
+
+    let unsorted = PlayerPoseMsg {
+        bones: vec![
+            BoneRotation::new(5, [0.0, 0.0, 0.0, 1.0]),
+            BoneRotation::new(3, [0.0, 0.0, 0.0, 1.0]),
+        ],
+        ..PlayerPoseMsg::default()
+    };
+    assert!(matches!(
+        Packet::new(1, 0, 0, 0, Payload::PlayerPose(unsorted)).encode(),
+        Err(EncodeError::InvalidValue(_))
+    ));
+
+    let dup_bone = PlayerPoseMsg {
+        bones: vec![
+            BoneRotation::new(5, [0.0, 0.0, 0.0, 1.0]),
+            BoneRotation::new(5, [0.0, 0.0, 0.0, 1.0]),
+        ],
+        ..PlayerPoseMsg::default()
+    };
+    assert!(matches!(
+        Packet::new(1, 0, 0, 0, Payload::PlayerPose(dup_bone)).encode(),
+        Err(EncodeError::InvalidValue(_))
+    ));
+
+    let oob_bone = PlayerPoseMsg {
+        bones: vec![BoneRotation::new(MAX_POSE_BONE_INDEX, [0.0, 0.0, 0.0, 1.0])],
+        ..PlayerPoseMsg::default()
+    };
+    assert!(matches!(
+        Packet::new(1, 0, 0, 0, Payload::PlayerPose(oob_bone)).encode(),
+        Err(EncodeError::InvalidValue(_))
+    ));
+
+    let too_many_bones = PlayerPoseMsg {
+        bones: sample_pose_bones(0..=(MAX_BONES_PER_PACKET as u16), 1),
+        ..PlayerPoseMsg::default()
+    };
+    assert!(matches!(
+        Packet::new(1, 0, 0, 0, Payload::PlayerPose(too_many_bones)).encode(),
+        Err(EncodeError::TooManyItems { .. })
+    ));
+
+    let nan_pelvis = PlayerPoseMsg {
+        root: RootPoseData { pelvis_delta_m: [f32::NAN, 0.0, 0.0], ..RootPoseData::default() },
+        ..PlayerPoseMsg::default()
+    };
+    assert!(matches!(
+        Packet::new(1, 0, 0, 0, Payload::PlayerPose(nan_pelvis)).encode(),
+        Err(EncodeError::NonFiniteFloat)
+    ));
+
+    let empty_cloth = PlayerPoseMsg {
+        clothing_parts: vec![ClothingPartPose { part_hash: 1, bones: Vec::new() }],
+        ..PlayerPoseMsg::default()
+    };
+    assert!(matches!(
+        Packet::new(1, 0, 0, 0, Payload::PlayerPose(empty_cloth)).encode(),
+        Err(EncodeError::InvalidValue(_))
+    ));
+
+    // 2. Truncation at every prefix byte fails cleanly for both Bitmask and IndexList + clothing.
+    let bitmask_raw = Packet::new(
+        1,
+        0,
+        0,
+        0,
+        Payload::PlayerPose(PlayerPoseMsg {
+            flags: pose_flag::KEYFRAME,
+            bones: sample_pose_bones(0..40u16, 11),
+            clothing_parts: vec![ClothingPartPose {
+                part_hash: 0xDEAD,
+                bones: sample_pose_bones(0..4u16, 22),
+            }],
+            ..PlayerPoseMsg::default()
+        }),
+    )
+    .encode()
+    .unwrap();
+    let idxlist_raw = Packet::new(
+        2,
+        0,
+        0,
+        0,
+        Payload::PlayerPose(PlayerPoseMsg {
+            flags: pose_flag::DELTA,
+            bones: sample_pose_bones([2, 100, 300, 550], 33),
+            ..PlayerPoseMsg::default()
+        }),
+    )
+    .encode()
+    .unwrap();
+
+    for raw in [&bitmask_raw, &idxlist_raw] {
+        for cut in 0..raw.len() {
+            assert!(Packet::decode(&raw[..cut]).is_err(), "truncated pose len {cut} decoded");
+        }
+        let mut trailing = raw.clone();
+        trailing.push(0x00);
+        assert!(matches!(Packet::decode(&trailing), Err(DecodeError::Malformed(_))));
+    }
+
+    // 3. Targeted wire corruptions: unknown flags, KEYFRAME|DELTA, unknown encoding, bad bitmask bounds.
+    let mut bad_wire_flags = idxlist_raw.clone();
+    bad_wire_flags[HEADER_SIZE + 20] |= 0x40;
+    assert!(matches!(Packet::decode(&bad_wire_flags), Err(DecodeError::Malformed(_))));
+
+    let mut both_kf_delta = idxlist_raw.clone();
+    both_kf_delta[HEADER_SIZE + 20] = pose_flag::KEYFRAME | pose_flag::DELTA;
+    assert!(matches!(Packet::decode(&both_kf_delta), Err(DecodeError::Malformed(_))));
+
+    let mut bad_enc = idxlist_raw.clone();
+    bad_enc[HEADER_SIZE + PLAYER_POSE_FIXED_SIZE] = 7;
+    assert!(matches!(Packet::decode(&bad_enc), Err(DecodeError::Malformed(_))));
+
+    let mut bad_mask_len = bitmask_raw.clone();
+    bad_mask_len[HEADER_SIZE + PLAYER_POSE_FIXED_SIZE + 1] = 120; // base_byte
+    bad_mask_len[HEADER_SIZE + PLAYER_POSE_FIXED_SIZE + 2] = 16; // 120 + 16 = 136 > 128
+    assert!(matches!(Packet::decode(&bad_mask_len), Err(DecodeError::Malformed(_))));
+
+    // 4. Targeted fuzzing of 5,000 random PacketType::PlayerPose datagrams never panics.
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut buf = Vec::with_capacity(1300);
+    for case in 0..5_000u32 {
+        let len = HEADER_SIZE + (next_u64() % 1200) as usize;
+        buf.clear();
+        for _ in 0..len {
+            buf.push((next_u64() & 0xFF) as u8);
+        }
+        buf[0..4].copy_from_slice(&MAGIC);
+        buf[4] = PROTO_VERSION;
+        buf[5] = PacketType::PlayerPose as u8;
+        if case % 2 == 0 && buf.len() > HEADER_SIZE + PLAYER_POSE_FIXED_SIZE {
+            // Bias flags & encoding byte to valid values so parser reaches deep loops.
+            buf[HEADER_SIZE + 20] = if case % 4 == 0 {
+                pose_flag::KEYFRAME | pose_flag::HAS_CLOTHING
+            } else {
+                pose_flag::DELTA
+            };
+            buf[HEADER_SIZE + PLAYER_POSE_FIXED_SIZE] = (case % 2) as u8;
+        }
+        let _ = Packet::decode(&buf);
+    }
 }

@@ -25,6 +25,79 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 /// Default server settings file name beside the standalone executable.
 pub const CONFIG_FILE_NAME: &str = "gottwoapples-mp-server.ini";
 
+/// Distance tier assigned to a `(sender, recipient)` pair for [`gottwoapples_mp_proto::PacketType::PlayerPose`] relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoseRelayTier {
+    /// `0 ..= close_m` (default `<= 25 m`): full rate (`30 Hz`) including optional clothing rotations.
+    Close,
+    /// `close_m < d <= mid_m` (default `25..=60 m`): half rate (`15 Hz`), clothing stripped.
+    Mid,
+    /// `mid_m < d <= far_m` (default `60..=120 m`): third rate (`10 Hz`), clothing stripped.
+    Far,
+    /// `d > far_m` (default `> 120 m`): culled (`0 Hz`; receiver uses `PlayerState` task fallback).
+    Culled,
+}
+
+/// Distance-tiered relay schedule for immediate unreliable `PlayerPose` forwarding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseRelayTiers {
+    /// Close-range upper distance bound in metres (default `25.0 m`).
+    pub close_m: f32,
+    /// Mid-range upper distance bound in metres (default `60.0 m`).
+    pub mid_m: f32,
+    /// Far-range upper distance bound in metres (default `120.0 m`).
+    pub far_m: f32,
+    /// Minimum relay interval at close range (default `0 ms` = pass every packet up to sender rate).
+    pub close_interval: Duration,
+    /// Minimum relay interval at mid range (default `60 ms` -> `15 Hz` at `30 Hz` input with jitter margin).
+    pub mid_interval: Duration,
+    /// Minimum relay interval at far range (default `90 ms` -> `10 Hz` at `30 Hz` input with jitter margin).
+    pub far_interval: Duration,
+    /// Minimum interval between keyframe-bypass forwards on mid/far tiers (default `400 ms`).
+    pub keyframe_bypass_cooldown: Duration,
+}
+
+impl Default for PoseRelayTiers {
+    fn default() -> Self {
+        Self {
+            close_m: 25.0,
+            mid_m: 60.0,
+            far_m: 120.0,
+            close_interval: Duration::ZERO,
+            mid_interval: Duration::from_millis(60),
+            far_interval: Duration::from_millis(90),
+            keyframe_bypass_cooldown: Duration::from_millis(400),
+        }
+    }
+}
+
+impl PoseRelayTiers {
+    /// Classifies a Euclidean distance in metres into a [`PoseRelayTier`].
+    #[inline]
+    pub fn classify(&self, distance_m: f32) -> PoseRelayTier {
+        if !distance_m.is_finite() || distance_m <= self.close_m {
+            PoseRelayTier::Close
+        } else if distance_m <= self.mid_m {
+            PoseRelayTier::Mid
+        } else if distance_m <= self.far_m {
+            PoseRelayTier::Far
+        } else {
+            PoseRelayTier::Culled
+        }
+    }
+
+    /// Returns the minimum inter-packet relay interval for `tier`, or `None` when culled (`0 Hz`).
+    #[inline]
+    pub fn min_interval(&self, tier: PoseRelayTier) -> Option<Duration> {
+        match tier {
+            PoseRelayTier::Close => Some(self.close_interval),
+            PoseRelayTier::Mid => Some(self.mid_interval),
+            PoseRelayTier::Far => Some(self.far_interval),
+            PoseRelayTier::Culled => None,
+        }
+    }
+}
+
 /// Optional culling hook deciding whether a state update at `subject_pos` from `sender_id`
 /// should be relayed to `recipient_id` (whose last known position is `recipient_pos`).
 ///
@@ -141,6 +214,8 @@ pub struct Config {
     pub max_relay_distance_m: Option<f32>,
     /// Optional custom relay filter hook (`None` = no custom culling).
     pub relay_filter: RelayFilterSlot,
+    /// Distance-tiered relay schedule for `PlayerPose` (`30/15/10/0 Hz` at `25/60/120 m`).
+    pub pose_tiers: PoseRelayTiers,
     /// Logger sink (always emits via [`log`]; optional in-process callback).
     pub logger: Logger,
 }
@@ -173,6 +248,7 @@ impl Default for Config {
             upnp: false,
             max_relay_distance_m: None,
             relay_filter: RelayFilterSlot::default(),
+            pose_tiers: PoseRelayTiers::default(),
             logger: Logger::new(),
         }
     }

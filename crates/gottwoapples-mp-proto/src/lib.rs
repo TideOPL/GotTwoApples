@@ -41,6 +41,7 @@ pub mod conn;
 pub mod events;
 pub mod math;
 pub mod player;
+pub mod pose;
 pub mod traffic;
 pub mod vehicle;
 pub mod wire;
@@ -66,6 +67,12 @@ pub use math::{
     snap_threshold_from_vel, vec3_dist, vec3_len,
 };
 pub use player::{MAX_MOVE_BLEND_RATIO, PlayerDiscreteState, PlayerState, PlayerStateMsg, pflag};
+pub use pose::{
+    BoneRotation, ClothingPartPose, DEFAULT_BONE_DELTA_THRESHOLD_DEG, MAX_BONES_PER_PACKET,
+    MAX_CLOTHING_BONES_PER_PART, MAX_CLOTHING_PARTS, MAX_PELVIS_DELTA_M, MAX_POSE_BONE_INDEX,
+    PELVIS_DELTA_SCALE, PLAYER_POSE_FIXED_SIZE, POSE_BONE_SET_PALETTE_V1, POSE_KEYFRAME_INTERVAL,
+    PlayerPoseMsg, RootPoseData, dequantize_pelvis_delta, pose_flag, quantize_pelvis_delta,
+};
 pub use traffic::{
     CompactCarState, CompactEntityState, CompactPedState, DespawnReason, EntityAdmitRequest,
     EntityAdmitted, EntityDespawn, EntityKind, EntityListDigest, EntityOwnerChange,
@@ -132,6 +139,8 @@ pub mod caps {
     pub const PED_LOOKS: u32 = 1 << 6;
     /// Real-time vehicle variant, livery, preset, and visual mod sync over the reliable channel.
     pub const VEHICLE_LOOKS: u32 = 1 << 7;
+    /// Real-time 1:1 ped skeleton pose streaming (`PacketType::PlayerPose`).
+    pub const PED_POSE: u32 = 1 << 8;
     /// All capabilities supported by MP v3 (backward-compatible with 1.0.1 via capability bits).
     pub const ALL_V3: u32 = RELIABLE_EVENTS
         | TRAFFIC_REGISTRY
@@ -140,7 +149,8 @@ pub mod caps {
         | CHAT
         | WORLD_SYNC
         | PED_LOOKS
-        | VEHICLE_LOOKS;
+        | VEHICLE_LOOKS
+        | PED_POSE;
 }
 
 /// Returns `true` if wrapping 16-bit sequence `a` is strictly newer than `b`.
@@ -202,6 +212,7 @@ pub enum PacketType {
     EntityDespawn = 16,
     EntityListDigest = 17,
     AckOnly = 18,
+    PlayerPose = 19,
 }
 
 impl PacketType {
@@ -226,6 +237,7 @@ impl PacketType {
             16 => Self::EntityDespawn,
             17 => Self::EntityListDigest,
             18 => Self::AckOnly,
+            19 => Self::PlayerPose,
             _ => return None,
         })
     }
@@ -395,6 +407,7 @@ pub enum Payload {
     EntityDespawn(EntityDespawn),
     EntityListDigest(EntityListDigest),
     AckOnly,
+    PlayerPose(PlayerPoseMsg),
 }
 
 impl Payload {
@@ -419,6 +432,7 @@ impl Payload {
             Self::EntityDespawn(_) => PacketType::EntityDespawn,
             Self::EntityListDigest(_) => PacketType::EntityListDigest,
             Self::AckOnly => PacketType::AckOnly,
+            Self::PlayerPose(_) => PacketType::PlayerPose,
         }
     }
 }
@@ -464,6 +478,7 @@ impl Packet {
             Payload::EntityDespawn(m) => m.write(&mut w)?,
             Payload::EntityListDigest(m) => m.write(&mut w)?,
             Payload::AckOnly => {}
+            Payload::PlayerPose(m) => m.write(&mut w)?,
         }
         w.into_bytes()
     }
@@ -497,6 +512,7 @@ impl Packet {
                 Payload::EntityListDigest(EntityListDigest::read(&mut r)?)
             }
             PacketType::AckOnly => Payload::AckOnly,
+            PacketType::PlayerPose => Payload::PlayerPose(PlayerPoseMsg::read(&mut r)?),
         };
         r.finish()?;
         Ok(Self { header, payload })

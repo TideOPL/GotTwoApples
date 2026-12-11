@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use gottwoapples_mp_proto::{
     Bye, ByeReason, DecodeError, EntityAdmitRequest, EntityAdmitted, EntityDespawn,
     EntityListDigest, EntityOwnerChange, EntityStateMsg, EventPayload, Hello, MAX_PACKET_SIZE,
-    MP_VERSION, Packet, Payload, Ping, PlayerState, PlayerStateMsg, Pong,
+    MP_VERSION, Packet, Payload, Ping, PlayerPoseMsg, PlayerState, PlayerStateMsg, Pong,
     ReliableChannel, ReliableEvent, VehicleState, caps, version_mismatch_message,
 };
 use gottwoapples_mp_server::{RosterAssembler, SessionEvent, decode_session_event};
@@ -78,6 +78,11 @@ pub enum InboundMsg {
         timestamp_ms: u32,
         msg: PlayerStateMsg,
     },
+    PlayerPose {
+        seq: u16,
+        timestamp_ms: u32,
+        msg: PlayerPoseMsg,
+    },
     VehicleState {
         seq: u16,
         timestamp_ms: u32,
@@ -121,6 +126,7 @@ pub enum NetEvent {
 #[derive(Clone, Debug)]
 pub enum OutboundState {
     PlayerState(PlayerState),
+    PlayerPose(PlayerPoseMsg),
     VehicleState(VehicleState),
     EntityState(EntityStateMsg),
 }
@@ -140,6 +146,10 @@ pub struct NetStatsSnapshot {
     pub bytes_out: u64,
     pub packets_in: u64,
     pub packets_out: u64,
+    pub poses_in: u64,
+    pub poses_out: u64,
+    pub pose_bytes_in: u64,
+    pub pose_bytes_out: u64,
     pub inbound_event_depth: usize,
     pub inbound_state_depth: usize,
     pub outbound_event_depth: usize,
@@ -160,6 +170,10 @@ pub struct NetQueues {
     bytes_out: AtomicU64,
     packets_in: AtomicU64,
     packets_out: AtomicU64,
+    poses_in: AtomicU64,
+    poses_out: AtomicU64,
+    pose_bytes_in: AtomicU64,
+    pose_bytes_out: AtomicU64,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
 }
@@ -191,6 +205,10 @@ impl NetQueues {
             bytes_out: AtomicU64::new(0),
             packets_in: AtomicU64::new(0),
             packets_out: AtomicU64::new(0),
+            poses_in: AtomicU64::new(0),
+            poses_out: AtomicU64::new(0),
+            pose_bytes_in: AtomicU64::new(0),
+            pose_bytes_out: AtomicU64::new(0),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
         }
@@ -227,6 +245,18 @@ impl NetQueues {
         self.packets_out.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    fn record_pose_rx(&self, bytes: usize) {
+        self.poses_in.fetch_add(1, Ordering::Relaxed);
+        self.pose_bytes_in.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_pose_tx(&self, bytes: usize) {
+        self.poses_out.fetch_add(1, Ordering::Relaxed);
+        self.pose_bytes_out.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
     /// Snapshots cumulative byte/packet counters and current/high-water queue depths.
     pub fn stats_snapshot(&self) -> NetStatsSnapshot {
         NetStatsSnapshot {
@@ -234,6 +264,10 @@ impl NetQueues {
             bytes_out: self.bytes_out.load(Ordering::Relaxed),
             packets_in: self.packets_in.load(Ordering::Relaxed),
             packets_out: self.packets_out.load(Ordering::Relaxed),
+            poses_in: self.poses_in.load(Ordering::Relaxed),
+            poses_out: self.poses_out.load(Ordering::Relaxed),
+            pose_bytes_in: self.pose_bytes_in.load(Ordering::Relaxed),
+            pose_bytes_out: self.pose_bytes_out.load(Ordering::Relaxed),
             inbound_event_depth: self.inbound_events.len(),
             inbound_state_depth: self.inbound_states.len(),
             outbound_event_depth: self.outbound_events.len(),
@@ -281,6 +315,18 @@ impl OutboundSender {
             .queues
             .outbound_states
             .push_drop_oldest(OutboundState::PlayerState(state));
+        self.queues.wake_net();
+        !evicted
+    }
+
+    /// Queues a local `PlayerPoseMsg` for immediate unreliable transmission on `mp-net`
+    /// (drop-oldest on full; zero socket work on the game thread).
+    /// Returns `true` if queued without dropping an older state.
+    pub fn send_player_pose(&self, pose: PlayerPoseMsg) -> bool {
+        let evicted = self
+            .queues
+            .outbound_states
+            .push_drop_oldest(OutboundState::PlayerPose(pose));
         self.queues.wake_net();
         !evicted
     }
@@ -594,6 +640,7 @@ enum Phase {
     Connected {
         player_id: u16,
         session_token: u32,
+        negotiated_caps: u32,
         last_rx: Instant,
         last_tx: Instant,
         next_ping_at: Instant,
@@ -665,16 +712,18 @@ fn run_net_thread(
                        payload: Payload,
                        now: Instant,
                        queues: &NetQueues|
-     -> bool {
+     -> Option<usize> {
         let hdr = reliable.build_header(payload.packet_type(), now_ms_of(now));
         let pkt = Packet {
             header: hdr,
             payload,
         };
-        if let Ok(bytes) = pkt.encode() {
-            transport.send(&bytes, queues)
+        if let Ok(bytes) = pkt.encode()
+            && transport.send(&bytes, queues)
+        {
+            Some(bytes.len())
         } else {
-            false
+            None
         }
     };
 
@@ -734,6 +783,7 @@ fn run_net_thread(
                                 now,
                                 &queues,
                             )
+                            .is_some()
                         {
                             *last_tx = now;
                         }
@@ -769,6 +819,7 @@ fn run_net_thread(
         // 2. Drain outbound unreliable states when connected.
         if let Phase::Connected {
             player_id,
+            negotiated_caps,
             ref mut last_tx,
             ..
         } = phase
@@ -778,18 +829,60 @@ fn run_net_thread(
             if st_n > 0 {
                 did_work = true;
                 for st in out_st_scratch.drain(..) {
-                    let payload = match st {
+                    match st {
                         OutboundState::PlayerState(state) => {
-                            Payload::PlayerState(PlayerStateMsg { player_id, state })
+                            let payload =
+                                Payload::PlayerState(PlayerStateMsg { player_id, state });
+                            if send_packet(&transport, &mut reliable, payload, now, &queues)
+                                .is_some()
+                            {
+                                *last_tx = now;
+                            }
+                        }
+                        OutboundState::PlayerPose(mut pose) => {
+                            // Never send PacketType::PlayerPose to servers that did not negotiate PED_POSE.
+                            if (negotiated_caps & caps::PED_POSE) == 0 {
+                                continue;
+                            }
+                            pose.player_id = player_id;
+                            if let Some(sent_bytes) = send_packet(
+                                &transport,
+                                &mut reliable,
+                                Payload::PlayerPose(pose),
+                                now,
+                                &queues,
+                            ) {
+                                queues.record_pose_tx(sent_bytes);
+                                *last_tx = now;
+                            }
                         }
                         OutboundState::VehicleState(mut vstate) => {
                             vstate.owner_id = player_id;
-                            Payload::VehicleState(vstate)
+                            if send_packet(
+                                &transport,
+                                &mut reliable,
+                                Payload::VehicleState(vstate),
+                                now,
+                                &queues,
+                            )
+                            .is_some()
+                            {
+                                *last_tx = now;
+                            }
                         }
-                        OutboundState::EntityState(msg) => Payload::EntityState(msg),
-                    };
-                    if send_packet(&transport, &mut reliable, payload, now, &queues) {
-                        *last_tx = now;
+                        OutboundState::EntityState(msg) => {
+                            if send_packet(
+                                &transport,
+                                &mut reliable,
+                                Payload::EntityState(msg),
+                                now,
+                                &queues,
+                            )
+                            .is_some()
+                            {
+                                *last_tx = now;
+                            }
+                        }
                     }
                 }
             }
@@ -902,6 +995,7 @@ fn run_net_thread(
                         }
                         let pid = info.player_id;
                         let tok = info.session_token;
+                        let negotiated_caps = info.negotiated_caps;
                         queues
                             .inbound_events
                             .push_drop_oldest(NetEvent::Connected(info));
@@ -918,6 +1012,7 @@ fn run_net_thread(
                         phase = Phase::Connected {
                             player_id: pid,
                             session_token: tok,
+                            negotiated_caps,
                             last_rx: rx_time,
                             last_tx: rx_time,
                             next_ping_at: rx_time + cfg.ping_interval,
@@ -953,7 +1048,8 @@ fn run_net_thread(
                             server_tx_ms: ts,
                             nonce: ping.nonce,
                         });
-                        if send_packet(&transport, &mut reliable, pong, rx_time, &queues) {
+                        if send_packet(&transport, &mut reliable, pong, rx_time, &queues).is_some()
+                        {
                             *last_tx = rx_time;
                         }
                     }
@@ -1059,6 +1155,20 @@ fn run_net_thread(
                     {
                         *last_rx = rx_time;
                         queues.inbound_states.push_drop_oldest(InboundMsg::PlayerState {
+                            seq: pkt.header.seq,
+                            timestamp_ms: pkt.header.timestamp_ms,
+                            msg,
+                        });
+                    }
+                }
+                Payload::PlayerPose(msg) => {
+                    if let Phase::Connected {
+                        ref mut last_rx, ..
+                    } = phase
+                    {
+                        *last_rx = rx_time;
+                        queues.record_pose_rx(raw.len());
+                        queues.inbound_states.push_drop_oldest(InboundMsg::PlayerPose {
                             seq: pkt.header.seq,
                             timestamp_ms: pkt.header.timestamp_ms,
                             msg,
@@ -1194,7 +1304,7 @@ fn run_net_thread(
                         client_time_ms: ms as u32,
                         nonce: pnonce,
                     });
-                    if send_packet(&transport, &mut reliable, ping, now_after, &queues) {
+                    if send_packet(&transport, &mut reliable, ping, now_after, &queues).is_some() {
                         *last_tx = now_after;
                         *pending_ping = Some((pnonce, now_after));
                     }
@@ -1226,4 +1336,218 @@ fn run_net_thread(
     }
 
     transport.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gottwoapples_mp_proto::{BoneRotation, pose_flag};
+    use gottwoapples_mp_server::{Config as ServerConfig, start as start_server};
+    use std::sync::atomic::AtomicU16;
+
+    static NET_TEST_PORT_CURSOR: AtomicU16 = AtomicU16::new(10);
+
+    fn alloc_net_test_port() -> u16 {
+        let Ok(base_s) = std::env::var("HANGAR_PORT_BASE") else {
+            return 0;
+        };
+        let Ok(base) = base_s.parse::<u16>() else {
+            return 0;
+        };
+        let count = std::env::var("HANGAR_PORT_COUNT")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(20);
+        let offset = NET_TEST_PORT_CURSOR.fetch_add(1, Ordering::Relaxed) % count;
+        base + offset
+    }
+
+    fn wait_connected(queues: &NetQueues, timeout: Duration) -> WelcomeInfo {
+        let deadline = Instant::now() + timeout;
+        let mut scratch = Vec::new();
+        while Instant::now() < deadline {
+            scratch.clear();
+            queues.inbound_events.drain_into(&mut scratch, 32);
+            for ev in scratch.drain(..) {
+                if let NetEvent::Connected(info) = ev {
+                    return info;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for NetEvent::Connected");
+    }
+
+    #[test]
+    fn player_pose_queues_drop_oldest_without_blocking() {
+        let queues = Arc::new(NetQueues::with_capacities(4, 4, 4, 4));
+        let outbound = queues.outbound_sender();
+
+        let t0 = Instant::now();
+        for seq in 0..20u16 {
+            let pose = PlayerPoseMsg {
+                pose_seq: seq,
+                sender_timestamp_ms: u32::from(seq) * 33,
+                flags: pose_flag::DELTA,
+                bones: vec![BoneRotation::new(seq % 64, [0.0, 0.0, 0.0, 1.0])],
+                ..PlayerPoseMsg::default()
+            };
+            let no_drop = outbound.send_player_pose(pose);
+            assert_eq!(no_drop, seq < 4);
+        }
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert_eq!(queues.outbound_states.len(), 4);
+        assert_eq!(queues.outbound_states.dropped_count(), 16);
+
+        let mut out_drained = Vec::with_capacity(8);
+        queues.outbound_states.drain_into(&mut out_drained, 8);
+        let out_seqs: Vec<u16> = out_drained
+            .into_iter()
+            .map(|s| match s {
+                OutboundState::PlayerPose(p) => p.pose_seq,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(out_seqs, vec![16, 17, 18, 19]);
+
+        for seq in 0..20u16 {
+            let evicted = queues.inbound_states.push_drop_oldest(InboundMsg::PlayerPose {
+                seq,
+                timestamp_ms: u32::from(seq) * 33,
+                msg: PlayerPoseMsg {
+                    player_id: 2,
+                    pose_seq: seq,
+                    ..PlayerPoseMsg::default()
+                },
+            });
+            assert_eq!(evicted, seq >= 4);
+        }
+        assert_eq!(queues.inbound_states.len(), 4);
+        assert_eq!(queues.inbound_states.dropped_count(), 16);
+
+        let mut in_drained = Vec::with_capacity(8);
+        queues.inbound_states.drain_into(&mut in_drained, 8);
+        let in_seqs: Vec<u16> = in_drained
+            .into_iter()
+            .map(|m| match m {
+                InboundMsg::PlayerPose { msg, .. } => msg.pose_seq,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(in_seqs, vec![16, 17, 18, 19]);
+    }
+
+    #[test]
+    fn player_pose_net_client_roundtrip_updates_profiler_counters() {
+        let server = start_server(ServerConfig {
+            name: "Net Pose Lab".into(),
+            port: alloc_net_test_port(),
+            max_players: 4,
+            ..ServerConfig::default()
+        })
+        .expect("start mp-server");
+        let target = JoinTarget::Udp {
+            host: "127.0.0.1".into(),
+            port: server.port(),
+            display: format!("127.0.0.1:{}", server.port()),
+        };
+
+        let alice = NetClient::connect(target.clone(), "Alice".into(), NetConfig::default(), None, None)
+            .expect("connect Alice");
+        let bob = NetClient::connect(target, "Bob".into(), NetConfig::default(), None, None)
+            .expect("connect Bob");
+
+        let w_alice = wait_connected(alice.queues(), Duration::from_secs(2));
+        let w_bob = wait_connected(bob.queues(), Duration::from_secs(2));
+        assert_ne!(w_alice.negotiated_caps & caps::PED_POSE, 0);
+        assert_ne!(w_bob.negotiated_caps & caps::PED_POSE, 0);
+
+        let pose = PlayerPoseMsg {
+            player_id: 0,
+            pose_seq: 7,
+            sender_timestamp_ms: 4242,
+            model_hash: 0xFBF1_DAE4_1545_B75D,
+            bone_set_id: 0x560,
+            flags: pose_flag::KEYFRAME,
+            bones: (0..155u16)
+                .map(|i| BoneRotation::new(i, [0.0, 0.0, 0.0, 1.0]))
+                .collect(),
+            ..PlayerPoseMsg::default()
+        };
+        let expected_wire_bytes = pose.wire_packet_size() as u64;
+        assert!(alice.outbound_sender().send_player_pose(pose));
+
+        let mut received = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut scratch = Vec::new();
+        while Instant::now() < deadline && received.is_none() {
+            scratch.clear();
+            bob.queues().inbound_states.drain_into(&mut scratch, 32);
+            for msg in scratch.drain(..) {
+                if let InboundMsg::PlayerPose { msg: p, .. } = msg {
+                    received = Some(p);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let got = received.expect("Bob did not receive Alice's PlayerPose via mp-net");
+        assert_eq!(got.player_id, w_alice.player_id);
+        assert_eq!(got.pose_seq, 7);
+        assert_eq!(got.sender_timestamp_ms, 4242);
+        assert_eq!(got.bones.len(), 155);
+
+        let alice_stats = alice.queues().stats_snapshot();
+        assert_eq!(alice_stats.poses_out, 1);
+        assert_eq!(alice_stats.pose_bytes_out, expected_wire_bytes);
+        assert_eq!(alice_stats.poses_in, 0);
+
+        let bob_stats = bob.queues().stats_snapshot();
+        assert_eq!(bob_stats.poses_in, 1);
+        assert_eq!(bob_stats.pose_bytes_in, expected_wire_bytes);
+        assert_eq!(bob_stats.poses_out, 0);
+
+        alice.leave();
+        bob.leave();
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn player_pose_outbound_suppressed_when_server_lacks_ped_pose_cap() {
+        let server = start_server(ServerConfig {
+            name: "Legacy No-Pose Server".into(),
+            port: alloc_net_test_port(),
+            max_players: 4,
+            server_caps: caps::ALL_V3 & !caps::PED_POSE,
+            ..ServerConfig::default()
+        })
+        .expect("start legacy mp-server");
+        let target = JoinTarget::Udp {
+            host: "127.0.0.1".into(),
+            port: server.port(),
+            display: format!("127.0.0.1:{}", server.port()),
+        };
+
+        let alice = NetClient::connect(target, "Alice".into(), NetConfig::default(), None, None)
+            .expect("connect Alice");
+        let w_alice = wait_connected(alice.queues(), Duration::from_secs(2));
+        assert_eq!(w_alice.negotiated_caps & caps::PED_POSE, 0);
+
+        assert!(alice.outbound_sender().send_player_pose(PlayerPoseMsg {
+            pose_seq: 1,
+            flags: pose_flag::KEYFRAME,
+            bones: vec![BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0])],
+            ..PlayerPoseMsg::default()
+        }));
+        std::thread::sleep(Duration::from_millis(50));
+
+        let stats = alice.queues().stats_snapshot();
+        assert_eq!(stats.poses_out, 0, "must not transmit PlayerPose without PED_POSE cap");
+        assert_eq!(stats.pose_bytes_out, 0);
+
+        alice.leave();
+        server.stop().unwrap();
+    }
 }
