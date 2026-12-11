@@ -60,11 +60,11 @@ pub use math::{
 pub use read::{
     CiKeyDefInfo, ReadVehicleOptions, decode_doors_open, decode_headlights,
     decode_headlights_with_reason, decode_indicators, fetch_ci_float, logical_to_raw_seat,
-    normalize_seat_occupancy, probe_aircraft_ci_defs, read_aircraft_controls_from_comp,
-    read_angular_velocity_with_handle, read_car_parts_with_handle, read_ci_key_def,
-    read_driver_inputs_from_comp, read_lights_state_channel, read_vehicle,
+    normalize_seat_occupancy, passenger_logical_to_raw_seat, probe_aircraft_ci_defs,
+    read_aircraft_controls_from_comp, read_angular_velocity_with_handle, read_car_parts_with_handle,
+    read_ci_key_def, read_driver_inputs_from_comp, read_lights_state_channel, read_vehicle,
     read_vehicle_doors_with_handle, read_vehicle_lights_raw, read_vehicle_looks,
-    read_vehicle_seats, resolve_ped_handle_in_slab, siren_state_of,
+    read_vehicle_seats, resolve_ped_handle_in_slab, sanitize_driver_seat_raw, siren_state_of,
 };
 pub use spawn::{
     ASYNC_VEH_MAX_INFLIGHT, ASYNC_VEH_TIMEOUT, AsyncSubmitOutcome, DestroyVerdict, ReleaseOptions,
@@ -72,7 +72,8 @@ pub use spawn::{
     SpawnResult, VehicleCreateRequest, VehicleSpawner, build_vehicle_create_request,
     call_damage_proof, collect_spawn_diagnostics, decide_spawn_action, destroy_vehicle_checked,
     encode_entity_pop_flags, read_entity_pop, release_vehicle_copy, spawn_vehicle_copy,
-    unlock_vehicle_copy_safe, veh_id_names_slot, warp_ped_into_vehicle_seat_raw, write_entity_pop,
+    unlock_vehicle_copy_safe, veh_id_names_slot, warp_ped_into_passenger_seat_raw,
+    warp_ped_into_vehicle_seat_raw, write_entity_pop,
 };
 
 // ---------------------------------------------------------------------------
@@ -761,6 +762,15 @@ impl SeatOccupancy {
             }
         }
         None
+    }
+
+    /// Returns `(logical_seat, raw_seat)` for the lowest free passenger seat (`1..max_seats`),
+    /// strictly guaranteed never to select logical seat `0` or the vehicle's raw driver seat.
+    pub fn first_free_passenger_seat_raw(&self) -> Option<(u8, i32)> {
+        let logical = self.first_free_passenger_seat()?;
+        let raw =
+            read::passenger_logical_to_raw_seat(logical, self.driver_seat_raw, self.max_seats)?;
+        Some((logical, raw))
     }
 }
 

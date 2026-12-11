@@ -777,6 +777,19 @@ pub fn read_vehicle_looks(
     Some(VehicleLooks { kit, preset, parts })
 }
 
+/// Validates a raw driver seat byte read from `seat_list + 0x00` against `seat_count` (`0..=16`),
+/// falling back to `0` if negative (`-1i8` / `0xFF`) or out of bounds so invalid engine bytes
+/// never shift seat 0 or cause `logical_to_raw_seat` to map passenger seat 1 onto raw seat 0.
+#[inline]
+pub const fn sanitize_driver_seat_raw(raw_byte: i8, seat_count: u8) -> u8 {
+    let limit = if seat_count > 16 { 16 } else { seat_count };
+    if raw_byte >= 0 && (raw_byte as u8) < limit {
+        raw_byte as u8
+    } else {
+        0
+    }
+}
+
 /// Pure helper that normalizes raw engine seat occupant slots into a
 /// [`SeatOccupancy`] where logical seat `0` is ALWAYS the driver seat
 /// (`driver_seat_raw` from `seat_list + 0x00`), fixing S4 Part A Rank 4!
@@ -786,14 +799,19 @@ pub fn normalize_seat_occupancy(
     raw_occupants: &[Option<u64>],
 ) -> SeatOccupancy {
     let max_seats = raw_seat_count.min(16);
+    let effective_driver = if max_seats > 0 && driver_seat_raw < max_seats {
+        driver_seat_raw
+    } else {
+        0
+    };
     let mut occ = SeatOccupancy {
-        driver_seat_raw,
+        driver_seat_raw: effective_driver,
         max_seats,
         driver: None,
         occupants: [None; 16],
     };
-    let drv_idx = usize::from(driver_seat_raw);
-    if drv_idx < raw_occupants.len() {
+    let drv_idx = usize::from(effective_driver);
+    if max_seats > 0 && drv_idx < usize::from(max_seats) && drv_idx < raw_occupants.len() {
         occ.driver = raw_occupants[drv_idx];
         occ.occupants[0] = occ.driver;
     }
@@ -817,15 +835,49 @@ pub fn normalize_seat_occupancy(
 /// Inverse of [`normalize_seat_occupancy`]: maps a normalized logical seat index
 /// (`0` = driver/pilot, `1..=15` = passengers) back to the raw engine seat index
 /// expected by `set_ped_into_vehicle_direct` / `warp_ped_into_vehicle`.
+///
+/// Out-of-range `driver_seat_raw >= 16` (e.g. `0xFF` from `-1i8`) is sanitized to `0`
+/// so passenger seat `1` never accidentally maps onto raw seat `0`.
 #[inline]
 pub const fn logical_to_raw_seat(logical_seat: u8, driver_seat_raw: u8) -> i32 {
+    let drv = if driver_seat_raw < 16 {
+        driver_seat_raw
+    } else {
+        0
+    };
     if logical_seat == 0 {
-        driver_seat_raw as i32
-    } else if driver_seat_raw == 0 || logical_seat > driver_seat_raw {
+        drv as i32
+    } else if drv == 0 || logical_seat > drv {
         logical_seat as i32
     } else {
         (logical_seat - 1) as i32
     }
+}
+
+/// Strictly maps a normalized passenger seat (`1..max_seats`) to its raw engine seat index.
+///
+/// Returns `None` if `logical_seat == 0`, if the vehicle has no passenger seats (`max_seats <= 1`),
+/// if `logical_seat >= max_seats`, or if the mapped raw seat would ever equal the driver seat.
+#[inline]
+pub const fn passenger_logical_to_raw_seat(
+    logical_seat: u8,
+    driver_seat_raw: u8,
+    max_seats: u8,
+) -> Option<i32> {
+    let limit = if max_seats > 16 { 16 } else { max_seats };
+    if logical_seat == 0 || limit <= 1 || logical_seat >= limit {
+        return None;
+    }
+    let drv = if driver_seat_raw < limit {
+        driver_seat_raw
+    } else {
+        0
+    };
+    let raw = logical_to_raw_seat(logical_seat, drv);
+    if raw < 0 || raw == drv as i32 || raw >= limit as i32 {
+        return None;
+    }
+    Some(raw)
 }
 
 /// Resolves a ped-pool handle (`u32`, `0x1_FFFF` = empty) against a [`PoolSlab`]
@@ -868,7 +920,7 @@ pub fn read_vehicle_seats(
         return SeatOccupancy::default();
     }
     let list = sm + list_off;
-    let Some(driver_seat_raw) = veh_read::<u8>(list as usize) else {
+    let Some(driver_seat_byte) = veh_read::<i8>(list as usize) else {
         return SeatOccupancy::default();
     };
     let Some(last) = veh_read::<i8>((list + 2) as usize) else {
@@ -876,13 +928,14 @@ pub fn read_vehicle_seats(
     };
     if last < 0 {
         return SeatOccupancy {
-            driver_seat_raw,
+            driver_seat_raw: 0,
             max_seats: 0,
             driver: None,
             occupants: [None; 16],
         };
     }
     let seat_count = (last as u8).min(15) + 1;
+    let driver_seat_raw = sanitize_driver_seat_raw(driver_seat_byte, seat_count);
 
     // Fallback Tier 2 ped-pool metadata only when `ped_slab` wasn't passed in.
     let fallback_pool = if ped_slab.is_none() && base != 0 && rvas.ped_pool != 0 {
@@ -1645,6 +1698,55 @@ mod tests {
         // Full 2-seater returns None.
         let full_two = normalize_seat_occupancy(0, 2, &[Some(0x1000), Some(0x2000)]);
         assert_eq!(full_two.first_free_passenger_seat(), None);
+        assert_eq!(full_two.first_free_passenger_seat_raw(), None);
+    }
+
+    #[test]
+    fn passenger_seat_mapping_sanitizes_invalid_driver_seat_and_never_returns_driver_seat() {
+        // Corrupt/uninitialized `-1i8` (`0xFF`) or out-of-range driver_seat_raw MUST NOT
+        // shift seat 0 or map passenger seat 1 onto raw seat 0!
+        assert_eq!(sanitize_driver_seat_raw(-1, 4), 0);
+        assert_eq!(sanitize_driver_seat_raw(4, 4), 0);
+        assert_eq!(sanitize_driver_seat_raw(16, 16), 0);
+        assert_eq!(sanitize_driver_seat_raw(0, 4), 0);
+        assert_eq!(sanitize_driver_seat_raw(2, 4), 2);
+        assert_eq!(sanitize_driver_seat_raw(2, 0), 0);
+
+        let driver_ped = 0xDEAD_0001u64;
+        let corrupt = normalize_seat_occupancy(0xFF, 4, &[Some(driver_ped), None, None, None]);
+        assert_eq!(corrupt.driver_seat_raw, 0);
+        assert_eq!(corrupt.driver, Some(driver_ped));
+        assert_eq!(corrupt.seat_of_ped(driver_ped), Some(0));
+        assert_eq!(corrupt.first_free_passenger_seat(), Some(1));
+        assert_eq!(corrupt.first_free_passenger_seat_raw(), Some((1, 1)));
+        assert_eq!(logical_to_raw_seat(1, 0xFF), 1);
+
+        // `passenger_logical_to_raw_seat` rejects logical seat 0 and out-of-range seats,
+        // and never returns the effective raw driver seat for any `(driver_seat_raw, max_seats)`.
+        for max_seats in 0..=16u8 {
+            for driver_raw in [0u8, 1, 2, 3, 7, 15, 16, 0xFF] {
+                assert_eq!(passenger_logical_to_raw_seat(0, driver_raw, max_seats), None);
+                let eff_drv = if max_seats > 0 && driver_raw < max_seats {
+                    driver_raw
+                } else {
+                    0
+                };
+                for logical in 1..=16u8 {
+                    let res = passenger_logical_to_raw_seat(logical, driver_raw, max_seats);
+                    if max_seats <= 1 || logical >= max_seats {
+                        assert_eq!(res, None);
+                    } else {
+                        let raw = res.expect("valid passenger seat must map to raw seat");
+                        assert_ne!(
+                            raw,
+                            i32::from(eff_drv),
+                            "passenger logical={logical} must never map to driver raw={eff_drv} (max={max_seats})"
+                        );
+                        assert!((0..i32::from(max_seats)).contains(&raw));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

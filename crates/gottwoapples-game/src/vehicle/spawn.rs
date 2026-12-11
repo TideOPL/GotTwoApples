@@ -732,6 +732,32 @@ pub fn warp_ped_into_vehicle_seat_raw(
     false
 }
 
+/// Passenger-only wrapper around [`warp_ped_into_vehicle_seat_raw`] that verifies against
+/// the vehicle's live raw driver seat (`resolve_driver_seat_idx`) and strictly refuses to
+/// warp a ped into the driver seat (`raw_seat == driver_seat_raw`) or any negative seat.
+pub fn warp_ped_into_passenger_seat_raw(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    ped: u64,
+    veh: u64,
+    raw_seat: i32,
+) -> bool {
+    if raw_seat < 0
+        || base == 0
+        || (ped as usize) < USER_MIN_ADDR
+        || (veh as usize) < USER_MIN_ADDR
+    {
+        return false;
+    }
+    let driver_raw = crate::vehicle::ai::resolve_driver_seat_idx(gt, base, rvas, veh_slab, veh);
+    if raw_seat == driver_raw {
+        return false;
+    }
+    warp_ped_into_vehicle_seat_raw(gt, base, rvas, veh_slab, ped, veh, raw_seat)
+}
+
 /// Checks whether a vehicle entity ID names pool slot `idx` with `slot_flags`
 /// (index in bits `0..=16`, kind `2` in `17..=21`, generation in `22..=31`
 /// matching `slot_flags` bits `17..=26`).

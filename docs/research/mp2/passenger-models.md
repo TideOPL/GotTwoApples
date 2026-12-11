@@ -90,3 +90,19 @@ In legacy MP v2 (`src/hook.rs`), this was mitigated by `coop_try_enter_peer_car`
 Confirmed both by live beta 5 logs and code inspection:
 - **Live log proof:** On Andy's screen, Tide's non-story copy `0x262688fc0` (model `0x95460bfdb3907738`) seated cleanly three times (`13:11:37.575`, `13:12:02.789`, `13:12:36.736`: `[players] seated copy 0x262688fc0 ... seat=0`).
 - **Passenger seat (`seat >= 1`) parity:** `PlayersModule::decide_seat_action` and `resolve_seat_vehicle` treat `seat == 0` and `seat >= 1` identically—both route through `warp_ped_into_vehicle_seat` (`set_ped_into_vehicle_direct` `0x04C03280`), which sets the ped directly into `CVehicleSeatManager` without invoking protagonist-gated `CTaskEnterVehicle` checks or model-specific enter animations. Covered by unit test `friendly_rel_group_and_non_story_passenger_copy_seating` in `mp/src/sync/players.rs`.
+
+---
+
+## Beta 7 Regression Fix (Preventing Seat-0 Warps & Duplicate-Car Claiming)
+
+During Beta 7 testing after `b3ff8c9`, entering a peer's vehicle as a passenger could leave the passenger client reporting `seat = 0` on brand-new local `net_id`s, causing the driver's client to spawn a duplicate car copy on top of the driver and throw them out.
+
+Root causes fixed:
+1. **Unvalidated `driver_seat_raw` in `read_vehicle_seats` / `logical_to_raw_seat` (`crates/gottwoapples-game/src/vehicle/read.rs` & `spawn.rs`):** `read_vehicle_seats` read `seat_list + 0x00` as an unchecked `u8` (instead of signed `i8` validated against `0..seat_count`). An uninitialized/negative `-1` (`0xFF`) or out-of-range byte shifted `occupants[0]` and caused `logical_to_raw_seat(1, 0xFF)` to return raw seat `0` (the driver seat). Added `sanitize_driver_seat_raw`, `passenger_logical_to_raw_seat`, `SeatOccupancy::first_free_passenger_seat_raw`, and `warp_ped_into_passenger_seat_raw` (which checks the live vehicle's `resolve_driver_seat_idx` and strictly refuses to warp into the driver seat).
+2. **Passenger-entry assist timing, debounce, and immediate read-back (`mp/src/sync/vehicles.rs`):**
+   - Added a `200 ms` minimum gap (`PASSENGER_DOUBLE_PRESS_MIN_GAP`) and `1.5 s` window (`PASSENGER_DOUBLE_PRESS_WINDOW`) in `is_passenger_double_press` so controller/HID single-press bounces never hijack native story-to-story entry.
+   - `step_passenger_entry_game` now immediately reads back `read_vehicle_seats` + `current_vehicle` after warping, logs chosen `(logical, raw, driver_raw)` alongside the read-back seat, immediately publishes `world.local_vehicle = Some((net_id, seat >= 1))` so `PlayerSyncModule` never broadcasts a stale `(0, 0)` frame, stops retrying once seated, and re-seats out of seat `0` if read-back ever lands there.
+3. **Hard passenger invariants in `VehiclesModule` (`mp/src/sync/vehicles.rs`):**
+   - Remembered remote copy entity pointers in `known_remote_copies` (`CVehicle* -> remote net_id`) and skipped expiring copies from `self.remotes` while the local player sits inside them, so a remote copy can never lose its owner binding and be assigned a brand-new local `net_id`.
+   - Preserved `remote_player_driving` across transient peer `PlayerState` frames with `IN_VEHICLE && vehicle_net_id == 0`.
+   - In `step_local_input`, while a remote owner is actively driving a copy (`!can_take_over_remote` or `remote_driver_present`), never claim/take over, never allocate a local `net_id`, never send `VehicleState`, never report `seat = 0` in `world.local_vehicle` (always `>= 1`), and rescue the local ped to a free passenger seat if it somehow lands in seat `0`.

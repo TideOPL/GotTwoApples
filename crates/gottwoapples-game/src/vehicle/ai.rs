@@ -144,10 +144,17 @@ pub fn resolve_driver_seat_idx(
 ) -> i32 {
     let fn_sm = resolve_rva(rvas, "get_veh_seat_mgr", RVA_GET_VEH_SEAT_MGR);
     if let Some(sm) = ecs_comp(gt, base, rvas, fn_sm, veh_slab, veh)
-        && let Some(ds) = veh_read::<i8>((sm + rvas.veh_seat_list_off) as usize)
-        && (0..=16).contains(&ds)
+        && rvas.veh_seat_list_off != 0
     {
-        return i32::from(ds);
+        let list = sm + rvas.veh_seat_list_off;
+        if let Some(ds) = veh_read::<i8>(list as usize) {
+            let seat_count = veh_read::<i8>((list + 2) as usize)
+                .filter(|&last| last >= 0)
+                .map_or(16u8, |last| (last as u8).min(15) + 1);
+            return i32::from(crate::vehicle::read::sanitize_driver_seat_raw(
+                ds, seat_count,
+            ));
+        }
     }
     0
 }
