@@ -43,11 +43,12 @@ pub use apply::{
     CarInputState, CarStatusApplied, DoorApply, DoorChanges, Edge, HornAction, HornRelay,
     IndicatorApply, ReassertEdge, STATUS_DOOR_CHECK_MS, STATUS_HOLD_CHECK_MS,
     STATUS_REASSERT_MAX_TRIES, STATUS_REASSERT_MS, SirenApply, StatusApplyReport,
-    VehicleCopyState, apply_vehicle, apply_vehicle_door_latch, apply_vehicle_doors_mask,
-    apply_vehicle_doors_mask_ex, apply_vehicle_light_channels, apply_vehicle_looks,
-    apply_vehicle_status, should_apply_aircraft_controls, should_apply_driver_inputs,
-    should_run_ci_readback_enable, write_aircraft_controls, write_driver_inputs,
-    write_neutral_car_inputs,
+    VehicleCopyState, VehicleLooksApplyOutcome, VehicleLooksApplyReport, VehicleLooksFitPlan,
+    apply_vehicle, apply_vehicle_door_latch, apply_vehicle_doors_mask, apply_vehicle_doors_mask_ex,
+    apply_vehicle_light_channels, apply_vehicle_looks, apply_vehicle_looks_detailed,
+    apply_vehicle_status, is_vehicle_model_loaded, plan_vehicle_looks_fit,
+    should_apply_aircraft_controls, should_apply_driver_inputs, should_run_ci_readback_enable,
+    write_aircraft_controls, write_driver_inputs, write_neutral_car_inputs,
 };
 pub use math::{
     BlendConfig, BlendedMotion, MAX_EXTRAPOLATE_S, MIN_SNAP_THRESHOLD_M, MotionCommand,
@@ -153,8 +154,14 @@ pub const RVA_GET_MODEL_ID_FROM_HASH64: u64 = 0x000B_F810;
 pub const RVA_REQUEST_MODEL_BY_ID: u64 = 0x03B2_5440;
 /// `has_model_loaded` (`config/rvas.json:551`).
 pub const RVA_HAS_MODEL_LOADED: u64 = 0x03B2_54C0;
+/// `is_model_loaded_by_id` (`(u32 fw_model_id) -> u8`, `config/rvas.json:746`).
+pub const RVA_IS_MODEL_LOADED_BY_ID: u64 = 0x005F_30E0;
 /// `release_model_request` (`config/rvas.json:552`).
 pub const RVA_RELEASE_MODEL_REQUEST: u64 = 0x052D_56F0;
+/// `get_veh_dirt_comp` (`(u32 entity_id) -> CVehicleDirtComp*`, `config/rvas.json:592`).
+pub const RVA_GET_VEH_DIRT_COMP: u64 = 0x04EC_8C40;
+/// `set_veh_dirt_level` (`(comp, f32 0..1, 2, 0, 1u8, 0u64)`, `config/rvas.json:593`).
+pub const RVA_SET_VEH_DIRT_LEVEL: u64 = 0x0096_7B90;
 /// `destroy_entity` (`config/rvas.json:549`).
 pub const RVA_DESTROY_ENTITY: u64 = 0x009E_A7E0;
 /// `veh_delete_record` (`config/rvas.json:1022`, `src/coop/removal.rs:39`).
@@ -774,12 +781,127 @@ impl SeatOccupancy {
     }
 }
 
+/// Maximum fitted mod parts retained in [`VehicleLooks`] (matching `MAX_VEHICLE_LOOKS_PARTS`).
+pub const MAX_VEHICLE_LOOKS_PARTS: usize = 64;
+
+/// Verified `1.0.2.1` vehicle mod slot JOAAT hashes (`config/rvas.json:109-112, 1082-1117`).
+pub const SLOT_PAINT_PRIMARY: u32 = 0xFDB5_08CB;
+pub const SLOT_PAINT_SECONDARY: u32 = 0x9685_3611;
+pub const SLOT_PAINT_TERTIARY: u32 = 0x5A3D_8325;
+pub const SLOT_PAINT_TRIM: u32 = 0x32A8_7BF6;
+pub const SLOT_LIVERY: u32 = 0x805D_8F10;
+pub const SLOT_STICKER: u32 = 0x22C1_0B34;
+pub const SLOT_WHEELS: u32 = 0x975A_C445;
+pub const SLOT_RIMS: u32 = 0x5FBD_8E4D;
+pub const SLOT_TYRES: u32 = 0x85BE_39BE;
+pub const SLOT_WINDOWS_TINT: u32 = 0xBF7D_CC43;
+
+/// Priority visual slots ordered first so paint and livery are never lost if a vehicle exceeds
+/// [`MAX_VEHICLE_LOOKS_PARTS`].
+pub const PRIORITY_LOOK_SLOTS: [u32; 6] = [
+    SLOT_PAINT_PRIMARY,
+    SLOT_PAINT_SECONDARY,
+    SLOT_PAINT_TERTIARY,
+    SLOT_PAINT_TRIM,
+    SLOT_LIVERY,
+    SLOT_STICKER,
+];
+
+/// Canonicalizes installed vehicle `(slot_hash, item_hash)` parts: drops zero items, deduplicates
+/// by `item_hash`, orders [`PRIORITY_LOOK_SLOTS`] (paint & livery) first followed by deterministic
+/// `(slot, item)` order, and caps to [`MAX_VEHICLE_LOOKS_PARTS`].
+///
+/// Returns `(ordered_parts, complete)` where `complete` is `true` iff no valid parts were truncated.
+pub fn order_vehicle_looks_parts(
+    parts: impl IntoIterator<Item = (u32, u32)>,
+) -> (Vec<(u32, u32)>, bool) {
+    let mut all: Vec<(u32, u32)> = Vec::new();
+    for (slot, item) in parts {
+        if item != 0 && !all.iter().any(|&(_, i)| i == item) {
+            all.push((slot, item));
+        }
+    }
+    let rank = |slot: u32| {
+        PRIORITY_LOOK_SLOTS
+            .iter()
+            .position(|&s| s == slot)
+            .unwrap_or(PRIORITY_LOOK_SLOTS.len())
+    };
+    all.sort_by_key(|&(slot, item)| (rank(slot), slot, item));
+    let complete = all.len() <= MAX_VEHICLE_LOOKS_PARTS;
+    all.truncate(MAX_VEHICLE_LOOKS_PARTS);
+    (all, complete)
+}
+
 /// Vehicle visual mod kit, factory preset, and installed `(slot, item)` parts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VehicleLooks {
     pub kit: u32,
     pub preset: u32,
     pub parts: Vec<(u32, u32)>,
+    /// `true` when `parts` represents every fitted item on the vehicle (receiver may remove extras).
+    pub parts_complete: bool,
+    /// Optional extra bitmask when populated.
+    pub extras_mask: Option<u32>,
+    /// Optional quantized dirt level (`0..=255` -> `0.0..=1.0`) when populated.
+    pub dirt_level: Option<u8>,
+}
+
+impl Default for VehicleLooks {
+    fn default() -> Self {
+        Self {
+            kit: 0,
+            preset: 0,
+            parts: Vec::new(),
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        }
+    }
+}
+
+impl VehicleLooks {
+    /// Returns a canonically ordered, deduplicated, and capped copy suitable for equality checks
+    /// and wire serialization.
+    pub fn canonicalized(&self) -> Self {
+        let (parts, complete) = order_vehicle_looks_parts(self.parts.iter().copied());
+        Self {
+            kit: self.kit,
+            preset: self.preset,
+            parts,
+            parts_complete: self.parts_complete && complete,
+            extras_mask: self.extras_mask,
+            dirt_level: self.dirt_level,
+        }
+    }
+
+    /// Returns `true` when no kit, preset, parts, extras, or dirt are present.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.kit == 0
+            && self.preset == 0
+            && self.parts.is_empty()
+            && self.extras_mask.is_none()
+            && self.dirt_level.is_none()
+    }
+
+    /// Extracts `[primary, secondary, tertiary, trim, livery]` item hashes for diagnostic logging
+    /// (`0` when a slot has no fitted part).
+    pub fn paint_and_livery(&self) -> [u32; 5] {
+        const SLOTS: [u32; 5] = [
+            SLOT_PAINT_PRIMARY,
+            SLOT_PAINT_SECONDARY,
+            SLOT_PAINT_TERTIARY,
+            SLOT_PAINT_TRIM,
+            SLOT_LIVERY,
+        ];
+        SLOTS.map(|s| {
+            self.parts
+                .iter()
+                .find(|&&(slot, _)| slot == s)
+                .map_or(0, |&(_, item)| item)
+        })
+    }
 }
 
 /// Unified 4-state turn-signal / hazard indicator mode matching both the game's three

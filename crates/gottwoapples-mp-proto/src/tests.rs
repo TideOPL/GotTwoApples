@@ -486,6 +486,20 @@ fn all_reliable_event_types_roundtrip() {
                 },
             ],
         }),
+        EventPayload::VehicleLooks(VehicleLooksState {
+            net_id: 0x0001_0007,
+            version: 2,
+            model: 0x1122_3344_5566_7788,
+            kit: 0xAA00_0001,
+            preset: 0xBB00_0002,
+            flags: vlook_flag::PARTS_COMPLETE,
+            parts: vec![
+                VehicleLooksPart { slot_hash: 0x805D_8F10, item_hash: 0xCC00_0001 },
+                VehicleLooksPart { slot_hash: 0xFDB5_08CB, item_hash: 0xCC00_0002 },
+            ],
+            extras_mask: Some(0x0000_0005),
+            dirt_level: Some(64),
+        }),
     ];
 
     for (i, payload) in all_payloads.into_iter().enumerate() {
@@ -705,6 +719,30 @@ fn max_packet_sizes_never_exceed_1200_bytes() {
             event_seq: 2,
             sender_id: 1,
             payload: EventPayload::PedLooks(max_looks),
+        }],
+    }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case VehicleLooks event (MAX_VEHICLE_LOOKS_PARTS = 64 + extras + dirt)
+    let max_veh_looks = VehicleLooksState {
+        net_id: u32::MAX,
+        version: u32::MAX,
+        model: u64::MAX,
+        kit: 0x1234_5678,
+        preset: 0x9ABC_DEF0,
+        flags: vlook_flag::PARTS_COMPLETE,
+        parts: (1..=MAX_VEHICLE_LOOKS_PARTS as u32)
+            .map(|i| VehicleLooksPart { slot_hash: 0x5000 + i, item_hash: 0x6000 + i })
+            .collect(),
+        extras_mask: Some(0xFFFF_FFFF),
+        dirt_level: Some(255),
+    };
+    assert_eq!(max_veh_looks.payload_size(), MAX_VEHICLE_LOOKS_BYTES);
+    let raw = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+        events: vec![ReliableEvent {
+            event_seq: 3,
+            sender_id: 1,
+            payload: EventPayload::VehicleLooks(max_veh_looks),
         }],
     }));
     assert!(raw.len() <= MAX_PACKET_SIZE);
@@ -1277,4 +1315,140 @@ fn ped_looks_caps_clamping_and_unknown_future_events() {
         },
     ];
     let _ = roundtrip(Payload::ReliableEvents(ReliableEventsMsg { events: pair }));
+}
+
+#[test]
+fn vehicle_looks_caps_clamping_and_wire_validation() {
+    // 1. Over-cap VehicleLooksState is rejected on encode, and clamped() drops zeroes/dups,
+    //    truncates to MAX_VEHICLE_LOOKS_PARTS, and clears PARTS_COMPLETE when truncated.
+    let mut parts: Vec<VehicleLooksPart> = (0..=(MAX_VEHICLE_LOOKS_PARTS as u32 + 5))
+        .map(|i| VehicleLooksPart { slot_hash: 0x1000 + i, item_hash: i })
+        .collect();
+    parts.push(VehicleLooksPart { slot_hash: 0x9999, item_hash: 1 }); // duplicate item_hash
+    let over_cap = VehicleLooksState {
+        net_id: 0x0002_0001,
+        version: 4,
+        model: 0xABCD_EF01_2345_6789,
+        kit: 0x1111_2222,
+        preset: 0x3333_4444,
+        flags: vlook_flag::PARTS_COMPLETE,
+        parts,
+        extras_mask: None,
+        dirt_level: Some(128),
+    };
+    let pkt_over = Packet::new(
+        1,
+        0,
+        0,
+        0,
+        Payload::ReliableEvents(ReliableEventsMsg {
+            events: vec![ReliableEvent {
+                event_seq: 0,
+                sender_id: 2,
+                payload: EventPayload::VehicleLooks(over_cap.clone()),
+            }],
+        }),
+    );
+    assert_eq!(
+        pkt_over.encode().unwrap_err(),
+        EncodeError::TooManyItems { count: over_cap.parts.len(), max: MAX_VEHICLE_LOOKS_PARTS }
+    );
+
+    let clamped = over_cap.clamped();
+    assert_eq!(clamped.parts.len(), MAX_VEHICLE_LOOKS_PARTS);
+    assert!(!clamped.parts_complete(), "truncated clamped list must clear PARTS_COMPLETE");
+    assert!(clamped.parts.iter().all(|p| p.item_hash != 0));
+    let raw_clamped = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+        events: vec![ReliableEvent {
+            event_seq: 0,
+            sender_id: 2,
+            payload: EventPayload::VehicleLooks(clamped.clone()),
+        }],
+    }));
+    assert!(raw_clamped.len() <= MAX_PACKET_SIZE);
+
+    // 2. Crafted datagram claiming MAX_VEHICLE_LOOKS_PARTS + 1 parts fails decode cleanly.
+    // Offset: HEADER_SIZE(18) + n_events(1) + event_seq(2) + sender_id(2) + tag(1)
+    //         + net_id(4) + version(4) + model(8) + kit(4) + preset(4) + flags(1) = HEADER_SIZE + 31
+    let mut bad_count = raw_clamped.clone();
+    bad_count[HEADER_SIZE + 31] = (MAX_VEHICLE_LOOKS_PARTS + 1) as u8;
+    assert!(matches!(Packet::decode(&bad_count), Err(DecodeError::Malformed(_))));
+
+    // 3. Unknown flag bits fail both encode and decode.
+    let mut bad_flags_state = clamped.clone();
+    bad_flags_state.flags = 0x80;
+    let pkt_bad_flags = Packet::new(
+        1,
+        0,
+        0,
+        0,
+        Payload::ReliableEvents(ReliableEventsMsg {
+            events: vec![ReliableEvent {
+                event_seq: 0,
+                sender_id: 2,
+                payload: EventPayload::VehicleLooks(bad_flags_state),
+            }],
+        }),
+    );
+    assert!(matches!(pkt_bad_flags.encode(), Err(EncodeError::InvalidValue(_))));
+
+    let mut bad_wire_flags = raw_clamped.clone();
+    bad_wire_flags[HEADER_SIZE + 30] |= 0x80;
+    assert!(matches!(Packet::decode(&bad_wire_flags), Err(DecodeError::Malformed(_))));
+
+    // 4. Optional extras_mask & dirt_level roundtrip in every combination.
+    for (extras_mask, dirt_level) in [
+        (None, None),
+        (Some(0x0000_000F), None),
+        (None, Some(42)),
+        (Some(0x1234_5678), Some(255)),
+    ] {
+        let st = VehicleLooksState {
+            net_id: 0x1_0001,
+            version: 1,
+            model: 0xDEAD_BEEF_CAFE_BABE,
+            kit: 0xAAAA_0001,
+            preset: 0xBBBB_0002,
+            flags: vlook_flag::PARTS_COMPLETE,
+            parts: vec![VehicleLooksPart { slot_hash: 0x805D_8F10, item_hash: 0xCCCC_0003 }],
+            extras_mask,
+            dirt_level,
+        };
+        let raw = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+            events: vec![ReliableEvent {
+                event_seq: 0,
+                sender_id: 1,
+                payload: EventPayload::VehicleLooks(st.clone()),
+            }],
+        }));
+        assert_eq!(raw.len(), HEADER_SIZE + 1 + 4 + 1 + st.payload_size());
+    }
+
+    // 5. Capability bit VEHICLE_LOOKS is distinct from 1.0.1 bits (0..=5) and PED_LOOKS (bit 6),
+    //    and present in ALL_V3.
+    let pre_veh_looks_caps = caps::RELIABLE_EVENTS
+        | caps::TRAFFIC_REGISTRY
+        | caps::AIRCRAFT_SYNC
+        | caps::VEHICLE_RADIO
+        | caps::CHAT
+        | caps::WORLD_SYNC
+        | caps::PED_LOOKS;
+    assert_eq!(pre_veh_looks_caps & caps::VEHICLE_LOOKS, 0);
+    assert_ne!(caps::ALL_V3 & caps::VEHICLE_LOOKS, 0);
+
+    // 6. Unknown tag overlapping VEHICLE_LOOKS (tag 15) is rejected on encode.
+    let overlap_unk = Packet::new(
+        1,
+        0,
+        0,
+        0,
+        Payload::ReliableEvents(ReliableEventsMsg {
+            events: vec![ReliableEvent {
+                event_seq: 0,
+                sender_id: 1,
+                payload: EventPayload::Unknown { tag: 15, data: vec![1, 2] },
+            }],
+        }),
+    );
+    assert!(matches!(overlap_unk.encode(), Err(EncodeError::InvalidValue(_))));
 }

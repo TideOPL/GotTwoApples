@@ -54,8 +54,10 @@ pub use conn::{
 pub use events::{
     EventPayload, INITIAL_RTO_MS, MAX_CHAT_BYTES, MAX_EVENTS_PER_PACKET, MAX_PED_LOOKS_BYTES,
     MAX_PED_LOOKS_ITEMS, MAX_REORDER_WINDOW, MAX_RTO_MS, MAX_UNKNOWN_EVENT_BYTES,
-    MAX_WEAPON_FIRE_BATCH, MIN_RTO_MS, PedLooksItem, PedLooksState, ReliableChannel, ReliableEvent,
-    ReliableEventsMsg, WeaponFireEntry, WorldState, anim, is_seq_acked, wflag,
+    MAX_VEHICLE_LOOKS_BYTES, MAX_VEHICLE_LOOKS_PARTS, MAX_WEAPON_FIRE_BATCH, MIN_RTO_MS,
+    PedLooksItem, PedLooksState, ReliableChannel, ReliableEvent, ReliableEventsMsg,
+    VehicleLooksPart, VehicleLooksState, WeaponFireEntry, WorldState, anim, is_seq_acked,
+    vlook_flag, wflag,
 };
 pub use math::{
     BlendedMotion, MIN_SNAP_THRESHOLD_M, SNAP_THRESHOLD_SPEED_FACTOR, heading_diff_deg,
@@ -128,6 +130,8 @@ pub mod caps {
     pub const WORLD_SYNC: u32 = 1 << 5;
     /// Real-time player MetaPed outfit & clothing sync over the reliable channel.
     pub const PED_LOOKS: u32 = 1 << 6;
+    /// Real-time vehicle variant, livery, preset, and visual mod sync over the reliable channel.
+    pub const VEHICLE_LOOKS: u32 = 1 << 7;
     /// All capabilities supported by MP v3 (backward-compatible with 1.0.1 via capability bits).
     pub const ALL_V3: u32 = RELIABLE_EVENTS
         | TRAFFIC_REGISTRY
@@ -135,7 +139,8 @@ pub mod caps {
         | VEHICLE_RADIO
         | CHAT
         | WORLD_SYNC
-        | PED_LOOKS;
+        | PED_LOOKS
+        | VEHICLE_LOOKS;
 }
 
 /// Returns `true` if wrapping 16-bit sequence `a` is strictly newer than `b`.

@@ -32,8 +32,8 @@ use crate::vehicle::{
     RVA_VEH_GET_STEERING_FROM_COMP, RVA_VEH_GET_THROTTLE_FROM_COMP, RVA_VEH_PARKED_COMP,
     RVA_VEH_STEER_COMP, RemoteVehicleTarget, SeatOccupancy, VEH_ENGINE_RUNNING_BIT,
     VEH_LIGHT_DIRTY_BIT, VEH_SIREN_BITS, VehicleClass, VehicleControls, VehicleLightsRaw,
-    VehicleLooks, VehicleSnapshot, WireVehicleState, ci_key64, classify, ecs_comp, read_entity_id,
-    read_model_hash64, resolve_rva, vdoor, vflag,
+    VehicleLooks, VehicleSnapshot, WireVehicleState, ci_key64, classify, ecs_comp,
+    order_vehicle_looks_parts, read_entity_id, read_model_hash64, resolve_rva, vdoor, vflag,
 };
 
 /// Options controlling optional fields sampled by [`read_vehicle`].
@@ -751,11 +751,11 @@ pub fn read_vehicle_looks(
     if count > 256 {
         return None;
     }
-    let mut parts = Vec::with_capacity((count.min(64)) as usize);
+    let mut raw_parts = Vec::with_capacity(count as usize);
     if count > 0 {
         let arr = veh_read::<u64>((comp + off_arr) as usize)?;
         if (arr as usize) >= USER_MIN_ADDR {
-            for i in 0..u64::from(count.min(64)) {
+            for i in 0..u64::from(count) {
                 let Some(item) = veh_read::<u64>((arr + i * 8) as usize)
                     .filter(|&p| (p as usize) >= USER_MIN_ADDR)
                 else {
@@ -770,11 +770,19 @@ pub fn read_vehicle_looks(
                     .filter(|&d| (d as usize) >= USER_MIN_ADDR)
                     .and_then(|d| veh_read::<u32>((d + off_def_slot) as usize))
                     .unwrap_or(0);
-                parts.push((slot, hash));
+                raw_parts.push((slot, hash));
             }
         }
     }
-    Some(VehicleLooks { kit, preset, parts })
+    let (parts, parts_complete) = order_vehicle_looks_parts(raw_parts);
+    Some(VehicleLooks {
+        kit,
+        preset,
+        parts,
+        parts_complete,
+        extras_mask: None,
+        dirt_level: None,
+    })
 }
 
 /// Validates a raw driver seat byte read from `seat_list + 0x00` against `seat_count` (`0..=16`),

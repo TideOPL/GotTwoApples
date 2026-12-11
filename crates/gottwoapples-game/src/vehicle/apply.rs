@@ -34,9 +34,11 @@ use crate::vehicle::{
     CI_KEY_STEERING, CI_KEY_THROTTLE, CI_KEY_YAW, CiValue, DriverInputs, IndicatorMode,
     LIGHT_HASH_HAZARD, LIGHT_HASH_HIGH_BEAMS, LIGHT_HASH_INDICATOR_LEFT,
     LIGHT_HASH_INDICATOR_RIGHT, MAX_SIREN_STATE, OFF_VEH_ENGINE_RUNNING, OFF_VEH_LIGHT_REQUEST,
-    OFF_VEH_LIGHT_STATE, ROAD_CI_KEYS, RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP,
-    RVA_GET_VEH_FUEL_COMP, RVA_GET_VEH_MOD_COMP, RVA_SET_ENTITY_ANGULAR_VELOCITY_H,
-    RVA_VEH_ADD_MOD_ITEM_NATIVE, RVA_VEH_APPLY_PRESET_NATIVE, RVA_VEH_CI_STORE, RVA_VEH_DOOR_OPEN,
+    OFF_VEH_LIGHT_STATE, ROAD_CI_KEYS, RVA_GET_MODEL_ID_FROM_HASH64, RVA_GET_VEH_DIRT_COMP,
+    RVA_GET_VEH_DOOR_LOCK_COMP, RVA_GET_VEH_ENGINE_COMP, RVA_GET_VEH_FUEL_COMP,
+    RVA_GET_VEH_MOD_COMP, RVA_IS_MODEL_LOADED_BY_ID, RVA_SET_ENTITY_ANGULAR_VELOCITY_H,
+    RVA_SET_VEH_DIRT_LEVEL, RVA_VEH_ADD_MOD_ITEM_NATIVE, RVA_VEH_APPLY_PRESET_NATIVE,
+    RVA_VEH_CI_STORE, RVA_VEH_DOOR_OPEN,
     RVA_VEH_DOOR_SHUT_DIRECT, RVA_VEH_KEEP_ENGINE_ON_ABANDONED_H, RVA_VEH_PLAY_HORN_FOR_DURATION_H,
     RVA_VEH_REMOVE_MOD_ITEM_NATIVE, RVA_VEH_SET_BODY_HEALTH_H, RVA_VEH_SET_BRAKE_H,
     RVA_VEH_SET_BRAKE_LIGHTS_H, RVA_VEH_SET_CI_ENABLED_H, RVA_VEH_SET_CI_FLOAT_H,
@@ -1848,6 +1850,362 @@ pub fn apply_vehicle_status(
     report
 }
 
+/// Pure change plan produced by [`plan_vehicle_looks_fit`] describing what needs to change on
+/// a remote vehicle copy so its mod kit, preset, livery, paint, light bar, and parts match `want`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VehicleLooksFitPlan {
+    /// Factory preset to apply FIRST via `veh_apply_preset_native` (sets kit + preset + tags +
+    /// preset items such as police light bar & agency livery).
+    pub preset: Option<u32>,
+    /// Mod item hashes missing on the copy (each replaces whatever is currently in its slot).
+    pub add: Vec<u32>,
+    /// Mod item hashes installed on the copy in slots `want` has nothing in (only populated when
+    /// `!keep_extra && want.parts_complete`).
+    pub remove: Vec<u32>,
+}
+
+impl VehicleLooksFitPlan {
+    /// Returns `true` when no preset change, additions, or removals are needed.
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        self.preset.is_none() && self.add.is_empty() && self.remove.is_empty()
+    }
+}
+
+/// Computes the exact preset/add/remove diff needed to make `have` match `want`.
+///
+/// - `add` preserves `want.parts` order (paint & livery first) and skips zero or already-fitted
+///   items.
+/// - `remove` only removes items when `!keep_extra && want.parts_complete` and skips items whose
+///   non-zero slot will already be overwritten by an item in `want.parts`.
+/// - `preset` is scheduled when `want.preset != 0 && want.preset != have.preset` and either
+///   parts differ, `want.parts` is empty, or the kit differs (`want.kit != 0 && want.kit != have.kit`).
+pub fn plan_vehicle_looks_fit(
+    want: &VehicleLooks,
+    have: &VehicleLooks,
+    keep_extra: bool,
+) -> VehicleLooksFitPlan {
+    let mut add = Vec::new();
+    for &(_, item) in &want.parts {
+        if item != 0 && !have.parts.iter().any(|&(_, i)| i == item) && !add.contains(&item) {
+            add.push(item);
+        }
+    }
+    let mut remove = Vec::new();
+    if !keep_extra && want.parts_complete {
+        for &(slot, item) in &have.parts {
+            let wanted = want
+                .parts
+                .iter()
+                .any(|&(s, i)| i == item || (slot != 0 && s == slot));
+            if item != 0 && !wanted && !remove.contains(&item) {
+                remove.push(item);
+            }
+        }
+    }
+    let kit_differs = want.kit != 0 && want.kit != have.kit;
+    let preset = if want.preset != 0
+        && want.preset != have.preset
+        && (!add.is_empty() || !remove.is_empty() || want.parts.is_empty() || kit_differs)
+    {
+        Some(want.preset)
+    } else {
+        None
+    };
+    VehicleLooksFitPlan { preset, add, remove }
+}
+
+/// Detailed result of one [`apply_vehicle_looks_detailed`] pass on a live road vehicle copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleLooksApplyReport {
+    /// Resolved `CVehicleModComp*` pointer.
+    pub comp: u64,
+    pub kit_before: u32,
+    pub kit_after: u32,
+    pub preset_before: u32,
+    pub preset_after: u32,
+    /// `true` if `veh_apply_preset_native` was invoked during this pass.
+    pub preset_applied: bool,
+    /// `true` if a preset change was planned but `veh_apply_preset_native` RVA was `0`.
+    pub preset_rva_missing: bool,
+    /// Number of mod items accepted (`ret != 0`) by `veh_add_mod_item_native`.
+    pub items_added: usize,
+    /// Number of mod items rejected (`ret == 0`) by `veh_add_mod_item_native`.
+    pub items_add_failed: usize,
+    /// Number of extra mod items accepted (`ret != 0`) by `veh_remove_mod_item_native`.
+    pub items_removed: usize,
+    /// Number of extra mod items rejected (`ret == 0`) by `veh_remove_mod_item_native`.
+    pub items_remove_failed: usize,
+    /// `true` if removals were planned but `veh_remove_mod_item_native` RVA was `0`.
+    pub remove_rva_missing: bool,
+    /// `true` if optional `dirt_level` was applied via `set_veh_dirt_level`.
+    pub dirt_applied: bool,
+    /// Post-pass readback count of missing items still not fitted.
+    pub remaining_missing: usize,
+    /// Post-pass readback count of extra items still present.
+    pub remaining_extra: usize,
+    /// `true` when post-pass readback confirms zero missing and zero extra items.
+    pub converged: bool,
+}
+
+impl VehicleLooksApplyReport {
+    /// Returns `true` if any preset, mod item, or dirt change was executed this pass.
+    #[inline]
+    pub const fn mutated_vehicle(&self) -> bool {
+        self.preset_applied || self.items_added > 0 || self.items_removed > 0 || self.dirt_applied
+    }
+
+    /// Returns `true` if any RVA was missing or any add/remove call failed or remained unapplied.
+    #[inline]
+    pub const fn has_failures(&self) -> bool {
+        self.preset_rva_missing
+            || self.remove_rva_missing
+            || self.items_add_failed > 0
+            || self.items_remove_failed > 0
+            || !self.converged
+    }
+}
+
+/// Outcome returned by [`apply_vehicle_looks_detailed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleLooksApplyOutcome {
+    /// Terminal skip (non-road class, invalid entity, or required RVAs unavailable).
+    Skipped(&'static str),
+    /// Copy is not ready yet (model still streaming, draw handler missing, or mod component null).
+    NotReady {
+        model_loaded: bool,
+        has_draw_handler: bool,
+        has_mod_comp: bool,
+    },
+    /// Attempted apply (or confirmed already converged) against the live mod component.
+    Applied(VehicleLooksApplyReport),
+}
+
+/// Checks whether `model_hash64` is currently resident in memory via `get_model_id_from_hash64`
+/// (`0x000BF810`) + `is_model_loaded_by_id` (`0x005F30E0`).
+///
+/// If either RVA is explicitly disabled (`0`), returns `true` so downstream draw-handler and
+/// mod-component readiness checks still gate safely without locking out.
+pub fn is_vehicle_model_loaded(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    model_hash64: u64,
+) -> bool {
+    if base == 0 || model_hash64 == 0 {
+        return false;
+    }
+    let fn_get_id = resolve_rva(rvas, "get_model_id_from_hash64", RVA_GET_MODEL_ID_FROM_HASH64);
+    let fn_loaded = resolve_rva(rvas, "is_model_loaded_by_id", RVA_IS_MODEL_LOADED_BY_ID);
+    if fn_get_id == 0 || fn_loaded == 0 {
+        return true;
+    }
+    // SAFETY: verified 3-arg `get_model_id_from_hash64(u64, *mut u32, u32)` on game thread.
+    let get_id: extern "system" fn(u64, *mut u32, u32) =
+        unsafe { core::mem::transmute((base + fn_get_id) as usize) };
+    let mut model_id: u32 = 0x3F_FFFF;
+    get_id(model_hash64, &mut model_id, 0);
+    if (model_id & 0x3F_FFFF) == 0x3F_FFFF {
+        return false;
+    }
+    // SAFETY: verified 1-arg `is_model_loaded_by_id(u32 fw_model_id) -> u8` on game thread.
+    let is_loaded: extern "system" fn(u32) -> u8 =
+        unsafe { core::mem::transmute((base + fn_loaded) as usize) };
+    is_loaded(model_id) != 0
+}
+
+/// Applies mod-kit preset, fitted parts (paint, livery, light bar, body/visual mods), and
+/// optional dirt level to a live road vehicle copy once its model, draw handler, and mod
+/// component have loaded.
+///
+/// Strictly gated on [`VehicleClass::is_road_or_bike`] (S4 Part A Rank 5 fix 2) and guarded on
+/// non-null `get_veh_mod_comp` (`docs/research/looks/NOTES.md` E4/E5/E15).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_vehicle_looks_detailed(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    veh_slab: Option<&PoolSlab>,
+    veh: u64,
+    model_hash64: u64,
+    want: &VehicleLooks,
+    keep_extra: bool,
+) -> VehicleLooksApplyOutcome {
+    if base == 0 || (veh as usize) < USER_MIN_ADDR {
+        return VehicleLooksApplyOutcome::Skipped("invalid base or vehicle pointer");
+    }
+    if !classify(veh, veh_slab, rvas).is_road_or_bike() {
+        return VehicleLooksApplyOutcome::Skipped("non-road vehicle class");
+    }
+    let fn_mod_comp = resolve_rva(rvas, "get_veh_mod_comp", RVA_GET_VEH_MOD_COMP);
+    if fn_mod_comp == 0 {
+        return VehicleLooksApplyOutcome::Skipped("get_veh_mod_comp RVA unavailable");
+    }
+    let fn_add = resolve_rva(rvas, "veh_add_mod_item_native", RVA_VEH_ADD_MOD_ITEM_NATIVE);
+    if fn_add == 0 {
+        return VehicleLooksApplyOutcome::Skipped("veh_add_mod_item_native RVA unavailable");
+    }
+
+    // Apply only after the copy model, draw handler, and mod component are loaded.
+    let model_loaded =
+        model_hash64 == 0 || is_vehicle_model_loaded(gt, base, rvas, model_hash64);
+    let has_draw_handler = if rvas.entity_draw_handler != 0 {
+        let dh_off = rvas.entity_draw_handler as usize;
+        let dh = match veh_slab {
+            Some(s) => s.read_field_in_entity::<u64>(veh as usize, dh_off),
+            None => (veh as usize).checked_add(dh_off).and_then(veh_read::<u64>),
+        };
+        dh.is_some_and(|p| (p as usize) >= USER_MIN_ADDR)
+    } else {
+        true
+    };
+    let comp = ecs_comp(gt, base, rvas, fn_mod_comp, veh_slab, veh);
+    let has_mod_comp = comp.is_some();
+    if !model_loaded || !has_draw_handler || !has_mod_comp {
+        return VehicleLooksApplyOutcome::NotReady {
+            model_loaded,
+            has_draw_handler,
+            has_mod_comp,
+        };
+    }
+    let comp_ptr = comp.unwrap_or(0);
+
+    let Some(h) = get_script_handle(gt, base, rvas, veh) else {
+        return VehicleLooksApplyOutcome::NotReady {
+            model_loaded,
+            has_draw_handler,
+            has_mod_comp,
+        };
+    };
+    let Some(mut have) = read_vehicle_looks(gt, base, rvas, veh_slab, veh) else {
+        return VehicleLooksApplyOutcome::NotReady {
+            model_loaded,
+            has_draw_handler,
+            has_mod_comp,
+        };
+    };
+
+    let mut report = VehicleLooksApplyReport {
+        comp: comp_ptr,
+        kit_before: have.kit,
+        kit_after: have.kit,
+        preset_before: have.preset,
+        preset_after: have.preset,
+        ..VehicleLooksApplyReport::default()
+    };
+
+    let mut plan = plan_vehicle_looks_fit(want, &have, keep_extra);
+    if plan.is_done() && want.dirt_level.is_none() {
+        report.converged = true;
+        return VehicleLooksApplyOutcome::Applied(report);
+    }
+
+    // 1. Preset first: sets kit (+0x2E0), preset (+0x2E4), kit tags (+0x680 incl. "police"),
+    //    removes non-preset items, and fits preset items (e.g. cop light bar + livery).
+    if let Some(preset) = plan.preset {
+        let fn_preset = resolve_rva(
+            rvas,
+            "veh_apply_preset_native",
+            RVA_VEH_APPLY_PRESET_NATIVE,
+        );
+        if fn_preset == 0 {
+            report.preset_rva_missing = true;
+        } else {
+            // SAFETY: verified 2-arg `_APPLY_VEHICLE_PRESET_BY_HASH` inner `(&ScriptHandle, u32)`;
+            // mod component verified non-null on this tick (`docs/research/looks/NOTES.md` E14/E15).
+            let apply_preset: extern "system" fn(*const ScriptHandle, u32) =
+                unsafe { core::mem::transmute((base + fn_preset) as usize) };
+            apply_preset(&h, preset);
+            report.preset_applied = true;
+
+            // Re-check component and re-read fitted items after the preset changed them.
+            if ecs_comp(gt, base, rvas, fn_mod_comp, veh_slab, veh).is_none() {
+                return VehicleLooksApplyOutcome::NotReady {
+                    model_loaded,
+                    has_draw_handler,
+                    has_mod_comp: false,
+                };
+            }
+            if let Some(updated) = read_vehicle_looks(gt, base, rvas, veh_slab, veh) {
+                have = updated;
+                report.kit_after = have.kit;
+                report.preset_after = have.preset;
+                plan = plan_vehicle_looks_fit(want, &have, keep_extra);
+            }
+        }
+    }
+
+    // 2. Fit missing mod items (each replaces whatever was previously in its slot).
+    if !plan.add.is_empty() {
+        // SAFETY: verified 2-arg `_ADD_MOD_ITEM_TO_VEHICLE` inner `(&ScriptHandle, u32) -> u8`;
+        // mod component verified non-null on this tick (`docs/research/looks/NOTES.md` E4/E8/E9).
+        let add_mod: extern "system" fn(*const ScriptHandle, u32) -> u8 =
+            unsafe { core::mem::transmute((base + fn_add) as usize) };
+        for &item in &plan.add {
+            if add_mod(&h, item) != 0 {
+                report.items_added += 1;
+            } else {
+                report.items_add_failed += 1;
+            }
+        }
+    }
+
+    // 3. Remove extra mod items the original car does not have (only when `!keep_extra && complete`).
+    if !plan.remove.is_empty() {
+        let fn_rem = resolve_rva(
+            rvas,
+            "veh_remove_mod_item_native",
+            RVA_VEH_REMOVE_MOD_ITEM_NATIVE,
+        );
+        if fn_rem == 0 {
+            report.remove_rva_missing = true;
+        } else {
+            // SAFETY: verified 2-arg `_REMOVE_MOD_ITEM_FROM_VEHICLE` inner `(&ScriptHandle, u32) -> u8`.
+            let rem_mod: extern "system" fn(*const ScriptHandle, u32) -> u8 =
+                unsafe { core::mem::transmute((base + fn_rem) as usize) };
+            for &item in &plan.remove {
+                if rem_mod(&h, item) != 0 {
+                    report.items_removed += 1;
+                } else {
+                    report.items_remove_failed += 1;
+                }
+            }
+        }
+    }
+
+    // 4. Optional dirt level (`0..=255` -> `0.0..=1.0`) when supplied.
+    if let Some(dirt_u8) = want.dirt_level {
+        let fn_dirt_comp = resolve_rva(rvas, "get_veh_dirt_comp", RVA_GET_VEH_DIRT_COMP);
+        let fn_set_dirt = resolve_rva(rvas, "set_veh_dirt_level", RVA_SET_VEH_DIRT_LEVEL);
+        if fn_dirt_comp != 0
+            && fn_set_dirt != 0
+            && let Some(dirt_comp) = ecs_comp(gt, base, rvas, fn_dirt_comp, veh_slab, veh)
+        {
+            // SAFETY: verified 6-arg `SetVehDirtLevel(comp, f32 0..1, 2, 0, 1u8, 0u64)`.
+            let set_dirt: extern "system" fn(u64, f32, u32, u32, u8, u64) =
+                unsafe { core::mem::transmute((base + fn_set_dirt) as usize) };
+            set_dirt(dirt_comp, (f32::from(dirt_u8) / 255.0).clamp(0.0, 1.0), 2, 0, 1, 0);
+            report.dirt_applied = true;
+        }
+    }
+
+    // 5. Post-apply readback to verify convergence and report any remaining gaps.
+    if let Some(after) = read_vehicle_looks(gt, base, rvas, veh_slab, veh) {
+        report.kit_after = after.kit;
+        report.preset_after = after.preset;
+        let rem_plan = plan_vehicle_looks_fit(want, &after, keep_extra);
+        report.remaining_missing = rem_plan.add.len();
+        report.remaining_extra = rem_plan.remove.len();
+        report.converged = rem_plan.add.is_empty() && rem_plan.remove.is_empty();
+    } else {
+        report.remaining_missing = plan.add.len();
+        report.remaining_extra = plan.remove.len();
+        report.converged = false;
+    }
+
+    VehicleLooksApplyOutcome::Applied(report)
+}
+
 /// Applies mod-kit preset and parts (`VehicleLooks`) to a road vehicle copy.
 ///
 /// Strictly gated on [`VehicleClass::is_road_or_bike`] (S4 Part A Rank 5 fix 2)
@@ -1861,88 +2219,10 @@ pub fn apply_vehicle_looks(
     want: &VehicleLooks,
     keep_extra: bool,
 ) -> bool {
-    if base == 0 || !classify(veh, veh_slab, rvas).is_road_or_bike() {
-        return false;
-    }
-    let fn_mod_comp = resolve_rva(rvas, "get_veh_mod_comp", RVA_GET_VEH_MOD_COMP);
-    let fn_add = resolve_rva(rvas, "veh_add_mod_item_native", RVA_VEH_ADD_MOD_ITEM_NATIVE);
-    if fn_mod_comp == 0 || fn_add == 0 {
-        return false;
-    }
-    if ecs_comp(gt, base, rvas, fn_mod_comp, veh_slab, veh).is_none() {
-        return false;
-    }
-    let Some(h) = get_script_handle(gt, base, rvas, veh) else {
-        return false;
-    };
-    let Some(mut have) = read_vehicle_looks(gt, base, rvas, veh_slab, veh) else {
-        return false;
-    };
-
-    let diff_needed = |cur: &VehicleLooks| -> (Vec<u32>, Vec<u32>) {
-        let mut add = Vec::new();
-        for &(_, item) in &want.parts {
-            if item != 0 && !cur.parts.iter().any(|&(_, i)| i == item) && !add.contains(&item) {
-                add.push(item);
-            }
-        }
-        let mut remove = Vec::new();
-        if !keep_extra {
-            for &(slot, item) in &cur.parts {
-                let wanted = want
-                    .parts
-                    .iter()
-                    .any(|&(s, i)| i == item || (slot != 0 && s == slot));
-                if item != 0 && !wanted && !remove.contains(&item) {
-                    remove.push(item);
-                }
-            }
-        }
-        (add, remove)
-    };
-
-    let (mut add, mut remove) = diff_needed(&have);
-    if add.is_empty() && remove.is_empty() {
-        return true;
-    }
-
-    if want.preset != 0 && want.preset != have.preset {
-        let fn_preset = resolve_rva(
-            rvas,
-            "veh_apply_preset_native",
-            RVA_VEH_APPLY_PRESET_NATIVE,
-        );
-        if fn_preset != 0 {
-            let apply_preset: extern "system" fn(*const ScriptHandle, u32) =
-                unsafe { core::mem::transmute((base + fn_preset) as usize) };
-            apply_preset(&h, want.preset);
-            if let Some(updated) = read_vehicle_looks(gt, base, rvas, veh_slab, veh) {
-                have = updated;
-                (add, remove) = diff_needed(&have);
-            }
-        }
-    }
-
-    let add_mod: extern "system" fn(*const ScriptHandle, u32) -> u8 =
-        unsafe { core::mem::transmute((base + fn_add) as usize) };
-    for &item in &add {
-        let _ = add_mod(&h, item);
-    }
-
-    let fn_rem = resolve_rva(
-        rvas,
-        "veh_remove_mod_item_native",
-        RVA_VEH_REMOVE_MOD_ITEM_NATIVE,
-    );
-    if fn_rem != 0 {
-        let rem_mod: extern "system" fn(*const ScriptHandle, u32) -> u8 =
-            unsafe { core::mem::transmute((base + fn_rem) as usize) };
-        for &item in &remove {
-            let _ = rem_mod(&h, item);
-        }
-    }
-
-    add.is_empty() && remove.is_empty()
+    matches!(
+        apply_vehicle_looks_detailed(gt, base, rvas, veh_slab, veh, 0, want, keep_extra),
+        VehicleLooksApplyOutcome::Applied(r) if r.converged
+    )
 }
 
 #[cfg(test)]
@@ -2299,5 +2579,74 @@ mod tests {
             Some(IndicatorMode::Off)
         );
         assert_eq!(ind.step(IndicatorMode::Off, Some(IndicatorMode::Off), 950.0), None);
+    }
+
+    #[test]
+    fn vehicle_looks_fit_plan_handles_cop_presets_mod_diffs_and_truncation() {
+        use crate::vehicle::{
+            MAX_VEHICLE_LOOKS_PARTS, SLOT_LIVERY, SLOT_PAINT_PRIMARY, SLOT_WINDOWS_TINT,
+            order_vehicle_looks_parts,
+        };
+
+        // 1. Cop car copy spawned with default preset (no lightbar / no livery) vs owner's
+        //    agency cop car (preset + lightbar + livery + paint).
+        let cop_want = VehicleLooks {
+            kit: 0x0010_C090,
+            preset: 0x0020_C091,
+            parts: vec![
+                (SLOT_PAINT_PRIMARY, 0xAAAA_0001),
+                (SLOT_LIVERY, 0xAAAA_0002),
+                (0xBC96_A7E5, 0xAAAA_0003), // Roof / lightbar
+            ],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        let default_copy = VehicleLooks {
+            kit: 0x0010_0001,
+            preset: 0x0020_0001,
+            parts: vec![
+                (SLOT_PAINT_PRIMARY, 0x1111_0001), // same slot -> replaced by add, NOT removed
+                (0x8CB8_1681, 0x1111_0099),        // extra spoiler not on cop car -> removed
+            ],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        let plan = plan_vehicle_looks_fit(&cop_want, &default_copy, false);
+        assert_eq!(plan.preset, Some(0x0020_C091));
+        assert_eq!(plan.add, vec![0xAAAA_0001, 0xAAAA_0002, 0xAAAA_0003]);
+        assert_eq!(plan.remove, vec![0x1111_0099]);
+        assert!(!plan.is_done());
+
+        // 2. Once copy matches all parts and preset -> plan is completely done (zero writes!).
+        let converged = plan_vehicle_looks_fit(&cop_want, &cop_want, false);
+        assert!(converged.is_done());
+        assert_eq!(converged.preset, None);
+
+        // 3. Truncated looks (`parts_complete == false`) or `keep_extra == true` NEVER removes
+        //    extra parts on the copy, only adds missing ones.
+        let mut partial = cop_want.clone();
+        partial.parts_complete = false;
+        let partial_plan = plan_vehicle_looks_fit(&partial, &default_copy, false);
+        assert!(partial_plan.remove.is_empty());
+        assert_eq!(partial_plan.add, vec![0xAAAA_0001, 0xAAAA_0002, 0xAAAA_0003]);
+
+        let keep_plan = plan_vehicle_looks_fit(&cop_want, &default_copy, true);
+        assert!(keep_plan.remove.is_empty());
+
+        // 4. Priority ordering puts paint & livery first even when > MAX_VEHICLE_LOOKS_PARTS.
+        let mut raw: Vec<(u32, u32)> = (1..=(MAX_VEHICLE_LOOKS_PARTS as u32 + 4))
+            .map(|i| (0x1000 + i, 0x2000 + i))
+            .collect();
+        raw.push((SLOT_LIVERY, 0x9999_0002));
+        raw.push((SLOT_PAINT_PRIMARY, 0x9999_0001));
+        raw.push((SLOT_WINDOWS_TINT, 0)); // zero item stripped
+        raw.push((SLOT_LIVERY, 0x9999_0002)); // duplicate item stripped
+        let (ordered, complete) = order_vehicle_looks_parts(raw);
+        assert!(!complete);
+        assert_eq!(ordered.len(), MAX_VEHICLE_LOOKS_PARTS);
+        assert_eq!(ordered[0], (SLOT_PAINT_PRIMARY, 0x9999_0001));
+        assert_eq!(ordered[1], (SLOT_LIVERY, 0x9999_0002));
     }
 }

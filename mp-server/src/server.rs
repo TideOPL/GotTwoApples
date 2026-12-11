@@ -13,8 +13,8 @@ use gottwoapples_mp_proto::{
     Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, EventPayload, Header, Hello,
     InfoRequest, InfoResponse, MAX_REASON_BYTES, MP_VERSION, PROTO_VERSION, Packet, PacketType,
     Payload, PedLooksState, Ping, PlayerState, PlayerStateMsg, Pong, Refuse, RefuseReason,
-    ReliableChannel, ReliableEventsMsg, VehicleState, Welcome, WorldState, caps, seq_newer,
-    version_mismatch_message,
+    ReliableChannel, ReliableEventsMsg, VehicleLooksState, VehicleState, Welcome, WorldState, caps,
+    seq_newer, version_mismatch_message,
 };
 
 use crate::config::{Config, sanitize_player_name, truncate_utf8};
@@ -28,6 +28,8 @@ pub type Datagram = (SocketAddr, Vec<u8>);
 
 /// Minimum interval between version-mismatch refusal packets to the same address.
 const REFUSAL_COOLDOWN: Duration = Duration::from_millis(250);
+/// Hard cap on cached [`VehicleLooksState`] entries kept by the server for late joiners.
+const MAX_CACHED_VEHICLE_LOOKS: usize = 128;
 
 /// Public server metadata snapshot returned by [`Server::info`] and [`crate::ServerHandle::info`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +95,9 @@ pub struct Server {
     tunnel_url: Option<String>,
     /// Last reliable `World` event received from the session host, sent to late joiners.
     last_world: Option<(u16, WorldState)>,
+    /// Latest versioned [`VehicleLooksState`] per vehicle `net_id`, keyed by `net_id` with
+    /// `(owner_id, state)`, replayed to late joiners that negotiate [`caps::VEHICLE_LOOKS`].
+    vehicle_looks: HashMap<u32, (u16, VehicleLooksState)>,
 }
 
 impl Server {
@@ -115,6 +120,7 @@ impl Server {
             ws_port: None,
             tunnel_url: None,
             last_world: None,
+            vehicle_looks: HashMap::new(),
         }
     }
 
@@ -474,6 +480,13 @@ impl Server {
             .iter()
             .filter_map(|c| c.last_looks.clone().map(|l| (c.id, l)))
             .collect();
+        let mut existing_veh_looks: Vec<(u16, VehicleLooksState)> = self
+            .vehicle_looks
+            .values()
+            .filter(|(owner, _)| self.clients.iter().any(|c| c.id == *owner))
+            .cloned()
+            .collect();
+        existing_veh_looks.sort_by_key(|(owner, l)| (*owner, l.net_id));
 
         self.clients.push(Client {
             id,
@@ -549,6 +562,14 @@ impl Server {
                 self.clients[new_idx]
                     .reliable
                     .enqueue(pid, EventPayload::PedLooks(looks));
+                flush_new = true;
+            }
+        }
+        if (negotiated_caps & caps::VEHICLE_LOOKS) != 0 {
+            for (owner_id, vlooks) in existing_veh_looks {
+                self.clients[new_idx]
+                    .reliable
+                    .enqueue(owner_id, EventPayload::VehicleLooks(vlooks));
                 flush_new = true;
             }
         }
@@ -840,6 +861,26 @@ impl Server {
                     if should_update {
                         self.clients[idx].last_looks = Some(looks.clone());
                     }
+                } else if let EventPayload::VehicleLooks(ref vlooks) = ev.payload
+                    && vlooks.net_id != 0
+                {
+                    let should_update = self.vehicle_looks.get(&vlooks.net_id).is_none_or(
+                        |(prev_owner, prev)| {
+                            *prev_owner != sender_id
+                                || vlooks.model != prev.model
+                                || vlooks.version >= prev.version
+                        },
+                    );
+                    if should_update {
+                        if self.vehicle_looks.len() >= MAX_CACHED_VEHICLE_LOOKS
+                            && !self.vehicle_looks.contains_key(&vlooks.net_id)
+                            && let Some(&evict_id) = self.vehicle_looks.keys().next()
+                        {
+                            self.vehicle_looks.remove(&evict_id);
+                        }
+                        self.vehicle_looks
+                            .insert(vlooks.net_id, (sender_id, vlooks.clone()));
+                    }
                 }
             }
             if self.host_player_id() == Some(sender_id) {
@@ -859,6 +900,12 @@ impl Server {
                         && (self.clients[i].caps & caps::PED_LOOKS) == 0
                     {
                         // Do not send tag 14 to legacy 1.0.1 clients that did not negotiate PED_LOOKS.
+                        continue;
+                    }
+                    if matches!(ev.payload, EventPayload::VehicleLooks(_))
+                        && (self.clients[i].caps & caps::VEHICLE_LOOKS) == 0
+                    {
+                        // Do not send tag 15 to legacy 1.0.1 / pre-VEHICLE_LOOKS clients.
                         continue;
                     }
                     // Stamp authoritative non-zero sender_id; per-recipient ReliableChannel
@@ -989,6 +1036,7 @@ impl Server {
         if self.last_world.is_some_and(|(sid, _)| sid == leaving.id) {
             self.last_world = None;
         }
+        self.vehicle_looks.retain(|_, (owner, _)| *owner != leaving.id);
         let now_ms = self.server_time_ms_u64(now);
 
         self.cfg.logger.info(format!(
@@ -1192,6 +1240,7 @@ impl Server {
         self.clients.clear();
         self.registry.clear();
         self.last_world = None;
+        self.vehicle_looks.clear();
         out
     }
 }
@@ -1736,5 +1785,203 @@ mod tests {
             .flatten()
             .any(|ev| ev.sender_id == alice_id && matches!(ev.payload, EventPayload::PedLooks(_)));
         assert!(!frank_has_alice_looks, "departed player's cached looks must be dropped");
+    }
+
+    #[test]
+    fn vehicle_looks_relays_caches_for_late_joiners_and_skips_legacy_clients() {
+        use gottwoapples_mp_proto::{
+            ReliableEvent, VehicleLooksPart, VehicleLooksState, vlook_flag,
+        };
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        // Alice (modern), LegacyBob (1.0.1/beta caps without VEHICLE_LOOKS), and ModernCarol join.
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        let legacy_caps = caps::ALL_V3 & !caps::VEHICLE_LOOKS;
+        let legacy_hello = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 2,
+                mp_version: "1.0.1".into(),
+                player_name: "LegacyBob".into(),
+                caps: legacy_caps,
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &legacy_hello, t0 + Duration::from_millis(5));
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "ModernCarol"), t0 + Duration::from_millis(10));
+
+        let alice_id = srv.clients[0].id;
+        let car_net_id = (u32::from(alice_id) << 16) | 1;
+
+        let cop_v1 = VehicleLooksState {
+            net_id: car_net_id,
+            version: 1,
+            model: 0xC09C_A200_0000_0001,
+            kit: 0x0010_0001,
+            preset: 0x0020_0001,
+            flags: vlook_flag::PARTS_COMPLETE,
+            parts: vec![
+                VehicleLooksPart { slot_hash: 0x805D_8F10, item_hash: 0xAAAA_0001 },
+                VehicleLooksPart { slot_hash: 0xBC96_A7E5, item_hash: 0xBBBB_0001 },
+            ],
+            extras_mask: None,
+            dirt_level: None,
+        };
+        let cop_v2 = VehicleLooksState {
+            version: 2,
+            preset: 0x0020_0002,
+            parts: vec![
+                VehicleLooksPart { slot_hash: 0x805D_8F10, item_hash: 0xAAAA_0002 },
+                VehicleLooksPart { slot_hash: 0xBC96_A7E5, item_hash: 0xBBBB_0002 },
+            ],
+            ..cop_v1.clone()
+        };
+
+        let send_vlooks = |seq: u16, ev_seq: u16, looks: VehicleLooksState| {
+            Packet::new(
+                seq,
+                0,
+                0,
+                100 + u32::from(seq),
+                Payload::ReliableEvents(ReliableEventsMsg {
+                    events: vec![ReliableEvent {
+                        event_seq: ev_seq,
+                        sender_id: 0,
+                        payload: EventPayload::VehicleLooks(looks),
+                    }],
+                }),
+            )
+            .encode()
+            .unwrap()
+        };
+
+        // Alice sends cop_v1 -> ModernCarol receives it with sender_id == alice_id; LegacyBob does NOT.
+        let out1 = srv.on_datagram(
+            addr(1),
+            &send_vlooks(2, 0, cop_v1.clone()),
+            t0 + Duration::from_millis(20),
+        );
+        let carol_evs: Vec<_> = decode_for(&out1, addr(3))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(carol_evs.len(), 1);
+        assert_eq!(carol_evs[0].sender_id, alice_id);
+        assert_eq!(carol_evs[0].payload, EventPayload::VehicleLooks(cop_v1.clone()));
+
+        let legacy_bob_got_vlooks = decode_for(&out1, addr(2))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::VehicleLooks(_)));
+        assert!(
+            !legacy_bob_got_vlooks,
+            "legacy client without VEHICLE_LOOKS must never receive tag 15"
+        );
+
+        // Alice sends v2, then stale v1 -> cache keeps v2.
+        let _ = srv.on_datagram(
+            addr(1),
+            &send_vlooks(3, 1, cop_v2.clone()),
+            t0 + Duration::from_millis(30),
+        );
+        let _ = srv.on_datagram(
+            addr(1),
+            &send_vlooks(4, 2, cop_v1),
+            t0 + Duration::from_millis(40),
+        );
+
+        // Late joiner Dave (modern) receives Alice's cached v2 AFTER PlayerJoined.
+        let out_dave =
+            srv.on_datagram(addr(4), &hello_bytes(4, "Dave"), t0 + Duration::from_millis(50));
+        let dave_evs: Vec<_> = decode_for(&out_dave, addr(4))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let join_idx = dave_evs
+            .iter()
+            .position(|ev| {
+                decode_session_event(ev)
+                    == Some(SessionEvent::PlayerJoined {
+                        player_id: alice_id,
+                        name: "Alice".into(),
+                    })
+            })
+            .expect("late joiner must receive Alice PlayerJoined");
+        let looks_idx = dave_evs
+            .iter()
+            .position(|ev| ev.payload == EventPayload::VehicleLooks(cop_v2.clone()))
+            .expect("late joiner must receive Alice's cached v2 VehicleLooks");
+        assert_eq!(dave_evs[looks_idx].sender_id, alice_id);
+        assert!(join_idx < looks_idx, "PlayerJoined must precede cached VehicleLooks");
+
+        // Legacy late joiner Eve does NOT receive cached VehicleLooks.
+        let legacy_eve = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 5,
+                mp_version: "1.0.1".into(),
+                player_name: "LegacyEve".into(),
+                caps: legacy_caps,
+            }),
+        )
+        .encode()
+        .unwrap();
+        let out_eve = srv.on_datagram(addr(5), &legacy_eve, t0 + Duration::from_millis(60));
+        let eve_has_vlooks = decode_for(&out_eve, addr(5))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::VehicleLooks(_)));
+        assert!(!eve_has_vlooks, "legacy late joiner must not receive cached VehicleLooks");
+
+        // After Alice leaves, a new joiner Frank must not receive Alice's old vehicle looks.
+        let bye_alice = Packet::new(
+            5,
+            0,
+            0,
+            150,
+            Payload::Bye(Bye { reason: ByeReason::Leaving, session_token: 0 }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &bye_alice, t0 + Duration::from_millis(70));
+        let out_frank =
+            srv.on_datagram(addr(6), &hello_bytes(6, "Frank"), t0 + Duration::from_millis(80));
+        let frank_has_alice_vlooks = decode_for(&out_frank, addr(6))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::VehicleLooks(_)));
+        assert!(
+            !frank_has_alice_vlooks,
+            "departed player's cached vehicle looks must be dropped"
+        );
     }
 }

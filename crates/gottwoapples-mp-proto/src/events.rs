@@ -17,6 +17,11 @@ pub const MAX_WEAPON_FIRE_BATCH: usize = 16;
 pub const MAX_PED_LOOKS_ITEMS: usize = 48;
 /// Maximum serialized byte size of [`PedLooksState`] (excluding the 1-byte event tag).
 pub const MAX_PED_LOOKS_BYTES: usize = 9 + MAX_PED_LOOKS_ITEMS * PedLooksItem::SIZE;
+/// Maximum fitted mod parts in a single [`EventPayload::VehicleLooks`] event.
+pub const MAX_VEHICLE_LOOKS_PARTS: usize = 64;
+/// Maximum serialized byte size of [`VehicleLooksState`] (excluding the 1-byte event tag).
+pub const MAX_VEHICLE_LOOKS_BYTES: usize =
+    VehicleLooksState::HEAD_SIZE + MAX_VEHICLE_LOOKS_PARTS * VehicleLooksPart::SIZE + 5;
 /// Maximum opaque payload bytes accepted for an [`EventPayload::Unknown`] future event.
 pub const MAX_UNKNOWN_EVENT_BYTES: usize = MAX_PACKET_SIZE - HEADER_SIZE - 6;
 /// Maximum reliable events packed into one `ReliableEvents` packet.
@@ -210,6 +215,205 @@ impl PedLooksState {
     }
 }
 
+/// Wire flag bits for [`VehicleLooksState::flags`].
+pub mod vlook_flag {
+    /// [`VehicleLooksState::parts`] contains every fitted mod part on the vehicle (receiver may
+    /// remove extra parts in slots not present in `parts`). When clear, the list was truncated and
+    /// receivers only add missing parts.
+    pub const PARTS_COMPLETE: u8 = 1 << 0;
+    /// Wire-only bit: optional 4-byte `extras_mask: u32` follows `parts`.
+    pub(crate) const HAS_EXTRAS: u8 = 1 << 1;
+    /// Wire-only bit: optional 1-byte quantized `dirt_level: u8` (`0..=255` -> `0.0..=1.0`) follows.
+    pub(crate) const HAS_DIRT: u8 = 1 << 2;
+    /// Mask of wire-managed presence bits stripped from [`crate::VehicleLooksState::flags`].
+    pub(crate) const WIRE_MASK: u8 = HAS_EXTRAS | HAS_DIRT;
+    /// Mask of all defined [`vlook_flag`] bits.
+    pub const ALL: u8 = PARTS_COMPLETE | WIRE_MASK;
+}
+
+/// One fitted vehicle mod part inside [`VehicleLooksState`] (8 bytes on the wire).
+///
+/// In GTA VI (`1.0.2.1`), paints (primary/secondary/tertiary/trim), liveries, stickers, wheels,
+/// tyres, window tint, police light bars, and body/performance mods all live in the vehicle's mod
+/// component as `(slot_hash, item_hash)` pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct VehicleLooksPart {
+    /// Category / slot JOAAT hash (`0` = unspecified).
+    pub slot_hash: u32,
+    /// Installed mod item JOAAT hash.
+    pub item_hash: u32,
+}
+
+impl VehicleLooksPart {
+    pub const SIZE: usize = 8;
+
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.slot_hash).u32(self.item_hash);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self { slot_hash: r.u32()?, item_hash: r.u32()? })
+    }
+}
+
+/// Versioned vehicle visual variant & mod snapshot delivered over the reliable channel
+/// ([`EventPayload::VehicleLooks`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VehicleLooksState {
+    /// Stable network id of the vehicle this look applies to.
+    pub net_id: u32,
+    /// Monotonically increasing revision number for this vehicle (bumps on real change).
+    pub version: u32,
+    /// Vehicle model hash (64-bit game hash) this look belongs to.
+    pub model: u64,
+    /// Mod kit JOAAT hash (`CVehicleModComp + 0x2E0`, `0` = none/default).
+    pub kit: u32,
+    /// Factory variant / agency preset JOAAT hash (`CVehicleModComp + 0x2E4`, `0` = none).
+    pub preset: u32,
+    /// [`vlook_flag`] bits (`PARTS_COMPLETE` is caller-controlled; `HAS_EXTRAS` and `HAS_DIRT`
+    /// are automatically synchronized with `extras_mask` / `dirt_level` during encoding).
+    pub flags: u8,
+    /// Fitted mod items (capped at [`MAX_VEHICLE_LOOKS_PARTS`]).
+    pub parts: Vec<VehicleLooksPart>,
+    /// Optional vehicle extra bitmask (`None` when not populated).
+    pub extras_mask: Option<u32>,
+    /// Optional quantized dirt level (`0` = clean, `255` = maximum dirt).
+    pub dirt_level: Option<u8>,
+}
+
+impl VehicleLooksState {
+    /// Fixed header bytes (`net_id: u32`, `version: u32`, `model: u64`, `kit: u32`, `preset: u32`,
+    /// `flags: u8`, `count: u8`).
+    pub const HEAD_SIZE: usize = 26;
+
+    /// Returns `true` when [`vlook_flag::PARTS_COMPLETE`] is set.
+    #[inline]
+    pub const fn parts_complete(&self) -> bool {
+        (self.flags & vlook_flag::PARTS_COMPLETE) != 0
+    }
+
+    /// Serialized payload length excluding the 1-byte [`EventPayload`] tag.
+    #[inline]
+    pub fn payload_size(&self) -> usize {
+        Self::HEAD_SIZE
+            + self.parts.len() * VehicleLooksPart::SIZE
+            + if self.extras_mask.is_some() { 4 } else { 0 }
+            + if self.dirt_level.is_some() { 1 } else { 0 }
+    }
+
+    /// Returns a sanitized copy with zero-hash items removed, duplicate `item_hash` entries
+    /// stripped, part count capped at [`MAX_VEHICLE_LOOKS_PARTS`], and `flags` synchronized.
+    pub fn clamped(&self) -> Self {
+        let mut parts = Vec::with_capacity(self.parts.len().min(MAX_VEHICLE_LOOKS_PARTS));
+        let mut truncated = false;
+        for &p in &self.parts {
+            if p.item_hash == 0 {
+                continue;
+            }
+            if parts.iter().any(|q: &VehicleLooksPart| q.item_hash == p.item_hash) {
+                continue;
+            }
+            if parts.len() >= MAX_VEHICLE_LOOKS_PARTS {
+                truncated = true;
+                break;
+            }
+            parts.push(p);
+        }
+        let mut flags = self.flags & !vlook_flag::WIRE_MASK;
+        if truncated {
+            flags &= !vlook_flag::PARTS_COMPLETE;
+        }
+        Self {
+            net_id: self.net_id,
+            version: self.version,
+            model: self.model,
+            kit: self.kit,
+            preset: self.preset,
+            flags,
+            parts,
+            extras_mask: self.extras_mask,
+            dirt_level: self.dirt_level,
+        }
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        if self.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+            return Err(EncodeError::TooManyItems {
+                count: self.parts.len(),
+                max: MAX_VEHICLE_LOOKS_PARTS,
+            });
+        }
+        if (self.flags & !vlook_flag::ALL) != 0 {
+            return Err(EncodeError::InvalidValue("unknown vehicle looks flags"));
+        }
+        let mut wire_flags = self.flags & !vlook_flag::WIRE_MASK;
+        if self.extras_mask.is_some() {
+            wire_flags |= vlook_flag::HAS_EXTRAS;
+        }
+        if self.dirt_level.is_some() {
+            wire_flags |= vlook_flag::HAS_DIRT;
+        }
+        w.u32(self.net_id)
+            .u32(self.version)
+            .u64(self.model)
+            .u32(self.kit)
+            .u32(self.preset)
+            .u8(wire_flags)
+            .u8(self.parts.len() as u8);
+        for p in &self.parts {
+            p.write(w);
+        }
+        if let Some(extras) = self.extras_mask {
+            w.u32(extras);
+        }
+        if let Some(dirt) = self.dirt_level {
+            w.u8(dirt);
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let net_id = r.u32()?;
+        let version = r.u32()?;
+        let model = r.u64()?;
+        let kit = r.u32()?;
+        let preset = r.u32()?;
+        let raw_flags = r.u8()?;
+        if (raw_flags & !vlook_flag::ALL) != 0 {
+            return Err(DecodeError::Malformed("unknown vehicle looks flags"));
+        }
+        let n = usize::from(r.u8()?);
+        if n > MAX_VEHICLE_LOOKS_PARTS {
+            return Err(DecodeError::Malformed("vehicle looks part count exceeds limit"));
+        }
+        let mut parts = Vec::with_capacity(n);
+        for _ in 0..n {
+            parts.push(VehicleLooksPart::read(r)?);
+        }
+        let extras_mask = if (raw_flags & vlook_flag::HAS_EXTRAS) != 0 {
+            Some(r.u32()?)
+        } else {
+            None
+        };
+        let dirt_level = if (raw_flags & vlook_flag::HAS_DIRT) != 0 {
+            Some(r.u8()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            net_id,
+            version,
+            model,
+            kit,
+            preset,
+            flags: raw_flags & !vlook_flag::WIRE_MASK,
+            parts,
+            extras_mask,
+            dirt_level,
+        })
+    }
+}
+
 /// Discriminant tags for [`EventPayload`].
 mod ev_tag {
     pub const JUMP: u8 = 1;
@@ -226,6 +430,7 @@ mod ev_tag {
     pub const CHAT: u8 = 12;
     pub const WORLD: u8 = 13;
     pub const PED_LOOKS: u8 = 14;
+    pub const VEHICLE_LOOKS: u8 = 15;
 }
 
 /// One-off gameplay event payload delivered over the reliable ordered channel.
@@ -259,6 +464,8 @@ pub enum EventPayload {
     World(WorldState),
     /// Versioned player MetaPed outfit and worn items snapshot (at most [`MAX_PED_LOOKS_ITEMS`]).
     PedLooks(PedLooksState),
+    /// Versioned vehicle kit, preset, and fitted mod parts snapshot (at most [`MAX_VEHICLE_LOOKS_PARTS`]).
+    VehicleLooks(VehicleLooksState),
     /// Unrecognized future event tag preserved opaquely so older clients ignore it without
     /// breaking the reliable channel and servers can relay it unchanged.
     Unknown { tag: u8, data: Vec<u8> },
@@ -278,6 +485,7 @@ impl EventPayload {
             Self::Chat { text } => 1 + text.len(),
             Self::World(_) => 7,
             Self::PedLooks(looks) => looks.payload_size(),
+            Self::VehicleLooks(looks) => looks.payload_size(),
             Self::Unknown { data, .. } => data.len(),
         }
     }
@@ -366,8 +574,12 @@ impl EventPayload {
                 w.u8(ev_tag::PED_LOOKS);
                 looks.write(w)?;
             }
+            Self::VehicleLooks(looks) => {
+                w.u8(ev_tag::VEHICLE_LOOKS);
+                looks.write(w)?;
+            }
             Self::Unknown { tag, data } => {
-                if *tag == 0 || *tag <= ev_tag::PED_LOOKS {
+                if *tag == 0 || *tag <= ev_tag::VEHICLE_LOOKS {
                     return Err(EncodeError::InvalidValue("unknown event tag overlaps known tag"));
                 }
                 if data.len() > MAX_UNKNOWN_EVENT_BYTES {
@@ -433,6 +645,7 @@ impl EventPayload {
                 Self::World(WorldState { hour, minute, weather, flags })
             }
             ev_tag::PED_LOOKS => Self::PedLooks(PedLooksState::read(r)?),
+            ev_tag::VEHICLE_LOOKS => Self::VehicleLooks(VehicleLooksState::read(r)?),
             0 => return Err(DecodeError::Malformed("zero reliable event tag")),
             other => {
                 if !is_last_in_packet {
