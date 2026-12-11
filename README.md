@@ -152,5 +152,3 @@ GotTwoApples is free software: you can redistribute it and/or modify it under th
 See [LICENSE](LICENSE) for the full GPL-3.0 text and [NOTICE.md](NOTICE.md) / [LICENSES/](LICENSES/) for upstream third-party notices.
 
 **Credit required:** under the additional terms in [LICENSE-ATTRIBUTION.md](LICENSE-ATTRIBUTION.md) (GPL-3.0 section 7(b)/(c)), anyone who shares this project, a fork of it, or a mod built on it must keep the credit *"Based on GotTwoApples by TideOPL and contributors: https://github.com/TideOPL/GotTwoApples"* in its readme and on any About/credits screen, and must mark modified versions as modified.
-
-PORTWATCH VERIFICATION - 34920123
