@@ -26,6 +26,27 @@ pub const MAX_CHAT_INPUT_CHARS: usize = 120;
 const MAX_KEPT_LINES: usize = 32;
 /// Prefix the server reserves for its own structured session events (never sent as chat).
 const RESERVED_PREFIX: &str = "$G2MP:";
+/// Prefix used on local system / command response lines so the UI can highlight them cleanly.
+pub const SYSTEM_PREFIX: &str = "[MP]";
+
+/// Built-in client slash commands listed by `/help`.
+pub const CHAT_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "List all available chat commands"),
+    ("/tp <username>", "Teleport to a player in your session"),
+];
+
+/// Parsed client-side slash command entered into the chat box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatCommand {
+    /// `/help` — display all available commands locally in chat.
+    Help,
+    /// `/tp <username>` — teleport local player (or driven vehicle) to `<username>`.
+    Teleport { target: String },
+    /// Command entered with missing arguments (e.g. `/tp` with no username).
+    UsageError { usage: &'static str },
+    /// Unrecognized `/...` command name.
+    Unknown { command: String },
+}
 
 struct ChatLine {
     text: String,
@@ -63,6 +84,76 @@ pub fn format_line(name: &str, text: &str) -> String {
     let name = name.trim();
     let name = if name.is_empty() { "Player" } else { name };
     format!("{name}: {text}")
+}
+
+/// Monotonic generation counter bumped whenever lines are added or cleared.
+#[inline]
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Parses a leading-slash chat command (e.g. `/help`, `/tp Alex`).
+///
+/// Returns `None` if `raw` does not start with `'/'` after stripping control characters and
+/// surrounding whitespace (meaning it should be sent as normal chat).
+pub fn parse_command(raw: &str) -> Option<ChatCommand> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let without_slash = trimmed.strip_prefix('/')?;
+    let body = without_slash.trim();
+    if body.is_empty() {
+        return Some(ChatCommand::UsageError {
+            usage: "Type /help for available commands.",
+        });
+    }
+
+    let (cmd_raw, rest_raw) = match body.find(char::is_whitespace) {
+        Some(idx) => (&body[..idx], body[idx..].trim()),
+        None => (body, ""),
+    };
+    let cmd = cmd_raw.to_ascii_lowercase();
+    match cmd.as_str() {
+        "help" | "?" => Some(ChatCommand::Help),
+        "tp" | "teleport" => {
+            let target = rest_raw.trim_matches('"').trim();
+            if target.is_empty() {
+                Some(ChatCommand::UsageError {
+                    usage: "Usage: /tp <username>",
+                })
+            } else {
+                Some(ChatCommand::Teleport {
+                    target: target.to_owned(),
+                })
+            }
+        }
+        _ => Some(ChatCommand::Unknown {
+            command: format!("/{cmd_raw}"),
+        }),
+    }
+}
+
+/// Adds a local system/command response line (`"[MP] ..."`), never sent over the network.
+pub fn push_system_line(text: &str, now: Instant) {
+    let Some(clean) = sanitize_message(text) else {
+        return;
+    };
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    log.push_back(ChatLine {
+        text: format!("{SYSTEM_PREFIX} {clean}"),
+        at: now,
+    });
+    while log.len() > MAX_KEPT_LINES {
+        log.pop_front();
+    }
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Pushes the `/help` command listing locally into the chat window.
+pub fn push_help_lines(now: Instant) {
+    push_system_line("Available commands:", now);
+    for &(usage, desc) in CHAT_COMMANDS {
+        push_system_line(&format!("{usage} \u{2014} {desc}"), now);
+    }
 }
 
 /// Adds a line from `name` (already-sanitized `text` is re-sanitized defensively).
@@ -128,5 +219,61 @@ mod tests {
         assert_eq!(visible_lines(later, false), vec!["Player: x".to_string()]);
         clear();
         assert!(visible_lines(later, true).is_empty());
+    }
+
+    #[test]
+    fn parse_command_handles_help_tp_quotes_usage_and_unknown_commands() {
+        assert_eq!(parse_command("hello everyone"), None);
+        assert_eq!(parse_command("ratio 3/8 is fine"), None);
+        assert_eq!(parse_command("  /help  "), Some(ChatCommand::Help));
+        assert_eq!(parse_command("/HELP extra"), Some(ChatCommand::Help));
+        assert_eq!(parse_command("/?"), Some(ChatCommand::Help));
+
+        assert_eq!(
+            parse_command("/tp Alex"),
+            Some(ChatCommand::Teleport {
+                target: "Alex".into()
+            })
+        );
+        assert_eq!(
+            parse_command("/TP \"Vice Driver\""),
+            Some(ChatCommand::Teleport {
+                target: "Vice Driver".into()
+            })
+        );
+        assert_eq!(
+            parse_command("/teleport Lucia_VP"),
+            Some(ChatCommand::Teleport {
+                target: "Lucia_VP".into()
+            })
+        );
+        assert_eq!(
+            parse_command("/tp   "),
+            Some(ChatCommand::UsageError {
+                usage: "Usage: /tp <username>"
+            })
+        );
+        assert_eq!(
+            parse_command("/"),
+            Some(ChatCommand::UsageError {
+                usage: "Type /help for available commands."
+            })
+        );
+        assert_eq!(
+            parse_command("/fly"),
+            Some(ChatCommand::Unknown {
+                command: "/fly".into()
+            })
+        );
+
+        clear();
+        let g0 = generation();
+        let now = Instant::now();
+        push_help_lines(now);
+        assert!(generation() > g0);
+        let lines = visible_lines(now, false);
+        assert!(lines.iter().any(|l| l.contains("/help")));
+        assert!(lines.iter().any(|l| l.contains("/tp <username>")));
+        clear();
     }
 }

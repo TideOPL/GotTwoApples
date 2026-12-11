@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gottwoapples_game::budget::FrameBudget;
-use gottwoapples_game::entity::GameThread;
+use gottwoapples_game::entity::{GameThread, read_position_veh, teleport_entity};
+use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
+use gottwoapples_game::ped::PedContext;
 use gottwoapples_game::rva::RvaTable;
 
 use crate::logger::LogHandle;
@@ -43,12 +45,47 @@ pub struct UiSessionSnapshot {
     pub hud_notice: Option<String>,
 }
 
+/// Game-thread teleport request queued from a `/tp <username>` chat command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeleportRequest {
+    pub player_id: u16,
+    pub player_name: String,
+}
+
+/// Validates `target_pos` and computes a safe arrival offset beside `target_pos` so teleported
+/// peds or driven vehicles do not clip directly inside the target player's capsule/vehicle.
+pub fn compute_teleport_destination(
+    target_pos: [f32; 3],
+    in_driven_vehicle: bool,
+) -> Option<[f32; 3]> {
+    if !target_pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0)
+        || (target_pos[0] == 0.0 && target_pos[1] == 0.0 && target_pos[2] == 0.0)
+    {
+        return None;
+    }
+    if in_driven_vehicle {
+        Some([
+            target_pos[0] + 3.5,
+            target_pos[1] + 1.5,
+            target_pos[2] + 0.35,
+        ])
+    } else {
+        Some([
+            target_pos[0] + 1.8,
+            target_pos[1] + 0.6,
+            target_pos[2] + 0.15,
+        ])
+    }
+}
+
 /// Lock-minimal bridge between the UI/input thread and the game-thread `SessionDriver`.
 pub struct SharedSessionBridge {
     active_gen: AtomicU64,
     active_conn: Mutex<Option<ActiveConnection>>,
     ui_snap: Mutex<UiSessionSnapshot>,
     main_tick_active: AtomicBool,
+    has_teleport: AtomicBool,
+    pending_teleport: Mutex<Option<TeleportRequest>>,
 }
 
 impl SharedSessionBridge {
@@ -58,6 +95,8 @@ impl SharedSessionBridge {
             active_conn: Mutex::new(None),
             ui_snap: Mutex::new(UiSessionSnapshot::default()),
             main_tick_active: AtomicBool::new(false),
+            has_teleport: AtomicBool::new(false),
+            pending_teleport: Mutex::new(None),
         }
     }
 
@@ -116,7 +155,40 @@ impl SharedSessionBridge {
 
         let mut ui = self.ui_snap.lock().unwrap_or_else(|e| e.into_inner());
         *ui = UiSessionSnapshot::default();
+        drop(ui);
+
+        self.has_teleport.store(false, Ordering::Release);
+        *self
+            .pending_teleport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         next_gen
+    }
+
+    /// Queues a `/tp <username>` request from the UI thread to run safely on `MainTick`.
+    pub fn request_teleport(&self, player_id: u16, player_name: String) {
+        let mut guard = self
+            .pending_teleport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(TeleportRequest {
+            player_id,
+            player_name,
+        });
+        self.has_teleport.store(true, Ordering::Release);
+    }
+
+    /// Lock-free fast-path drain of a queued `/tp` request from `MainTick`.
+    pub fn take_teleport_request(&self) -> Option<TeleportRequest> {
+        if !self.has_teleport.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self
+            .pending_teleport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.has_teleport.store(false, Ordering::Release);
+        guard.take()
     }
 
     /// Queues a reliable event on the active connection from any thread (chat from the UI
@@ -184,6 +256,7 @@ pub struct SessionDriver {
     last_tick_at: Option<Instant>,
     last_published: UiSessionSnapshot,
     disconnect_notice: Option<(String, Instant)>,
+    pending_teleport: Option<TeleportRequest>,
     logger: Option<LogHandle>,
 }
 
@@ -200,8 +273,17 @@ impl SessionDriver {
             last_tick_at: None,
             last_published: UiSessionSnapshot::default(),
             disconnect_notice: None,
+            pending_teleport: None,
             logger,
         }
+    }
+
+    /// Queues a `/tp` request directly on this driver (used in headless unit tests).
+    pub fn request_teleport(&mut self, player_id: u16, player_name: impl Into<String>) {
+        self.pending_teleport = Some(TeleportRequest {
+            player_id,
+            player_name: player_name.into(),
+        });
     }
 
     /// Registers all sync modules' `sync_<name>` profiler rings ahead of time.
@@ -250,17 +332,21 @@ impl SessionDriver {
         }
         self.session.leave();
         self.disconnect_notice = None;
+        self.pending_teleport = None;
         self.queues = None;
         self.outbound = None;
     }
 
     /// Checks [`SharedSessionBridge`] with a single atomic load; only locks when the user starts
-    /// or stops a session.
+    /// or stops a session (or issues a `/tp` command).
     pub fn sync_from_bridge(
         &mut self,
         bridge: &SharedSessionBridge,
         profiler: Option<&MpProfiler>,
     ) {
+        if let Some(req) = bridge.take_teleport_request() {
+            self.pending_teleport = Some(req);
+        }
         let generation = bridge.current_generation();
         if generation == self.attached_gen {
             return;
@@ -273,6 +359,7 @@ impl SessionDriver {
         }
 
         self.disconnect_notice = None;
+        self.pending_teleport = None;
         match conn {
             Some(c) => {
                 if let Some(prof) = profiler {
@@ -473,8 +560,115 @@ impl SessionDriver {
                 };
                 self.registry.on_tick(&mut ctx, profiler);
             }
+
+            if let Some(req) = self.pending_teleport.take() {
+                self.execute_teleport_request(req, game, title_base, rvas, now);
+            }
         } else {
             self.state_scratch.clear();
+            self.pending_teleport = None;
+        }
+    }
+
+    fn execute_teleport_request(
+        &self,
+        req: TeleportRequest,
+        game: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        now: Instant,
+    ) {
+        if req.player_id == 0 || req.player_id == self.session.local_player_id {
+            crate::chat::push_system_line("You cannot teleport to yourself.", now);
+            return;
+        }
+        let Some(roster_entry) = self.session.roster.iter().find(|p| p.id == req.player_id) else {
+            crate::chat::push_system_line(
+                &format!("Player '{}' is no longer in the session.", req.player_name),
+                now,
+            );
+            return;
+        };
+        let target_name = roster_entry.name.clone();
+
+        let (copy_ped, synced_pos, local_veh, local_veh_ent) =
+            crate::sync::world::with_world(|w| {
+                (
+                    w.player_entity(req.player_id),
+                    w.player_positions.get(&req.player_id).map(|p| p.pos),
+                    w.local_vehicle,
+                    w.local_vehicle_entity,
+                )
+            });
+
+        let live_copy_pos = copy_ped
+            .and_then(|ped| read_position_veh(ped as usize, rvas))
+            .filter(|&p| p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0);
+        let Some(raw_target_pos) = live_copy_pos.or(synced_pos) else {
+            crate::chat::push_system_line(
+                &format!("Waiting for {target_name}'s position \u{2014} try again in a moment."),
+                now,
+            );
+            return;
+        };
+
+        let in_driven_vehicle =
+            matches!(local_veh, Some((_, 0))) && (local_veh_ent as usize) >= USER_MIN_ADDR;
+        let Some(dest) = compute_teleport_destination(raw_target_pos, in_driven_vehicle) else {
+            crate::chat::push_system_line(
+                &format!("Waiting for {target_name}'s position \u{2014} try again in a moment."),
+                now,
+            );
+            return;
+        };
+
+        let Some(gt) = game else {
+            crate::chat::push_system_line(
+                "Cannot teleport right now (game world not ready).",
+                now,
+            );
+            return;
+        };
+        if title_base < USER_MIN_ADDR as u64 || rvas.local_player_ped == 0 {
+            crate::chat::push_system_line(
+                "Cannot teleport right now (game world not ready).",
+                now,
+            );
+            return;
+        }
+
+        let local_ped = (title_base as usize)
+            .checked_add(rvas.local_player_ped as usize)
+            .and_then(veh_read::<u64>)
+            .unwrap_or(0);
+        if (local_ped as usize) < USER_MIN_ADDR {
+            crate::chat::push_system_line(
+                "Cannot teleport right now (player ped unavailable).",
+                now,
+            );
+            return;
+        }
+
+        let ok = if in_driven_vehicle {
+            teleport_entity(gt, None, title_base, rvas, local_veh_ent, dest, None, true)
+        } else {
+            if matches!(local_veh, Some((_, seat)) if seat > 0) {
+                let ped_ctx = PedContext::new(title_base, rvas, None, None);
+                crate::sync::players::seat::detach_ped_from_vehicle(gt, &ped_ctx, local_ped);
+            }
+            teleport_entity(gt, None, title_base, rvas, local_ped, dest, None, true)
+        };
+
+        if ok {
+            crate::chat::push_system_line(&format!("Teleported to {target_name}."), now);
+            if let Some(log) = &self.logger {
+                log.info(format!(
+                    "Teleported to '{target_name}' (id={}) at ({:.1}, {:.1}, {:.1})",
+                    req.player_id, dest[0], dest[1], dest[2]
+                ));
+            }
+        } else {
+            crate::chat::push_system_line(&format!("Failed to teleport to {target_name}."), now);
         }
     }
 

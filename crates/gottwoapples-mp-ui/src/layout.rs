@@ -42,14 +42,21 @@ pub struct LayoutOutput {
     pub scale: f32,
     pub hud_top_left: Option<Rect>,
     pub hud_bottom_right: Option<Rect>,
+    pub hud_chat: Option<Rect>,
     pub menu_panel: Option<Rect>,
     pub confirm_panel: Option<Rect>,
 }
 
-// HUD colors (plain shadowed text, zero background rects).
+// HUD & chat overlay colors.
 const COLOR_HUD_TOP_LEFT: Rgba = Rgba::new(235, 240, 245, 220);
 const COLOR_HUD_BOTTOM_RIGHT: Rgba = Rgba::new(210, 215, 222, 165);
-const COLOR_CHAT: Rgba = Rgba::new(245, 245, 245, 240);
+const COLOR_CHAT: Rgba = Rgba::new(246, 248, 252, 248);
+const COLOR_CHAT_SYSTEM: Rgba = Rgba::new(168, 214, 255, 248);
+/// Dark grey with visible gameplay transparency (~67% opacity) behind HUD chat lines.
+const COLOR_CHAT_BG: Rgba = Rgba::new(38, 42, 48, 172);
+const COLOR_CHAT_BORDER: Rgba = Rgba::new(255, 255, 255, 28);
+
+const MAX_RENDERED_CHAT_LINES: usize = 12;
 
 // Clean AAA menu palette.
 const REV_PANEL_BG: Rgba = Rgba::new(10, 12, 16, 226);
@@ -152,6 +159,7 @@ pub fn build_layout(
         scale: resolution_scale(viewport_h),
         hud_top_left: None,
         hud_bottom_right: None,
+        hud_chat: None,
         menu_panel: None,
         confirm_panel: None,
     };
@@ -217,42 +225,137 @@ pub fn build_layout(
         }
     }
 
-    // 3. Chat lines: beside the menu when space allows, otherwise on the opposite/safe side so
-    //    right-anchored or centered menus never push chat off-screen.
+    // 3. Chat overlay: readable font size, word-wrapped lines, and optional dark-grey translucent
+    //    backdrop (`state.hud.chat_background`), placed clear of any open menu panel.
     if state.hud_visible && !state.hud.chat.is_empty() {
-        let font_px = (14.0 * scale).round();
-        let line_h = (19.0 * scale).round();
-        let gap = (14.0 * scale).round();
-        let chat_min_w = (260.0 * scale).round();
-        let chat_h = (state.hud.chat.len() as f32 * line_h).max(line_h);
-        let (x, mut y) = match out.menu_panel {
-            Some(p) => {
-                let right_x = p.x + p.w + gap;
-                if right_x + chat_min_w <= vw - gap {
-                    (right_x, p.y.min((vh - chat_h - gap).max(gap)))
-                } else if p.x - gap >= chat_min_w + gap {
-                    (
-                        gap,
-                        (vh * 0.30).round().min((vh - chat_h - gap).max(gap)),
-                    )
-                } else if p.y >= chat_h + gap * 2.0 {
-                    (gap, (p.y - chat_h - gap).max(gap))
-                } else {
-                    (gap, (p.bottom() + gap).min((vh - chat_h - gap).max(gap)))
-                }
-            }
-            None => (gap, (vh * 0.30).round()),
-        };
-        let max_line_w = (vw - x - gap).max(80.0);
-        for line in &state.hud.chat {
-            let fitted = atlas.truncate_to_width(font_px, line, max_line_w);
-            builder.push_text(x, y, font_px, &fitted, COLOR_CHAT, true);
-            y += line_h;
-        }
+        out.hud_chat = layout_hud_chat(
+            &mut builder,
+            atlas,
+            &state.hud.chat,
+            state.hud.chat_background,
+            out.menu_panel,
+            vw,
+            vh,
+            scale,
+        );
     }
 
     out.quads = builder.finish();
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_hud_chat(
+    b: &mut QuadBuilder<'_>,
+    atlas: &FontAtlas,
+    chat: &[String],
+    show_bg: bool,
+    menu_panel: Option<Rect>,
+    vw: f32,
+    vh: f32,
+    scale: f32,
+) -> Option<Rect> {
+    let font_px = (15.5 * scale).round();
+    let line_h = (21.0 * scale).round();
+    let gap = (14.0 * scale).round();
+    let pad_x = if show_bg { (12.0 * scale).round() } else { 0.0 };
+    let pad_y = if show_bg { (8.0 * scale).round() } else { 0.0 };
+
+    let box_max_w = (440.0 * scale).round().min((vw - gap * 2.0).max(120.0));
+    let box_min_w = (260.0 * scale).round().min(box_max_w);
+
+    let (base_x, avail_w, side) = match menu_panel {
+        Some(p) => {
+            let right_x = p.x + p.w + gap;
+            let right_avail = vw - right_x - gap;
+            let left_avail = p.x - gap * 2.0;
+            if right_avail >= box_min_w {
+                (right_x, right_avail.min(box_max_w), 1u8)
+            } else if left_avail >= box_min_w {
+                (gap, left_avail.min(box_max_w), 2u8)
+            } else {
+                (gap, box_max_w, 3u8)
+            }
+        }
+        None => (gap, box_max_w, 0u8),
+    };
+
+    let inner_max_w = (avail_w - pad_x * 2.0).max(60.0);
+    let mut wrapped: Vec<(String, bool)> = Vec::with_capacity(chat.len());
+    for msg in chat {
+        let is_system = msg.starts_with("[MP]");
+        let lines = atlas.wrap_text(font_px, msg, inner_max_w);
+        for seg in lines {
+            if !seg.is_empty() {
+                wrapped.push((seg, is_system));
+            }
+        }
+    }
+    if wrapped.is_empty() {
+        return None;
+    }
+    let skip = wrapped.len().saturating_sub(MAX_RENDERED_CHAT_LINES);
+    let rendered = &wrapped[skip..];
+
+    let mut content_w = 0.0f32;
+    for (line, _) in rendered {
+        let w = atlas.measure_text(font_px, line).width;
+        if w > content_w {
+            content_w = w;
+        }
+    }
+    content_w = content_w.min(inner_max_w);
+
+    let box_w = if show_bg {
+        (content_w + pad_x * 2.0)
+            .ceil()
+            .clamp(box_min_w.min(avail_w), avail_w)
+    } else {
+        content_w.ceil().max(1.0).min(avail_w)
+    };
+    let box_h = (rendered.len() as f32 * line_h) + pad_y * 2.0;
+
+    let base_y = match (menu_panel, side) {
+        (Some(p), 1) => p.y,
+        (Some(_), 2) | (None, _) => (vh * 0.30).round(),
+        (Some(p), _) => {
+            if p.y >= box_h + gap * 2.0 {
+                p.y - box_h - gap
+            } else {
+                p.bottom() + gap
+            }
+        }
+    };
+
+    let max_x = (vw - box_w - gap).max(0.0);
+    let max_y = (vh - box_h - gap).max(0.0);
+    let x = base_x.round().clamp(gap.min(max_x), max_x);
+    let y = base_y.round().clamp(gap.min(max_y), max_y);
+
+    if show_bg {
+        let sep_h = (1.0 * scale).round().max(1.0);
+        b.push_rect(x, y, box_w, box_h, COLOR_CHAT_BG);
+        b.push_rect(x, y, box_w, sep_h, COLOR_CHAT_BORDER);
+        b.push_rect(x, y + box_h - sep_h, box_w, sep_h, COLOR_CHAT_BORDER);
+        b.push_rect(x, y, sep_h, box_h, COLOR_CHAT_BORDER);
+        b.push_rect(x + box_w - sep_h, y, sep_h, box_h, COLOR_CHAT_BORDER);
+    }
+
+    let text_x = x + pad_x;
+    let mut text_y = y + pad_y;
+    let line_sample_h = atlas.measure_text(font_px, "Ag").height;
+    let v_offset = ((line_h - line_sample_h) * 0.5).floor().max(0.0);
+    for (line, is_system) in rendered {
+        let col = if *is_system {
+            COLOR_CHAT_SYSTEM
+        } else {
+            COLOR_CHAT
+        };
+        b.push_text(text_x, text_y + v_offset, font_px, line, col, true);
+        text_y += line_h;
+    }
+
+    Some(Rect::new(x, y, box_w, box_h))
 }
 
 fn visible_tail_for_input(atlas: &FontAtlas, px: f32, value: &str, max_w: f32) -> String {

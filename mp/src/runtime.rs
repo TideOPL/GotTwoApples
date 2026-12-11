@@ -779,6 +779,15 @@ fn run_ui_input_loop(
                         ));
                     }
                 }
+                MenuSessionAction::TeleportToPlayer {
+                    player_id,
+                    player_name,
+                } => {
+                    bridge.request_teleport(player_id, player_name.clone());
+                    logger.info(format!(
+                        "Queued /tp request to '{player_name}' (id={player_id})"
+                    ));
+                }
                 MenuSessionAction::SendChat(text) => {
                     let payload =
                         gottwoapples_mp_proto::EventPayload::Chat { text: text.clone() };

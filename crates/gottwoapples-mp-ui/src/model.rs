@@ -3,16 +3,29 @@
 //!
 //! Zero D3D or OS dependencies: every state transition is deterministic and unit-testable.
 
-/// Plain corner HUD strings shown while connected.
+/// Plain corner HUD strings and chat box state shown while connected.
 ///
 /// - `top_left`: e.g. `"46 ms · 3/8 · Host: Tide"`
 /// - `bottom_right`: e.g. `"MP 1.0.0"`
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hud {
     pub top_left: String,
     pub bottom_right: String,
-    /// Recent chat lines (`"Name: message"`), oldest first, drawn on the left.
+    /// Recent chat lines (`"Name: message"` or `"[MP] ..."`), oldest first, drawn on the left.
     pub chat: Vec<String>,
+    /// Draw a dark-grey translucent backdrop behind visible chat lines (default `true`).
+    pub chat_background: bool,
+}
+
+impl Default for Hud {
+    fn default() -> Self {
+        Self {
+            top_left: String::new(),
+            bottom_right: String::new(),
+            chat: Vec::new(),
+            chat_background: true,
+        }
+    }
 }
 
 impl Hud {
@@ -21,12 +34,19 @@ impl Hud {
             top_left: top_left.into(),
             bottom_right: bottom_right.into(),
             chat: Vec::new(),
+            chat_background: true,
         }
     }
 
     /// Same HUD with `chat` lines attached.
     pub fn with_chat(mut self, chat: Vec<String>) -> Self {
         self.chat = chat;
+        self
+    }
+
+    /// Enables or disables the dark-grey translucent backdrop behind visible chat lines.
+    pub fn with_chat_background(mut self, enabled: bool) -> Self {
+        self.chat_background = enabled;
         self
     }
 
@@ -47,6 +67,7 @@ impl Hud {
             top_left: Self::format_status(ping_ms, players, max_players, host_name),
             bottom_right: format!("MP {version}"),
             chat: Vec::new(),
+            chat_background: true,
         }
     }
 
