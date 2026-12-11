@@ -24,12 +24,33 @@ use crate::rva::RvaTable;
 pub const RVA_GET_PED_EXPR_SLOT: u64 = 0x04D9_FA40;
 pub const RVA_GET_PED_ANIM_OWNER: u64 = 0x04DB_7870;
 pub const RVA_SKEL_BONE_ID_TO_IDX: u64 = 0x0007_46E0;
+/// `CPed::GetSkeleton()` (`vtable[+0xA8]`, verified on all `CPed` vtables in `game_scarlett_master.exe`).
+/// Used by all 4 MetaPed / GPU-cloth skin upload paths (`0x00446940` `LOD_CS_2`, `0x039E3100`
+/// `MP_CS_1/2`, `0x03381650` `LOD_CS_1`, `0x01339D40` `MP_CS_5`), which can return a distinct
+/// `crSkeleton*` from `anim_owner->+0x80->+0x40` (`0x003B1680`).
+pub const RVA_ENTITY_GET_SKELETON: u64 = 0x04E2_58A0;
+/// `CEntity::GetFragInst()` (`0x04E258F0`, called by `CPed::GetSkeleton()`).
+pub const RVA_ENTITY_GET_FRAG_INST: u64 = 0x04E2_58F0;
+/// Direct `CPed` anim-owner getter (`[ped + 0xD8]`, called by `0x003B1680` @ `0x003B1B90`).
+pub const RVA_GET_PED_ANIM_DIRECT: u64 = 0x0502_8560;
+
+pub const OFF_PED_ANIM_OWNER_DIRECT: u64 = 0xD8;
+pub const OFF_PED_FALLBACK_SKEL_WRAP: u64 = 0xF0;
+pub const OFF_FALLBACK_SKEL_PTR: u64 = 0x10;
+pub const OFF_FRAG_CACHE_ENTRY: u64 = 0x170;
+pub const OFF_FRAG_DEFAULT_SKEL: u64 = 0x1A0;
+pub const OFF_CACHE_ENTRY_INST: u64 = 0x100;
+pub const OFF_CACHE_ENTRY_ALT_SKEL: u64 = 0x110;
+pub const OFF_CACHE_ENTRY_ALT_468: u64 = 0x468;
+pub const OFF_CACHE_ENTRY_ALT_4A0: u64 = 0x4A0;
 
 pub const OFF_ANIM_OWNER_SKEL_WRAP: u64 = 0x80;
 pub const OFF_SKEL_WRAP_SKEL: u64 = 0x40;
 
 pub const OFF_SKEL_BUF: u64 = 0x00;
 pub const OFF_SKEL_PART0: u64 = 0x18;
+/// Array of `crSkeletonData*` pointers (`parts[0]` = `OFF_SKEL_PART0`, `parts[k]` = `skel + 0x18 + k*8`).
+pub const OFF_SKEL_PARTS_ARRAY: u64 = 0x18;
 pub const OFF_PART0_INV_BIND: u64 = 0x30;
 pub const OFF_PART0_PARENTS: u64 = 0x40;
 pub const OFF_SKEL_PARENTS_SUB: u64 = 0x198;
@@ -214,6 +235,200 @@ pub fn resolve_ped_skeleton_ptr(
     chain.is_valid().then_some(chain.skel)
 }
 
+/// Maximum distinct `crSkeleton*` pointers tracked per `CPed` across animation, entity/frag, and
+/// clothing/cloth-sim upload paths.
+pub const MAX_PED_SKEL_ALIASES: usize = 8;
+
+/// Lightweight validation for any candidate `crSkeleton*` pointer (including small part-only
+/// skeletons whose bone count may be `< 16`).
+pub fn is_valid_skeleton_ptr(skel: u64) -> bool {
+    if (skel as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    let Some(buf) = veh_read::<u64>((skel + OFF_SKEL_BUF) as usize) else {
+        return false;
+    };
+    let Some(total_bones) = veh_read::<i32>((skel + OFF_SKEL_TOTAL_BONES) as usize) else {
+        return false;
+    };
+    let Some(n_slots) = veh_read::<i32>((skel + OFF_SKEL_N_SLOTS) as usize) else {
+        return false;
+    };
+    (buf as usize) >= USER_MIN_ADDR
+        && (1..=MAX_SKELETON_BONES as i32).contains(&total_bones)
+        && (1..=4096).contains(&n_slots)
+}
+
+/// Complete deduplicated set of live `rage::crSkeleton*` pointers belonging to one `CPed*`.
+///
+/// In GTA VI `1.0.2.1`, skinning uploads resolve a ped's skeleton through TWO distinct paths:
+/// - **Path A (`anim_skel`):** `0x003B1680` (main body `MP_CS_4` + 3x `BASE_ORIG`) uses
+///   `[ped + 0xD8] -> +0x80 -> +0x40` (equivalent to the ECS `get_ped_anim_owner` chain).
+/// - **Path B (`entity_skel` / `frag_skel`):** `CPed::GetSkeleton()` (`vtable[+0xA8]` = `0x04E258A0`,
+///   reading `fragInst + 0x170 -> +0x100 -> +0x1A0` / `fragInst + 0x1A0` / `ped + 0xF0 -> +0x10`)
+///   is used by ALL MetaPed clothing and GPU-cloth uploaders (`0x00446940` `LOD_CS_2`, `0x039E3100`
+///   `MP_CS_1/2`, `0x03381650` `LOD_CS_1`, `0x01339D40` `MP_CS_5`), while `0x00079D80` (`BASE`)
+///   can also read `fragCacheEntry + 0x110`.
+///
+/// Registering every distinct valid pointer in this set with `PoseHookEngine` ensures every
+/// body and clothing skin upload for the copy ped receives the save -> overwrite -> upload -> restore
+/// sandwich.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PedSkeletonSet {
+    pub primary: u64,
+    pub anim_chain_skel: u64,
+    pub d8_anim_skel: u64,
+    pub entity_skel: u64,
+    pub frag_default_skel: u64,
+    pub frag_cache_skel: u64,
+    pub frag_alt_skel: u64,
+    pub ped_f0_skel: u64,
+    pub skels: [u64; MAX_PED_SKEL_ALIASES],
+    pub count: usize,
+}
+
+impl PedSkeletonSet {
+    #[inline]
+    pub fn as_slice(&self) -> &[u64] {
+        &self.skels[..self.count]
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.count > 0 && (self.primary as usize) >= USER_MIN_ADDR
+    }
+
+    /// `true` when this ped exposes more than one distinct live `crSkeleton*` pointer.
+    #[inline]
+    pub const fn has_distinct_aliases(&self) -> bool {
+        self.count > 1
+    }
+
+    /// Appends `skel` into `self.skels` if non-zero, not already present, and space remains.
+    pub fn push_unique(&mut self, skel: u64) {
+        if (skel as usize) < USER_MIN_ADDR || self.count >= MAX_PED_SKEL_ALIASES {
+            return;
+        }
+        if self.skels[..self.count].contains(&skel) {
+            return;
+        }
+        if self.count == 0 {
+            self.primary = skel;
+        }
+        self.skels[self.count] = skel;
+        self.count += 1;
+    }
+}
+
+/// Resolves every live `rage::crSkeleton*` alias belonging to `ped` on the game thread.
+///
+/// Always puts the primary `anim_skel` first (`skels[0]`) when valid, followed by any distinct
+/// validated skeleton pointers from `[ped+0xD8]`, `CPed::GetSkeleton()` (`0x04E258A0`),
+/// `CEntity::GetFragInst()` (`0x04E258F0`: `fragInst+0x1A0`, `cacheEntry+0x100->+0x1A0`,
+/// `cacheEntry+0x110`, `cacheEntry+0x468/+0x4A0->+0x100->+0x1A0`), and `[ped+0xF0]->+0x10`.
+pub fn resolve_ped_skeleton_set(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+) -> PedSkeletonSet {
+    let mut set = PedSkeletonSet::default();
+    if base == 0 || (ped as usize) < USER_MIN_ADDR {
+        return set;
+    }
+
+    // 1. Path A (ECS anim owner chain): primary `anim_skel`.
+    let chain = resolve_ped_skeleton_chain(gt, base, rvas, ped);
+    if chain.is_valid() && is_valid_skeleton_ptr(chain.skel) {
+        set.anim_chain_skel = chain.skel;
+        set.push_unique(chain.skel);
+    }
+
+    // 2. Path A2 (`0x003B1680` @ `0x003B1B90`): `[ped + 0xD8] -> +0x80 -> +0x40`.
+    if let Some(anim_owner) = veh_read::<u64>((ped + OFF_PED_ANIM_OWNER_DIRECT) as usize)
+        .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+        && let Some(skel_wrap) = veh_read::<u64>((anim_owner + OFF_ANIM_OWNER_SKEL_WRAP) as usize)
+            .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+        && let Some(d8_skel) = veh_read::<u64>((skel_wrap + OFF_SKEL_WRAP_SKEL) as usize)
+            .filter(|&p| is_valid_skeleton_ptr(p))
+    {
+        set.d8_anim_skel = d8_skel;
+        set.push_unique(d8_skel);
+    }
+
+    // 3. Path B (`CPed::GetSkeleton()` `0x04E258A0` — used by all MetaPed cloth & GPU-cloth paths).
+    let r_get_skel = resolve_rva(rvas, "entity_get_skeleton", RVA_ENTITY_GET_SKELETON);
+    if r_get_skel != 0 {
+        // SAFETY: verified `CEntity::GetSkeleton(CEntity*) -> crSkeleton*` on game thread.
+        let get_skel: extern "system" fn(u64) -> u64 =
+            unsafe { core::mem::transmute((base + r_get_skel) as usize) };
+        let ent_skel = get_skel(ped);
+        if is_valid_skeleton_ptr(ent_skel) {
+            set.entity_skel = ent_skel;
+            set.push_unique(ent_skel);
+        }
+    }
+
+    // 4. Path B2 (`CEntity::GetFragInst()` `0x04E258F0`): inspect `fragInst` default/cache/alt skels.
+    let r_get_frag = resolve_rva(rvas, "entity_get_frag_inst", RVA_ENTITY_GET_FRAG_INST);
+    if r_get_frag != 0 {
+        // SAFETY: verified `CEntity::GetFragInst(CEntity*) -> fragInst*` on game thread.
+        let get_frag: extern "system" fn(u64) -> u64 =
+            unsafe { core::mem::transmute((base + r_get_frag) as usize) };
+        let frag_inst = get_frag(ped);
+        if (frag_inst as usize) >= USER_MIN_ADDR {
+            if let Some(def_skel) = veh_read::<u64>((frag_inst + OFF_FRAG_DEFAULT_SKEL) as usize)
+                .filter(|&p| is_valid_skeleton_ptr(p))
+            {
+                set.frag_default_skel = def_skel;
+                set.push_unique(def_skel);
+            }
+            if let Some(cache_entry) = veh_read::<u64>((frag_inst + OFF_FRAG_CACHE_ENTRY) as usize)
+                .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+            {
+                if let Some(inst) = veh_read::<u64>((cache_entry + OFF_CACHE_ENTRY_INST) as usize)
+                    .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+                    && let Some(c_skel) = veh_read::<u64>((inst + OFF_FRAG_DEFAULT_SKEL) as usize)
+                        .filter(|&p| is_valid_skeleton_ptr(p))
+                {
+                    set.frag_cache_skel = c_skel;
+                    set.push_unique(c_skel);
+                }
+                if let Some(alt_skel) =
+                    veh_read::<u64>((cache_entry + OFF_CACHE_ENTRY_ALT_SKEL) as usize)
+                        .filter(|&p| is_valid_skeleton_ptr(p))
+                {
+                    set.frag_alt_skel = alt_skel;
+                    set.push_unique(alt_skel);
+                }
+                for alt_off in [OFF_CACHE_ENTRY_ALT_468, OFF_CACHE_ENTRY_ALT_4A0] {
+                    if let Some(sub) = veh_read::<u64>((cache_entry + alt_off) as usize)
+                        .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+                        && let Some(inst) = veh_read::<u64>((sub + OFF_CACHE_ENTRY_INST) as usize)
+                            .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+                        && let Some(s) = veh_read::<u64>((inst + OFF_FRAG_DEFAULT_SKEL) as usize)
+                            .filter(|&p| is_valid_skeleton_ptr(p))
+                    {
+                        set.push_unique(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Fallback wrapper `[ped + 0xF0] -> +0x10` (`0x04E25A00`).
+    if let Some(wrap) = veh_read::<u64>((ped + OFF_PED_FALLBACK_SKEL_WRAP) as usize)
+        .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+        && let Some(f0_skel) = veh_read::<u64>((wrap + OFF_FALLBACK_SKEL_PTR) as usize)
+            .filter(|&p| is_valid_skeleton_ptr(p))
+    {
+        set.ped_f0_skel = f0_skel;
+        set.push_unique(f0_skel);
+    }
+
+    set
+}
+
 // ---------------------------------------------------------------------------
 // `crSkeleton` Header, Buffer Layout & Raw TRS Reader
 // ---------------------------------------------------------------------------
@@ -259,6 +474,42 @@ impl SkeletonHeader {
     pub const fn total_bones_usize(&self) -> usize {
         self.total_bones as usize
     }
+
+    /// `buf + n_slots * 0x60 + 0x30 + total_bones * 2`: `i16[total_bones]` fallback bone table
+    /// read by `LOD_ORIG` (`0x0534DBA0`) & `MP_ORIG` (`0x0534D620`) when `map_base[bone] == -1`.
+    #[inline]
+    pub const fn fallback_base(&self) -> usize {
+        self.map_base + (self.total_bones as usize) * 2
+    }
+}
+
+/// Pure model of the exact `LOD_ORIG` (`0x0534DBA0`) / `MP_ORIG` (`0x0534D620`) bone-to-slot
+/// resolution (`0x0534DC40..0x0534DC5A`):
+/// 1. `slot = map_base[bone_idx]`.
+/// 2. If `slot == -1`, `fb = fallback_base[bone_idx]`, `slot = map_base[fb]`.
+///
+/// Returns `(resolved_bone_idx, slot_idx)` when `0 <= slot < n_slots`.
+pub fn resolve_skin_upload_slot(
+    map_base: &[i16],
+    fallback_base: &[i16],
+    bone_idx: usize,
+    n_slots: usize,
+) -> Option<(usize, usize)> {
+    let raw = *map_base.get(bone_idx)?;
+    if raw >= 0 && (raw as usize) < n_slots {
+        return Some((bone_idx, raw as usize));
+    }
+    if raw == -1 {
+        let fb = *fallback_base.get(bone_idx)?;
+        if fb >= 0 {
+            let fbu = fb as usize;
+            let fb_slot = *map_base.get(fbu)?;
+            if fb_slot >= 0 && (fb_slot as usize) < n_slots {
+                return Some((fbu, fb_slot as usize));
+            }
+        }
+    }
+    None
 }
 
 /// Reads and validates a `crSkeleton` header using zero-syscall `veh_read`.
@@ -1254,5 +1505,42 @@ mod tests {
             refresh_skeleton_cache(&mut cache, skel_addr, 0xFBF1_DAE4_1545_B75D),
             SkeletonRefresh::RebuildRequired
         );
+    }
+
+    #[test]
+    fn ped_skeleton_set_deduplicates_and_resolve_skin_upload_slot_handles_fallback() {
+        use crate::mem::VehGuard;
+        let _veh = VehGuard::install().expect("install VEH");
+
+        // Validate small clothing-part skeleton (4 bones < 16 still passes `is_valid_skeleton_ptr`).
+        let buf = vec![0u8; 0x1000];
+        let mut small_skel = vec![0u8; 0x200];
+        let small_addr = small_skel.as_mut_ptr() as u64;
+        unsafe {
+            *((small_addr + OFF_SKEL_BUF) as *mut u64) = buf.as_ptr() as u64;
+            *((small_addr + OFF_SKEL_TOTAL_BONES) as *mut i32) = 4;
+            *((small_addr + OFF_SKEL_N_SLOTS) as *mut i32) = 4;
+        }
+        assert!(is_valid_skeleton_ptr(small_addr));
+        assert!(!is_valid_skeleton_ptr(0));
+
+        let mut set = PedSkeletonSet::default();
+        assert!(!set.is_valid());
+        set.push_unique(0x0000_0001_0000_1000);
+        set.push_unique(0x0000_0001_0000_1000); // duplicate ignored
+        set.push_unique(0x0000_0001_0000_2000); // distinct alias (e.g. CPed::GetSkeleton())
+        set.push_unique(0); // null ignored
+        assert!(set.is_valid());
+        assert!(set.has_distinct_aliases());
+        assert_eq!(set.primary, 0x0000_0001_0000_1000);
+        assert_eq!(set.as_slice(), &[0x0000_0001_0000_1000, 0x0000_0001_0000_2000]);
+
+        // Test exact `LOD_ORIG` (`0x0534DBA0`) bone -> slot + fallback resolution.
+        let map_base = [0i16, 1, -1, 3, -1];
+        let fallback_base = [0i16, 1, 1, 3, -1];
+        assert_eq!(resolve_skin_upload_slot(&map_base, &fallback_base, 0, 4), Some((0, 0)));
+        assert_eq!(resolve_skin_upload_slot(&map_base, &fallback_base, 2, 4), Some((1, 1)));
+        assert_eq!(resolve_skin_upload_slot(&map_base, &fallback_base, 3, 4), Some((3, 3)));
+        assert_eq!(resolve_skin_upload_slot(&map_base, &fallback_base, 4, 4), None);
     }
 }

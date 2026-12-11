@@ -94,10 +94,34 @@ impl SkinMtxArgs {
         self.a0
     }
 
+    /// `Lod`: bone/remap count (`a2 as u32`).
+    #[inline]
+    pub const fn lod_count(&self) -> u32 {
+        self.a2 as u32
+    }
+
+    /// `Lod`: pointer to `u16[count]` remap table (`a3`).
+    #[inline]
+    pub const fn lod_remap(&self) -> u64 {
+        self.a3
+    }
+
     /// `Mp`: `(out_mset, skel, remap, count, is_dq)`.
     #[inline]
     pub const fn mp_skel(&self) -> u64 {
         self.a1
+    }
+
+    /// `Mp`: pointer to `u16[count]` remap table (`a2`).
+    #[inline]
+    pub const fn mp_remap(&self) -> u64 {
+        self.a2
+    }
+
+    /// `Mp`: bone/remap count (`a3 as u32`).
+    #[inline]
+    pub const fn mp_count(&self) -> u32 {
+        self.a3 as u32
     }
 
     /// `Mp`: `is_dq != 0` selects Dual-Quaternion+Scale path; `false` selects 3x4 matrix path.

@@ -20,7 +20,8 @@ use gottwoapples_game::ped::pose::{
 };
 use gottwoapples_game::ped::rvas::resolve_rva;
 use gottwoapples_game::ped::skeleton::{
-    OFF_SKEL_BUF, OFF_SKEL_N_SLOTS, OFF_SKEL_TOTAL_BONES, TRS_STRIDE,
+    MAX_PED_SKEL_ALIASES, OFF_SKEL_BUF, OFF_SKEL_N_SLOTS, OFF_SKEL_PART0, OFF_SKEL_TOTAL_BONES,
+    TRS_STRIDE,
 };
 use gottwoapples_game::rva::RvaTable;
 use gottwoapples_hookhub::{
@@ -29,6 +30,15 @@ use gottwoapples_hookhub::{
 
 /// Maximum simultaneously pose-driven copies (1 in Phase 1 mirror; 32 ready for Phase 3 MP).
 pub const MAX_POSE_COPIES: usize = 32;
+/// Maximum distinct `crSkeleton*` aliases registered per copy ped (e.g., `anim_skel` from
+/// `0x003B1680` plus `entity_skel`/`frag_skel` from `CPed::GetSkeleton()` `0x04E258A0`).
+pub const MAX_SLOT_SKELS: usize = MAX_PED_SKEL_ALIASES;
+/// Maximum distinct unmatched `(group, skel)` diagnostic samples tracked per 5-second window.
+pub const MAX_UNMATCHED_SAMPLES: usize = 8;
+
+// Verified `grmMatrixSet::Update` (`BASE_ORIG` `0x04E333F0`) job struct offsets.
+const OFF_BASE_JOB_REMAP: usize = 0x18;
+const OFF_BASE_JOB_COUNT: usize = 0x20;
 
 // Verified GTA VI 1.0.2.1 `skin_mtx_*` hook RVAs (`config/rvas.json:380-392`).
 const RVA_SKIN_MTX_CALLSITE: u64 = 0x04E3_334B;
@@ -53,17 +63,30 @@ thread_local! {
     static IN_POSE_WRAP: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Snapshot of atomic hook-hit counters for Check W4 and 5-second mirror diagnostics.
-#[derive(Clone, Copy, Debug, Default)]
+/// Snapshot of atomic hook-hit & unmatched-call counters for Check W4 and 5-second mirror telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SkinMtxHitStats {
     pub copy_hits_ped: u64,
     pub copy_hits_base: u64,
     pub copy_hits_lod: u64,
     pub copy_hits_mp_3x4: u64,
     pub copy_hits_mp_dq: u64,
+    /// Copy matches routed via a secondary `crSkeleton*` alias (`matched_skel != primary anim_skel`,
+    /// e.g. `CPed::GetSkeleton()` / `fragInst` cloth uploaders).
+    pub copy_alias_hits: u64,
     pub local_hits_ped: u64,
     pub applied_calls: u64,
     pub last_applied_bones: u32,
+    pub last_remap_len: u32,
+    /// Unmatched hook calls observed while at least one copy slot is active.
+    pub unmatched_ped: u64,
+    pub unmatched_base: u64,
+    pub unmatched_lod: u64,
+    pub unmatched_mp_3x4: u64,
+    pub unmatched_mp_dq: u64,
+    /// Unmatched `Base`/`Lod`/`Mp` calls whose `skel->part0` matched an active copy slot's `part0`
+    /// (diagnostic signal for same-model peds or any undiscovered copy sub-skeleton).
+    pub unmatched_same_part0: u64,
 }
 
 impl SkinMtxHitStats {
@@ -74,10 +97,153 @@ impl SkinMtxHitStats {
             copy_hits_lod: self.copy_hits_lod.saturating_sub(prev.copy_hits_lod),
             copy_hits_mp_3x4: self.copy_hits_mp_3x4.saturating_sub(prev.copy_hits_mp_3x4),
             copy_hits_mp_dq: self.copy_hits_mp_dq.saturating_sub(prev.copy_hits_mp_dq),
+            copy_alias_hits: self.copy_alias_hits.saturating_sub(prev.copy_alias_hits),
             local_hits_ped: self.local_hits_ped.saturating_sub(prev.local_hits_ped),
             applied_calls: self.applied_calls.saturating_sub(prev.applied_calls),
             last_applied_bones: self.last_applied_bones,
+            last_remap_len: self.last_remap_len,
+            unmatched_ped: self.unmatched_ped.saturating_sub(prev.unmatched_ped),
+            unmatched_base: self.unmatched_base.saturating_sub(prev.unmatched_base),
+            unmatched_lod: self.unmatched_lod.saturating_sub(prev.unmatched_lod),
+            unmatched_mp_3x4: self.unmatched_mp_3x4.saturating_sub(prev.unmatched_mp_3x4),
+            unmatched_mp_dq: self.unmatched_mp_dq.saturating_sub(prev.unmatched_mp_dq),
+            unmatched_same_part0: self
+                .unmatched_same_part0
+                .saturating_sub(prev.unmatched_same_part0),
         }
+    }
+}
+
+/// One coalesced unmatched `skin_mtx_*` call sample collected lock-free on worker threads for the
+/// 5-second diagnostic summary (`group`, `skel`, bone count, `count`, `remap` pointer/length).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnmatchedCallSample {
+    pub group_id: u32,
+    pub is_dq: bool,
+    pub skel: u64,
+    pub part0: u64,
+    pub total_bones: i32,
+    pub count: u32,
+    pub remap_ptr: u64,
+    pub same_part0_as_copy: bool,
+    pub hits: u64,
+}
+
+impl UnmatchedCallSample {
+    pub const fn group_label(&self) -> &'static str {
+        match (self.group_id, self.is_dq) {
+            (0, _) => "Base",
+            (1, _) => "Lod",
+            (2, false) => "Mp3x4",
+            (2, true) => "MpDq",
+            (3, _) => "Ped",
+            _ => "?",
+        }
+    }
+}
+
+struct UnmatchedSampleTable {
+    spin: AtomicBool,
+    len: UnsafeCell<usize>,
+    entries: UnsafeCell<[UnmatchedCallSample; MAX_UNMATCHED_SAMPLES]>,
+}
+
+unsafe impl Sync for UnmatchedSampleTable {}
+
+impl UnmatchedSampleTable {
+    fn new() -> Self {
+        Self {
+            spin: AtomicBool::new(false),
+            len: UnsafeCell::new(0),
+            entries: UnsafeCell::new([UnmatchedCallSample::default(); MAX_UNMATCHED_SAMPLES]),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &self,
+        group_id: u32,
+        is_dq: bool,
+        skel: u64,
+        part0: u64,
+        total_bones: i32,
+        count: u32,
+        remap_ptr: u64,
+        same_part0_as_copy: bool,
+    ) {
+        if self
+            .spin
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        // SAFETY: exclusive access under `spin` try-lock.
+        unsafe {
+            let len = &mut *self.len.get();
+            let arr = &mut *self.entries.get();
+            for entry in arr.iter_mut().take(*len) {
+                if entry.group_id == group_id && entry.is_dq == is_dq && entry.skel == skel {
+                    entry.hits = entry.hits.saturating_add(1);
+                    entry.count = entry.count.max(count);
+                    if remap_ptr != 0 {
+                        entry.remap_ptr = remap_ptr;
+                    }
+                    entry.same_part0_as_copy |= same_part0_as_copy;
+                    if total_bones > 0 {
+                        entry.total_bones = total_bones;
+                    }
+                    self.spin.store(false, Ordering::Release);
+                    return;
+                }
+            }
+            let sample = UnmatchedCallSample {
+                group_id,
+                is_dq,
+                skel,
+                part0,
+                total_bones,
+                count,
+                remap_ptr,
+                same_part0_as_copy,
+                hits: 1,
+            };
+            if *len < MAX_UNMATCHED_SAMPLES {
+                arr[*len] = sample;
+                *len += 1;
+            } else if same_part0_as_copy {
+                // Prefer keeping same-part0 samples over unrelated ambient peds.
+                if let Some(evict) = arr.iter_mut().find(|e| !e.same_part0_as_copy) {
+                    *evict = sample;
+                }
+            }
+        }
+        self.spin.store(false, Ordering::Release);
+    }
+
+    fn take_sorted(&self) -> Vec<UnmatchedCallSample> {
+        while self
+            .spin
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        // SAFETY: exclusive access under `spin`.
+        let mut out = unsafe {
+            let len = &mut *self.len.get();
+            let arr = &*self.entries.get();
+            let v = arr[..*len].to_vec();
+            *len = 0;
+            v
+        };
+        self.spin.store(false, Ordering::Release);
+        out.sort_by(|a, b| {
+            b.same_part0_as_copy
+                .cmp(&a.same_part0_as_copy)
+                .then_with(|| b.hits.cmp(&a.hits))
+        });
+        out
     }
 }
 
@@ -154,7 +320,14 @@ impl PoseWorkerScratch {
 struct PoseCopySlot {
     active: AtomicBool,
     ped: AtomicU64,
+    /// Primary `crSkeleton*` (`anim_skel`).
     skel: AtomicU64,
+    /// All registered `crSkeleton*` aliases for this copy ped (`skels[0] == primary`,
+    /// `skels[1..skel_count]` = `CPed::GetSkeleton()` / `fragInst` / cloth aliases).
+    skels: [AtomicU64; MAX_SLOT_SKELS],
+    skel_count: AtomicUsize,
+    /// Copy ped's `part0` (`crSkeletonData*`) pointer for diagnostic `same_part0` tagging ONLY.
+    part0_ptr: AtomicU64,
     in_flight: AtomicU32,
     skel_spin: AtomicBool,
     /// Index (`0..3`) of the latest published [`PreparedPoseFrame`].
@@ -174,6 +347,9 @@ impl PoseCopySlot {
             active: AtomicBool::new(false),
             ped: AtomicU64::new(0),
             skel: AtomicU64::new(0),
+            skels: std::array::from_fn(|_| AtomicU64::new(0)),
+            skel_count: AtomicUsize::new(0),
+            part0_ptr: AtomicU64::new(0),
             in_flight: AtomicU32::new(0),
             skel_spin: AtomicBool::new(false),
             published_idx: AtomicUsize::new(0),
@@ -277,9 +453,18 @@ pub struct PoseHookEngine {
     copy_hits_lod: AtomicU64,
     copy_hits_mp_3x4: AtomicU64,
     copy_hits_mp_dq: AtomicU64,
+    copy_alias_hits: AtomicU64,
     local_hits_ped: AtomicU64,
     applied_calls: AtomicU64,
     last_applied_bones: AtomicU32,
+    last_remap_len: AtomicU32,
+    unmatched_ped: AtomicU64,
+    unmatched_base: AtomicU64,
+    unmatched_lod: AtomicU64,
+    unmatched_mp_3x4: AtomicU64,
+    unmatched_mp_dq: AtomicU64,
+    unmatched_same_part0: AtomicU64,
+    unmatched_samples: UnmatchedSampleTable,
 }
 
 impl PoseHookEngine {
@@ -298,13 +483,22 @@ impl PoseHookEngine {
             copy_hits_lod: AtomicU64::new(0),
             copy_hits_mp_3x4: AtomicU64::new(0),
             copy_hits_mp_dq: AtomicU64::new(0),
+            copy_alias_hits: AtomicU64::new(0),
             local_hits_ped: AtomicU64::new(0),
             applied_calls: AtomicU64::new(0),
             last_applied_bones: AtomicU32::new(0),
+            last_remap_len: AtomicU32::new(0),
+            unmatched_ped: AtomicU64::new(0),
+            unmatched_base: AtomicU64::new(0),
+            unmatched_lod: AtomicU64::new(0),
+            unmatched_mp_3x4: AtomicU64::new(0),
+            unmatched_mp_dq: AtomicU64::new(0),
+            unmatched_same_part0: AtomicU64::new(0),
+            unmatched_samples: UnmatchedSampleTable::new(),
         })
     }
 
-    /// Reads a snapshot of all per-hook hit counters (Check W4 + 5 s telemetry).
+    /// Reads a snapshot of all per-hook hit and unmatched counters (Check W4 + 5 s telemetry).
     pub fn hit_stats(&self) -> SkinMtxHitStats {
         SkinMtxHitStats {
             copy_hits_ped: self.copy_hits_ped.load(Ordering::Relaxed),
@@ -312,9 +506,52 @@ impl PoseHookEngine {
             copy_hits_lod: self.copy_hits_lod.load(Ordering::Relaxed),
             copy_hits_mp_3x4: self.copy_hits_mp_3x4.load(Ordering::Relaxed),
             copy_hits_mp_dq: self.copy_hits_mp_dq.load(Ordering::Relaxed),
+            copy_alias_hits: self.copy_alias_hits.load(Ordering::Relaxed),
             local_hits_ped: self.local_hits_ped.load(Ordering::Relaxed),
             applied_calls: self.applied_calls.load(Ordering::Relaxed),
             last_applied_bones: self.last_applied_bones.load(Ordering::Relaxed),
+            last_remap_len: self.last_remap_len.load(Ordering::Relaxed),
+            unmatched_ped: self.unmatched_ped.load(Ordering::Relaxed),
+            unmatched_base: self.unmatched_base.load(Ordering::Relaxed),
+            unmatched_lod: self.unmatched_lod.load(Ordering::Relaxed),
+            unmatched_mp_3x4: self.unmatched_mp_3x4.load(Ordering::Relaxed),
+            unmatched_mp_dq: self.unmatched_mp_dq.load(Ordering::Relaxed),
+            unmatched_same_part0: self.unmatched_same_part0.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drains and returns the coalesced unmatched `skin_mtx_*` samples collected since the last
+    /// drain, sorted with `same_part0_as_copy` entries first, then highest hit count.
+    pub fn take_unmatched_samples(&self) -> Vec<UnmatchedCallSample> {
+        self.unmatched_samples.take_sorted()
+    }
+
+    /// Registers all live `crSkeleton*` aliases belonging to copy slot `slot_idx` (e.g. primary
+    /// `anim_skel` plus `CPed::GetSkeleton()` / `fragInst` cloth skeletons) and its `part0` pointer
+    /// (used for unmatched diagnostics only). Must be called from `MainTick`.
+    pub fn set_slot_skels(&self, slot_idx: usize, skels: &[u64], part0_ptr: u64) {
+        if slot_idx >= MAX_POSE_COPIES {
+            return;
+        }
+        let slot = &self.slots[slot_idx];
+        let mut dedup = [0u64; MAX_SLOT_SKELS];
+        let mut count = 0usize;
+        for &s in skels {
+            if (s as usize) >= USER_MIN_ADDR
+                && count < MAX_SLOT_SKELS
+                && !dedup[..count].contains(&s)
+            {
+                dedup[count] = s;
+                count += 1;
+            }
+        }
+        for (i, dst) in slot.skels.iter().enumerate() {
+            dst.store(dedup[i], Ordering::Release);
+        }
+        slot.skel_count.store(count, Ordering::Release);
+        slot.part0_ptr.store(part0_ptr, Ordering::Release);
+        if count > 0 {
+            slot.skel.store(dedup[0], Ordering::Release);
         }
     }
 
@@ -470,6 +707,13 @@ impl PoseHookEngine {
         slot.next_write_idx.store((w_idx + 1) % 3, Ordering::Relaxed);
         slot.ped.store(ped, Ordering::Release);
         slot.skel.store(skel, Ordering::Release);
+        let cur_count = slot.skel_count.load(Ordering::Acquire);
+        if cur_count == 0 {
+            slot.skels[0].store(skel, Ordering::Release);
+            slot.skel_count.store(1, Ordering::Release);
+        } else if slot.skels[0].load(Ordering::Acquire) != skel {
+            slot.skels[0].store(skel, Ordering::Release);
+        }
         if !slot.active.swap(true, Ordering::AcqRel) {
             self.active_copy_count.fetch_add(1, Ordering::AcqRel);
         }
@@ -487,6 +731,11 @@ impl PoseHookEngine {
         let was_active = slot.active.swap(false, Ordering::AcqRel);
         slot.ped.store(0, Ordering::Release);
         slot.skel.store(0, Ordering::Release);
+        slot.skel_count.store(0, Ordering::Release);
+        slot.part0_ptr.store(0, Ordering::Release);
+        for s in &slot.skels {
+            s.store(0, Ordering::Release);
+        }
         if was_active {
             self.active_copy_count.fetch_sub(1, Ordering::AcqRel);
         }
@@ -606,22 +855,103 @@ impl PoseHookEngine {
         None
     }
 
-    fn find_slot_by_skel(&self, skel: u64) -> Option<usize> {
+    /// Resolves `skel` against every active copy slot's registered `crSkeleton*` set (`anim_skel`
+    /// plus `CPed::GetSkeleton()` / `fragInst` aliases). Returns `(slot_idx, is_alias)`.
+    fn find_slot_by_skel(&self, skel: u64) -> Option<(usize, bool)> {
         if skel == 0 || self.active_copy_count.load(Ordering::Relaxed) == 0 {
             return None;
         }
         for i in 0..MAX_POSE_COPIES {
             let s = &self.slots[i];
-            if s.active.load(Ordering::Acquire) && s.skel.load(Ordering::Acquire) == skel {
-                return Some(i);
+            if !s.active.load(Ordering::Acquire) {
+                continue;
+            }
+            if s.skel.load(Ordering::Acquire) == skel {
+                return Some((i, false));
+            }
+            let cnt = s.skel_count.load(Ordering::Acquire).min(MAX_SLOT_SKELS);
+            for k in 0..cnt {
+                if s.skels[k].load(Ordering::Acquire) == skel {
+                    return Some((i, k > 0));
+                }
             }
         }
         None
     }
 
-    /// Saves `obj_base`, runs 2-pass topological FK + unmapped sub-bone propagation, and writes
-    /// the posed transforms into `obj_base`. Returns `slot_idx + 1` on success (`0` if skipped).
-    fn begin_pose_overwrite(&self, slot_idx: usize) -> usize {
+    fn matches_any_active_copy_part0(&self, part0: u64) -> bool {
+        if (part0 as usize) < USER_MIN_ADDR || self.active_copy_count.load(Ordering::Relaxed) == 0
+        {
+            return false;
+        }
+        for i in 0..MAX_POSE_COPIES {
+            let s = &self.slots[i];
+            if s.active.load(Ordering::Acquire) && s.part0_ptr.load(Ordering::Acquire) == part0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_unmatched_skel_call(
+        &self,
+        group_id: u32,
+        is_dq: bool,
+        skel: u64,
+        count: u32,
+        remap_ptr: u64,
+    ) {
+        if self.active_copy_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        match (group_id, is_dq) {
+            (0, _) => {
+                self.unmatched_base.fetch_add(1, Ordering::Relaxed);
+            }
+            (1, _) => {
+                self.unmatched_lod.fetch_add(1, Ordering::Relaxed);
+            }
+            (2, false) => {
+                self.unmatched_mp_3x4.fetch_add(1, Ordering::Relaxed);
+            }
+            (2, true) => {
+                self.unmatched_mp_dq.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        let (part0, total_bones) = if (skel as usize) >= USER_MIN_ADDR {
+            let p0 = veh_read::<u64>((skel + OFF_SKEL_PART0) as usize).unwrap_or(0);
+            let nb = veh_read::<i32>((skel + OFF_SKEL_TOTAL_BONES) as usize).unwrap_or(0);
+            (p0, nb)
+        } else {
+            (0, 0)
+        };
+        let same_p0 = self.matches_any_active_copy_part0(part0);
+        if same_p0 {
+            self.unmatched_same_part0.fetch_add(1, Ordering::Relaxed);
+        }
+        self.unmatched_samples.record(
+            group_id,
+            is_dq,
+            skel,
+            part0,
+            total_bones,
+            count,
+            remap_ptr,
+            same_p0,
+        );
+    }
+
+    /// Saves `matched_skel`'s `obj_base`, runs 2-pass topological FK + clothing/sub-bone
+    /// propagation (including fallback-bone propagation when `map_base[b] == -1`), and writes the
+    /// posed transforms into `matched_skel`'s `obj_base`. Returns `slot_idx + 1` on success (`0` if
+    /// skipped).
+    fn begin_pose_overwrite(
+        &self,
+        slot_idx: usize,
+        matched_skel: u64,
+        remap_count: u32,
+    ) -> usize {
         if IN_POSE_WRAP.with(|c| c.get()) {
             return 0;
         }
@@ -635,7 +965,13 @@ impl PoseHookEngine {
         IN_POSE_WRAP.with(|c| c.set(true));
         slot.acquire_spin();
 
-        let skel = slot.skel.load(Ordering::Acquire);
+        let primary_skel = slot.skel.load(Ordering::Acquire);
+        let skel = if (matched_skel as usize) >= USER_MIN_ADDR {
+            matched_skel
+        } else {
+            primary_skel
+        };
+        let is_alias = skel != primary_skel;
         if !slot.active.load(Ordering::Relaxed) || (skel as usize) < USER_MIN_ADDR {
             slot.release_spin();
             IN_POSE_WRAP.with(|c| c.set(false));
@@ -659,10 +995,15 @@ impl PoseHookEngine {
             let buf = veh_read::<u64>((skel + OFF_SKEL_BUF) as usize).unwrap_or(0) as usize;
             let n_bones = veh_read::<i32>((skel + OFF_SKEL_TOTAL_BONES) as usize).unwrap_or(0);
             let n_slots = veh_read::<i32>((skel + OFF_SKEL_N_SLOTS) as usize).unwrap_or(0);
+            let min_bones = if is_alias {
+                1
+            } else {
+                frame.expected_part0_bones
+            };
 
             if buf < USER_MIN_ADDR
                 || n_bones <= 0
-                || n_bones < frame.expected_part0_bones
+                || n_bones < min_bones
                 || n_bones > MAX_SKELETON_BONES as i32
                 || n_slots <= 0
                 || n_slots > 4096
@@ -675,6 +1016,7 @@ impl PoseHookEngine {
                 let nb = n_bones as usize;
                 let obj_base = buf + (ns + 1) * TRS_STRIDE;
                 let map_base = buf + ns * 0x60 + TRS_STRIDE;
+                let fallback_base = map_base + nb * 2;
                 let count = frame.entries.len().min(MAX_SKELETON_BONES);
                 let w = frame.blend_weight.clamp(0.0, 1.0);
                 let is_exact = frame.mode == PreparedPoseMode::ExactLocal;
@@ -689,11 +1031,27 @@ impl PoseHookEngine {
                         continue;
                     }
                     let s_raw = *((map_base + b_idx * 2) as *const i16);
-                    if s_raw < 0 || (s_raw as i32) >= n_slots {
+                    let (read_su, write_slot) = if s_raw >= 0 && (s_raw as i32) < n_slots {
+                        (s_raw as usize, s_raw as u16)
+                    } else if s_raw == -1 {
+                        // Collapsed bone (`map_base[b] == -1`): mirror `LOD_ORIG` (`0x0534DC50`)
+                        // fallback lookup so descendant clothing chains still propagate through `b`
+                        // without clobbering the fallback bone's own slot (`u16::MAX` sentinel).
+                        let fb = *((fallback_base + b_idx * 2) as *const i16);
+                        if fb >= 0 && (fb as usize) < nb {
+                            let s_fb = *((map_base + (fb as usize) * 2) as *const i16);
+                            if s_fb >= 0 && (s_fb as i32) < n_slots {
+                                (s_fb as usize, u16::MAX)
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
                         continue;
-                    }
-                    let su = s_raw as usize;
-                    let tptr = obj_base + su * TRS_STRIDE;
+                    };
+                    let tptr = obj_base + read_su * TRS_STRIDE;
                     let qptr = tptr as *const f32;
                     let pptr = (tptr + 0x10) as *const f32;
 
@@ -704,7 +1062,7 @@ impl PoseHookEngine {
                     }
                     scratch.orig_q[i] = oq;
                     scratch.orig_pos[i] = op;
-                    scratch.slot_idx[i] = su as u16;
+                    scratch.slot_idx[i] = write_slot;
 
                     let pe = entry.parent_entry;
                     let has_parent = pe >= 0 && (pe as usize) < i && scratch.valid[pe as usize];
@@ -781,19 +1139,19 @@ impl PoseHookEngine {
                             }
                         } else if has_parent {
                             let pi = pe as usize;
-                            let (rel_q, rel_p) = if entry.is_clothing && entry.has_valid_bind {
-                                (entry.q_bind_local, entry.v_bind_local)
-                            } else {
-                                let copy_lq = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
-                                let copy_lp = quat_rot_inv(
-                                    scratch.orig_q[pi],
-                                    vec3_sub(op, scratch.orig_pos[pi]),
-                                );
-                                (copy_lq, copy_lp)
-                            };
+                            // Unmatched bone (including unmatched MetaPed clothing parts):
+                            // rigid-follow of the parent/attach bone's LIVE pose (not bind).
+                            let copy_lq = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
+                            let copy_lp = quat_rot_inv(
+                                scratch.orig_q[pi],
+                                vec3_sub(op, scratch.orig_pos[pi]),
+                            );
                             (
-                                quat_normalize(quat_mul(scratch.new_q[pi], rel_q)),
-                                vec3_add(scratch.new_pos[pi], quat_rot(scratch.new_q[pi], rel_p)),
+                                quat_normalize(quat_mul(scratch.new_q[pi], copy_lq)),
+                                vec3_add(
+                                    scratch.new_pos[pi],
+                                    quat_rot(scratch.new_q[pi], copy_lp),
+                                ),
                             )
                         } else {
                             (oq, op)
@@ -832,8 +1190,15 @@ impl PoseHookEngine {
                         (q, p)
                     } else if has_parent {
                         let pi = pe as usize;
-                        let (q_rel, v_rel) = if entry.is_clothing && entry.has_valid_bind {
-                            (entry.q_bind_local, entry.v_bind_local)
+                        let (q_rel, v_rel) = if entry.is_clothing {
+                            // Unmatched clothing sub-skeleton bone: rigid-follow of the attach
+                            // bone's LIVE pose (never freeze cloth at bind pose).
+                            let live_q = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
+                            let live_v = quat_rot_inv(
+                                scratch.orig_q[pi],
+                                vec3_sub(op, scratch.orig_pos[pi]),
+                            );
+                            (live_q, live_v)
                         } else if frame.recon.mode == RetargetMode::RestNormalized
                             && entry.has_valid_bind
                         {
@@ -868,7 +1233,7 @@ impl PoseHookEngine {
                 let mut slot_seen = [0u64; 64];
                 let mut saved = 0usize;
                 for i in 0..count {
-                    if !scratch.valid[i] {
+                    if !scratch.valid[i] || scratch.slot_idx[i] == u16::MAX {
                         continue;
                     }
                     let su = scratch.slot_idx[i] as usize;
@@ -914,6 +1279,9 @@ impl PoseHookEngine {
         self.applied_calls.fetch_add(1, Ordering::Relaxed);
         self.last_applied_bones
             .store(applied as u32, Ordering::Relaxed);
+        if remap_count > 0 {
+            self.last_remap_len.store(remap_count, Ordering::Relaxed);
+        }
         slot_idx + 1
     }
 
@@ -962,7 +1330,8 @@ unsafe extern "system" fn pose_skin_mtx_before(args: *const SkinMtxArgs, user_da
     let engine = unsafe { &*(user_data as *const PoseHookEngine) };
 
     match a.group_id {
-        // SkinMtxGroup::Base (0): `(job: *mut u8)` -> `skel = *(u64*)job`
+        // SkinMtxGroup::Base (0): `(job: *mut u8)` -> `skel = *(u64*)job`,
+        // `remap = *(u64*)(job+0x18)`, `count = *(u16*)(job+0x20)`.
         0 => {
             let job = a.base_job() as usize;
             if job < USER_MIN_ADDR {
@@ -971,32 +1340,49 @@ unsafe extern "system" fn pose_skin_mtx_before(args: *const SkinMtxArgs, user_da
             let Some(skel) = veh_read::<u64>(job) else {
                 return 0;
             };
-            if let Some(slot_idx) = engine.find_slot_by_skel(skel) {
+            let count = u32::from(veh_read::<u16>(job + OFF_BASE_JOB_COUNT).unwrap_or(0));
+            if let Some((slot_idx, is_alias)) = engine.find_slot_by_skel(skel) {
                 engine.copy_hits_base.fetch_add(1, Ordering::Relaxed);
-                return engine.begin_pose_overwrite(slot_idx);
+                if is_alias {
+                    engine.copy_alias_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return engine.begin_pose_overwrite(slot_idx, skel, count);
             }
+            let remap_ptr = veh_read::<u64>(job + OFF_BASE_JOB_REMAP).unwrap_or(0);
+            engine.record_unmatched_skel_call(0, false, skel, count, remap_ptr);
             0
         }
         // SkinMtxGroup::Lod (1): `(skel, out_buf, count, remap)`
         1 => {
             let skel = a.lod_skel();
-            if let Some(slot_idx) = engine.find_slot_by_skel(skel) {
+            let count = a.lod_count();
+            if let Some((slot_idx, is_alias)) = engine.find_slot_by_skel(skel) {
                 engine.copy_hits_lod.fetch_add(1, Ordering::Relaxed);
-                return engine.begin_pose_overwrite(slot_idx);
+                if is_alias {
+                    engine.copy_alias_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return engine.begin_pose_overwrite(slot_idx, skel, count);
             }
+            engine.record_unmatched_skel_call(1, false, skel, count, a.lod_remap());
             0
         }
         // SkinMtxGroup::Mp (2): `(out_mset, skel, remap, count, is_dq)`
         2 => {
             let skel = a.mp_skel();
-            if let Some(slot_idx) = engine.find_slot_by_skel(skel) {
-                if a.mp_is_dq() {
+            let count = a.mp_count();
+            let is_dq = a.mp_is_dq();
+            if let Some((slot_idx, is_alias)) = engine.find_slot_by_skel(skel) {
+                if is_dq {
                     engine.copy_hits_mp_dq.fetch_add(1, Ordering::Relaxed);
                 } else {
                     engine.copy_hits_mp_3x4.fetch_add(1, Ordering::Relaxed);
                 }
-                return engine.begin_pose_overwrite(slot_idx);
+                if is_alias {
+                    engine.copy_alias_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return engine.begin_pose_overwrite(slot_idx, skel, count);
             }
+            engine.record_unmatched_skel_call(2, is_dq, skel, count, a.mp_remap());
             0
         }
         // SkinMtxGroup::Ped (3): `(draw_buf, ped, mode, frame, flag)`
@@ -1006,7 +1392,10 @@ unsafe extern "system" fn pose_skin_mtx_before(args: *const SkinMtxArgs, user_da
             engine.capture_local_from_ped_hook(ped);
             if let Some(slot_idx) = engine.find_slot_by_ped(ped) {
                 engine.copy_hits_ped.fetch_add(1, Ordering::Relaxed);
-                return engine.begin_pose_overwrite(slot_idx);
+                return engine.begin_pose_overwrite(slot_idx, 0, 0);
+            }
+            if engine.active_copy_count.load(Ordering::Relaxed) > 0 {
+                engine.unmatched_ped.fetch_add(1, Ordering::Relaxed);
             }
             0
         }
@@ -1216,7 +1605,7 @@ mod tests {
         engine.publish_copy_pose(0, 0xDEAD_BEEF, skel_addr, 1, &bind, recon, 1.0);
 
         // Execute Save + Overwrite.
-        let tok = engine.begin_pose_overwrite(0);
+        let tok = engine.begin_pose_overwrite(0, skel_addr, 0);
         assert_eq!(tok, 1);
 
         // Verify posed `obj_base` during GPU upload window:
@@ -1383,7 +1772,7 @@ mod tests {
         let engine = PoseHookEngine::new();
         engine.publish_exact_local_pose(0, 0xCAFE_BABE, skel_addr, 1, &dst_bind, &captured, 1.0);
 
-        let tok = engine.begin_pose_overwrite(0);
+        let tok = engine.begin_pose_overwrite(0, skel_addr, 0);
         assert_eq!(tok, 1);
 
         // Verify ALL 12 part0 bones match `src_obj` within 0.05 deg / 0.1 mm, AND clothing bone 12
@@ -1540,7 +1929,7 @@ mod tests {
 
         let engine = PoseHookEngine::new();
         engine.publish_exact_local_pose(0, 0xFACE_B00C, skel_addr, 1, &bind, &frame, 1.0);
-        let tok = engine.begin_pose_overwrite(0);
+        let tok = engine.begin_pose_overwrite(0, skel_addr, 0);
         assert_eq!(tok, 1);
 
         // Both shirt bones (12 and 13) must match `src_obj` 1:1 (including cloth translation)!
@@ -1557,6 +1946,412 @@ mod tests {
         }
 
         engine.end_pose_overwrite(tok);
+        engine.unregister_copy_slot(0);
+    }
+
+    #[test]
+    fn multi_skel_alias_routes_lod_mp_dq_remapped_clothing_and_logs_unmatched() {
+        use gottwoapples_game::ped::pose::{
+            build_clothing_bone_map, capture_exact_local_pose_for_dst_into, fk_from_local_trs,
+        };
+        use gottwoapples_game::ped::skeleton::resolve_skin_upload_slot;
+
+        let _veh = VehGuard::install().expect("install VEH");
+
+        // 16 part0 bones + 2 clothing bones (16 = shirt collar on bone 10, 17 = shirt hem on 16).
+        let part0_bones = 16usize;
+        let total_bones = 18usize;
+        let n_slots = 18i32;
+
+        let parents: Vec<i16> = vec![
+            -1, 0, 1, 2, 3, 1, 5, 6, 0, 8, 9, 10, 11, 12, 10, 14, // part0
+            10, 16, // clothing
+        ];
+        let mut rest_lq = vec![QUAT_IDENTITY; total_bones];
+        rest_lq[0] = [0.0, 0.0, 1.0, 0.0];
+        let rest_lp: Vec<Vec3> = (0..total_bones)
+            .map(|i| match i {
+                0 => [0.0, 0.0, 0.0],
+                16 => [0.0, 0.12, -0.02],
+                17 => [0.0, 0.05, -0.22],
+                _ => [0.0, 0.0, 0.08],
+            })
+            .collect();
+        let rest_obj = fk_from_local_trs(&parents, &rest_lq, &rest_lp);
+
+        let mut pal = [-1i16; PALETTE_LEN];
+        pal[PALETTE_IDX_ROOT] = 0;
+        pal[PALETTE_IDX_PELVIS] = 1;
+        let bind = SkeletonBindModel::build_with_part0(
+            part0_bones,
+            parents.clone(),
+            rest_obj.iter().map(|t| t.quat).collect(),
+            rest_obj.iter().map(|t| t.pos).collect(),
+            pal,
+        );
+        let cmap = build_clothing_bone_map(&bind, &bind, None, None);
+
+        // Animate source: torso twist + jump + shirt billow.
+        let mut src_lq = rest_lq.clone();
+        let mut src_lp = rest_lp.clone();
+        src_lp[0] = [0.0, 0.0, 0.35];
+        src_lq[9] = quat_from_axis_angle([0.0, 0.0, 1.0], 0.55);
+        src_lq[16] = quat_from_axis_angle([1.0, 0.0, 0.0], 0.45);
+        src_lp[17] = [0.02, 0.14, -0.15];
+        let src_obj = fk_from_local_trs(&parents, &src_lq, &src_lp);
+        let src_valid = vec![true; total_bones];
+
+        let mut frame = LocalPoseFrame::default();
+        assert!(capture_exact_local_pose_for_dst_into(
+            &bind,
+            &bind,
+            Some(&cmap),
+            &src_obj,
+            &src_valid,
+            QUAT_IDENTITY,
+            &mut frame,
+        ));
+
+        let part0_dummy = vec![0u8; 0x80];
+        let part0_ptr = part0_dummy.as_ptr() as u64;
+
+        // Helper building a synthetic crSkeleton + buffer with optional collapsed bone (`map_base = -1`).
+        let make_skel = |collapsed_bone: Option<(usize, i16)>| -> (Vec<u8>, Vec<u8>, usize, Vec<i16>, Vec<i16>) {
+            let buf_len =
+                (n_slots as usize) * 0x60 + TRS_STRIDE + total_bones * 4 + 128;
+            let mut buf = vec![0u8; buf_len];
+            let buf_addr = buf.as_mut_ptr() as usize;
+            let obj_base = buf_addr + ((n_slots as usize) + 1) * TRS_STRIDE;
+            let map_base = buf_addr + (n_slots as usize) * 0x60 + TRS_STRIDE;
+            let fb_base = map_base + total_bones * 2;
+            let mut map_vec = vec![0i16; total_bones];
+            let mut fb_vec = vec![0i16; total_bones];
+            unsafe {
+                for b in 0..total_bones {
+                    let s = if collapsed_bone.is_some_and(|(cb, _)| cb == b) {
+                        -1i16
+                    } else {
+                        b as i16
+                    };
+                    let fb = if let Some((cb, fbi)) = collapsed_bone {
+                        if cb == b { fbi } else { b as i16 }
+                    } else {
+                        b as i16
+                    };
+                    map_vec[b] = s;
+                    fb_vec[b] = fb;
+                    *((map_base + b * 2) as *mut i16) = s;
+                    *((fb_base + b * 2) as *mut i16) = fb;
+
+                    let tptr = obj_base + b * TRS_STRIDE;
+                    let qp = tptr as *mut f32;
+                    let pp = (tptr + 0x10) as *mut f32;
+                    let sp = (tptr + 0x20) as *mut f32;
+                    for k in 0..4 {
+                        *qp.add(k) = rest_obj[b].quat[k];
+                    }
+                    for k in 0..3 {
+                        *pp.add(k) = rest_obj[b].pos[k];
+                        *sp.add(k) = 1.0;
+                    }
+                }
+            }
+            let mut skel_mem = vec![0u8; 0x200];
+            let skel_addr = skel_mem.as_mut_ptr() as u64;
+            unsafe {
+                *((skel_addr + OFF_SKEL_BUF) as *mut u64) = buf_addr as u64;
+                *((skel_addr + OFF_SKEL_PART0) as *mut u64) = part0_ptr;
+                *((skel_addr + OFF_SKEL_TOTAL_BONES) as *mut i32) = total_bones as i32;
+                *((skel_addr + OFF_SKEL_N_SLOTS) as *mut i32) = n_slots;
+            }
+            (skel_mem, buf, obj_base, map_vec, fb_vec)
+        };
+
+        // Primary `anim_skel` (0x003B1680 body path) vs alias `entity_skel` (CPed::GetSkeleton()
+        // cloth path with bone 10 collapsed to fallback bone 9!) vs unrelated `other_skel`.
+        let (anim_mem, _anim_buf, anim_obj_base, _, _) = make_skel(None);
+        let (ent_mem, _ent_buf, ent_obj_base, ent_map, ent_fb) = make_skel(Some((10, 9)));
+        let (other_mem, _other_buf, other_obj_base, _, _) = make_skel(None);
+
+        let anim_skel = anim_mem.as_ptr() as u64;
+        let entity_skel = ent_mem.as_ptr() as u64;
+        let other_skel = other_mem.as_ptr() as u64;
+
+        let engine = PoseHookEngine::new();
+        engine.set_slot_skels(0, &[anim_skel, entity_skel], part0_ptr);
+        engine.publish_exact_local_pose(0, 0xBEEF_0001, anim_skel, 1, &bind, &frame, 1.0);
+        let user_data = Arc::as_ptr(&engine) as usize;
+
+        // Clothing remap table referencing spine (9), collapsed bone (10 -> fb 9), and shirt (16, 17).
+        let remap: [u16; 4] = [9, 10, 16, 17];
+
+        // 1. Primary `anim_skel` on `Mp` 3x4 matches with `is_alias = false`.
+        let mp_primary = SkinMtxArgs {
+            a0: 0,
+            a1: anim_skel,
+            a2: remap.as_ptr() as u64,
+            a3: remap.len() as u64,
+            a4: 0,
+            group_id: 2,
+            _pad: 0,
+        };
+        let tok1 = unsafe { pose_skin_mtx_before(&mp_primary, user_data) };
+        assert_eq!(tok1, 1);
+        unsafe {
+            let t16 = anim_obj_base + 16 * TRS_STRIDE;
+            let p16 = [
+                *((t16 + 0x10) as *const f32),
+                *((t16 + 0x14) as *const f32),
+                *((t16 + 0x18) as *const f32),
+            ];
+            assert!(vec3_dist(p16, src_obj[16].pos) < 1e-4);
+            pose_skin_mtx_after(tok1, user_data);
+        }
+
+        // 2. Alias `entity_skel` on `Lod` (GPU cloth sim `0x00446940`) matches via alias list,
+        //    writes `entity_skel`'s own `obj_base` (leaving `anim_skel` untouched), propagates
+        //    through collapsed bone 10 -> shirt bones 16 & 17, and restores `entity_skel` cleanly!
+        let lod_alias = SkinMtxArgs {
+            a0: entity_skel,
+            a1: 0,
+            a2: remap.len() as u64,
+            a3: remap.as_ptr() as u64,
+            a4: 0,
+            group_id: 1,
+            _pad: 0,
+        };
+        let tok2 = unsafe { pose_skin_mtx_before(&lod_alias, user_data) };
+        assert_eq!(tok2, 1);
+        unsafe {
+            // Every remapped bone resolves through `map_base` + `fallback_base` to a posed slot!
+            for &b in &remap {
+                let (res_b, slot) =
+                    resolve_skin_upload_slot(&ent_map, &ent_fb, b as usize, n_slots as usize)
+                        .expect("remapped slot");
+                let tptr = ent_obj_base + slot * TRS_STRIDE;
+                let qp = tptr as *const f32;
+                let pp = (tptr + 0x10) as *const f32;
+                let q = [*qp, *qp.add(1), *qp.add(2), *qp.add(3)];
+                let p = [*pp, *pp.add(1), *pp.add(2)];
+                assert!(
+                    quat_angle_deg(q, src_obj[res_b].quat) < 0.1,
+                    "entity_skel remapped bone {b} (resolved {res_b}) quat mismatch"
+                );
+                assert!(
+                    vec3_dist(p, src_obj[res_b].pos) < 0.002,
+                    "entity_skel remapped bone {b} (resolved {res_b}) pos mismatch"
+                );
+            }
+            // `anim_skel` remained completely untouched during `entity_skel`'s upload window!
+            let a9 = anim_obj_base + 9 * TRS_STRIDE;
+            let ap9 = [
+                *((a9 + 0x10) as *const f32),
+                *((a9 + 0x14) as *const f32),
+                *((a9 + 0x18) as *const f32),
+            ];
+            assert!(vec3_dist(ap9, rest_obj[9].pos) < 1e-5);
+
+            pose_skin_mtx_after(tok2, user_data);
+
+            // `entity_skel` restored byte-for-byte to `rest_obj`!
+            for b in [9usize, 16, 17] {
+                let tptr = ent_obj_base + b * TRS_STRIDE;
+                let pp = (tptr + 0x10) as *const f32;
+                let p = [*pp, *pp.add(1), *pp.add(2)];
+                assert!(vec3_dist(p, rest_obj[b].pos) < 1e-5);
+            }
+        }
+
+        // 3. Alias `entity_skel` on `Mp` DQ+Scale (`0x039E3100`) also matches!
+        let mp_dq_alias = SkinMtxArgs {
+            a0: 0,
+            a1: entity_skel,
+            a2: remap.as_ptr() as u64,
+            a3: remap.len() as u64,
+            a4: 1,
+            group_id: 2,
+            _pad: 0,
+        };
+        let tok3 = unsafe { pose_skin_mtx_before(&mp_dq_alias, user_data) };
+        assert_eq!(tok3, 1);
+        unsafe { pose_skin_mtx_after(tok3, user_data) };
+
+        // 4. Unrelated ped `other_skel` (even sharing `part0`!) returns 0, leaves `other_skel`
+        //    untouched, and populates unmatched diagnostics + sample table.
+        let mp_other = SkinMtxArgs {
+            a0: 0,
+            a1: other_skel,
+            a2: remap.as_ptr() as u64,
+            a3: remap.len() as u64,
+            a4: 0,
+            group_id: 2,
+            _pad: 0,
+        };
+        let tok_other = unsafe { pose_skin_mtx_before(&mp_other, user_data) };
+        assert_eq!(tok_other, 0);
+        unsafe {
+            let o16 = other_obj_base + 16 * TRS_STRIDE;
+            let op16 = [
+                *((o16 + 0x10) as *const f32),
+                *((o16 + 0x14) as *const f32),
+                *((o16 + 0x18) as *const f32),
+            ];
+            assert!(vec3_dist(op16, rest_obj[16].pos) < 1e-5);
+        }
+
+        let st = engine.hit_stats();
+        assert_eq!(st.copy_hits_mp_3x4, 1);
+        assert_eq!(st.copy_hits_lod, 1);
+        assert_eq!(st.copy_hits_mp_dq, 1);
+        assert_eq!(st.copy_alias_hits, 2);
+        assert_eq!(st.applied_calls, 3);
+        assert_eq!(st.last_remap_len, 4);
+        assert_eq!(st.unmatched_mp_3x4, 1);
+        assert_eq!(st.unmatched_same_part0, 1);
+
+        let samples = engine.take_unmatched_samples();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].skel, other_skel);
+        assert_eq!(samples[0].group_label(), "Mp3x4");
+        assert_eq!(samples[0].count, 4);
+        assert_eq!(samples[0].remap_ptr, remap.as_ptr() as u64);
+        assert!(samples[0].same_part0_as_copy);
+        assert_eq!(samples[0].hits, 1);
+
+        engine.unregister_copy_slot(0);
+    }
+
+    #[test]
+    fn unmatched_clothing_follows_live_attach_pose_not_bind_in_exact_and_canonical_hooks() {
+        use gottwoapples_game::ped::pose::{capture_exact_local_pose, fk_from_local_trs};
+
+        let _veh = VehGuard::install().expect("install VEH");
+
+        // 12 part0 bones + 1 unmatched clothing bone (12, attached to bone 2 = Spine_Root).
+        let part0_bones = 12usize;
+        let total_bones = 13usize;
+        let n_slots = 13i32;
+
+        let parents: Vec<i16> = vec![-1, 0, 1, 2, 3, 2, 5, 2, 7, 1, 9, 1, 2];
+        let rest_lq = vec![QUAT_IDENTITY; total_bones];
+        let rest_lp: Vec<Vec3> = (0..total_bones)
+            .map(|i| match i {
+                0 => [0.0, 0.0, 0.0],
+                1 => [0.0, 0.0, 0.96],
+                2 => [0.0, 0.0, 0.14],
+                12 => [0.0, 0.10, 0.0], // bind offset
+                _ => [0.0, 0.0, 0.10],
+            })
+            .collect();
+        let rest_obj = fk_from_local_trs(&parents, &rest_lq, &rest_lp);
+
+        let mut pal = [-1i16; PALETTE_LEN];
+        pal[PALETTE_IDX_ROOT] = 0;
+        pal[PALETTE_IDX_PELVIS] = 1;
+        pal[2] = 2; // Spine_Root
+        let src_bind = SkeletonBindModel::build_with_part0(
+            part0_bones,
+            parents[..part0_bones].to_vec(),
+            rest_obj[..part0_bones].iter().map(|t| t.quat).collect(),
+            rest_obj[..part0_bones].iter().map(|t| t.pos).collect(),
+            pal,
+        );
+        let dst_bind = SkeletonBindModel::build_with_part0(
+            part0_bones,
+            parents.clone(),
+            rest_obj.iter().map(|t| t.quat).collect(),
+            rest_obj.iter().map(|t| t.pos).collect(),
+            pal,
+        );
+
+        // Give copy's clothing bone (12) a LIVE drape rotation (60 deg) & offset distinct from bind!
+        let live_cloth_q = quat_from_axis_angle([1.0, 0.0, 0.0], 1.05);
+        let live_cloth_p = [0.04, 0.18, -0.05];
+        let mut copy_live_lq = rest_lq.clone();
+        let mut copy_live_lp = rest_lp.clone();
+        copy_live_lq[12] = live_cloth_q;
+        copy_live_lp[12] = live_cloth_p;
+        let copy_live_obj = fk_from_local_trs(&parents, &copy_live_lq, &copy_live_lp);
+
+        // Source rotates Spine_Root (2) +90 deg around Z.
+        let q_rot90 = quat_from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_2);
+        let mut src_lq = rest_lq[..part0_bones].to_vec();
+        src_lq[2] = q_rot90;
+        let src_obj = fk_from_local_trs(&parents[..part0_bones], &src_lq, &rest_lp[..part0_bones]);
+        let src_valid = vec![true; part0_bones];
+
+        let buf_len = (n_slots as usize) * 0x60 + TRS_STRIDE + total_bones * 4 + 128;
+        let mut buf = vec![0u8; buf_len];
+        let buf_addr = buf.as_mut_ptr() as usize;
+        let obj_base = buf_addr + ((n_slots as usize) + 1) * TRS_STRIDE;
+        let map_base = buf_addr + (n_slots as usize) * 0x60 + TRS_STRIDE;
+        unsafe {
+            for b in 0..total_bones {
+                *((map_base + b * 2) as *mut i16) = b as i16;
+                let tptr = obj_base + b * TRS_STRIDE;
+                let qp = tptr as *mut f32;
+                let pp = (tptr + 0x10) as *mut f32;
+                let sp = (tptr + 0x20) as *mut f32;
+                for k in 0..4 {
+                    *qp.add(k) = copy_live_obj[b].quat[k];
+                }
+                for k in 0..3 {
+                    *pp.add(k) = copy_live_obj[b].pos[k];
+                    *sp.add(k) = 1.0;
+                }
+            }
+        }
+        let mut skel_mem = vec![0u8; 0x200];
+        let skel_addr = skel_mem.as_mut_ptr() as u64;
+        unsafe {
+            *((skel_addr + OFF_SKEL_BUF) as *mut u64) = buf_addr as u64;
+            *((skel_addr + OFF_SKEL_TOTAL_BONES) as *mut i32) = total_bones as i32;
+            *((skel_addr + OFF_SKEL_N_SLOTS) as *mut i32) = n_slots;
+        }
+
+        let want_q12 = quat_normalize(quat_mul(q_rot90, live_cloth_q));
+        let want_p12 = vec3_add(src_obj[2].pos, quat_rot(q_rot90, live_cloth_p));
+
+        let engine = PoseHookEngine::new();
+
+        // Mode A: ExactLocal (unmatched clothing bone 12).
+        let exact = capture_exact_local_pose(&src_bind, &src_obj, &src_valid, QUAT_IDENTITY)
+            .expect("exact pose");
+        engine.publish_exact_local_pose(0, 0x1111_2222, skel_addr, 1, &dst_bind, &exact, 1.0);
+        let tok_e = engine.begin_pose_overwrite(0, skel_addr, 0);
+        assert_eq!(tok_e, 1);
+        unsafe {
+            let t12 = obj_base + 12 * TRS_STRIDE;
+            let qp = t12 as *const f32;
+            let pp = (t12 + 0x10) as *const f32;
+            let q = [*qp, *qp.add(1), *qp.add(2), *qp.add(3)];
+            let p = [*pp, *pp.add(1), *pp.add(2)];
+            assert!(quat_angle_deg(q, want_q12) < 0.05, "ExactLocal cloth froze at bind!");
+            assert!(vec3_dist(p, want_p12) < 1e-4, "ExactLocal cloth pos froze at bind!");
+        }
+        engine.end_pose_overwrite(tok_e);
+
+        // Mode B: Canonical RestNormalized (unmatched clothing bone 12).
+        let mut recon = ReconstructedCanonical::default();
+        recon.mode = RetargetMode::RestNormalized;
+        recon.pelvis_pos = src_obj[1].pos;
+        recon.q_obj[PALETTE_IDX_ROOT] = QUAT_IDENTITY;
+        recon.q_obj[PALETTE_IDX_PELVIS] = QUAT_IDENTITY;
+        recon.q_obj[2] = q_rot90;
+        recon.valid_mask = (1u64 << PALETTE_IDX_ROOT) | (1u64 << PALETTE_IDX_PELVIS) | (1u64 << 2);
+        engine.publish_copy_pose(0, 0x1111_2222, skel_addr, 2, &dst_bind, recon, 1.0);
+        let tok_c = engine.begin_pose_overwrite(0, skel_addr, 0);
+        assert_eq!(tok_c, 1);
+        unsafe {
+            let t12 = obj_base + 12 * TRS_STRIDE;
+            let qp = t12 as *const f32;
+            let pp = (t12 + 0x10) as *const f32;
+            let q = [*qp, *qp.add(1), *qp.add(2), *qp.add(3)];
+            let p = [*pp, *pp.add(1), *pp.add(2)];
+            assert!(quat_angle_deg(q, want_q12) < 0.05, "Canonical cloth froze at bind!");
+            assert!(vec3_dist(p, want_p12) < 1e-4, "Canonical cloth pos froze at bind!");
+        }
+        engine.end_pose_overwrite(tok_c);
         engine.unregister_copy_slot(0);
     }
 }

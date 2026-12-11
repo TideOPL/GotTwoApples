@@ -597,14 +597,21 @@ fn real_same_model_exact_local_plus_clothing_copy_and_rigid_fallback() {
 
     // Destination (standing Jason copy) wears the SAME shirt (in a DIFFERENT part order!) + an
     // UNMATCHED hat (not worn by source).
-    let (dst_bind, dst_rest, mut dst_live) = attach_clothing_parts(
+    let (dst_bind, _dst_rest, mut dst_live) = attach_clothing_parts(
         &j_stand.bind,
         &j_stand.reg_b,
         &[(sp3, shirt_chain.clone()), (head, hat_chain.clone())],
     );
-    // Disturb copy's hat bone to verify rigid rest-relative attach ignores stale copy drape!
+    // Give copy's hat bone a live non-bind rotation to verify unmatched clothing rigidly follows
+    // the attach bone's LIVE pose (preserving live drape instead of freezing to bind)!
     let dst_hat_start = j_stand.part0_bones + 3;
     dst_live[dst_hat_start].quat = quat_from_axis_angle([0.0, 1.0, 0.0], 1.1);
+    dst_live[dst_hat_start + 1].quat =
+        quat_normalize(quat_mul(dst_live[dst_hat_start].quat, hat_chain[1].0));
+    dst_live[dst_hat_start + 1].pos = vec3_add(
+        dst_live[dst_hat_start].pos,
+        quat_rot(dst_live[dst_hat_start].quat, hat_chain[1].1),
+    );
 
     let cmap = build_clothing_bone_map(&src_bind, &dst_bind, None, None);
     assert_eq!(cmap.matched_parts, 1);
@@ -651,15 +658,15 @@ fn real_same_model_exact_local_plus_clothing_copy_and_rigid_fallback() {
         );
     }
 
-    // 3. Unmatched hat (dst 563..565) follows posed Head rigidly via
-    //    `obj_attach_new * inv(obj_attach_rest) * obj_clothing_rest`.
-    let head_delta = quat_mul(applied[head].quat, quat_conj(dst_rest[head].quat));
+    // 3. Unmatched hat (dst 563..565) follows posed Head rigidly from its LIVE pose
+    //    (`obj_attach_new * inv(obj_attach_live) * obj_clothing_live`), NOT bind!
+    let head_delta = quat_mul(applied[head].quat, quat_conj(dst_live[head].quat));
     for step in 0..2 {
         let d_b = dst_hat_start + step;
-        let want_q = quat_normalize(quat_mul(head_delta, dst_rest[d_b].quat));
+        let want_q = quat_normalize(quat_mul(head_delta, dst_live[d_b].quat));
         let want_p = vec3_add(
             applied[head].pos,
-            quat_rot(head_delta, vec3_sub(dst_rest[d_b].pos, dst_rest[head].pos)),
+            quat_rot(head_delta, vec3_sub(dst_live[d_b].pos, dst_live[head].pos)),
         );
         assert!(
             quat_angle_deg(applied[d_b].quat, want_q) < 0.05,
@@ -1038,5 +1045,107 @@ fn synthetic_npc_flipped_pelvis_rotated_axes_and_extra_chain_bones() {
             flip < 0.05,
             "NPC bone {b} flipped {flip:.2}° from rest when Jason was at rest"
         );
+    }
+}
+
+#[test]
+fn real_fixture_remapped_clothing_upload_and_live_rigid_attach() {
+    use gottwoapples_game::ped::skeleton::resolve_skin_upload_slot;
+
+    // Load real GTA VI 1.0.2.1 Lucia standing & mid-jump fixtures.
+    let l_stand = load_fixture("lucia_standing.json");
+    let l_jump = load_fixture("lucia_midjump.json");
+    let sp3 = l_stand.tag_to_bone["SKEL_Spine3"];
+    let pelvis = l_stand.bind.pelvis_bone_idx as usize;
+
+    // Attach 2 clothing parts onto source (mid-jump) & copy (standing):
+    // - Part 1 (shirt, 2 bones on Spine3): present on BOTH (matched via `(part, tag)`).
+    // - Part 2 (unmatched accessory, 2 bones on Pelvis): ONLY on copy, with a live non-bind
+    //   drape offset to verify live rigid-attach (NOT bind freeze).
+    let shirt_chain = vec![
+        (quat_from_axis_angle([0.0, 1.0, 0.0], 0.12), [0.0, 0.09, -0.02]),
+        (quat_from_axis_angle([1.0, 0.0, 0.0], -0.08), [0.0, 0.02, -0.22]),
+    ];
+    let (src_bind, _src_rest, mut src_live) =
+        attach_clothing_parts(&l_jump.bind, &l_jump.reg_b, &[(sp3, shirt_chain.clone())]);
+
+    // Give source shirt live cloth motion during jump.
+    let p0 = src_bind.part0_bones;
+    let cloth_flutter_q = quat_from_axis_angle([1.0, 0.0, 0.0], 0.48);
+    let cloth_flutter_p = [0.03, 0.11, -0.14];
+    src_live[p0].quat = quat_normalize(quat_mul(src_live[sp3].quat, cloth_flutter_q));
+    src_live[p0].pos = vec3_add(src_live[sp3].pos, quat_rot(src_live[sp3].quat, [0.0, 0.09, -0.02]));
+    src_live[p0 + 1].quat = src_live[p0].quat;
+    src_live[p0 + 1].pos = vec3_add(src_live[p0].pos, quat_rot(src_live[p0].quat, cloth_flutter_p));
+
+    let acc_chain = vec![
+        (quat_from_axis_angle([0.0, 0.0, 1.0], 0.10), [0.14, 0.0, -0.03]),
+        (QUAT_IDENTITY, [0.0, 0.0, -0.12]),
+    ];
+    let (dst_bind, _dst_rest, mut dst_live) = attach_clothing_parts(
+        &l_stand.bind,
+        &l_stand.reg_b,
+        &[(sp3, shirt_chain), (pelvis, acc_chain)],
+    );
+
+    // Give copy's unmatched accessory a live drape rotation (55 deg) distinct from bind!
+    let live_acc_q = quat_from_axis_angle([0.0, 1.0, 0.0], 0.96);
+    let live_acc_p = [0.17, 0.05, -0.06];
+    dst_live[p0 + 2].quat = quat_normalize(quat_mul(dst_live[pelvis].quat, live_acc_q));
+    dst_live[p0 + 2].pos = vec3_add(dst_live[pelvis].pos, quat_rot(dst_live[pelvis].quat, live_acc_p));
+    dst_live[p0 + 3].quat = dst_live[p0 + 2].quat;
+    dst_live[p0 + 3].pos = vec3_add(dst_live[p0 + 2].pos, quat_rot(dst_live[p0 + 2].quat, [0.0, 0.0, -0.12]));
+
+    let mut src_tags = vec![0u32; src_bind.total_bones];
+    src_tags[p0] = 0xAABB_0001;
+    src_tags[p0 + 1] = 0xAABB_0002;
+    let mut dst_tags = vec![0u32; dst_bind.total_bones];
+    dst_tags[p0] = 0xAABB_0001;
+    dst_tags[p0 + 1] = 0xAABB_0002;
+    dst_tags[p0 + 2] = 0xCCDD_0001;
+    dst_tags[p0 + 3] = 0xCCDD_0002;
+
+    let cmap = build_clothing_bone_map(&src_bind, &dst_bind, Some(&src_tags), Some(&dst_tags));
+    assert_eq!(cmap.matched_parts, 1);
+    assert_eq!(cmap.copied_clothing_bones, 2);
+    assert_eq!(cmap.rigid_clothing_bones, 2);
+
+    let src_valid = vec![true; src_live.len()];
+    let mut frame = LocalPoseFrame::default();
+    assert!(capture_exact_local_pose_for_dst_into(
+        &src_bind,
+        &dst_bind,
+        Some(&cmap),
+        &src_live,
+        &src_valid,
+        QUAT_IDENTITY,
+        &mut frame,
+    ));
+    let posed = apply_exact_local_pose_pure(&dst_bind, &frame, &dst_live, 1.0);
+
+    // Simulate a `LOD_ORIG` / `MP_ORIG` remapped clothing skin upload (`remap` + `fallback_base`).
+    let nb = dst_bind.total_bones;
+    let mut map_base: Vec<i16> = (0..nb as i16).collect();
+    let mut fallback_base: Vec<i16> = (0..nb as i16).collect();
+    // Collapse bone `p0 + 3` onto `p0 + 2` via `fallback_base` like RAGE LOD culling does.
+    map_base[p0 + 3] = -1;
+    fallback_base[p0 + 3] = (p0 + 2) as i16;
+
+    let remap = [sp3, p0, p0 + 1, p0 + 2, p0 + 3];
+    for &b in &remap {
+        let (res_b, slot) =
+            resolve_skin_upload_slot(&map_base, &fallback_base, b, nb).expect("resolved slot");
+        assert_eq!(res_b, slot);
+        if b == p0 || b == p0 + 1 {
+            // Matched shirt copies source local TRS 1:1.
+            assert!(quat_angle_deg(posed[slot].quat, src_live[b].quat) < 0.1);
+            assert!(vec3_dist(posed[slot].pos, src_live[b].pos) < 0.002);
+        } else if b == p0 + 2 || b == p0 + 3 {
+            // Unmatched accessory (and its collapsed child) follows posed Pelvis from LIVE pose!
+            let want_q = quat_normalize(quat_mul(posed[pelvis].quat, live_acc_q));
+            let want_p = vec3_add(posed[pelvis].pos, quat_rot(posed[pelvis].quat, live_acc_p));
+            assert!(quat_angle_deg(posed[slot].quat, want_q) < 0.1);
+            assert!(vec3_dist(posed[slot].pos, want_p) < 0.002);
+        }
     }
 }

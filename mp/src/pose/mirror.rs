@@ -28,8 +28,9 @@ use gottwoapples_game::ped::pose::{
     entity_tilt_quat, part0_skeletons_match, reconstruct_canonical_rotations,
 };
 use gottwoapples_game::ped::skeleton::{
-    SkeletonCache, SkeletonRefresh, build_skeleton_cache, read_all_object_transforms_fast,
-    read_canonical_object_transforms, refresh_skeleton_cache, resolve_ped_skeleton_chain,
+    PedSkeletonSet, SkeletonCache, SkeletonRefresh, build_skeleton_cache,
+    read_all_object_transforms_fast, read_canonical_object_transforms, refresh_skeleton_cache,
+    resolve_ped_skeleton_chain, resolve_ped_skeleton_set,
 };
 use gottwoapples_game::ped::{
     AiLockOptions, CopyHandle, CopySpawnOptions, EnqueueResult, InvincibilityMode,
@@ -246,6 +247,7 @@ pub struct MirrorPedController {
     copy: Option<CopyHandle>,
     local_cache: Option<SkeletonCache>,
     copy_cache: Option<SkeletonCache>,
+    copy_skel_set: PedSkeletonSet,
     copy_topo_gen: u64,
     clothing_map: ClothingBoneMap,
     clothing_map_dirty: bool,
@@ -303,6 +305,7 @@ impl MirrorPedController {
             copy: None,
             local_cache: None,
             copy_cache: None,
+            copy_skel_set: PedSkeletonSet::default(),
             copy_topo_gen: 0,
             clothing_map: ClothingBoneMap::default(),
             clothing_map_dirty: true,
@@ -347,6 +350,7 @@ impl MirrorPedController {
     ) {
         engine.unregister_copy_slot(MIRROR_COPY_SLOT);
         self.copy_cache = None;
+        self.copy_skel_set = PedSkeletonSet::default();
         self.clothing_map = ClothingBoneMap::default();
         self.clothing_map_dirty = true;
         self.applied_looks_entity = 0;
@@ -584,13 +588,29 @@ impl MirrorPedController {
         // 4b. Sync player's MetaPed outfit & additive worn items onto the mirror copy.
         self.step_mirror_looks(gt, ctx, copy_ped, copy_model, local_model, engine, logger, now);
 
-        // 5. Resolve & cache mirror copy's crSkeleton* (keyed on `(skel, part0_bones, model)`).
-        let copy_chain = resolve_ped_skeleton_chain(gt, ctx.base, ctx.rvas, copy_ped);
-        if !copy_chain.is_valid() {
+        // 5. Resolve & cache mirror copy's crSkeleton* set (`anim_skel` + `CPed::GetSkeleton()` /
+        //    `fragInst` cloth aliases) keyed on `(primary_skel, part0_bones, model)`.
+        let copy_skel_set = resolve_ped_skeleton_set(gt, ctx.base, ctx.rvas, copy_ped);
+        if !copy_skel_set.is_valid() {
             self.record_timing(t0, profiler);
             return;
         }
-        let copy_skel = copy_chain.skel;
+        let copy_skel = copy_skel_set.primary;
+        if copy_skel_set != self.copy_skel_set {
+            self.copy_skel_set = copy_skel_set;
+            logger.important(format!(
+                "[POSE-MIRROR] Copy skeleton set ({} ptrs): primary=0x{:X} anim_chain=0x{:X} d8=0x{:X} entity_get_skel=0x{:X} frag_def=0x{:X} frag_cache=0x{:X} frag_alt=0x{:X} ped_f0=0x{:X}",
+                copy_skel_set.count,
+                copy_skel_set.primary,
+                copy_skel_set.anim_chain_skel,
+                copy_skel_set.d8_anim_skel,
+                copy_skel_set.entity_skel,
+                copy_skel_set.frag_default_skel,
+                copy_skel_set.frag_cache_skel,
+                copy_skel_set.frag_alt_skel,
+                copy_skel_set.ped_f0_skel,
+            ));
+        }
         let copy_refresh = match self.copy_cache.as_mut() {
             Some(c) => refresh_skeleton_cache(c, copy_skel, copy_model),
             None => SkeletonRefresh::RebuildRequired,
@@ -706,6 +726,14 @@ impl MirrorPedController {
                 return;
             }
 
+            // Keep all copy-ped crSkeleton* aliases registered (`anim_skel` + `CPed::GetSkeleton()`
+            // / `fragInst` cloth uploaders) along with `part0` for unmatched diagnostics.
+            engine.set_slot_skels(
+                MIRROR_COPY_SLOT,
+                copy_skel_set.as_slice(),
+                copy_cache.header.part0,
+            );
+
             let root_tilt = entity_tilt_quat(local_tf.right, local_tf.forward, local_tf.up);
             let same_model = local_cache.header.part0 == copy_cache.header.part0
                 || part0_skeletons_match(&local_cache.bind, &copy_cache.bind);
@@ -785,10 +813,34 @@ impl MirrorPedController {
             self.window_us_sum = 0;
             self.window_us_max = 0;
 
+            let unmatched_samples = engine.take_unmatched_samples();
+            let sample_summary = if unmatched_samples.is_empty() {
+                "none".to_owned()
+            } else {
+                unmatched_samples
+                    .iter()
+                    .take(4)
+                    .map(|s| {
+                        format!(
+                            "{}@0x{:X}(bones={},cnt={},remap={},same_p0={},hits={})",
+                            s.group_label(),
+                            s.skel,
+                            s.total_bones,
+                            s.count,
+                            if s.remap_ptr != 0 { s.count } else { 0 },
+                            u8::from(s.same_part0_as_copy),
+                            s.hits,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+
             logger.info(format!(
-                "[POSE-MIRROR] 5s: copy_ped=0x{:X} skel=0x{:X} model=0x{:016X} ({}, {}) bones={}/{} pal={}/{} | hits(5s): ped={} base={} lod={} mp3x4={} mpdq={} applied={} (last_bones={}) | mirror_ms avg={:.3} max={:.3}",
+                "[POSE-MIRROR] 5s: copy_ped=0x{:X} skel=0x{:X} (aliases={}) model=0x{:016X} ({}, {}) bones={}/{} pal={}/{} | matched(5s): ped={} base={} lod={} mp3x4={} mpdq={} alias={} applied={} (last_bones={}, last_remap={}) | unmatched(5s): base={} lod={} mp3x4={} mpdq={} ped={} same_p0={} [{}] | mirror_ms avg={:.3} max={:.3}",
                 copy_ped,
                 copy_skel_hdr.skel,
+                self.copy_skel_set.count,
                 copy_model,
                 self.active_spec.label(),
                 self.last_pose_path.label(),
@@ -801,8 +853,17 @@ impl MirrorPedController {
                 d.copy_hits_lod,
                 d.copy_hits_mp_3x4,
                 d.copy_hits_mp_dq,
+                d.copy_alias_hits,
                 d.applied_calls,
                 d.last_applied_bones,
+                d.last_remap_len,
+                d.unmatched_base,
+                d.unmatched_lod,
+                d.unmatched_mp_3x4,
+                d.unmatched_mp_dq,
+                d.unmatched_ped,
+                d.unmatched_same_part0,
+                sample_summary,
                 avg_ms,
                 max_ms,
             ));

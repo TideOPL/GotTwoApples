@@ -236,15 +236,22 @@ impl SkeletonProbe {
             self.last_w4_at = now;
             self.last_w4_stats = stats;
             logger.info(format!(
-                "[POSE-PROBE][W4] 5s skin_mtx hits: local_ped={} | copy: ped={} base={} lod={} mp_3x4={} mp_dq={} | applied={} (last_bones={})",
+                "[POSE-PROBE][W4] 5s skin_mtx hits: local_ped={} | copy: ped={} base={} lod={} mp_3x4={} mp_dq={} alias={} | applied={} (last_bones={}, last_remap={}) | unmatched: base={} lod={} mp_3x4={} mp_dq={} same_p0={}",
                 d.local_hits_ped,
                 d.copy_hits_ped,
                 d.copy_hits_base,
                 d.copy_hits_lod,
                 d.copy_hits_mp_3x4,
                 d.copy_hits_mp_dq,
+                d.copy_alias_hits,
                 d.applied_calls,
                 d.last_applied_bones,
+                d.last_remap_len,
+                d.unmatched_base,
+                d.unmatched_lod,
+                d.unmatched_mp_3x4,
+                d.unmatched_mp_dq,
+                d.unmatched_same_part0,
             ));
         }
     }
