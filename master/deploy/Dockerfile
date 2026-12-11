@@ -12,8 +12,9 @@ WORKDIR /build
 
 # Copy manifest first to cache dependency downloads across code edits.
 COPY Cargo.toml ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs
-RUN cargo build --release && rm -rf src
+# Stub both targets the manifest declares (lib + bin) so only dependencies build here.
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs && touch src/lib.rs
+RUN cargo build --release && rm -rf src target/release/.fingerprint/gottwoapples-master-* target/release/deps/*gottwoapples_master*
 
 # Copy actual source and build the release binary.
 COPY src ./src
