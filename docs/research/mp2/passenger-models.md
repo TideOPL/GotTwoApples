@@ -14,7 +14,7 @@ Investigation of Andy's receiver log (`GotTwoApplesMP.log`, session `13:06:14`) 
 
 ## Beta 5 Log Evidence (`GotTwoApplesMP.log`, Andy's Receiver Session `13:06:14`)
 
-Key lines from Andy's receiver log (`C:\Users\Tide\Downloads\GotTwoApplesMP.log`, lines 24040–24242):
+Key lines from Andy's receiver log (`GotTwoApplesMP.log`, lines 24040–24242):
 
 | Timestamp | Event | Significance |
 | --- | --- | --- |

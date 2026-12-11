@@ -5,6 +5,8 @@ Copyright (c) 2026 GotTwoApples contributors.
 
 This project is free software licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full licence text.
 
+**Credit required.** The GPL-3.0 additional terms in [LICENSE-ATTRIBUTION.md](LICENSE-ATTRIBUTION.md) (section 7(b)/(c)) require anyone who conveys this work, or a work based on it, to keep the credit *"Based on GotTwoApples by TideOPL and contributors: https://github.com/TideOPL/GotTwoApples"* and to mark modified versions as modified.
+
 ---
 
 ## Upstream & Third-Party Material
