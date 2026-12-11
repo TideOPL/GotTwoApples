@@ -496,21 +496,30 @@ Before writing any networking code, run a single read-only diagnostic build (or 
 
 Every phase produces a self-contained, testable milestone without breaking existing MP v3 sessions:
 
-### Phase 0: Read-Only Skeleton Diagnostic Probe (~0.5 day)
-- **Scope:** Add a pure game-side skeleton inspector module in `crates/gottwoapples-game/src/ped/skeleton.rs` (using `RvaTable::get` for existing `rvas.json` keys — zero `rvas.json` edits needed!) that resolves `crSkeleton*`, reads `part0_bones`/`total_bones`/`n_slots`, probes `0x000746E0`, and logs Checks **R1–R6** & **W4** behind a debug flag.
-- **In-game test:** Launch game, swap between Jason, Lucia, 2 NPCs, and 1 animal; run, jump, ragdoll, swim; inspect `GotTwoApplesMP.log` to lock `POSE_PALETTE_V1` and bind-delta decision.
+### Phase 0: Read-Only Skeleton Diagnostic Probe — **IMPLEMENTED (Awaiting In-Game Run)**
+- **Implemented:**
+  - `crates/gottwoapples-game/src/ped/skeleton.rs`: resolves `CPed* -> crSkeleton*` (`ResolvedSkeletonChain`), reads validated `SkeletonHeader` (`buf`, `part0`, `part0_bones`, `total_bones`, `n_slots`, `obj_base`, `map_base`, `invBindPose`, `parents`), resolves bone tags via `skel_bone_id_to_idx` (`0x000746E0`, lowercase JOAAT), probes all 64 candidate names (`PROBE_CANDIDATE_BONES`), classifies Region A (`classify_region_a`), and compares rest-pose bind axes (`compare_bind_axes`). Zero `config/rvas.json` edits.
+  - `mp/src/pose/probe.rs`: logs Checks **R1–R6** & **W4** (`[POSE-PROBE]`) to `GotTwoApplesMP.log` once automatically on first valid local ped and on demand via `[debug] skeleton_probe_key` (default `F8`), behind `[debug] skeleton_probe = true` (default `false`).
+- **In-game test:** Enable `[debug] skeleton_probe = true` in `mp.ini`, swap between Jason, Lucia, 2 NPCs, and 1 animal; run, jump, ragdoll, swim; press `F8` to re-run and inspect `[POSE-PROBE]` lines in `GotTwoApplesMP.log`.
 
-### Phase 1: Local "Mirror-Bones" Prototype — No Networking (~2–3 days)
-- **Scope:**
-  - Implement `PoseSample` capture (`crSkeleton` -> canonical `q_local` + scaled `pelvis_delta` + root tilt) and topological FK + unmapped-sub-bone propagation in `crates/gottwoapples-game/src/ped/pose.rs` (pure math unit-tested headlessly!).
-  - Implement multi-copy lock-free `skin_mtx_*` Save -> Overwrite -> Upload -> Restore wrapper (with `HookHub` sharing / `E8` chaining so `bin\dxgi.dll` Body Sculptor continues working!).
-  - Add a local debug toggle (`mp.ini`: `debug_mirror_ped = true` or menu dev action) that spawns 1 copy ped 1.5 m to the right of the local player and mirrors the local player's pose + kinematic root every frame — **exact equivalent of `mirror-bones 7dc` in the reference video**.
-- **In-game test:**
-  1. Walk, jog, sprint, sharp turns, crouch, jump, stumble/ragdoll, **climb onto a van roof**, jump off — verify 1:1 zero-flicker mirror.
-  2. Equip weapons and aim/shoot (Check **W1**), check sunlight shadows & LODs (Check **W2**), check TAA/DLSS ghosting (Check **W3**).
-  3. Swap the mirror copy to a **different model** (Jason -> Lucia, Jason -> non-story NPC) and change outfits (`PedLooks`) — verify clean cross-model retargeting and zero clothing explosion.
-  4. Co-load `bin\dxgi.dll` with Body Sculptor active — verify zero hook conflict and clean unload.
-  5. Check `profile.log`: `< 0.05 ms/frame` per mirrored copy.
+### Phase 1: Local "Mirror-Bones" Prototype — No Networking — **IMPLEMENTED (Awaiting In-Game Run)**
+- **Implemented:**
+  - `crates/gottwoapples-game/src/ped/pose.rs`: pure headless-tested quaternion math, `invBindPose` extraction (`bind_pos_from_inv`, `bind_quat_from_inv`), `entity_tilt_quat`, smallest-three 48-bit (`< 0.008°` max error) & 32-bit (`< 0.20°` max error) quaternion quantisation, `POSE_PALETTE_V1` (30 Tier-1 core + 21 Tier-2 extra/finger bones), `RetargetMode::RestNormalized` (and `DirectLocal`), NLERP, topological FK reconstruction with missing-intermediate-bone composition, and unmapped sub-bone rigid propagation.
+  - `crates/gottwoapples-hookhub/src/skin_mtx.rs` (HookHub **ABI v1.2**, backward-compatible with v1.0/v1.1): process-owned x64 `before -> orig -> after` LIFO dispatcher stubs across all 4 `skin_mtx_*` groups (`Base`, `Lod`, `Mp`, `Ped` — up to 5 Win64 args, 2-instruction fast-path tail-jump when `active_count == 0`, per-slot atomic `in_flight` unload safety, and `allow_foreign_e8_chain: true` to chain cleanly over older `bin\dxgi.dll` Body Sculptor hooks without ever double-patching a callsite).
+  - `mp/src/pose/hooks.rs`: multi-copy (`MAX_POSE_COPIES = 32`) lock-free triple-buffered 2-pass Save -> Overwrite -> Upload -> Restore wrapper with thread-local `IN_POSE_WRAP` re-entrancy guard (exact port of `IN_BODY_SKEL_WRAP`), tear-free local-player capture inside `skin_mtx_ped_callsite`, and atomic W4 hit counters. Two-pass read-then-write prevents slot-aliasing hazards between `part0` and MetaPed clothing sub-skeletons.
+  - `mp/src/pose/mirror.rs` + `mp/src/pose/mod.rs`: spawns 1 mirror ped 1.5 m to the local player's right behind `[debug] mirror_ped = true` (default `false`), drives its root kinematically (`ENTITY::_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET`, `bWarp = 0`, `phys_freeze`, collision off, local ragdoll off), switches models via `[debug] mirror_model` (`same`, `jason`, `lucia`, `other`, or 64-bit hex hash) or live cycling with `[debug] mirror_model_key` (default `F9`), emits 5 s `[POSE-MIRROR]` telemetry to `GotTwoApplesMP.log`, and records per-frame timings into `profile.log` (`pose_mirror p50/p95/p99/max ms`).
+  - **Default-off zero-cost guarantee:** when both `skeleton_probe = false` and `mirror_ped = false` (default), `PoseDebugRuntime::try_start` is never invoked, installing **zero** `skin_mtx_*` hooks and **zero** extra `MainTick` callbacks.
+- **Headless verification completed:**
+  - `gottwoapples-hookhub`: 14/14 unit tests passing (including 5-arg LIFO two-DLL coexistence, zero double-patching, unload drain, fast-path bypass, and foreign `E8` chaining).
+  - `gottwoapples-game`: 123/123 unit tests passing (including quaternion math, `invBindPose` round-trip, `entity_tilt_quat`, 48-bit & 32-bit smallest-three quantisation, palette topology, exact 1:1 same-model FK, cross-model retargeting with scaled pelvis + missing spine bones + rotated rest axes + unmapped clothing/twist propagation, and Region A classifier).
+  - `gottwoapples-mp`: synthetic in-memory `crSkeleton` 2-pass overwrite + exact restore sandwich test, default-off zero-hook test, `[debug]` config round-trip test, and `pose_mirror` profiler test.
+- **In-game test checklist (for person):**
+  1. Set `[debug] skeleton_probe = true` and `[debug] mirror_ped = true` in `mp.ini` (plus `profile = true` in `[mp]` for `profile.log`).
+  2. Walk, jog, sprint, sharp turns, crouch, jump, stumble/ragdoll, **climb onto a van roof**, jump off, enter/exit vehicles — verify 1:1 zero-flicker mirror.
+  3. Equip weapons and aim/shoot (Check **W1**), check sunlight shadows & LODs (Check **W2**), check TAA/DLSS ghosting (Check **W3**).
+  4. Press `F9` (or set `mirror_model = lucia` / `jason` / `<hash>`) to swap the mirror copy to a different model — verify clean cross-model retargeting and zero clothing explosion.
+  5. Co-load `bin\dxgi.dll` with Body Sculptor active — verify zero hook conflict and clean unload.
+  6. Check `profile.log` (`pose_mirror` line) and `GotTwoApplesMP.log` (`[POSE-PROBE]` + 5 s `[POSE-MIRROR]` lines).
 
 ### Phase 2: Wire Protocol v3 (`caps::PED_POSE`) & `mp-server` Distance-Tiered Relay (~1–2 days)
 - **Scope:**

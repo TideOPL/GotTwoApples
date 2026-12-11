@@ -21,7 +21,7 @@ use crate::HubError;
 /// `"G2AHUB01"` in ASCII big-endian hex.
 pub const HUB_MAGIC: u64 = 0x4732_4148_5542_3031;
 pub const HUB_ABI_MAJOR: u32 = 1;
-pub const HUB_ABI_MINOR: u32 = 1;
+pub const HUB_ABI_MINOR: u32 = 2;
 
 /// Mapping size: a single 4 KiB pagefile-backed page.
 pub const HUB_MAPPING_SIZE: usize = 4096;
@@ -161,12 +161,19 @@ pub struct HubShared {
     pub present: PresentHub,
     pub input: InputHub,
     pub protected_entities: ProtectedEntitiesHub,
+    /// Process-owned `*mut SkinMtxTable` allocated on demand for shared `skin_mtx_*` chaining
+    /// (ABI v1.2+, `0` until the first DLL registers a `skin_mtx` wrapper).
+    pub skin_mtx_table: AtomicUsize,
 }
 
 /// Minimum `HubShared::struct_size` required for `protected_entities` to be present (ABI v1.1+).
 pub const PROTECTED_ENTITIES_MIN_STRUCT_SIZE: usize =
     std::mem::offset_of!(HubShared, protected_entities)
         + std::mem::size_of::<ProtectedEntitiesHub>();
+
+/// Minimum `HubShared::struct_size` required for `skin_mtx_table` to be present (ABI v1.2+).
+pub const SKIN_MTX_MIN_STRUCT_SIZE: usize =
+    std::mem::offset_of!(HubShared, skin_mtx_table) + std::mem::size_of::<AtomicUsize>();
 
 // Compile-time ABI layout assertions (exact x64 stub offsets + 4 KiB page fit).
 const _: () = {
@@ -181,6 +188,7 @@ const _: () = {
             >= std::mem::offset_of!(HubShared, input) + std::mem::size_of::<InputHub>()
     );
     assert!(PROTECTED_ENTITIES_MIN_STRUCT_SIZE <= HUB_MAPPING_SIZE);
+    assert!(SKIN_MTX_MIN_STRUCT_SIZE <= HUB_MAPPING_SIZE);
     assert!(std::mem::size_of::<HubShared>() <= HUB_MAPPING_SIZE);
 };
 

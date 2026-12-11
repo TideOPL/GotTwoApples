@@ -63,6 +63,7 @@ pub fn format_veh_fault_sample(
 struct ProfilerInner {
     sections: SectionTimers,
     sync_sections: Vec<(&'static str, TimingRing)>,
+    pose_mirror: TimingRing,
     frame_us: TimingRing,
     last_frame_at: Option<Instant>,
     window_start: Instant,
@@ -90,6 +91,7 @@ impl ProfilerInner {
         Self {
             sections: SectionTimers::new(DEFAULT_RING_CAPACITY),
             sync_sections: Vec::new(),
+            pose_mirror: TimingRing::new(DEFAULT_RING_CAPACITY),
             frame_us: TimingRing::new(DEFAULT_RING_CAPACITY),
             last_frame_at: None,
             window_start: now,
@@ -124,6 +126,7 @@ impl ProfilerInner {
         for (_, ring) in &mut self.sync_sections {
             ring.clear();
         }
+        self.pose_mirror.clear();
         self.frame_us.clear();
         self.window_start = now;
         self.hitches = 0;
@@ -179,6 +182,7 @@ pub struct ProfileSummary {
     pub net_xfer: Percentiles,
     pub mp_net: Percentiles,
     pub mp_overlay: Percentiles,
+    pub pose_mirror: Percentiles,
     pub sync_sections: Vec<(&'static str, Percentiles)>,
     pub net_window: NetWindowSummary,
     pub reads: u64,
@@ -243,6 +247,17 @@ impl ProfileSummary {
             idrop = self.net_window.inbound_drops,
             odrop = self.net_window.outbound_drops,
         );
+
+        if self.pose_mirror.count > 0 {
+            out.push_str(&format!(
+                "  | pose_mirror p50 {:.3} / p95 {:.3} / p99 {:.3} / max {:.3} ms (n={})\r\n",
+                self.pose_mirror.p50_ms(),
+                self.pose_mirror.p95_ms(),
+                self.pose_mirror.p99_ms(),
+                self.pose_mirror.max_ms(),
+                self.pose_mirror.count,
+            ));
+        }
 
         if !self.sync_sections.is_empty() {
             out.push_str("  | sync(p50/max ms): ");
@@ -387,6 +402,17 @@ impl MpProfiler {
             g.scene_role = role;
             g.scene_peers = peers;
         }
+    }
+
+    /// Records one Phase 1 pose-mirror frame duration in microseconds (non-blocking `try_lock`).
+    pub fn record_pose_mirror_us(&self, us: u32) {
+        if !self.is_enabled() {
+            return;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return;
+        };
+        g.pose_mirror.push(us);
     }
 
     /// Records one `sync_<name>` module tick duration in microseconds (non-blocking `try_lock`).
@@ -568,6 +594,7 @@ impl MpProfiler {
             .sections
             .ring(MpSection::Overlay)
             .percentiles_with_scratch(&mut scratch);
+        let pose_mirror = g.pose_mirror.percentiles_with_scratch(&mut scratch);
         let sync_sections: Vec<(&'static str, Percentiles)> = g
             .sync_sections
             .iter()
@@ -628,6 +655,7 @@ impl MpProfiler {
             net_xfer,
             mp_net,
             mp_overlay,
+            pose_mirror,
             sync_sections,
             net_window,
             reads: g.reads,
@@ -795,5 +823,30 @@ mod tests {
             text.contains("veh_faults 1 [R+0x2000], mem_syscalls 0"),
             "expected faulting address relative to title_base in profile.log:\n{text}"
         );
+    }
+
+    #[test]
+    fn profiler_reports_pose_mirror_section_only_when_samples_present() {
+        let dir = tempdir().expect("tempdir");
+        let log = LogHandle::start(dir.path().join("mp.log"), dir.path().join("profile.log"));
+        let prof = MpProfiler::new(true);
+
+        // Window 1: no pose_mirror samples -> line omitted.
+        let t0 = Instant::now();
+        prof.maybe_flush(t0 + Duration::from_secs(6), &log);
+
+        // Window 2: record 10 pose_mirror samples (20..=200 us).
+        for i in 1..=10u32 {
+            prof.record_pose_mirror_us(i * 20);
+        }
+        prof.maybe_flush(t0 + Duration::from_secs(12), &log);
+        log.shutdown();
+
+        let text = std::fs::read_to_string(dir.path().join("profile.log")).expect("profile.log");
+        assert!(
+            text.contains("pose_mirror p50 0.100 / p95 0.200 / p99 0.200 / max 0.200 ms (n=10)"),
+            "{text}"
+        );
+        assert_eq!(text.matches("pose_mirror").count(), 1, "{text}");
     }
 }

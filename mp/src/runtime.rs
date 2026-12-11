@@ -37,6 +37,7 @@ use crate::logger::LogHandle;
 use crate::menu::{AboutSnapshot, MenuSessionAction, MpMenuController};
 use crate::net::{NetClient, NetConfig, ws_client::copy_to_clipboard};
 use crate::paths::MpPaths;
+use crate::pose::{PoseDebugConfig, PoseDebugRuntime};
 use crate::profiler::MpProfiler;
 use crate::session::{JoinTarget, parse_join_target};
 use crate::sync::SyncRegistry;
@@ -66,6 +67,7 @@ struct RuntimeHandles {
     logger: Option<LogHandle>,
     tick_token: Option<TickToken>,
     tick_ctx: Option<Box<GameTickContext>>,
+    pose_debug: Option<PoseDebugRuntime>,
     present_token: Option<PresentToken>,
     input_token: Option<gottwoapples_hookhub::InputToken>,
     veh_guard: Option<VehGuard>,
@@ -79,6 +81,7 @@ impl RuntimeHandles {
             logger: None,
             tick_token: None,
             tick_ctx: None,
+            pose_debug: None,
             present_token: None,
             input_token: None,
             veh_guard: None,
@@ -319,9 +322,10 @@ fn init_main() {
         }
         let rvas_scan = rvas.clone();
         let log_scan = logger.clone();
+        let pose_cfg = PoseDebugConfig::from_mp_config(&config);
         let scan_thread = std::thread::Builder::new()
             .name("mp-base-scan".into())
-            .spawn(move || run_base_scan_and_hook(hub, rvas_scan, log_scan))
+            .spawn(move || run_base_scan_and_hook(hub, rvas_scan, pose_cfg, log_scan))
             .ok();
         if let Ok(mut g) = handles().lock() {
             g.base_scan_thread = scan_thread;
@@ -348,7 +352,12 @@ fn init_main() {
     }
 }
 
-fn run_base_scan_and_hook(hub: &'static HookHub, rvas: RvaTable, logger: LogHandle) {
+fn run_base_scan_and_hook(
+    hub: &'static HookHub,
+    rvas: RvaTable,
+    pose_cfg: PoseDebugConfig,
+    logger: LogHandle,
+) {
     // Poll for `game_scarlett_master.exe` up to 120 s (larp::mods runs before the title maps).
     let start = Instant::now();
     let max_wait = Duration::from_secs(120);
@@ -361,6 +370,21 @@ fn run_base_scan_and_hook(hub: &'static HookHub, rvas: RvaTable, logger: LogHand
                 "Resolved title_image_base = 0x{base:X} on attempt {attempt} ({:.1}s)",
                 start.elapsed().as_secs_f32()
             ));
+
+            // Phase 0/1 pose debug prototype: ONLY installs skin_mtx_* hooks & MainTick callback
+            // when `[debug] skeleton_probe = true` or `[debug] mirror_ped = true` (default OFF).
+            let pose_rt = if pose_cfg.any_enabled() {
+                PoseDebugRuntime::try_start(
+                    hub,
+                    base,
+                    rvas.clone(),
+                    &pose_cfg,
+                    profiler(),
+                    logger.clone(),
+                )
+            } else {
+                None
+            };
 
             let ctx = Box::new(GameTickContext::new(
                 base,
@@ -375,11 +399,15 @@ fn run_base_scan_and_hook(hub: &'static HookHub, rvas: RvaTable, logger: LogHand
                     if let Ok(mut g) = handles().lock() {
                         g.tick_ctx = Some(ctx);
                         g.tick_token = Some(tok);
+                        g.pose_debug = pose_rt;
                     }
                     session_bridge().set_main_tick_active(true);
                     logger.important("Registered HookHub MainTick callback (PRIORITY_MP = 200)");
                 }
                 Err(e) => {
+                    if let Ok(mut g) = handles().lock() {
+                        g.pose_debug = pose_rt;
+                    }
                     logger.error(format!("HookHub::register_callsite(MainTick) failed: {e}"));
                 }
             }
@@ -852,6 +880,7 @@ fn shutdown_inner(join_threads: bool) {
             return;
         };
         // 1. Unregister all HookHub callbacks first (drops wait for in_flight == 0).
+        g.pose_debug = None;
         g.tick_token = None;
         g.present_token = None;
         g.input_token = None;

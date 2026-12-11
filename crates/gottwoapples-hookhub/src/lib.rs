@@ -21,6 +21,7 @@ mod callsite;
 mod present;
 mod protected;
 mod shared;
+pub mod skin_mtx;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -38,7 +39,13 @@ pub use shared::{
     CallbackSlot, CallsiteHub, HUB_ABI_MAJOR, HUB_ABI_MINOR, HUB_MAGIC, HUB_MAPPING_SIZE,
     HubShared, InputFilterSlot, InputHub, MAX_CALLSITE_SLOTS, MAX_INPUT_SLOTS, MAX_PRESENT_SLOTS,
     MAX_PROTECTED_ENTITIES, NUM_CALLSITES, PROTECTED_ENTITIES_MIN_STRUCT_SIZE, PresentHub,
-    PresentSlot, ProtectedEntitiesHub, default_mapping_name, default_mutex_name,
+    PresentSlot, ProtectedEntitiesHub, SKIN_MTX_MIN_STRUCT_SIZE, default_mapping_name,
+    default_mutex_name,
+};
+pub use skin_mtx::{
+    MAX_SKIN_MTX_CALLSITES, MAX_SKIN_MTX_SLOTS, NUM_SKIN_MTX_GROUPS, SkinMtxAfterFn, SkinMtxArgs,
+    SkinMtxBeforeFn, SkinMtxCallbacks, SkinMtxGroup, SkinMtxGroupHub, SkinMtxGroupSpec,
+    SkinMtxSlot, SkinMtxTable,
 };
 
 use shared::SharedMapping;
@@ -273,6 +280,44 @@ impl Drop for InputToken {
             self.active = false;
             let mapping = unsafe { &*self.mapping_ptr };
             input::unregister_slot(mapping, self.slot_idx);
+        }
+    }
+}
+
+/// RAII token for a registered `skin_mtx_*` GPU skinning-matrix wrapper slot (ABI v1.2+).
+///
+/// `Drop` disables new entries, drains `in_flight == 0` while keeping `after` valid so in-flight
+/// threads complete their skeleton restore, and then clears the slot.
+pub struct SkinMtxToken {
+    mapping_ptr: *const SharedMapping,
+    group: SkinMtxGroup,
+    slot_idx: usize,
+    patched_callsites: usize,
+    active: bool,
+}
+
+impl SkinMtxToken {
+    /// Number of `E8 rel32` callsites covered by this `skin_mtx_*` group.
+    #[inline]
+    pub const fn patched_callsites(&self) -> usize {
+        self.patched_callsites
+    }
+
+    #[inline]
+    pub const fn group(&self) -> SkinMtxGroup {
+        self.group
+    }
+}
+
+unsafe impl Send for SkinMtxToken {}
+unsafe impl Sync for SkinMtxToken {}
+
+impl Drop for SkinMtxToken {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mapping = unsafe { &*self.mapping_ptr };
+            skin_mtx::unregister_slot(mapping, self.group, self.slot_idx);
         }
     }
 }
@@ -621,6 +666,47 @@ impl HookHub {
     #[inline]
     pub fn protected_entities_generation(&self) -> u64 {
         protected::generation(&self.mapping)
+    }
+
+    // -- Shared `skin_mtx_*` Chaining (ABI v1.2+) ---------------------------
+
+    /// Returns `true` if the attached shared mapping supports `skin_mtx_*` chaining (ABI v1.2+).
+    #[inline]
+    pub fn has_skin_mtx(&self) -> bool {
+        skin_mtx::has_table(&self.mapping)
+    }
+
+    /// Returns the process-owned dispatcher stub address if `group` is already installed.
+    #[inline]
+    pub fn skin_mtx_stub(&self, group: SkinMtxGroup) -> Option<usize> {
+        let table = skin_mtx::get_table(&self.mapping)?;
+        let grp = &table.groups[group.index()];
+        if grp.installed.load(Ordering::Acquire) != 0 {
+            let stub = grp.stub_mem.load(Ordering::Acquire);
+            (stub != 0).then_some(stub)
+        } else {
+            None
+        }
+    }
+
+    /// Registers a `before -> orig -> after` wrapper on `spec.group`.
+    ///
+    /// Installs the shared near-stub across all callsites in `spec.callsites` ONCE (whichever DLL
+    /// registers first); subsequent DLLs register into free slots without double-patching.
+    pub fn register_skin_mtx(
+        &self,
+        spec: SkinMtxGroupSpec<'_>,
+        callbacks: SkinMtxCallbacks,
+    ) -> Result<SkinMtxToken, HubError> {
+        let (slot_idx, patched_callsites) =
+            skin_mtx::register_slot(&self.mapping, &spec, callbacks)?;
+        Ok(SkinMtxToken {
+            mapping_ptr: &self.mapping as *const SharedMapping,
+            group: spec.group,
+            slot_idx,
+            patched_callsites,
+            active: true,
+        })
     }
 }
 
@@ -1277,6 +1363,303 @@ mod tests {
         unsafe {
             let _ = UnmapViewOfFile(view);
             let _ = CloseHandle(handle);
+        }
+    }
+
+    /// Synthesizes an authentic x64 5-arg callsite page:
+    ///   +0x00: sub rsp, 0x38
+    ///   +0x04: mov rax, [rsp + 0x60]   ; incoming 5th arg (0x38 + 0x28 = 0x60)
+    ///   +0x09: mov [rsp + 0x20], rax   ; forward as outgoing 5th arg
+    ///   +0x0E: call rel32 (+0x20)      <-- callsite
+    ///   +0x13: add rsp, 0x38
+    ///   +0x17: ret
+    ///   +0x20: mov rax, orig_fn; jmp rax <-- orig_target
+    struct FakeSkinMtx5Page {
+        page: *mut u8,
+        callsite: usize,
+        orig_target: usize,
+    }
+
+    impl FakeSkinMtx5Page {
+        fn new(orig_fn: usize) -> Self {
+            let page = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    4096,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                ) as *mut u8
+            };
+            assert!(!page.is_null(), "VirtualAlloc failed");
+            let callsite = page as usize + 0x0E;
+            let orig_target = page as usize + 0x20;
+            let orig_rel32 = (orig_target as isize - (callsite + 5) as isize) as i32;
+            let mut buf = [0x90u8; 0x34];
+            // +0x00: sub rsp, 0x38
+            buf[0x00..0x04].copy_from_slice(&[0x48, 0x83, 0xEC, 0x38]);
+            // +0x04: mov rax, [rsp + 0x60]
+            buf[0x04..0x09].copy_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x60]);
+            // +0x09: mov [rsp + 0x20], rax
+            buf[0x09..0x0E].copy_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+            // +0x0E: call rel32
+            buf[0x0E] = 0xE8;
+            buf[0x0F..0x13].copy_from_slice(&orig_rel32.to_le_bytes());
+            // +0x13: add rsp, 0x38
+            buf[0x13..0x17].copy_from_slice(&[0x48, 0x83, 0xC4, 0x38]);
+            // +0x17: ret
+            buf[0x17] = 0xC3;
+            // +0x20: mov rax, orig_fn; jmp rax
+            buf[0x20..0x22].copy_from_slice(&[0x48, 0xB8]);
+            buf[0x22..0x2A].copy_from_slice(&(orig_fn as u64).to_le_bytes());
+            buf[0x2A..0x2C].copy_from_slice(&[0xFF, 0xE0]);
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), page, buf.len());
+                let _ = FlushInstructionCache(GetCurrentProcess(), page.cast(), buf.len());
+            }
+            Self {
+                page,
+                callsite,
+                orig_target,
+            }
+        }
+
+        fn call5(&self, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) {
+            let f: extern "system" fn(u64, u64, u64, u64, u64) =
+                unsafe { std::mem::transmute(self.page) };
+            f(a0, a1, a2, a3, a4);
+        }
+    }
+
+    impl Drop for FakeSkinMtx5Page {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = VirtualFree(self.page.cast(), 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    #[test]
+    fn skin_mtx_coexistence_lifo_five_args_and_unload_safety() {
+        static TRACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        extern "system" fn fake_mp_orig(
+            out_mset: u64,
+            skel: u64,
+            remap: u64,
+            count: u32,
+            is_dq: u8,
+        ) {
+            TRACE.lock().unwrap().push(format!(
+                "orig:{out_mset:#x}:{skel:#x}:{remap:#x}:{count}:{is_dq}"
+            ));
+        }
+
+        unsafe extern "system" fn before_a(args: *const SkinMtxArgs, user_data: usize) -> usize {
+            let a = unsafe { &*args };
+            TRACE.lock().unwrap().push(format!(
+                "beforeA:{user_data}:skel={:#x}:dq={}",
+                a.mp_skel(),
+                u8::from(a.mp_is_dq())
+            ));
+            // Non-zero token when skel == 0x2222; 0 skips after_a!
+            if a.mp_skel() == 0x2222 { 0xA001 } else { 0 }
+        }
+        unsafe extern "system" fn after_a(token: usize, user_data: usize) {
+            TRACE
+                .lock()
+                .unwrap()
+                .push(format!("afterA:{user_data}:{token:#x}"));
+        }
+
+        unsafe extern "system" fn before_b(args: *const SkinMtxArgs, user_data: usize) -> usize {
+            let a = unsafe { &*args };
+            TRACE.lock().unwrap().push(format!(
+                "beforeB:{user_data}:skel={:#x}:dq={}",
+                a.mp_skel(),
+                u8::from(a.mp_is_dq())
+            ));
+            0xB002
+        }
+        unsafe extern "system" fn after_b(token: usize, user_data: usize) {
+            TRACE
+                .lock()
+                .unwrap()
+                .push(format!("afterB:{user_data}:{token:#x}"));
+        }
+
+        TRACE.lock().unwrap().clear();
+        let fake1 = FakeSkinMtx5Page::new(fake_mp_orig as *const () as usize);
+        let (hub_mp, map, mtx) = isolated_hub("skin_mtx_coex");
+        let hub_menu = HookHub::attach_or_create_named(&map, &mtx).expect("attach menu hub");
+        assert!(hub_mp.has_skin_mtx());
+        assert!(hub_menu.has_skin_mtx());
+
+        let callsites = [fake1.callsite];
+        let spec = SkinMtxGroupSpec {
+            group: SkinMtxGroup::Mp,
+            callsites: &callsites,
+            expected_orig_target: fake1.orig_target,
+            allow_foreign_e8_chain: true,
+        };
+
+        // DLL 1 (MP) installs the callsite first.
+        let tok_a = hub_mp
+            .register_skin_mtx(
+                spec,
+                SkinMtxCallbacks {
+                    before: before_a,
+                    after: Some(after_a),
+                    user_data: 1,
+                },
+            )
+            .expect("register MP skin_mtx");
+        assert_eq!(tok_a.patched_callsites(), 1);
+        let stub_after_a = hub_mp.skin_mtx_stub(SkinMtxGroup::Mp).expect("stub installed");
+        let patched_rel32_after_a = unsafe { std::ptr::read_unaligned((fake1.callsite + 1) as *const i32) };
+
+        // DLL 2 (Menu Body Sculptor) attaches second: must NOT double-patch!
+        let tok_b = hub_menu
+            .register_skin_mtx(
+                spec,
+                SkinMtxCallbacks {
+                    before: before_b,
+                    after: Some(after_b),
+                    user_data: 2,
+                },
+            )
+            .expect("register Menu skin_mtx");
+        assert_eq!(hub_menu.skin_mtx_stub(SkinMtxGroup::Mp), Some(stub_after_a));
+        let patched_rel32_after_b = unsafe { std::ptr::read_unaligned((fake1.callsite + 1) as *const i32) };
+        assert_eq!(
+            patched_rel32_after_a, patched_rel32_after_b,
+            "second DLL must not re-patch the callsite"
+        );
+
+        // Call with skel=0x2222, is_dq=1 -> both run before, orig gets exact 5 args, LIFO after (B then A).
+        fake1.call5(0x1111, 0x2222, 0x3333, 42, 1);
+        assert_eq!(
+            *TRACE.lock().unwrap(),
+            vec![
+                "beforeA:1:skel=0x2222:dq=1",
+                "beforeB:2:skel=0x2222:dq=1",
+                "orig:0x1111:0x2222:0x3333:42:1",
+                "afterB:2:0xb002",
+                "afterA:1:0xa001",
+            ]
+        );
+
+        // Call with skel=0x9999 -> beforeA returns 0, so afterA is skipped while afterB still runs.
+        TRACE.lock().unwrap().clear();
+        fake1.call5(0x1111, 0x9999, 0x3333, 7, 0);
+        assert_eq!(
+            *TRACE.lock().unwrap(),
+            vec![
+                "beforeA:1:skel=0x9999:dq=0",
+                "beforeB:2:skel=0x9999:dq=0",
+                "orig:0x1111:0x9999:0x3333:7:0",
+                "afterB:2:0xb002",
+            ]
+        );
+
+        // Unload DLL 1 (the original installer): DLL 2 still works cleanly!
+        TRACE.lock().unwrap().clear();
+        drop(tok_a);
+        fake1.call5(0xAAAA, 0x2222, 0xCCCC, 99, 1);
+        assert_eq!(
+            *TRACE.lock().unwrap(),
+            vec![
+                "beforeB:2:skel=0x2222:dq=1",
+                "orig:0xaaaa:0x2222:0xcccc:99:1",
+                "afterB:2:0xb002",
+            ]
+        );
+
+        // Unload DLL 2 too: fast-path tail-jump goes straight to orig with zero callbacks!
+        TRACE.lock().unwrap().clear();
+        drop(tok_b);
+        fake1.call5(0x1, 0x2, 0x3, 4, 1);
+        assert_eq!(
+            *TRACE.lock().unwrap(),
+            vec!["orig:0x1:0x2:0x3:4:1"]
+        );
+    }
+
+    #[test]
+    fn skin_mtx_chains_over_foreign_e8_hook_without_breaking_it() {
+        static TRACE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        static FOREIGN_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+        extern "system" fn real_orig(_job: *mut u8) {
+            TRACE.lock().unwrap().push("orig");
+        }
+        extern "system" fn foreign_wrapper(job: *mut u8) {
+            TRACE.lock().unwrap().push("foreign_before");
+            let f: extern "system" fn(*mut u8) =
+                unsafe { std::mem::transmute(FOREIGN_ORIG.load(Ordering::Acquire)) };
+            f(job);
+            TRACE.lock().unwrap().push("foreign_after");
+        }
+        unsafe extern "system" fn hub_before(_args: *const SkinMtxArgs, _ud: usize) -> usize {
+            TRACE.lock().unwrap().push("hub_before");
+            1
+        }
+        unsafe extern "system" fn hub_after(_tok: usize, _ud: usize) {
+            TRACE.lock().unwrap().push("hub_after");
+        }
+
+        TRACE.lock().unwrap().clear();
+        let fake = FakeSkinMtx5Page::new(real_orig as *const () as usize);
+        FOREIGN_ORIG.store(fake.orig_target, Ordering::Release);
+
+        // Simulate an older pre-HookHub `bin\dxgi.dll` patching the callsite first.
+        let foreign_stub = callsite::alloc_near(fake.callsite).expect("alloc foreign stub");
+        let mut code = [0x90u8; 16];
+        code[0] = 0x48;
+        code[1] = 0xB8;
+        code[2..10].copy_from_slice(&(foreign_wrapper as *const () as u64).to_le_bytes());
+        code[10] = 0xFF;
+        code[11] = 0xE0;
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), foreign_stub, code.len());
+            let _ = FlushInstructionCache(GetCurrentProcess(), foreign_stub.cast(), code.len());
+            let rel32 = ((foreign_stub as isize) - ((fake.callsite + 5) as isize)) as i32;
+            std::ptr::write_unaligned((fake.callsite + 1) as *mut i32, rel32);
+            let _ = FlushInstructionCache(GetCurrentProcess(), fake.callsite as *const _, 5);
+        }
+
+        let (hub, _map, _mtx) = isolated_hub("skin_mtx_foreign");
+        let callsites = [fake.callsite];
+        let tok = hub
+            .register_skin_mtx(
+                SkinMtxGroupSpec {
+                    group: SkinMtxGroup::Base,
+                    callsites: &callsites,
+                    expected_orig_target: fake.orig_target,
+                    allow_foreign_e8_chain: true,
+                },
+                SkinMtxCallbacks {
+                    before: hub_before,
+                    after: Some(hub_after),
+                    user_data: 0,
+                },
+            )
+            .expect("chain over foreign E8 hook");
+
+        fake.call5(0x1234, 0, 0, 0, 0);
+        assert_eq!(
+            *TRACE.lock().unwrap(),
+            vec![
+                "hub_before",
+                "foreign_before",
+                "orig",
+                "foreign_after",
+                "hub_after"
+            ]
+        );
+
+        drop(tok);
+        unsafe {
+            let _ = VirtualFree(foreign_stub.cast(), 0, MEM_RELEASE);
         }
     }
 }

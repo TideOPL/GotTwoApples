@@ -12,6 +12,10 @@ use gottwoapples_mp_ui::{MAX_OFFSET_PCT, MIN_OFFSET_PCT, MenuAnchor, MenuPlaceme
 pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
 /// Default chat key: `]` (`VK_OEM_6`; T opens the phone).
 pub const DEFAULT_CHAT_KEY_VK: u32 = 0xDD;
+/// Default debug key for re-running the Phase 0 skeleton diagnostic probe (`VK_F8`).
+pub const DEFAULT_SKELETON_PROBE_KEY_VK: u32 = 0x77;
+/// Default debug key for cycling the Phase 1 mirror ped model (`VK_F9`).
+pub const DEFAULT_MIRROR_MODEL_KEY_VK: u32 = 0x78;
 /// Default player display name.
 pub const DEFAULT_PLAYER_NAME: &str = "Player";
 /// Default public server list (master) base URL.
@@ -158,6 +162,17 @@ pub struct MpConfig {
     pub last_server: String,
     /// Base URL of the public server list service (no trailing slash).
     pub master_url: String,
+    /// `[debug]` Phase 0 read-only `crSkeleton` diagnostic probe (default `false`).
+    pub skeleton_probe: bool,
+    /// `[debug]` Phase 1 local "mirror-bones" test ped (default `false`).
+    pub mirror_ped: bool,
+    /// `[debug]` Optional model override for the mirror ped (`""` / `"same"`, `"jason"`,
+    /// `"lucia"`, `"other"`, or hex/decimal 64-bit model hash `0x...`).
+    pub mirror_model: String,
+    /// `[debug]` Virtual-key code to re-run Phase 0 skeleton checks on demand (default `F8`).
+    pub skeleton_probe_key: u32,
+    /// `[debug]` Virtual-key code to cycle the mirror ped's model live (default `F9`).
+    pub mirror_model_key: u32,
 }
 
 impl Default for MpConfig {
@@ -181,11 +196,22 @@ impl Default for MpConfig {
             max_players: DEFAULT_MAX_PLAYERS,
             last_server: String::new(),
             master_url: DEFAULT_MASTER_URL.into(),
+            skeleton_probe: false,
+            mirror_ped: false,
+            mirror_model: String::new(),
+            skeleton_probe_key: DEFAULT_SKELETON_PROBE_KEY_VK,
+            mirror_model_key: DEFAULT_MIRROR_MODEL_KEY_VK,
         }
     }
 }
 
 impl MpConfig {
+    /// Returns `true` if either Phase 0 (`skeleton_probe`) or Phase 1 (`mirror_ped`) debug mode
+    /// is enabled. When `false`, zero `skin_mtx_*` hooks or pose-tick callbacks are installed.
+    #[inline]
+    pub const fn any_pose_debug_enabled(&self) -> bool {
+        self.skeleton_probe || self.mirror_ped
+    }
     /// Returns the combined on-screen [`MenuPlacement`] configured by `ui_anchor` and offsets.
     #[inline]
     pub fn menu_placement(&self) -> MenuPlacement {
@@ -298,6 +324,29 @@ impl MpConfig {
                 "master_url" => {
                     cfg.master_url = sanitize_master_url(val);
                 }
+                "skeleton_probe" | "debug_skeleton_probe" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.skeleton_probe = b;
+                    }
+                }
+                "mirror_ped" | "debug_mirror_ped" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.mirror_ped = b;
+                    }
+                }
+                "mirror_model" | "debug_mirror_model" => {
+                    cfg.mirror_model = sanitize_mirror_model(val);
+                }
+                "skeleton_probe_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.skeleton_probe_key = vk;
+                    }
+                }
+                "mirror_model_key" | "mirror_cycle_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.mirror_model_key = vk;
+                    }
+                }
                 _ => {}
             }
         }
@@ -348,6 +397,20 @@ impl MpConfig {
         out.push_str(&format!("use_tunnel = {}\r\n", self.use_tunnel));
         out.push_str(&format!("port = {}\r\n", self.server_port));
         out.push_str(&format!("max_players = {}\r\n", self.max_players));
+        out.push_str("\r\n[debug]\r\n");
+        out.push_str(&format!("skeleton_probe = {}\r\n", self.skeleton_probe));
+        out.push_str(&format!("mirror_ped = {}\r\n", self.mirror_ped));
+        out.push_str(&format!("mirror_model = {}\r\n", self.mirror_model));
+        out.push_str(&format!(
+            "skeleton_probe_key = 0x{:02X} ; {}\r\n",
+            self.skeleton_probe_key,
+            vk_display_name(self.skeleton_probe_key)
+        ));
+        out.push_str(&format!(
+            "mirror_model_key = 0x{:02X} ; {}\r\n",
+            self.mirror_model_key,
+            vk_display_name(self.mirror_model_key)
+        ));
         out
     }
 
@@ -423,6 +486,15 @@ pub fn sanitize_master_url(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Sanitizes `[debug] mirror_model` (single-line model name or 64-bit hex hash, max 64 chars).
+pub fn sanitize_mirror_model(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
 }
 
 /// Repairs a mistyped Cloudflare quick-tunnel link into `https://<name>.trycloudflare.com`:
@@ -620,6 +692,11 @@ mod tests {
             max_players: 16,
             last_server: "https://demo-123.trycloudflare.com".into(),
             master_url: "https://custom.master.example".into(),
+            skeleton_probe: true,
+            mirror_ped: true,
+            mirror_model: "0x6b13b6b43f959856".into(),
+            skeleton_probe_key: 0x75, // F6
+            mirror_model_key: 0x76,   // F7
         };
         edited.save(&ini_path).expect("save mp.ini");
 
@@ -714,5 +791,35 @@ mod tests {
         assert_eq!(fb.ui_anchor, MenuAnchor::Left);
         assert_eq!(fb.ui_offset_x, 0);
         assert_eq!(fb.ui_offset_y, -25);
+    }
+
+    #[test]
+    fn debug_pose_flags_default_off_and_roundtrip() {
+        let def = MpConfig::default();
+        assert!(!def.skeleton_probe);
+        assert!(!def.mirror_ped);
+        assert!(!def.any_pose_debug_enabled());
+        assert!(def.mirror_model.is_empty());
+        assert_eq!(def.skeleton_probe_key, DEFAULT_SKELETON_PROBE_KEY_VK);
+        assert_eq!(def.mirror_model_key, DEFAULT_MIRROR_MODEL_KEY_VK);
+
+        let raw = r#"
+            [debug]
+            skeleton_probe = true
+            mirror_ped = on
+            mirror_model = lucia ; switch to Lucia
+            skeleton_probe_key = F6
+            mirror_model_key = F7
+        "#;
+        let parsed = MpConfig::parse_ini(raw);
+        assert!(parsed.skeleton_probe);
+        assert!(parsed.mirror_ped);
+        assert!(parsed.any_pose_debug_enabled());
+        assert_eq!(parsed.mirror_model, "lucia");
+        assert_eq!(parsed.skeleton_probe_key, 0x75);
+        assert_eq!(parsed.mirror_model_key, 0x76);
+
+        let reparsed = MpConfig::parse_ini(&parsed.to_ini_string());
+        assert_eq!(reparsed, parsed);
     }
 }

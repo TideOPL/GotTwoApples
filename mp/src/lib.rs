@@ -25,6 +25,7 @@ pub mod master;
 pub mod menu;
 pub mod net;
 pub mod paths;
+pub mod pose;
 pub mod profiler;
 pub mod runtime;
 pub mod session;

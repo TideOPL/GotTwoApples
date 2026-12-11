@@ -28,7 +28,9 @@
 pub mod loco;
 pub mod looks;
 pub mod model_req;
+pub mod pose;
 pub mod rvas;
+pub mod skeleton;
 pub mod state;
 
 use crate::entity::{
@@ -3401,6 +3403,117 @@ fn try_experimental_task_leave_vehicle(
         unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
     f(&ph, 0, 0);
     true
+}
+
+// ---------------------------------------------------------------------------
+// Public kinematic / pose-mirror helpers (Phase 1 mirror-bones & Phase 3+)
+// ---------------------------------------------------------------------------
+
+/// Reads a ped's 64-bit appearance model hash (`CEntity+0x20 -> CBaseModelInfo+0x60`).
+#[inline]
+pub fn read_ped_model_hash64(ctx: &PedContext<'_>, ped: u64) -> u64 {
+    read_entity_model_hash64(ctx, ctx.ped_slab, ped)
+}
+
+/// Clears a ped's active tasks on the game thread (`TASK::CLEAR_PED_TASKS`, `0x044F7490`).
+pub fn clear_ped_tasks_pub(gt: &GameThread, ctx: &PedContext<'_>, handle: ScriptHandle) {
+    clear_ped_tasks(gt, ctx, Some(handle));
+}
+
+/// Enables or disables local Euphoria ragdoll on `ped` (`PED::SET_PED_CAN_RAGDOLL`, `0x04BE1B40`).
+pub fn set_ped_can_ragdoll(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64, can_ragdoll: bool) -> bool {
+    let fn_rva = resolve_rva(
+        ctx.rvas,
+        "ped_set_can_ragdoll_direct",
+        rvas::RVA_PED_SET_CAN_RAGDOLL_DIRECT,
+    );
+    if ctx.base == 0 || fn_rva == 0 || (ped as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    // SAFETY: verified `(CPed*, u8)` native on game thread.
+    let f: extern "system" fn(u64, u8) =
+        unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
+    f(ped, u8::from(can_ragdoll));
+    true
+}
+
+/// Enables or disables collision on `ent` (`CEntity::SetCollision(ent, toggle, keep_physics=1, record=1)`).
+pub fn set_entity_collision(_gt: &GameThread, ctx: &PedContext<'_>, ent: u64, enabled: bool) -> bool {
+    let fn_rva = ctx.rvas.fn_set_entity_collision;
+    if ctx.base == 0 || fn_rva == 0 || (ent as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    // SAFETY: verified 4-arg `CEntity::SetCollision(entity, toggle, keep_physics=1, record=1)`.
+    let f: extern "system" fn(u64, u8, u8, u8) =
+        unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
+    f(ent, u8::from(enabled), 1, 1);
+    true
+}
+
+/// Freezes `ent`'s physics integration (suppresses gravity while kinematically driving a pose copy).
+pub fn phys_freeze_entity(_gt: &GameThread, ctx: &PedContext<'_>, ent: u64) -> bool {
+    let fn_rva = ctx.rvas.fn_phys_freeze;
+    if ctx.base == 0 || fn_rva == 0 || (ent as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    // SAFETY: verified `(CEntity*)` physics freeze on game thread.
+    let f: extern "system" fn(u64) =
+        unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
+    f(ent);
+    true
+}
+
+/// Unfreezes `ent`'s physics integration.
+pub fn phys_unfreeze_entity(_gt: &GameThread, ctx: &PedContext<'_>, ent: u64) -> bool {
+    let fn_rva = ctx.rvas.fn_phys_unfreeze;
+    if ctx.base == 0 || fn_rva == 0 || (ent as usize) < USER_MIN_ADDR {
+        return false;
+    }
+    // SAFETY: verified `(CEntity*)` physics unfreeze on game thread.
+    let f: extern "system" fn(u64) =
+        unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
+    f(ent);
+    true
+}
+
+/// Kinematically places a pose-driven ped copy at `(pos, heading_deg)` without `CPortalTracker`
+/// warp overflow (`ENTITY::_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET` `0x01B74350`, `bWarp = 0`
+/// for `dist <= 20 m`, falling back to `teleport_entity` only on large teleports `> 20 m`).
+pub fn place_ped_kinematic_root(
+    gt: &GameThread,
+    ctx: &PedContext<'_>,
+    ped: u64,
+    handle: Option<ScriptHandle>,
+    current_pos: Option<[f32; 3]>,
+    target_pos: [f32; 3],
+    heading_deg: f32,
+) -> bool {
+    if (ped as usize) < USER_MIN_ADDR
+        || !target_pos.iter().all(|v| v.is_finite() && v.abs() < 32_768.0)
+        || !heading_deg.is_finite()
+    {
+        return false;
+    }
+    let far = current_pos.is_some_and(|cur| dist_3d(cur, target_pos) > NO_OFFSET_SNAP_MAX_M);
+    let moved = if !far && let Some(h) = handle.filter(|h| h.is_valid()) {
+        set_entity_coords_heading_no_offset(gt, ctx, h, target_pos, heading_deg)
+    } else {
+        let (sn, cs) = heading_deg.to_radians().sin_cos();
+        teleport_entity(
+            gt,
+            ctx.ped_slab,
+            ctx.base,
+            ctx.rvas,
+            ped,
+            target_pos,
+            Some(([cs, sn, 0.0], [-sn, cs, 0.0])),
+            false,
+        )
+    };
+    if let Some(h) = handle.filter(|h| h.is_valid()) {
+        let _ = set_velocity_with_handle(gt, ctx.base, ctx.rvas, h, [0.0, 0.0, 0.0]);
+    }
+    moved
 }
 
 // ---------------------------------------------------------------------------
