@@ -132,6 +132,11 @@ pub enum MenuSessionAction {
         player_id: u16,
         player_name: String,
     },
+    /// Teleport the local player (or driven vehicle) to a remote player in the session.
+    TeleportToPlayer {
+        player_id: u16,
+        player_name: String,
+    },
     /// Send a chat message (already sanitized) to everyone in the session.
     SendChat(String),
 }
@@ -198,6 +203,8 @@ pub struct MpMenuController {
     browser_loading: bool,
     /// Last server-list fetch error, if any.
     browser_error: Option<String>,
+    /// Last observed `crate::chat::generation()` so incoming/system chat updates the HUD promptly.
+    last_chat_gen: u64,
 }
 
 impl MpMenuController {
@@ -223,6 +230,7 @@ impl MpMenuController {
             browser_rows: Vec::new(),
             browser_loading: false,
             browser_error: None,
+            last_chat_gen: crate::chat::generation(),
         };
         ctrl.refresh_hud();
         ctrl
@@ -281,8 +289,15 @@ impl MpMenuController {
         let session_changed = self.session != *session;
         let host_changed = self.host != *host;
         let notice_changed = self.hud_notice.as_deref() != hud_notice;
+        let chat_gen = crate::chat::generation();
+        let chat_needs_check = chat_gen != self.last_chat_gen || !self.ui.hud.chat.is_empty();
 
+        if !session_changed && !host_changed && !notice_changed && !chat_needs_check {
+            return;
+        }
+        self.last_chat_gen = chat_gen;
         if !session_changed && !host_changed && !notice_changed {
+            self.refresh_hud();
             return;
         }
 
@@ -571,7 +586,9 @@ impl MpMenuController {
             );
             let chat_open = self.ui.menu.is_open() && self.ui.menu.current_page_id() == "chat";
             let chat = crate::chat::visible_lines(std::time::Instant::now(), chat_open);
-            let hud = Hud::new(top_left, Self::version_badge()).with_chat(chat);
+            let hud = Hud::new(top_left, Self::version_badge())
+                .with_chat(chat)
+                .with_chat_background(self.config.chat_background);
             self.ui.set_hud(hud);
         } else if let Some(notice) = self.hud_notice.as_deref().filter(|s| !s.is_empty()) {
             let hud = Hud::new(notice, Self::version_badge());
@@ -710,10 +727,69 @@ impl MpMenuController {
                     }
                 }
                 "chat_input" => {
-                    if let Some(text) = crate::chat::sanitize_message(&value)
-                        && self.session.is_connected()
-                    {
-                        fx.session_action = Some(MenuSessionAction::SendChat(text));
+                    if self.session.is_connected() {
+                        let now = std::time::Instant::now();
+                        match crate::chat::parse_command(&value) {
+                            Some(crate::chat::ChatCommand::Help) => {
+                                crate::chat::push_help_lines(now);
+                            }
+                            Some(crate::chat::ChatCommand::Teleport { target }) => {
+                                match resolve_teleport_target(
+                                    &self.session.roster,
+                                    self.session.local_player_id,
+                                    &target,
+                                ) {
+                                    TeleportTargetMatch::Found {
+                                        player_id,
+                                        player_name,
+                                    } => {
+                                        fx.session_action =
+                                            Some(MenuSessionAction::TeleportToPlayer {
+                                                player_id,
+                                                player_name,
+                                            });
+                                    }
+                                    TeleportTargetMatch::IsSelf => {
+                                        crate::chat::push_system_line(
+                                            "You cannot teleport to yourself.",
+                                            now,
+                                        );
+                                    }
+                                    TeleportTargetMatch::NotFound(q) => {
+                                        crate::chat::push_system_line(
+                                            &format!("Player '{q}' not found in session."),
+                                            now,
+                                        );
+                                    }
+                                    TeleportTargetMatch::Ambiguous { query, matches } => {
+                                        crate::chat::push_system_line(
+                                            &format!(
+                                                "Multiple players match '{query}': {}",
+                                                matches.join(", ")
+                                            ),
+                                            now,
+                                        );
+                                    }
+                                }
+                            }
+                            Some(crate::chat::ChatCommand::UsageError { usage }) => {
+                                crate::chat::push_system_line(usage, now);
+                            }
+                            Some(crate::chat::ChatCommand::Unknown { command }) => {
+                                crate::chat::push_system_line(
+                                    &format!(
+                                        "Unknown command '{command}'. Type /help for available commands."
+                                    ),
+                                    now,
+                                );
+                            }
+                            None => {
+                                if let Some(text) = crate::chat::sanitize_message(&value) {
+                                    fx.session_action = Some(MenuSessionAction::SendChat(text));
+                                }
+                            }
+                        }
+                        self.last_chat_gen = crate::chat::generation();
                     }
                     self.set_text_field("chat", "chat_input", "");
                 }
@@ -784,6 +860,10 @@ impl MpMenuController {
                 "settings_player_blips" => {
                     self.config.player_blips = value;
                     crate::sync::markers::set_player_blips_enabled(value);
+                    fx.save_config = true;
+                }
+                "settings_chat_background" => {
+                    self.config.chat_background = value;
                     fx.save_config = true;
                 }
                 _ => {}
@@ -1276,6 +1356,86 @@ fn parse_player_item_id(item_id: &str) -> Option<u16> {
     item_id.strip_prefix("player_")?.parse::<u16>().ok()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TeleportTargetMatch {
+    Found { player_id: u16, player_name: String },
+    IsSelf,
+    NotFound(String),
+    Ambiguous { query: String, matches: Vec<String> },
+}
+
+/// Resolves `<username>` for `/tp <username>` against the live session roster:
+/// 1. Exact case-insensitive match first.
+/// 2. Unique case-insensitive prefix match among remote players.
+/// 3. Unique case-insensitive substring match among remote players.
+pub fn resolve_teleport_target(
+    roster: &[RosterPlayer],
+    local_player_id: u16,
+    raw_query: &str,
+) -> TeleportTargetMatch {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return TeleportTargetMatch::NotFound(String::new());
+    }
+
+    // 1. Exact case-insensitive match.
+    if let Some(exact) = roster.iter().find(|p| p.name.eq_ignore_ascii_case(query)) {
+        if exact.id == local_player_id {
+            return TeleportTargetMatch::IsSelf;
+        }
+        return TeleportTargetMatch::Found {
+            player_id: exact.id,
+            player_name: exact.name.clone(),
+        };
+    }
+
+    let q_lower = query.to_ascii_lowercase();
+
+    // 2. Prefix match across remote players.
+    let prefix_remote: Vec<&RosterPlayer> = roster
+        .iter()
+        .filter(|p| p.id != local_player_id && p.name.to_ascii_lowercase().starts_with(&q_lower))
+        .collect();
+    if prefix_remote.len() == 1 {
+        return TeleportTargetMatch::Found {
+            player_id: prefix_remote[0].id,
+            player_name: prefix_remote[0].name.clone(),
+        };
+    } else if prefix_remote.len() > 1 {
+        return TeleportTargetMatch::Ambiguous {
+            query: query.to_owned(),
+            matches: prefix_remote.into_iter().map(|p| p.name.clone()).collect(),
+        };
+    }
+
+    // Check if prefix matched only the local player themselves.
+    if roster
+        .iter()
+        .any(|p| p.id == local_player_id && p.name.to_ascii_lowercase().starts_with(&q_lower))
+    {
+        return TeleportTargetMatch::IsSelf;
+    }
+
+    // 3. Substring match across remote players.
+    let sub_remote: Vec<&RosterPlayer> = roster
+        .iter()
+        .filter(|p| p.id != local_player_id && p.name.to_ascii_lowercase().contains(&q_lower))
+        .collect();
+    if sub_remote.len() == 1 {
+        return TeleportTargetMatch::Found {
+            player_id: sub_remote[0].id,
+            player_name: sub_remote[0].name.clone(),
+        };
+    } else if sub_remote.len() > 1 {
+        return TeleportTargetMatch::Ambiguous {
+            query: query.to_owned(),
+            matches: sub_remote.into_iter().map(|p| p.name.clone()).collect(),
+        };
+    }
+
+    TeleportTargetMatch::NotFound(query.to_owned())
+}
+
 fn is_host_player(session: &SessionSnapshot, player: &RosterPlayer) -> bool {
     if session.is_hosting {
         player.id == session.local_player_id
@@ -1402,7 +1562,10 @@ fn build_mp_menu(
         vec![MenuItem::text_input(
             "chat_input",
             "Message",
-            TextInputField::new("Type a message, Enter to send", crate::chat::MAX_CHAT_INPUT_CHARS),
+            TextInputField::new(
+                "Type a message or /help, Enter to send",
+                crate::chat::MAX_CHAT_INPUT_CHARS,
+            ),
         )],
     )
     .with_wide(true);
@@ -1460,6 +1623,11 @@ fn build_mp_menu(
             ),
             MenuItem::toggle("settings_nameplates", "Nameplates", config.nameplates),
             MenuItem::toggle("settings_player_blips", "Player Blips", config.player_blips),
+            MenuItem::toggle(
+                "settings_chat_background",
+                "Chat Background",
+                config.chat_background,
+            ),
             MenuItem::choice(
                 "settings_max_players",
                 "Max Players",
@@ -2637,5 +2805,166 @@ mod tests {
         let panel = out.menu_panel.expect("browser panel");
         assert!(panel.w >= 700.0);
         assert!(out.quads.len() <= gottwoapples_mp_ui::MAX_QUADS);
+    }
+
+    #[test]
+    fn chat_commands_help_and_tp_never_broadcast_and_chat_bg_toggle_saves() {
+        crate::chat::clear();
+        let mut ctrl = test_controller();
+        assert!(ctrl.config.chat_background);
+
+        let connected = SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: 1,
+            local_player_name: "Tide".into(),
+            server_name: "Tide's game".into(),
+            host_name: "Tide".into(),
+            max_players: 8,
+            player_count: 4,
+            rtt_ms: Some(24),
+            clock_offset_ms: 0,
+            is_hosting: true,
+            target_display: "127.0.0.1:27460".into(),
+            roster: vec![
+                RosterPlayer {
+                    id: 1,
+                    name: "Tide".into(),
+                    ping_ms: 1,
+                },
+                RosterPlayer {
+                    id: 2,
+                    name: "Lucia_VP".into(),
+                    ping_ms: 28,
+                },
+                RosterPlayer {
+                    id: 3,
+                    name: "Alex".into(),
+                    ping_ms: 34,
+                },
+                RosterPlayer {
+                    id: 4,
+                    name: "Alexa".into(),
+                    ping_ms: 40,
+                },
+            ],
+        };
+        ctrl.sync_session(&connected, &HostStatusSnapshot::idle(true), None);
+        assert!(ctrl.ui.hud.chat_background);
+
+        let submit_quick_chat = |ctrl: &mut MpMenuController, msg: &str| -> MenuSideEffects {
+            assert!(ctrl.open_chat());
+            for ch in msg.chars() {
+                ctrl.handle_event(InputEvent::Char(ch));
+            }
+            ctrl.handle_event(InputEvent::Select)
+        };
+
+        // 1. `/help` stays strictly local and lists `/help` and `/tp <username>`.
+        let fx_help = submit_quick_chat(&mut ctrl, "/help");
+        assert_eq!(fx_help.session_action, None, "/help must never broadcast to peers");
+        assert!(!ctrl.ui.menu.is_open());
+        assert!(ctrl.ui.hud.chat.iter().any(|l| l.contains("/help")));
+        assert!(ctrl.ui.hud.chat.iter().any(|l| l.contains("/tp <username>")));
+
+        // 2. `/tp luc` matches unique prefix `Lucia_VP` (id=2).
+        let fx_tp_prefix = submit_quick_chat(&mut ctrl, "/tp luc");
+        assert_eq!(
+            fx_tp_prefix.session_action,
+            Some(MenuSessionAction::TeleportToPlayer {
+                player_id: 2,
+                player_name: "Lucia_VP".into(),
+            })
+        );
+
+        // 3. `/tp al` is ambiguous between `Alex` and `Alexa` -> local warning, no teleport.
+        let fx_tp_ambig = submit_quick_chat(&mut ctrl, "/tp al");
+        assert_eq!(fx_tp_ambig.session_action, None);
+        assert!(
+            ctrl.ui
+                .hud
+                .chat
+                .last()
+                .unwrap()
+                .contains("Multiple players match 'al': Alex, Alexa")
+        );
+
+        // 4. `/tp Alex` resolves exact match even though `Alexa` shares prefix.
+        let fx_tp_exact = submit_quick_chat(&mut ctrl, "/tp Alex");
+        assert_eq!(
+            fx_tp_exact.session_action,
+            Some(MenuSessionAction::TeleportToPlayer {
+                player_id: 3,
+                player_name: "Alex".into(),
+            })
+        );
+
+        // 5. `/tp Tide` refuses self-teleport locally.
+        let fx_tp_self = submit_quick_chat(&mut ctrl, "/tp Tide");
+        assert_eq!(fx_tp_self.session_action, None);
+        assert!(
+            ctrl.ui
+                .hud
+                .chat
+                .last()
+                .unwrap()
+                .contains("You cannot teleport to yourself.")
+        );
+
+        // 6. `/tp Ghost` reports unknown player locally.
+        let fx_tp_missing = submit_quick_chat(&mut ctrl, "/tp Ghost");
+        assert_eq!(fx_tp_missing.session_action, None);
+        assert!(
+            ctrl.ui
+                .hud
+                .chat
+                .last()
+                .unwrap()
+                .contains("Player 'Ghost' not found in session.")
+        );
+
+        // 7. Toggle `Chat Background` off in Settings -> saves config and updates HUD live.
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        assert!(ctrl.ui.menu.push_page("settings"));
+        let bg_idx = ctrl
+            .ui
+            .menu
+            .page("settings")
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id == "settings_chat_background")
+            .unwrap();
+        ctrl.ui.menu.page_mut("settings").unwrap().selected = bg_idx;
+        let fx_bg = ctrl.handle_event(InputEvent::Select);
+        assert!(fx_bg.save_config);
+        assert!(!ctrl.config.chat_background);
+        assert!(!ctrl.ui.hud.chat_background);
+
+        // 8. Verify teleport destination offsets and bridge handoff.
+        assert_eq!(
+            crate::driver::compute_teleport_destination([0.0, 0.0, 0.0], false),
+            None
+        );
+        assert_eq!(
+            crate::driver::compute_teleport_destination([100.0, -200.0, 15.0], false),
+            Some([101.8, -199.4, 15.15])
+        );
+        assert_eq!(
+            crate::driver::compute_teleport_destination([100.0, -200.0, 15.0], true),
+            Some([103.5, -198.5, 15.35])
+        );
+
+        let bridge = crate::driver::SharedSessionBridge::new();
+        assert_eq!(bridge.take_teleport_request(), None);
+        bridge.request_teleport(3, "Alex".into());
+        assert_eq!(
+            bridge.take_teleport_request(),
+            Some(crate::driver::TeleportRequest {
+                player_id: 3,
+                player_name: "Alex".into(),
+            })
+        );
+        assert_eq!(bridge.take_teleport_request(), None);
+        crate::chat::clear();
     }
 }

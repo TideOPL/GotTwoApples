@@ -136,6 +136,8 @@ pub struct MpConfig {
     pub empty_world: bool,
     /// Key that opens the chat box while in a session (default `]`).
     pub chat_key: u32,
+    /// Draw a dark-grey translucent backdrop behind HUD chat messages (default `true`).
+    pub chat_background: bool,
     /// Show other players' names above their heads (default `true`).
     pub nameplates: bool,
     /// Show other players on the map and radar at any distance (default `true`).
@@ -170,6 +172,7 @@ impl Default for MpConfig {
             profile: false,
             empty_world: true,
             chat_key: DEFAULT_CHAT_KEY_VK,
+            chat_background: true,
             nameplates: true,
             player_blips: true,
             ui_anchor: MenuAnchor::Left,
@@ -241,6 +244,11 @@ impl MpConfig {
                 "chat_key" => {
                     if let Some(vk) = parse_vk(val) {
                         cfg.chat_key = vk;
+                    }
+                }
+                "chat_background" | "chat_bg" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.chat_background = b;
                     }
                 }
                 "nameplates" => {
@@ -324,6 +332,7 @@ impl MpConfig {
             self.chat_key,
             vk_display_name(self.chat_key)
         ));
+        out.push_str(&format!("chat_background = {}\r\n", self.chat_background));
         out.push_str(&format!("nameplates = {}\r\n", self.nameplates));
         out.push_str(&format!("player_blips = {}\r\n", self.player_blips));
         out.push_str(&format!(
@@ -609,6 +618,7 @@ mod tests {
             profile: true,
             empty_world: false,
             chat_key: 0x59,
+            chat_background: false,
             nameplates: false,
             player_blips: false,
             ui_anchor: MenuAnchor::TopRight,

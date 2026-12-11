@@ -739,4 +739,59 @@ mod tests {
         assert!(tl.x < ctr.x && ctr.x < br.x);
         assert!(tl.y < ctr.y && ctr.y < br.y);
     }
+
+    #[test]
+    fn chat_background_toggle_renders_dark_grey_translucent_box_or_plain_text() {
+        let atlas = FontAtlas::builtin();
+        let white_uv = atlas.white_uv();
+        let lines = vec![
+            "[MP] Available commands:".to_owned(),
+            "[MP] /help — List all available chat commands".to_owned(),
+            "Tide: Meet at Ocean View".to_owned(),
+        ];
+
+        // 1. Default `chat_background = true`: emits dark-grey translucent backdrop + 4 border rects.
+        let mut ui = UiState::new();
+        ui.set_hud(Hud::connected(28, 2, 8, "Tide", "1.0.1").with_chat(lines.clone()));
+        let out_bg = build_layout(&ui, &atlas, 1920, 1080);
+        let chat_rect = out_bg.hud_chat.expect("hud_chat rect");
+        assert!(chat_rect.w >= 260.0 && chat_rect.h > 50.0);
+
+        let bg_rects: Vec<&QuadInstance> = out_bg
+            .quads
+            .iter()
+            .filter(|q| q.uv_min == white_uv && !q.is_shadowed_text())
+            .collect();
+        assert_eq!(bg_rects.len(), 5, "expected 1 dark-grey backdrop + 4 border rects");
+        assert!(
+            bg_rects
+                .iter()
+                .any(|q| Rgba::from_u32(q.rgba) == Rgba::new(38, 42, 48, 172)),
+            "expected dark-grey translucent backdrop Rgba(38, 42, 48, 172)"
+        );
+        // System `[MP]` lines get distinct sky-blue highlight color.
+        assert!(
+            out_bg
+                .quads
+                .iter()
+                .any(|q| q.uv_min != white_uv && Rgba::from_u32(q.rgba) == Rgba::new(168, 214, 255, 248)),
+            "expected distinct system message color"
+        );
+
+        // 2. `chat_background = false`: zero background rects, shadowed text only.
+        ui.set_hud(
+            Hud::connected(28, 2, 8, "Tide", "1.0.1")
+                .with_chat(lines)
+                .with_chat_background(false),
+        );
+        let out_no_bg = build_layout(&ui, &atlas, 1920, 1080);
+        assert!(out_no_bg.hud_chat.is_some());
+        assert!(
+            out_no_bg
+                .quads
+                .iter()
+                .all(|q| q.uv_min != white_uv && q.is_shadowed_text()),
+            "chat_background = false must emit zero background rects"
+        );
+    }
 }
