@@ -5,10 +5,16 @@
 //! - On [`SyncModule::on_session_start`], arms a pending enter for the next game tick (because
 //!   `MissionLock::can_join` and `MissionLock::enter` require `&GameThread`).
 //! - On the first game tick:
-//!   - Runs `can_join`. If the local player is mid-mission, requests a clean session leave via
-//!     [`OutboundSender::send_leave`] and displays the HUD notice
-//!     `"Finish or quit your mission before joining MP"`.
-//!   - Otherwise calls `enter` with [`MissionLockConfig::default()`], exempting blips whose target
+//!   - Runs [`LockEngine::detect_mission`] to evaluate **both** the legacy check
+//!     (`MissionLock::can_join`) and the new story-mission signal (`g_bOnMission` / optional
+//!     `mission_flow_active_flag`), and **always logs** both signals plus raw game diagnostics
+//!     (`on_mission_flag`, `flow_flag`, `active_hash`, `activity_bits`, `player_act_flags`).
+//!   - Refusal is split from detection: controlled by `refuse_mid_mission` (OFF by default;
+//!     switchable via `mp.ini` `[mission_lock] refuse_mid_mission = true` or env var
+//!     `GOTTWOAPPLES_MP_REFUSE_MID_MISSION=1`) and gated **exclusively** on the new signal.
+//!     When refusing, requests a clean session leave via [`OutboundSender::send_leave`] and
+//!     displays the HUD notice `"Finish or quit your mission before joining MP"`.
+//!   - Otherwise calls `enter` with `live_lock_config()`, exempting blips whose target
 //!     entity is a remote player or vehicle copy registered in [`crate::sync::world::SyncWorld`]
 //!     (`world.is_copy(entity)`), so friends' blips remain visible.
 //!   - If `mp.ini` sets `[debug] dump_blips = true`, logs `dump_blips` once on enter (S3 Test T1).
@@ -32,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use gottwoapples_game::budget::FrameBudget;
 use gottwoapples_game::entity::GameThread;
-use gottwoapples_game::mem::{PoolSlab, PoolSlabDiscovery, USER_MIN_ADDR};
+use gottwoapples_game::mem::{PoolSlab, PoolSlabDiscovery, USER_MAX_ADDR, USER_MIN_ADDR, veh_read};
 use gottwoapples_game::missions::{
     ACTIVITY_TYPE_TOGGLEABLE_MASK, BlipInfo, LiveGameBackend, MissionBackend, MissionLock,
     MissionLockConfig, MissionLockCounters, OFF_CBLIP_TARGET, decode_blip_handle,
@@ -52,6 +58,133 @@ pub const MID_MISSION_REFUSAL_NOTICE: &str = "Finish or quit your mission before
 
 /// How long the mid-mission refusal HUD notice remains visible after requesting Leave.
 pub const MISSION_LOCK_NOTICE_DURATION: Duration = Duration::from_secs(6);
+
+/// Environment variable fallback for enabling mid-mission refusal when `[mission_lock]
+/// refuse_mid_mission` is not set in `mp.ini`.
+pub const ENV_REFUSE_MID_MISSION: &str = "GOTTWOAPPLES_MP_REFUSE_MID_MISSION";
+
+/// Optional `rvas.json` key for a stricter mission-flow active byte.
+///
+/// Degrades gracefully to `None` when absent from `rvas.json`, falling back to `g_bOnMission`
+/// (`0x09E40E38`, `MISC::SET_MISSION_FLAG`).
+pub const RVA_KEY_MISSION_FLOW_ACTIVE_FLAG: &str = "mission_flow_active_flag";
+
+/// Structured mid-mission detection snapshot collected on every MP session start.
+///
+/// Splits **detection** (always evaluated and logged on every session start) from **refusal**
+/// (controlled by `refuse_mid_mission` and gated strictly on [`Self::new_signal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissionCheckReport {
+    /// Legacy check outcome from [`MissionLock::can_join`] (`g_bOnMission != 0` OR
+    /// `get_active_mission_hash() != 0` without a free-roam baseline).
+    pub old_result: Result<(), &'static str>,
+    /// New story-mission signal: `true` only when the active mission flag is set
+    /// (`mission_flow_flag` if configured in `rvas.json`, otherwise `g_bOnMission` alone —
+    /// never the sticky `get_active_mission_hash()` profile stat).
+    pub new_signal: bool,
+    /// Raw `g_bOnMission` byte (`0x09E40E38`, written by `MISC::SET_MISSION_FLAG`).
+    pub on_mission_flag: Option<u8>,
+    /// Raw byte from optional `rvas.json` key `mission_flow_active_flag` (`None` when absent).
+    pub mission_flow_flag: Option<u8>,
+    /// Raw `u32` returned by `get_active_mission_hash()` (`0x0289E1E0`).
+    pub active_mission_hash: u32,
+    /// Pre-enter `g_ActivityTypeEnabledBits` (`0x07BD6178`, observed as `0x00000090` in free roam).
+    pub activity_bits: Option<u32>,
+    /// Pre-enter `[g_rel_temp_mgr + 0x178]` player activity block flags (`0x0A94B7A8`).
+    pub player_activity_flags: Option<u32>,
+}
+
+impl Default for MissionCheckReport {
+    fn default() -> Self {
+        Self {
+            old_result: Ok(()),
+            new_signal: false,
+            on_mission_flag: None,
+            mission_flow_flag: None,
+            active_mission_hash: 0,
+            activity_bits: None,
+            player_activity_flags: None,
+        }
+    }
+}
+
+impl MissionCheckReport {
+    /// Evaluates the new story-mission signal from raw flag bytes.
+    ///
+    /// Uses `mission_flow_flag` when an optional `mission_flow_active_flag` RVA is present and
+    /// readable; otherwise falls back to `on_mission_flag` (`g_bOnMission`, `0x09E40E38`).
+    /// Degrades gracefully to `false` when neither flag is readable.
+    #[inline]
+    pub const fn evaluate_new_signal(
+        on_mission_flag: Option<u8>,
+        mission_flow_flag: Option<u8>,
+    ) -> bool {
+        match mission_flow_flag {
+            Some(v) => v != 0,
+            None => matches!(on_mission_flag, Some(v) if v != 0),
+        }
+    }
+
+    /// Returns `true` if the legacy `can_join` check reported an active mission.
+    #[inline]
+    pub const fn old_signal(&self) -> bool {
+        self.old_result.is_err()
+    }
+
+    /// Returns `true` if the new story-mission signal reported an active mission.
+    #[inline]
+    pub const fn new_signal(&self) -> bool {
+        self.new_signal
+    }
+
+    /// Returns `true` if and only if refusal is enabled AND the new signal says mid-mission.
+    #[inline]
+    pub const fn should_refuse(&self, refuse_enabled: bool) -> bool {
+        refuse_enabled && self.new_signal
+    }
+
+    /// Formats a single-line diagnostic summary logged on every session start.
+    pub fn format_log_line(&self, refuse_enabled: bool) -> String {
+        let old_err = self.old_result.err().unwrap_or("none");
+        let action = if self.should_refuse(refuse_enabled) {
+            "refuse"
+        } else if self.new_signal {
+            "enter (refuse off)"
+        } else if self.old_signal() {
+            "enter (old-only)"
+        } else {
+            "enter"
+        };
+        format!(
+            "[mission_lock] mission check: old={} (err='{}') new={} (on_mission_flag={}, flow_flag={}, active_hash=0x{:08X}, activity_bits={}, player_act_flags={}) refuse_mid_mission={} -> {}",
+            self.old_signal(),
+            old_err,
+            self.new_signal,
+            fmt_opt_u8(self.on_mission_flag),
+            fmt_opt_u8(self.mission_flow_flag),
+            self.active_mission_hash,
+            fmt_opt_hex(self.activity_bits),
+            fmt_opt_hex(self.player_activity_flags),
+            refuse_enabled,
+            action,
+        )
+    }
+}
+
+/// Safely reads an optional `u8` flag at `title_base + rvas.get(key)`, degrading gracefully to
+/// `None` when the key is missing, zero, or outside canonical user-mode memory.
+fn read_optional_flag_rva(title_base: u64, rvas: &RvaTable, key: &str) -> Option<u8> {
+    if title_base < USER_MIN_ADDR as u64 {
+        return None;
+    }
+    let rva = rvas.get(key).filter(|&v| v != 0)?;
+    let addr = title_base.checked_add(rva)?;
+    let addr_u = usize::try_from(addr).ok()?;
+    if !(USER_MIN_ADDR..USER_MAX_ADDR).contains(&addr_u) {
+        return None;
+    }
+    veh_read::<u8>(addr_u)
+}
 
 /// Explicit lifecycle state of [`MissionLockModule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +248,20 @@ pub trait LockEngine: Send {
         title_base: u64,
         rvas: &RvaTable,
     ) -> Result<(), &'static str>;
+
+    /// Evaluates both the legacy `can_join` check and the new story-mission signal alongside raw
+    /// game diagnostics (always called once per session start).
+    fn detect_mission(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+    ) -> MissionCheckReport {
+        MissionCheckReport {
+            old_result: self.can_join(gt, title_base, rvas),
+            ..MissionCheckReport::default()
+        }
+    }
 
     fn enter(
         &mut self,
@@ -259,6 +406,41 @@ impl LockEngine for LiveLockEngine {
         }
     }
 
+    fn detect_mission(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+    ) -> MissionCheckReport {
+        let Some(gt) = gt else {
+            return MissionCheckReport::default();
+        };
+        if !self.ensure_initialized(title_base, rvas) {
+            return MissionCheckReport::default();
+        }
+        let Some(lock) = self.lock.as_ref() else {
+            return MissionCheckReport::default();
+        };
+        let old_result = lock.0.can_join(gt);
+        let backend = lock.0.backend();
+        let on_mission_flag = backend.read_on_mission_flag();
+        let mission_flow_flag =
+            read_optional_flag_rva(title_base, rvas, RVA_KEY_MISSION_FLOW_ACTIVE_FLAG);
+        let active_mission_hash = backend.get_active_mission_hash(gt);
+        let activity_bits = backend.read_activity_type_bits(gt);
+        let player_activity_flags = backend.read_player_activity_flags();
+        let new_signal = MissionCheckReport::evaluate_new_signal(on_mission_flag, mission_flow_flag);
+        MissionCheckReport {
+            old_result,
+            new_signal,
+            on_mission_flag,
+            mission_flow_flag,
+            active_mission_hash,
+            activity_bits,
+            player_activity_flags,
+        }
+    }
+
     fn enter(
         &mut self,
         gt: Option<&GameThread>,
@@ -391,6 +573,10 @@ pub struct MissionLockIni {
     pub block_activity_types: u32,
     /// `_SET_SUPPRESS_AMBIENT_EVENTS` while in MP. Default `true`.
     pub suppress_ambient_events: bool,
+    /// Refuse starting/joining MP when the new mid-mission signal reports an active story
+    /// mission. `None` when omitted from `mp.ini` (falls back to `GOTTWOAPPLES_MP_REFUSE_MID_MISSION`
+    /// env var, then `false`).
+    pub refuse_mid_mission: Option<bool>,
 }
 
 impl Default for MissionLockIni {
@@ -398,11 +584,35 @@ impl Default for MissionLockIni {
         Self {
             block_activity_types: 0,
             suppress_ambient_events: true,
+            refuse_mid_mission: None,
         }
     }
 }
 
-/// Parses `[mission_lock] block_activity_types = 0x90` and `suppress_ambient_events = true`.
+/// Resolves the effective `refuse_mid_mission` setting using strict precedence:
+/// explicit test/builder override > `mp.ini` `[mission_lock] refuse_mid_mission` >
+/// `GOTTWOAPPLES_MP_REFUSE_MID_MISSION` env var > default `false`.
+pub fn resolve_refuse_mid_mission(
+    override_val: Option<bool>,
+    ini_val: Option<bool>,
+    env_val: Option<&str>,
+) -> bool {
+    if let Some(b) = override_val {
+        return b;
+    }
+    if let Some(b) = ini_val {
+        return b;
+    }
+    if let Some(raw) = env_val
+        && let Some(b) = parse_bool(raw)
+    {
+        return b;
+    }
+    false
+}
+
+/// Parses `[mission_lock]` settings (`block_activity_types`, `suppress_ambient_events`,
+/// `refuse_mid_mission`) from `mp.ini` text.
 pub fn parse_mission_lock_ini(ini_text: &str) -> MissionLockIni {
     let mut out = MissionLockIni::default();
     let mut in_section = false;
@@ -434,6 +644,10 @@ pub fn parse_mission_lock_ini(ini_text: &str) -> MissionLockIni {
             && let Some(b) = parse_bool(v)
         {
             out.suppress_ambient_events = b;
+        } else if k.eq_ignore_ascii_case("refuse_mid_mission")
+            && let Some(b) = parse_bool(v)
+        {
+            out.refuse_mid_mission = Some(b);
         }
     }
     out
@@ -519,11 +733,13 @@ pub struct MissionLockModule {
     ini_path_override: Option<PathBuf>,
     dump_blips_on_enter: bool,
     blip_slab_logged: bool,
-    /// Leave sessions started mid-mission. OFF by default: the mid-mission check
-    /// (`g_bOnMission` flag + active mission hash, S3) is not verified in game yet and reported
-    /// "mid-mission" in free roam at Gate 2, which made hosting stop immediately. While off, a
-    /// positive check is only logged with its reason and the lock is entered as usual.
-    refuse_mid_mission: bool,
+    /// Explicit override for `refuse_mid_mission` (used by unit tests). When `None`, resolved on
+    /// session start from `mp.ini` `[mission_lock] refuse_mid_mission` or
+    /// `GOTTWOAPPLES_MP_REFUSE_MID_MISSION` (default `false`).
+    refuse_mid_mission_override: Option<bool>,
+    /// Effective `refuse_mid_mission` value for the current session attempt. OFF by default until
+    /// the new signal is verified in game; refusal is gated strictly on `MissionCheckReport::new_signal`.
+    refuse_mid_mission_active: bool,
 }
 
 impl MissionLockModule {
@@ -541,7 +757,8 @@ impl MissionLockModule {
             logger,
             notice: None,
             notice_duration: MISSION_LOCK_NOTICE_DURATION,
-            refuse_mid_mission: false,
+            refuse_mid_mission_override: None,
+            refuse_mid_mission_active: false,
             dump_blips_override: None,
             ini_path_override: None,
             dump_blips_on_enter: false,
@@ -549,13 +766,14 @@ impl MissionLockModule {
         }
     }
 
-    /// Overrides the HUD notice duration (handy for deterministic unit tests).
-    /// Turns the mid-mission refusal on or off (see the `refuse_mid_mission` field).
+    /// Directly forces mid-mission refusal on or off without reading disk/env (handy for tests).
     pub fn with_refuse_mid_mission(mut self, refuse: bool) -> Self {
-        self.refuse_mid_mission = refuse;
+        self.refuse_mid_mission_override = Some(refuse);
+        self.refuse_mid_mission_active = refuse;
         self
     }
 
+    /// Overrides the HUD notice duration (handy for deterministic unit tests).
     pub fn with_notice_duration(mut self, duration: Duration) -> Self {
         self.notice_duration = duration;
         self
@@ -589,22 +807,36 @@ impl MissionLockModule {
         self.game_thread_id == Some(std::thread::current().id())
     }
 
+    fn resolve_ini_path(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.ini_path_override {
+            return Some(p.clone());
+        }
+        let hmod = DLL_HMODULE.load(Ordering::Acquire);
+        MpPaths::resolve_from_hmodule(hmod).map(|paths| paths.ini_path)
+    }
+
     fn resolve_dump_blips_setting(&self) -> bool {
         if let Some(override_val) = self.dump_blips_override {
             return override_val;
         }
-        let ini_path = if let Some(ref p) = self.ini_path_override {
-            p.clone()
-        } else {
-            let hmod = DLL_HMODULE.load(Ordering::Acquire);
-            let Some(paths) = MpPaths::resolve_from_hmodule(hmod) else {
-                return false;
-            };
-            paths.ini_path
+        let Some(ini_path) = self.resolve_ini_path() else {
+            return false;
         };
         std::fs::read_to_string(&ini_path)
             .map(|text| parse_debug_dump_blips(&text))
             .unwrap_or(false)
+    }
+
+    fn resolve_refuse_mid_mission_setting(&self) -> bool {
+        if let Some(override_val) = self.refuse_mid_mission_override {
+            return override_val;
+        }
+        let ini_val = self
+            .resolve_ini_path()
+            .and_then(|p| std::fs::read_to_string(&p).ok())
+            .and_then(|text| parse_mission_lock_ini(&text).refuse_mid_mission);
+        let env_val = std::env::var(ENV_REFUSE_MID_MISSION).ok();
+        resolve_refuse_mid_mission(None, ini_val, env_val.as_deref())
     }
 
     fn log_info(&self, ctx_logger: Option<&LogHandle>, msg: impl Into<String>) {
@@ -675,58 +907,58 @@ impl MissionLockModule {
     }
 
     fn perform_enter(&mut self, ctx: &mut TickCtx<'_>) {
-        let check = self.engine.can_join(ctx.game, ctx.title_base, ctx.rvas);
-        if let Err(err_msg) = check
-            && !self.refuse_mid_mission
-        {
+        let check = self
+            .engine
+            .detect_mission(ctx.game, ctx.title_base, ctx.rvas);
+        let refuse_enabled = self.refuse_mid_mission_active;
+        let line = check.format_log_line(refuse_enabled);
+        if check.new_signal() {
+            self.log_warn(ctx.logger, line);
+        } else {
+            self.log_important(ctx.logger, line);
+        }
+
+        if check.should_refuse(refuse_enabled) {
+            let queued = ctx.outbound.send_leave();
+            self.notice = Some((
+                MID_MISSION_REFUSAL_NOTICE.to_owned(),
+                ctx.now + self.notice_duration,
+            ));
+            self.phase = LockPhase::RefusedMidMission;
             self.log_warn(
                 ctx.logger,
                 format!(
-                    "[mission_lock] mid-mission check says '{err_msg}' (unverified in game, not refusing); entering lock"
+                    "[mission_lock] refusing MP session (new signal mid-mission; on_mission_flag={}, flow_flag={}, active_hash=0x{:08X}); leave_queued={queued}",
+                    fmt_opt_u8(check.on_mission_flag),
+                    fmt_opt_u8(check.mission_flow_flag),
+                    check.active_mission_hash,
                 ),
             );
+            return;
         }
-        let check = if self.refuse_mid_mission { check } else { Ok(()) };
-        match check {
-            Err(err_msg) => {
-                let queued = ctx.outbound.send_leave();
-                self.notice = Some((
-                    MID_MISSION_REFUSAL_NOTICE.to_owned(),
-                    ctx.now + self.notice_duration,
-                ));
-                self.phase = LockPhase::RefusedMidMission;
-                self.log_warn(
-                    ctx.logger,
-                    format!(
-                        "[mission_lock] refusing MP session (mid-mission: {err_msg}); leave_queued={queued}"
-                    ),
-                );
-            }
-            Ok(()) => {
-                let report = self
-                    .engine
-                    .enter(ctx.game, ctx.title_base, ctx.rvas, ctx.now);
-                self.phase = LockPhase::Active;
-                self.maybe_log_blip_slab_discovery(ctx.logger);
-                self.log_enter(ctx.logger, &report);
 
-                if self.dump_blips_on_enter {
-                    self.dump_blips_on_enter = false;
-                    let blips = self.engine.dump_blips(ctx.game);
-                    self.log_important(
-                        ctx.logger,
-                        format!(
-                            "[mission_lock] dump_blips (S3 T1): {} live blips",
-                            blips.len()
-                        ),
-                    );
-                    for blip in &blips {
-                        self.log_info(
-                            ctx.logger,
-                            format!("[mission_lock] blip {}", blip.format_log_line()),
-                        );
-                    }
-                }
+        let report = self
+            .engine
+            .enter(ctx.game, ctx.title_base, ctx.rvas, ctx.now);
+        self.phase = LockPhase::Active;
+        self.maybe_log_blip_slab_discovery(ctx.logger);
+        self.log_enter(ctx.logger, &report);
+
+        if self.dump_blips_on_enter {
+            self.dump_blips_on_enter = false;
+            let blips = self.engine.dump_blips(ctx.game);
+            self.log_important(
+                ctx.logger,
+                format!(
+                    "[mission_lock] dump_blips (S3 T1): {} live blips",
+                    blips.len()
+                ),
+            );
+            for blip in &blips {
+                self.log_info(
+                    ctx.logger,
+                    format!("[mission_lock] blip {}", blip.format_log_line()),
+                );
             }
         }
     }
@@ -746,6 +978,7 @@ impl SyncModule for MissionLockModule {
         self.notice = None;
         self.blip_slab_logged = false;
         self.dump_blips_on_enter = self.resolve_dump_blips_setting();
+        self.refuse_mid_mission_active = self.resolve_refuse_mid_mission_setting();
         self.phase = match self.phase {
             LockPhase::Active => LockPhase::Active,
             LockPhase::LeavePending { .. } => LockPhase::LeavePending {
@@ -924,6 +1157,7 @@ mod tests {
     #[derive(Default, Clone, Debug)]
     struct FakeStats {
         can_join_calls: usize,
+        detect_calls: usize,
         enter_calls: usize,
         tick_calls: usize,
         leave_calls: usize,
@@ -931,7 +1165,7 @@ mod tests {
     }
 
     struct FakeEngine {
-        can_join_res: Result<(), &'static str>,
+        report: MissionCheckReport,
         stats: Arc<Mutex<FakeStats>>,
         dump_items: Vec<BlipInfo>,
         blip_slab_diag: Arc<Mutex<Option<PoolSlabDiscovery>>>,
@@ -939,10 +1173,22 @@ mod tests {
 
     impl FakeEngine {
         fn new(can_join_res: Result<(), &'static str>) -> (Self, Arc<Mutex<FakeStats>>) {
+            Self::with_report(MissionCheckReport {
+                old_result: can_join_res,
+                new_signal: false,
+                on_mission_flag: Some(0),
+                mission_flow_flag: None,
+                active_mission_hash: if can_join_res.is_err() { 0x1234_5678 } else { 0 },
+                activity_bits: Some(0x0000_0090),
+                player_activity_flags: Some(0),
+            })
+        }
+
+        fn with_report(report: MissionCheckReport) -> (Self, Arc<Mutex<FakeStats>>) {
             let stats = Arc::new(Mutex::new(FakeStats::default()));
             (
                 Self {
-                    can_join_res,
+                    report,
                     stats: Arc::clone(&stats),
                     dump_items: Vec::new(),
                     blip_slab_diag: Arc::new(Mutex::new(None)),
@@ -977,7 +1223,19 @@ mod tests {
             _rvas: &RvaTable,
         ) -> Result<(), &'static str> {
             self.stats.lock().unwrap().can_join_calls += 1;
-            self.can_join_res
+            self.report.old_result
+        }
+
+        fn detect_mission(
+            &mut self,
+            _gt: Option<&GameThread>,
+            _title_base: u64,
+            _rvas: &RvaTable,
+        ) -> MissionCheckReport {
+            let mut s = self.stats.lock().unwrap();
+            s.can_join_calls += 1;
+            s.detect_calls += 1;
+            self.report
         }
 
         fn enter(
@@ -1105,7 +1363,15 @@ mod tests {
 
     #[test]
     fn mid_mission_refusal_sends_leave_and_shows_hud_notice() {
-        let (engine, stats) = FakeEngine::new(Err(ERR_MISSION_ACTIVE));
+        let (engine, stats) = FakeEngine::with_report(MissionCheckReport {
+            old_result: Err(ERR_MISSION_ACTIVE),
+            new_signal: true,
+            on_mission_flag: Some(1),
+            mission_flow_flag: None,
+            active_mission_hash: 0xABCD_1234,
+            activity_bits: Some(0x0000_0000),
+            player_activity_flags: Some(0),
+        });
         let mut m = MissionLockModule::with_engine(Box::new(engine), None)
             .with_notice_duration(Duration::from_secs(6))
             .with_dump_blips(false)
@@ -1604,7 +1870,15 @@ mod tests {
         use crate::net::NetEvent;
         use crate::session::{SessionState, WelcomeInfo};
 
-        let (engine, stats) = FakeEngine::new(Err(ERR_MISSION_ACTIVE));
+        let (engine, stats) = FakeEngine::with_report(MissionCheckReport {
+            old_result: Err(ERR_MISSION_ACTIVE),
+            new_signal: true,
+            on_mission_flag: Some(1),
+            mission_flow_flag: None,
+            active_mission_hash: 0xDEAD_BEEF,
+            activity_bits: Some(0),
+            player_activity_flags: Some(0),
+        });
         let mod_lock = MissionLockModule::with_engine(Box::new(engine), None)
             .with_notice_duration(Duration::from_secs(6))
             .with_dump_blips(false)
@@ -1745,5 +2019,248 @@ mod tests {
             "{}",
             lines[1]
         );
+    }
+
+    #[test]
+    fn detect_refuse_matrix_covers_all_old_and_new_signal_combinations() {
+        let cases = [
+            // (old_active, new_active, refuse_enabled, expect_refuse, expect_action)
+            (false, false, false, false, "-> enter"),
+            (false, false, true, false, "-> enter"),
+            // Classic free-roam misfire: old check fires on sticky hash, new signal is false.
+            // Must NOT refuse even when refuse_mid_mission = true!
+            (true, false, false, false, "-> enter (old-only)"),
+            (true, false, true, false, "-> enter (old-only)"),
+            // Real mission detected by new signal, refusal OFF by default -> log + enter.
+            (false, true, false, false, "-> enter (refuse off)"),
+            (true, true, false, false, "-> enter (refuse off)"),
+            // Real mission detected by new signal, refusal ON -> refuse!
+            (false, true, true, true, "-> refuse"),
+            (true, true, true, true, "-> refuse"),
+        ];
+
+        for (old_active, new_active, refuse_enabled, expect_refuse, expect_action) in cases {
+            let dir = tempdir().expect("tempdir");
+            let log_path = dir.path().join("mp.log");
+            let prof_path = dir.path().join("profile.log");
+            let log = LogHandle::start(log_path.clone(), prof_path);
+
+            let report = MissionCheckReport {
+                old_result: if old_active {
+                    Err(ERR_MISSION_ACTIVE)
+                } else {
+                    Ok(())
+                },
+                new_signal: new_active,
+                on_mission_flag: Some(u8::from(new_active)),
+                mission_flow_flag: None,
+                active_mission_hash: if old_active { 0xB16B_00B5 } else { 0 },
+                activity_bits: Some(if new_active { 0x0000_0000 } else { 0x0000_0090 }),
+                player_activity_flags: Some(0x0000_0000),
+            };
+            let (engine, stats) = FakeEngine::with_report(report);
+            let mut m = MissionLockModule::with_engine(Box::new(engine), Some(log.clone()))
+                .with_dump_blips(false)
+                .with_refuse_mid_mission(refuse_enabled);
+
+            let queues = Arc::new(NetQueues::new());
+            let outbound = queues.outbound_sender();
+            let rvas = RvaTable::default();
+            let snap = SessionSnapshot::default();
+            let t0 = Instant::now();
+
+            m.on_session_start(&sample_start_info());
+            let mut budget = FrameBudget::start_frame();
+            let mut ctx = make_tick_ctx(&rvas, &mut budget, &outbound, &snap, t0, Some(&log));
+            m.on_tick(&mut ctx);
+
+            let mut drained = Vec::new();
+            queues.outbound_events.drain_into(&mut drained, 8);
+
+            let s = stats.lock().unwrap().clone();
+            assert_eq!(s.detect_calls, 1, "case ({old_active}, {new_active}, {refuse_enabled})");
+
+            if expect_refuse {
+                assert_eq!(
+                    m.phase(),
+                    LockPhase::RefusedMidMission,
+                    "must refuse for ({old_active}, {new_active}, {refuse_enabled})"
+                );
+                assert_eq!(s.enter_calls, 0);
+                assert_eq!(drained.len(), 1);
+                assert!(matches!(drained[0], OutboundEvent::Leave));
+                assert_eq!(
+                    m.hud_notice(t0 + Duration::from_secs(1)),
+                    Some(MID_MISSION_REFUSAL_NOTICE)
+                );
+            } else {
+                assert_eq!(
+                    m.phase(),
+                    LockPhase::Active,
+                    "must NOT refuse for ({old_active}, {new_active}, {refuse_enabled})"
+                );
+                assert_eq!(s.enter_calls, 1);
+                assert!(drained.is_empty(), "no Leave queued when not refusing");
+                assert_eq!(m.hud_notice(t0 + Duration::from_secs(1)), None);
+            }
+
+            m.on_session_end("test end");
+            log.shutdown();
+
+            let logged = std::fs::read_to_string(&log_path).expect("read log");
+            let check_lines: Vec<&str> = logged
+                .lines()
+                .filter(|l| l.contains("[mission_lock] mission check:"))
+                .collect();
+            assert_eq!(
+                check_lines.len(),
+                1,
+                "expected exactly one mission check log line per session start:\n{logged}"
+            );
+            let line = check_lines[0];
+            assert!(
+                line.contains(&format!("old={old_active}")),
+                "missing old signal in: {line}"
+            );
+            assert!(
+                line.contains(&format!("new={new_active}")),
+                "missing new signal in: {line}"
+            );
+            assert!(
+                line.contains(&format!("refuse_mid_mission={refuse_enabled}")),
+                "missing refuse flag in: {line}"
+            );
+            assert!(
+                line.contains(expect_action),
+                "expected '{expect_action}' in: {line}"
+            );
+            assert!(line.contains("on_mission_flag="), "{line}");
+            assert!(line.contains("flow_flag=n/a"), "{line}");
+            assert!(line.contains("active_hash=0x"), "{line}");
+            assert!(line.contains("activity_bits=0x"), "{line}");
+        }
+    }
+
+    #[test]
+    fn evaluate_new_signal_and_optional_rva_degrade_gracefully() {
+        // Without optional flow flag, relies on `g_bOnMission`.
+        assert!(!MissionCheckReport::evaluate_new_signal(None, None));
+        assert!(!MissionCheckReport::evaluate_new_signal(Some(0), None));
+        assert!(MissionCheckReport::evaluate_new_signal(Some(1), None));
+
+        // Optional `mission_flow_active_flag` takes precedence when present and readable.
+        assert!(!MissionCheckReport::evaluate_new_signal(Some(1), Some(0)));
+        assert!(MissionCheckReport::evaluate_new_signal(Some(0), Some(1)));
+        assert!(MissionCheckReport::evaluate_new_signal(None, Some(1)));
+
+        // Missing or zero key in `RvaTable` degrades cleanly to `None` (no fault).
+        let empty_rvas = RvaTable::default();
+        assert_eq!(
+            read_optional_flag_rva(0, &empty_rvas, RVA_KEY_MISSION_FLOW_ACTIVE_FLAG),
+            None
+        );
+        assert_eq!(
+            read_optional_flag_rva(
+                0x0000_7FF0_0000_0000,
+                &empty_rvas,
+                RVA_KEY_MISSION_FLOW_ACTIVE_FLAG
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn refuse_mid_mission_parses_from_mp_ini_and_respects_precedence() {
+        // Default: unset in ini -> false.
+        assert_eq!(parse_mission_lock_ini("").refuse_mid_mission, None);
+        assert_eq!(
+            parse_mission_lock_ini("[mp]\nrefuse_mid_mission = true\n").refuse_mid_mission,
+            None
+        );
+        assert_eq!(
+            parse_mission_lock_ini("[mission_lock]\nrefuse_mid_mission = true ; opt-in\n")
+                .refuse_mid_mission,
+            Some(true)
+        );
+        assert_eq!(
+            parse_mission_lock_ini("[mission_lock]\nrefuse_mid_mission = false\n")
+                .refuse_mid_mission,
+            Some(false)
+        );
+        assert_eq!(
+            parse_mission_lock_ini("[mission_lock]\nrefuse_mid_mission = bogus\n")
+                .refuse_mid_mission,
+            None
+        );
+
+        // Precedence: explicit override > mp.ini > env var > default false.
+        assert!(!resolve_refuse_mid_mission(None, None, None));
+        assert!(resolve_refuse_mid_mission(None, None, Some("1")));
+        assert!(resolve_refuse_mid_mission(None, None, Some("true")));
+        assert!(!resolve_refuse_mid_mission(None, None, Some("0")));
+        assert!(!resolve_refuse_mid_mission(None, None, Some("garbage")));
+        assert!(!resolve_refuse_mid_mission(None, Some(false), Some("1")));
+        assert!(resolve_refuse_mid_mission(None, Some(true), Some("0")));
+        assert!(!resolve_refuse_mid_mission(Some(false), Some(true), Some("1")));
+        assert!(resolve_refuse_mid_mission(Some(true), Some(false), Some("0")));
+
+        // End-to-end: mp.ini `[mission_lock] refuse_mid_mission = true` refuses ONLY on new_signal.
+        let dir = tempdir().expect("tempdir");
+        let ini_path = dir.path().join("mp.ini");
+        std::fs::write(
+            &ini_path,
+            "[mp]\nplayer_name = Tide\n\n[mission_lock]\nrefuse_mid_mission = true\n",
+        )
+        .expect("write mp.ini");
+
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let rvas = RvaTable::default();
+        let snap = SessionSnapshot::default();
+        let t0 = Instant::now();
+
+        // Case A: old misfires, new is false -> must enter even with mp.ini refuse_mid_mission = true.
+        let (eng_freeroam, stats_fr) = FakeEngine::with_report(MissionCheckReport {
+            old_result: Err(ERR_MISSION_ACTIVE),
+            new_signal: false,
+            on_mission_flag: Some(0),
+            mission_flow_flag: None,
+            active_mission_hash: 0xDEAD_BEEF,
+            activity_bits: Some(0x0000_0090),
+            player_activity_flags: Some(0),
+        });
+        let mut mod_fr = MissionLockModule::with_engine(Box::new(eng_freeroam), None)
+            .with_ini_path(ini_path.clone())
+            .with_dump_blips(false);
+        mod_fr.on_session_start(&sample_start_info());
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = make_tick_ctx(&rvas, &mut budget, &outbound, &snap, t0, None);
+        mod_fr.on_tick(&mut ctx);
+        assert_eq!(mod_fr.phase(), LockPhase::Active);
+        assert_eq!(stats_fr.lock().unwrap().enter_calls, 1);
+
+        // Case B: new is true -> mp.ini refuse_mid_mission = true refuses cleanly.
+        let (eng_mission, stats_m) = FakeEngine::with_report(MissionCheckReport {
+            old_result: Err(ERR_MISSION_ACTIVE),
+            new_signal: true,
+            on_mission_flag: Some(1),
+            mission_flow_flag: None,
+            active_mission_hash: 0xCAFE_BABE,
+            activity_bits: Some(0),
+            player_activity_flags: Some(0),
+        });
+        let mut mod_m = MissionLockModule::with_engine(Box::new(eng_mission), None)
+            .with_ini_path(ini_path)
+            .with_dump_blips(false);
+        mod_m.on_session_start(&sample_start_info());
+        let mut budget2 = FrameBudget::start_frame();
+        let mut ctx2 = make_tick_ctx(&rvas, &mut budget2, &outbound, &snap, t0, None);
+        mod_m.on_tick(&mut ctx2);
+        assert_eq!(mod_m.phase(), LockPhase::RefusedMidMission);
+        assert_eq!(stats_m.lock().unwrap().enter_calls, 0);
+        let mut drained = Vec::new();
+        queues.outbound_events.drain_into(&mut drained, 8);
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(drained[0], OutboundEvent::Leave));
     }
 }
