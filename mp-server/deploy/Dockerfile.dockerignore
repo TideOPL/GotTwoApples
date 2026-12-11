@@ -1,0 +1,5 @@
+# Build context is the repository root; send only what the server image needs.
+*
+!crates/gottwoapples-mp-proto/
+!mp-server/
+**/target/

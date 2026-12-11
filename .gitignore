@@ -23,3 +23,6 @@ menyooStuff/Spooner/*.json
 
 __pycache__/
 *.pyc
+
+# Local deploy settings
+.env

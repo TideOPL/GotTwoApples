@@ -1,0 +1,43 @@
+# GotTwoApples MP 24/7 dedicated server.
+#
+#   cd mp-server/deploy
+#   cp .env.example .env      # then set PUBLIC_ADDRESS (and a name)
+#   docker compose up -d --build
+#
+# Lists itself in the in-game Server Browser through the list service from
+# master/deploy (it must be running: this joins its Docker network).
+# Console (status / players / kick <name> / help): docker attach gottwoapples-mp
+# and detach again with Ctrl+P then Ctrl+Q (Ctrl+C would stop the server).
+
+name: gottwoapples-mp
+
+services:
+  server:
+    build:
+      context: ../..
+      dockerfile: mp-server/deploy/Dockerfile
+    image: gottwoapples-mp-server:latest
+    container_name: gottwoapples-mp
+    restart: unless-stopped
+    init: true
+    stdin_open: true
+    tty: true
+    environment:
+      MP_NAME: ${SERVER_NAME:-GotTwoApples 24/7}
+      MP_MAX_PLAYERS: ${MAX_PLAYERS:-16}
+      MP_PUBLIC: ${LISTED:-true}
+      MP_MASTER_URL: http://master:8080
+      MP_PUBLIC_ADDRESS: ${PUBLIC_ADDRESS:?Set PUBLIC_ADDRESS=<this server's public IP>:27460 in .env}
+      MP_PORT: "27460"
+    ports:
+      - "${GAME_PORT:-27460}:27460/udp"
+    networks:
+      - list
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  list:
+    external: true
+    name: gottwoapples-master_list

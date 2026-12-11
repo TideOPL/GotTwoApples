@@ -14,6 +14,7 @@
 //!   returning a [`ServerHandle`].
 
 pub mod config;
+pub mod heartbeat;
 pub mod logging;
 pub mod registry;
 pub mod server;
@@ -242,6 +243,18 @@ impl ServerHandle {
             .clone();
         snap.tunnel_url = self.tunnel.url();
         snap
+    }
+
+    /// A cheap, thread-safe reader of [`ServerHandle::info`] for background threads
+    /// (e.g. the server-list heartbeat). Keeps working until the handle is stopped.
+    pub fn info_reader(&self) -> impl Fn() -> ServerInfo + Send + Sync + 'static {
+        let snapshot = Arc::clone(&self.info_snapshot);
+        let tunnel = self.tunnel.clone();
+        move || {
+            let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            snap.tunnel_url = tunnel.url();
+            snap
+        }
     }
 
     /// Live snapshot of connected players (`player_id`, `name`, `ping_ms`).

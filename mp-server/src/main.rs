@@ -9,6 +9,9 @@ use std::path::PathBuf;
 
 use gottwoapples_mp_proto::{MP_VERSION, PROTO_VERSION};
 use gottwoapples_mp_server::config::{self, Config};
+use gottwoapples_mp_server::heartbeat::{
+    Heartbeat, HeartbeatConfig, ListingAddress, parse_master_url, parse_public_address,
+};
 use gottwoapples_mp_server::{LogLevel, Logger, local_addresses, start, tunnel};
 
 const USAGE: &str = "\
@@ -27,7 +30,12 @@ Options:
   --tunnel / --no-tunnel     Enable or disable Cloudflare Tunnel + WSS bridge
   --cloudflared <PATH>       Explicit path to cloudflared binary
   --upnp / --no-upnp         Enable or disable optional UPnP UDP port mapping
+  --master-url <URL>         Server list to announce to when public (plain http://, e.g. http://master:8080)
+  --public-address <IP:PORT> Address players connect to, sent to the server list (direct UDP only)
   --help, -h                 Show this help message
+
+Environment variables (overridden by flags): MP_NAME, MP_HOST_NAME, MP_PORT, MP_MAX_PLAYERS,
+  MP_PUBLIC, MP_MASTER_URL, MP_PUBLIC_ADDRESS.
 
 Interactive commands while running:
   status | players | kick <id|name> [reason] | stop | help";
@@ -35,6 +43,20 @@ Interactive commands while running:
 fn main() {
     let mut ini_path: Option<PathBuf> = None;
     let mut overrides: Vec<(&'static str, String)> = Vec::new();
+    let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    for (var, key) in [
+        ("MP_NAME", "name"),
+        ("MP_HOST_NAME", "host_name"),
+        ("MP_PORT", "port"),
+        ("MP_MAX_PLAYERS", "max_players"),
+        ("MP_PUBLIC", "public"),
+    ] {
+        if let Some(v) = env(var) {
+            overrides.push((key, v));
+        }
+    }
+    let mut master_url = env("MP_MASTER_URL");
+    let mut public_address = env("MP_PUBLIC_ADDRESS");
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -57,6 +79,8 @@ fn main() {
             "--cloudflared" => overrides.push(("cloudflared", take_val("a binary path"))),
             "--upnp" => overrides.push(("upnp", "true".into())),
             "--no-upnp" => overrides.push(("upnp", "false".into())),
+            "--master-url" => master_url = Some(take_val("a URL")),
+            "--public-address" => public_address = Some(take_val("an ip:port")),
             "--help" | "-h" | "/?" => {
                 println!("{USAGE}");
                 return;
@@ -100,6 +124,40 @@ fn main() {
         }
     });
 
+    // Server-list heartbeat settings are checked before starting so mistakes fail fast.
+    let listing = match (cfg.public, master_url.as_deref()) {
+        (true, Some(url)) => {
+            let master = parse_master_url(url).unwrap_or_else(|e| {
+                eprintln!("Invalid master URL: {e}");
+                std::process::exit(2);
+            });
+            let address = if cfg.tunnel {
+                ListingAddress::Tunnel
+            } else {
+                match public_address.as_deref().map(parse_public_address) {
+                    Some(Ok(a)) => ListingAddress::Direct(a),
+                    Some(Err(e)) => {
+                        eprintln!("Invalid public address: {e}");
+                        std::process::exit(2);
+                    }
+                    None => {
+                        eprintln!(
+                            "public = true with a master URL needs --public-address <ip:port> \
+                             (or MP_PUBLIC_ADDRESS): the address players should connect to"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            };
+            Some(HeartbeatConfig { master, address })
+        }
+        (true, None) => {
+            println!("[INFO] public = true but no master URL: not listed in the server browser");
+            None
+        }
+        _ => None,
+    };
+
     let handle = match start(cfg) {
         Ok(h) => h,
         Err(e) => {
@@ -128,7 +186,12 @@ fn main() {
     if info.uses_tunnel {
         println!("  Tunnel:      {}", handle.tunnel_status().describe());
     }
+    let heartbeat = listing.map(|cfg| {
+        Heartbeat::spawn(cfg, handle.info_reader(), |line| println!("[INFO] {line}"))
+    });
     println!("Type 'help' for commands, 'stop' to shut down.");
+
+    let mut stop_requested = false;
 
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -176,11 +239,26 @@ fn main() {
                     handle.kick_by_name(target, reason);
                 }
             }
-            "stop" | "quit" | "exit" => break,
+            "stop" | "quit" | "exit" => {
+                stop_requested = true;
+                break;
+            }
             other => println!("Unknown command: {other} (type 'help')"),
         }
     }
 
+    if !stop_requested {
+        // No console (e.g. a container without stdin): keep serving until the process is
+        // terminated (`docker stop`, Ctrl+C, systemd).
+        println!("Console input closed; running until the process is stopped.");
+        loop {
+            std::thread::park();
+        }
+    }
+
+    if let Some(hb) = heartbeat {
+        hb.stop();
+    }
     if let Err(e) = handle.stop() {
         eprintln!("Error stopping server: {e}");
         std::process::exit(1);
