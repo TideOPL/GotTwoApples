@@ -17439,6 +17439,54 @@ fn apply_toggle_vehicle_engine(base: u64, rvas: &RvaTable) {
     }
 }
 
+/// Verified 1.0.2.1 (`game_scarlett_master.exe`) vehicle light & door RVAs and light-channel
+/// hashes (mirroring `crates/gottwoapples-game/src/vehicle.rs` and
+/// `docs/research/sync-state/LIGHTS.md` §5–§6).
+const RVA_VEH_SET_HEADLIGHT_STATE_H: u64 = 0x05E8_B870;
+const RVA_VEH_SET_LIGHTS_H: u64 = 0x058E_01F0;
+const RVA_VEH_SET_LIGHTS_STATE_H: u64 = 0x04AA_1640;
+const RVA_VEH_SET_FULLBEAM_H: u64 = 0x04A9_D610;
+const RVA_VEH_SET_DOOR_SHUT_H: u64 = 0x04A9_D9C0;
+const RVA_VEH_DOOR_SHUT_DIRECT: u64 = 0x04A9_DA10;
+const LIGHT_HASH_HIGH_BEAMS: u32 = 0xE3A0_BAC9;
+
+/// Resolves an RVA key from `rvas.raw_rvas` / `lookup_by_name`, falling back to `default`
+/// when the key is absent while respecting an explicit `0` disable entry in `raw_rvas`.
+#[inline]
+fn resolve_rva_or_default(rvas: &RvaTable, key: &str, default: u64) -> u64 {
+    match rvas.raw_rvas.get(key).copied() {
+        Some(0) => 0,
+        Some(v) => v,
+        None => rvas.lookup_by_name(key).unwrap_or(default),
+    }
+}
+
+/// Pure resolution of the `SET_VEHICLE_DOOR_SHUT` target RVA (never using the legacy
+/// misnamed `veh_door_shut` `0x04A9DE80` key, which only flips bit `0x10` of `[CDoor + 0x5C]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VehicleDoorShutTarget {
+    /// `VEHICLE::SET_VEHICLE_DOOR_SHUT(*const ScriptHandle, i32 door_idx, u8 close_instantly)` (`0x04A9D9C0`).
+    ByHandle(u64),
+    /// `veh_door_shut_direct(CVehicle*, i32 door_idx, u8 close_instantly)` (`0x04A9DA10`).
+    Direct(u64),
+    /// Both `veh_set_door_shut_h` and `veh_door_shut_direct` disabled (`0x0`).
+    Disabled,
+}
+
+fn resolve_vehicle_door_shut_target(rvas: &RvaTable, has_handle: bool) -> VehicleDoorShutTarget {
+    let fn_shut_h = resolve_rva_or_default(rvas, "veh_set_door_shut_h", RVA_VEH_SET_DOOR_SHUT_H);
+    if fn_shut_h != 0 && has_handle {
+        return VehicleDoorShutTarget::ByHandle(fn_shut_h);
+    }
+    let fn_shut_direct =
+        resolve_rva_or_default(rvas, "veh_door_shut_direct", RVA_VEH_DOOR_SHUT_DIRECT);
+    if fn_shut_direct != 0 {
+        VehicleDoorShutTarget::Direct(fn_shut_direct)
+    } else {
+        VehicleDoorShutTarget::Disabled
+    }
+}
+
 fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
@@ -17450,9 +17498,9 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
     };
     match mode {
         0 if rvas.fn_veh_door_open != 0 => {
-            // Wake vehicle door latch & skeleton physics first so freshly spawned vehicles
-            // swing their doors open immediately, then call `veh_door_open(veh, door,
-            // openInstantly=1, loose=0)` (verified arg order: `r8d=openInstantly`, `r9d=bLoose`).
+            // Wake vehicle door latch & skeleton physics if configured, then call
+            // `veh_door_open(veh, door, loose=0, open_instantly=0)` (verified arg order
+            // from handler `0x04A92E20`: `r8b=loose`, `r9b=open_instantly`; see LIGHTS.md §6.3).
             if rvas.fn_veh_set_door_control != 0
                 && let Some(h) = get_entity_script_handle(base, rvas, veh)
             {
@@ -17463,21 +17511,45 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
             let f: extern "system" fn(u64, i32, u8, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_door_open) as usize) };
             for d in range {
-                f(veh, d, 1, 0);
+                f(veh, d, 0, 0);
             }
         }
-        1 if rvas.fn_veh_door_shut != 0 => {
+        0 => {
+            log_disabled_rva_once(15, "veh_door_open");
+        }
+        1 => {
+            let handle = get_entity_script_handle(base, rvas, veh);
             if rvas.fn_veh_set_door_control != 0
-                && let Some(h) = get_entity_script_handle(base, rvas, veh)
+                && let Some(h) = handle
             {
                 let ctrl: extern "system" fn(*const trainer::ScriptHandle, i32, u8) =
                     unsafe { std::mem::transmute((base + rvas.fn_veh_set_door_control) as usize) };
                 ctrl(&h, door_idx, 0);
             }
-            let f: extern "system" fn(u64, i32, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_door_shut) as usize) };
-            for d in range {
-                f(veh, d, 1);
+            match resolve_vehicle_door_shut_target(rvas, handle.is_some()) {
+                VehicleDoorShutTarget::ByHandle(fn_shut_h) => {
+                    if let Some(h) = handle {
+                        // SAFETY: verified `VEHICLE::SET_VEHICLE_DOOR_SHUT(*const ScriptHandle, i32 door_idx, u8 close_instantly)`
+                        // (`0x04A9D9C0`, handler `0x04A92E90`, hash `0xE02F15F695C3DB46`).
+                        let f: extern "system" fn(*const trainer::ScriptHandle, i32, u8) =
+                            unsafe { std::mem::transmute((base + fn_shut_h) as usize) };
+                        for d in range {
+                            f(&h, d, 0);
+                        }
+                    }
+                }
+                VehicleDoorShutTarget::Direct(fn_shut_direct) => {
+                    // SAFETY: verified `veh_door_shut_direct(CVehicle*, i32 door_idx, u8 close_instantly)`
+                    // (`0x04A9DA10`, tail-called by `0x04A9D9C0`).
+                    let f: extern "system" fn(u64, i32, u8) =
+                        unsafe { std::mem::transmute((base + fn_shut_direct) as usize) };
+                    for d in range {
+                        f(veh, d, 0);
+                    }
+                }
+                VehicleDoorShutTarget::Disabled => {
+                    log_disabled_rva_once(16, "veh_set_door_shut_h/veh_door_shut_direct");
+                }
             }
         }
         2 if rvas.fn_veh_door_break != 0 => {
@@ -20629,55 +20701,146 @@ fn apply_super_wash_vehicle(base: u64, rvas: &RvaTable) {
     let _ = trainer::safe_write::<[u8; 4]>((comp + 0x40) as usize, [0u8; 4]);
 }
 
-/// Toggles Headlights (`byte_idx = 0`) or High Beams (`byte_idx = 1`) via the 36-byte
-/// `CVehicleEngineComp + 0x278` lighting state buffer + `veh_set_neon_flags`.
+/// Pure dispatch plan for [`apply_vehicle_light_channel`], resolving verified `1.0.2.1`
+/// light native RVAs with `rvas.json` override precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VehicleLightChannelPlan {
+    Headlights {
+        /// `2` = ON, `1` = OFF (`VEHICLE::_SET_HEADLIGHT_STATE_OF_VEHICLE` / `SET_VEHICLE_LIGHTS`).
+        mode: i32,
+        fn_set_headlight_state_h: u64,
+        fn_set_lights_h: u64,
+        fn_override_native: u64,
+    },
+    HighBeams {
+        on: u8,
+        /// Preferred priority-4 locked `VEHICLE::_SET_LIGHTS_STATE` (`0x04AA1640`) with `LIGHT_HASH_HIGH_BEAMS`.
+        fn_set_lights_state_h: u64,
+        /// Fallback `VEHICLE::SET_VEHICLE_FULLBEAM` (`0x04A9D610`) when `_SET_LIGHTS_STATE` is disabled.
+        fn_set_fullbeam_h: u64,
+        fn_override_native: u64,
+    },
+    Unsupported,
+}
+
+fn plan_vehicle_light_channel(
+    rvas: &RvaTable,
+    byte_idx: usize,
+    enable: bool,
+) -> VehicleLightChannelPlan {
+    match byte_idx {
+        0 => VehicleLightChannelPlan::Headlights {
+            mode: if enable { 2 } else { 1 },
+            fn_set_headlight_state_h: resolve_rva_or_default(
+                rvas,
+                "veh_set_headlight_state_h",
+                RVA_VEH_SET_HEADLIGHT_STATE_H,
+            ),
+            fn_set_lights_h: resolve_rva_or_default(
+                rvas,
+                "veh_set_lights_h",
+                RVA_VEH_SET_LIGHTS_H,
+            ),
+            fn_override_native: rvas.fn_veh_set_headlights_native,
+        },
+        1 => VehicleLightChannelPlan::HighBeams {
+            on: u8::from(enable),
+            fn_set_lights_state_h: resolve_rva_or_default(
+                rvas,
+                "veh_set_lights_state_h",
+                RVA_VEH_SET_LIGHTS_STATE_H,
+            ),
+            fn_set_fullbeam_h: resolve_rva_or_default(
+                rvas,
+                "veh_set_fullbeam_h",
+                RVA_VEH_SET_FULLBEAM_H,
+            ),
+            fn_override_native: rvas.fn_veh_set_highbeams_native,
+        },
+        _ => VehicleLightChannelPlan::Unsupported,
+    }
+}
+
+/// Toggles Headlights (`byte_idx = 0`) or High Beams (`byte_idx = 1`) via verified
+/// `CVehicleLightsComponent` natives (`_SET_HEADLIGHT_STATE_OF_VEHICLE`, `SET_VEHICLE_LIGHTS`,
+/// `_SET_LIGHTS_STATE`, `SET_VEHICLE_FULLBEAM`), locking the channel at priority 4 so toggles
+/// stay on until turned off. Never writes the `CVehicleEngineComp + 0x278` damage/options buffer.
 fn apply_vehicle_light_channel(base: u64, rvas: &RvaTable, byte_idx: usize, enable: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
-        let native_rva = match byte_idx {
-            0 => rvas.fn_veh_set_headlights_native,
-            1 => rvas.fn_veh_set_highbeams_native,
-            _ => 0,
-        };
-        if native_rva != 0 {
-            // SAFETY: verified 2-arg `veh_set_headlights/highbeams_native(*const ScriptHandle, u8)` (main-thread safe).
-            let set_light: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                unsafe { std::mem::transmute((base + native_rva) as usize) };
-            set_light(&h, u8::from(enable));
-        } else {
-            log_disabled_rva_once(5 + byte_idx as u32, if byte_idx == 0 { "veh_set_headlights_native" } else { "veh_set_highbeams_native" });
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return;
+    };
+    match plan_vehicle_light_channel(rvas, byte_idx, enable) {
+        VehicleLightChannelPlan::Headlights {
+            mode,
+            fn_set_headlight_state_h,
+            fn_set_lights_h,
+            fn_override_native,
+        } => {
+            let mut dispatched = false;
+            if fn_set_headlight_state_h != 0 {
+                // SAFETY: verified `VEHICLE::_SET_HEADLIGHT_STATE_OF_VEHICLE(*const ScriptHandle, i32 mode, i32 delay_mode, i32 delay_ms)`
+                // (`0x05E8B870`, writes `comp + 0x60 & 7` at priority 4: `2` = ON, `1` = OFF).
+                let f: extern "system" fn(*const trainer::ScriptHandle, i32, i32, i32) =
+                    unsafe { std::mem::transmute((base + fn_set_headlight_state_h) as usize) };
+                f(&h, mode, 0, 0);
+                dispatched = true;
+            }
+            if fn_set_lights_h != 0 {
+                // SAFETY: verified `VEHICLE::SET_VEHICLE_LIGHTS(*const ScriptHandle, i32 mode)`
+                // (`0x058E01F0`, `2` = force ON / `1` = force OFF; locks `LIGHT_HASH_HEADLIGHTS` in `comp + 0x28` at priority 4).
+                let f: extern "system" fn(*const trainer::ScriptHandle, i32) =
+                    unsafe { std::mem::transmute((base + fn_set_lights_h) as usize) };
+                f(&h, mode);
+                dispatched = true;
+            }
+            if fn_override_native != 0 {
+                // SAFETY: verified 2-arg `veh_set_headlights_native(*const ScriptHandle, u8)` (main-thread safe).
+                let set_light: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                    unsafe { std::mem::transmute((base + fn_override_native) as usize) };
+                set_light(&h, u8::from(enable));
+                dispatched = true;
+            }
+            if !dispatched {
+                log_disabled_rva_once(5, "veh_set_headlights_native");
+            }
         }
+        VehicleLightChannelPlan::HighBeams {
+            on,
+            fn_set_lights_state_h,
+            fn_set_fullbeam_h,
+            fn_override_native,
+        } => {
+            let mut dispatched = false;
+            if fn_set_lights_state_h != 0 {
+                // SAFETY: verified `VEHICLE::_SET_LIGHTS_STATE(*const ScriptHandle, u32 light_hash, u8 on, u32 delay_mode, u32 delay_ms)`
+                // (`0x04AA1640`, sets & locks `LIGHT_HASH_HIGH_BEAMS` in `comp + 0x28` at priority 4).
+                let f: extern "system" fn(*const trainer::ScriptHandle, u32, u8, u32, u32) =
+                    unsafe { std::mem::transmute((base + fn_set_lights_state_h) as usize) };
+                f(&h, LIGHT_HASH_HIGH_BEAMS, on, 0, 0);
+                dispatched = true;
+            } else if fn_set_fullbeam_h != 0 {
+                // SAFETY: verified `VEHICLE::SET_VEHICLE_FULLBEAM(*const ScriptHandle, u8 on)` (`0x04A9D610`).
+                let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                    unsafe { std::mem::transmute((base + fn_set_fullbeam_h) as usize) };
+                f(&h, on);
+                dispatched = true;
+            }
+            if fn_override_native != 0 {
+                // SAFETY: verified 2-arg `veh_set_highbeams_native(*const ScriptHandle, u8)` (main-thread safe).
+                let set_light: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                    unsafe { std::mem::transmute((base + fn_override_native) as usize) };
+                set_light(&h, on);
+                dispatched = true;
+            }
+            if !dispatched {
+                log_disabled_rva_once(6, "veh_set_highbeams_native");
+            }
+        }
+        VehicleLightChannelPlan::Unsupported => {}
     }
-    if byte_idx >= 32 || rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_neon_flags == 0 {
-        return;
-    }
-    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
-        return;
-    };
-    let get_comp: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
-    let comp = get_comp(ent_id);
-    if comp < 0x10000 {
-        return;
-    }
-    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
-    let (Some(head32), Some(tail4)) = (
-        trainer::safe_read::<[u8; 32]>((comp + 0x278) as usize),
-        trainer::safe_read::<[u8; 4]>((comp + 0x298) as usize),
-    ) else {
-        return;
-    };
-    #[repr(C, align(16))]
-    struct LightStateBuf([u8; 48]);
-    let mut buf = LightStateBuf([0u8; 48]);
-    buf.0[0..32].copy_from_slice(&head32);
-    buf.0[32..36].copy_from_slice(&tail4);
-    buf.0[byte_idx] = u8::from(enable);
-    let set_flags: extern "system" fn(u64, *const u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_veh_set_neon_flags) as usize) };
-    set_flags(comp, buf.0.as_ptr());
 }
 
 fn apply_vehicle_aux_lights(base: u64, rvas: &RvaTable, enable: bool) {
@@ -29755,16 +29918,6 @@ fn compute_bypassed_ignition_flags(old: u32) -> u32 {
     (old | (1u32 << 2)) & !((1u32 << 12) | (1u32 << 13) | (1u32 << 19))
 }
 
-/// Pure W6A door-lock bitfield transform: clears locked mask `0x38` and ensures low 3 bits = `1` (unlocked).
-#[inline]
-fn compute_unlocked_door_flags(old: u32) -> Option<u32> {
-    if (old & 0x38) != 0 || (old & 7) >= 2 {
-        Some((old & !0x3f) | 1)
-    } else {
-        None
-    }
-}
-
 /// Pure W6A ped capability bitmask transform: grants Key Cloner (bit 20) + Lockpick/Hotwire (bit 8).
 #[inline]
 fn compute_ped_key_cloner_flags(old: u32) -> u32 {
@@ -29807,7 +29960,7 @@ pub(crate) fn compute_cleared_veh_entry_state(cur: u32) -> Option<u32> {
 }
 
 /// Complete 5-Layer Owned / Locked Vehicle Unlock & Immobilizer Bypass:
-/// 1) Door-Lock API + 64-bit reason/override bitsets + flags (`+61`/`+63`/`+60`)
+/// 1) Real `VEHICLE::SET_VEHICLE_DOORS_LOCKED(&ScriptHandle, 1 = UNLOCKED)` (`rvas.fn_veh_set_lock_flag`)
 /// 2) Seat Manager exclusive drivers + block-entry byte + lock flag bits (`+10`/`+14`/`+lock`)
 /// 3) Vehicle Variation entry-disabled flags (`0x20001`) + `CVehicle` entry-state bits (`0x180000`)
 /// 4) Keyless / Immobilizer ownership flags (`fuel_comp` + dirty-notify callback)
@@ -29822,75 +29975,23 @@ fn bypass_vehicle_immobilizer(base: u64, rvas: &RvaTable, veh: u64, force_count:
     let mut changed = false;
     let mut layers_mask = 0u32;
 
-    // Layer 1: Door-Lock Engine API, 64-bit lock-reason/override bitsets & door lock flags
-    if rvas.fn_veh_set_doors_locked_direct != 0 {
-        // SAFETY: verified 2-arg `SET_VEHICLE_DOORS_LOCKED(CVehicle*, u32 lock_state=1 UNLOCKED)`.
-        let set_locked: extern "system" fn(u64, u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_set_doors_locked_direct) as usize) };
-        set_locked(veh, 1);
-        layers_mask |= 1 << 0;
-    }
-    if rvas.fn_get_veh_door_lock_comp != 0 {
-        let get_dc: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_veh_door_lock_comp) as usize) };
-        let dc = get_dc(ent_id);
-        if dc > 0x10000 {
-            if rvas.veh_door_lock_bitset_off != 0 {
-                let addr = dc.wrapping_add(rvas.veh_door_lock_bitset_off) as usize;
-                if trainer::safe_read::<u64>(addr).unwrap_or(0) != 0
-                    && trainer::safe_write::<u64>(addr, 0)
-                {
-                    changed = true;
-                    layers_mask |= 1 << 0;
-                }
-            }
-            if rvas.veh_door_lock_override_off != 0 {
-                let addr = dc.wrapping_add(rvas.veh_door_lock_override_off) as usize;
-                if trainer::safe_read::<u64>(addr).unwrap_or(0) != 0
-                    && trainer::safe_write::<u64>(addr, 0)
-                {
-                    changed = true;
-                    layers_mask |= 1 << 0;
-                }
-            }
-            if rvas.veh_door_lock_flags61_off != 0 {
-                let addr = dc.wrapping_add(rvas.veh_door_lock_flags61_off) as usize;
-                if let Some(b) = trainer::safe_read::<u8>(addr)
-                    && (b & 0x0a) != 0
-                    && trainer::safe_write::<u8>(addr, b & !0x0a)
-                {
-                    changed = true;
-                    layers_mask |= 1 << 0;
-                }
-            }
-            if rvas.veh_door_lock_flags63_off != 0 {
-                let addr = dc.wrapping_add(rvas.veh_door_lock_flags63_off) as usize;
-                if let Some(b) = trainer::safe_read::<u8>(addr)
-                    && (b & 0x42) != 0
-                    && trainer::safe_write::<u8>(addr, b & !0x42)
-                {
-                    changed = true;
-                    layers_mask |= 1 << 0;
-                }
-            }
-            if rvas.fn_veh_door_lock_set_state != 0 {
-                // SAFETY: verified 4-arg `veh_door_lock_set_state(lock_comp, 0, 0, 0)`.
-                let set_state: extern "system" fn(u64, u8, u8, u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_veh_door_lock_set_state) as usize) };
-                set_state(dc, 0, 0, 0);
-                layers_mask |= 1 << 0;
-            }
-            if rvas.veh_door_lock_flags_off != 0 {
-                let addr = dc.wrapping_add(rvas.veh_door_lock_flags_off) as usize;
-                if let Some(cur) = trainer::safe_read::<u32>(addr)
-                    && let Some(unlocked) = compute_unlocked_door_flags(cur)
-                    && trainer::safe_write(addr, unlocked)
-                {
-                    changed = true;
-                    layers_mask |= 1 << 0;
-                }
-            }
+    // Layer 1: Real `VEHICLE::SET_VEHICLE_DOORS_LOCKED(&ScriptHandle, 1 = UNLOCKED)`
+    // (`rvas.fn_veh_set_lock_flag` = `0x00FC4FD0`, handler `0x04A92FE0` -> door-lock comp `0x000F7490`).
+    // Never call `fn_veh_set_doors_locked_direct` (`0x04A9D2E0` = SET_VEHICLE_INTERIORLIGHT),
+    // `fn_veh_door_lock_set_state` (`0x019B8030` = SetSirenState), or write
+    // `fn_get_veh_door_lock_comp` (`0x04E9DBE0` = CVehicleLightsComponent); those clobber
+    // headlights and sirens (see `docs/research/sync-state/LIGHTS.md` §1 & §6.1).
+    if rvas.fn_veh_set_lock_flag != 0 {
+        if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+            // SAFETY: verified `VEHICLE::SET_VEHICLE_DOORS_LOCKED(*const ScriptHandle, u32 lock_state)`
+            // (`0x00FC4FD0`, lock-free, game-thread safe); `1` = UNLOCKED.
+            let set_locked: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+            set_locked(&h, 1);
+            layers_mask |= 1 << 0;
         }
+    } else {
+        log_disabled_rva_once(17, "veh_set_lock_flag");
     }
 
     // Layer 2: Exclusive Driver slots & Seat Manager entry-lock flags
@@ -42706,10 +42807,6 @@ mod tests {
         assert_ne!(bypassed & (1u32 << 2), 0);
         assert_eq!(bypassed & ((1u32 << 12) | (1u32 << 13) | (1u32 << 19)), 0);
         assert_ne!(bypassed & (1u32 << 5), 0);
-        // W6A: Door lock bitfield clears 0x38 and sets low 3 bits to 1 (unlocked)
-        assert_eq!(compute_unlocked_door_flags(0x12), Some(0x01));
-        assert_eq!(compute_unlocked_door_flags(0x82), Some(0x81));
-        assert_eq!(compute_unlocked_door_flags(0x81), None);
         // W6A: Ped Key Cloner (bit 20) + Lockpick (bit 8)
         let cap = compute_ped_key_cloner_flags(0x03);
         assert_eq!(cap, 0x03 | (1u32 << 20) | (1u32 << 8));
@@ -42721,6 +42818,111 @@ mod tests {
         let m2 = compute_relationship_tier_midpoint(2, 25, 50, 75);
         let m3 = compute_relationship_tier_midpoint(3, 25, 50, 75);
         assert!(m0 > 0 && m0 < m1 && m1 < m2 && m2 < m3 && m3 == 100);
+    }
+
+    #[test]
+    fn vehicle_light_and_door_rva_planners_prefer_rvas_and_default_to_verified_1021() {
+        let mut rvas = RvaTable::default();
+        // Absent keys fall back to verified 1.0.2.1 defaults.
+        assert_eq!(
+            resolve_rva_or_default(&rvas, "veh_set_lights_h", RVA_VEH_SET_LIGHTS_H),
+            RVA_VEH_SET_LIGHTS_H
+        );
+        // Headlights plan: ON -> mode 2, OFF -> mode 1, with verified 1.0.2.1 defaults.
+        assert_eq!(
+            plan_vehicle_light_channel(&rvas, 0, true),
+            VehicleLightChannelPlan::Headlights {
+                mode: 2,
+                fn_set_headlight_state_h: RVA_VEH_SET_HEADLIGHT_STATE_H,
+                fn_set_lights_h: RVA_VEH_SET_LIGHTS_H,
+                fn_override_native: 0,
+            }
+        );
+        assert_eq!(
+            plan_vehicle_light_channel(&rvas, 0, false),
+            VehicleLightChannelPlan::Headlights {
+                mode: 1,
+                fn_set_headlight_state_h: RVA_VEH_SET_HEADLIGHT_STATE_H,
+                fn_set_lights_h: RVA_VEH_SET_LIGHTS_H,
+                fn_override_native: 0,
+            }
+        );
+        // High beams plan: ON -> 1, OFF -> 0, with verified 1.0.2.1 defaults.
+        assert_eq!(
+            plan_vehicle_light_channel(&rvas, 1, true),
+            VehicleLightChannelPlan::HighBeams {
+                on: 1,
+                fn_set_lights_state_h: RVA_VEH_SET_LIGHTS_STATE_H,
+                fn_set_fullbeam_h: RVA_VEH_SET_FULLBEAM_H,
+                fn_override_native: 0,
+            }
+        );
+        assert_eq!(
+            plan_vehicle_light_channel(&rvas, 1, false),
+            VehicleLightChannelPlan::HighBeams {
+                on: 0,
+                fn_set_lights_state_h: RVA_VEH_SET_LIGHTS_STATE_H,
+                fn_set_fullbeam_h: RVA_VEH_SET_FULLBEAM_H,
+                fn_override_native: 0,
+            }
+        );
+        assert_eq!(
+            plan_vehicle_light_channel(&rvas, 2, true),
+            VehicleLightChannelPlan::Unsupported
+        );
+
+        // Door shut prefers handle native (0x04A9D9C0), falls back to direct (0x04A9DA10),
+        // and never uses legacy misnamed `fn_veh_door_shut` (0x04A9DE80).
+        rvas.fn_veh_door_shut = 0x04A9_DE80;
+        assert_eq!(
+            resolve_vehicle_door_shut_target(&rvas, true),
+            VehicleDoorShutTarget::ByHandle(RVA_VEH_SET_DOOR_SHUT_H)
+        );
+        assert_eq!(
+            resolve_vehicle_door_shut_target(&rvas, false),
+            VehicleDoorShutTarget::Direct(RVA_VEH_DOOR_SHUT_DIRECT)
+        );
+
+        // Explicit rvas overrides take precedence over defaults.
+        rvas.raw_rvas
+            .insert("veh_set_headlight_state_h".into(), 0x1111_0001);
+        rvas.raw_rvas.insert("veh_set_lights_h".into(), 0x1111_0002);
+        rvas.fn_veh_set_headlights_native = 0x1111_0003;
+        assert_eq!(
+            plan_vehicle_light_channel(&rvas, 0, true),
+            VehicleLightChannelPlan::Headlights {
+                mode: 2,
+                fn_set_headlight_state_h: 0x1111_0001,
+                fn_set_lights_h: 0x1111_0002,
+                fn_override_native: 0x1111_0003,
+            }
+        );
+
+        // Explicit 0 disables a key instead of falling back to the 1.0.2.1 default.
+        rvas.raw_rvas.insert("veh_set_lights_state_h".into(), 0);
+        rvas.raw_rvas.insert("veh_set_fullbeam_h".into(), 0x2222_0001);
+        assert_eq!(
+            plan_vehicle_light_channel(&rvas, 1, true),
+            VehicleLightChannelPlan::HighBeams {
+                on: 1,
+                fn_set_lights_state_h: 0,
+                fn_set_fullbeam_h: 0x2222_0001,
+                fn_override_native: 0,
+            }
+        );
+
+        rvas.raw_rvas.insert("veh_set_door_shut_h".into(), 0);
+        rvas.raw_rvas
+            .insert("veh_door_shut_direct".into(), 0x3333_0001);
+        assert_eq!(
+            resolve_vehicle_door_shut_target(&rvas, true),
+            VehicleDoorShutTarget::Direct(0x3333_0001)
+        );
+        rvas.raw_rvas.insert("veh_door_shut_direct".into(), 0);
+        assert_eq!(
+            resolve_vehicle_door_shut_target(&rvas, true),
+            VehicleDoorShutTarget::Disabled
+        );
     }
 
     #[test]
