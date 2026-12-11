@@ -690,6 +690,7 @@ fn host_kicks_guest_end_to_end_shows_reason_removes_from_roster_and_allows_rejoi
         status_line: format!("Hosting on {addr}"),
         note_line: String::new(),
         share_link: Some(addr.clone()),
+        browser_line: None,
     };
     alice_menu.sync_session(&alice.driver.session().snapshot(), &host_status, None);
     alice_menu.handle_event(InputEvent::ToggleOpen);

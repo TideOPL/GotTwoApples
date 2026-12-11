@@ -13,6 +13,8 @@ pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
 pub const DEFAULT_CHAT_KEY_VK: u32 = 0xDD;
 /// Default player display name.
 pub const DEFAULT_PLAYER_NAME: &str = "Player";
+/// Default public server list (master) base URL.
+pub const DEFAULT_MASTER_URL: &str = "https://servers.hykits.club";
 
 /// Process-wide live `empty_world` setting shared between `mp.ini` load / MP Settings menu and
 /// [`crate::sync::empty_world::EmptyWorldModule`] so mid-session toggles take effect on the next
@@ -147,6 +149,8 @@ pub struct MpConfig {
     pub max_players: u8,
     /// Last address/link entered in "Join by Link or Address".
     pub last_server: String,
+    /// Base URL of the public server list service (no trailing slash).
+    pub master_url: String,
 }
 
 impl Default for MpConfig {
@@ -166,6 +170,7 @@ impl Default for MpConfig {
             server_port: DEFAULT_PORT,
             max_players: DEFAULT_MAX_PLAYERS,
             last_server: String::new(),
+            master_url: DEFAULT_MASTER_URL.into(),
         }
     }
 }
@@ -259,6 +264,9 @@ impl MpConfig {
                 "last_server" => {
                     cfg.last_server = sanitize_server_address(val);
                 }
+                "master_url" => {
+                    cfg.master_url = sanitize_master_url(val);
+                }
                 _ => {}
             }
         }
@@ -288,6 +296,10 @@ impl MpConfig {
         out.push_str(&format!("nameplates = {}\r\n", self.nameplates));
         out.push_str(&format!("player_blips = {}\r\n", self.player_blips));
         out.push_str(&format!("last_server = {}\r\n", self.last_server));
+        out.push_str(&format!(
+            "master_url = {}\r\n",
+            self.master_url.trim_end_matches('/')
+        ));
         out.push_str("\r\n[server]\r\n");
         out.push_str(&format!("public = {}\r\n", self.public));
         out.push_str(&format!("use_tunnel = {}\r\n", self.use_tunnel));
@@ -351,6 +363,23 @@ pub fn sanitize_server_address(raw: &str) -> String {
         .take(128)
         .collect();
     normalize_tunnel_link(&clean).unwrap_or(clean)
+}
+
+/// Sanitizes the master server base URL: strips control characters, trims whitespace and any
+/// trailing `/`, falling back to [`DEFAULT_MASTER_URL`] when empty.
+pub fn sanitize_master_url(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect();
+    let trimmed = clean.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        DEFAULT_MASTER_URL.into()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Repairs a mistyped Cloudflare quick-tunnel link into `https://<name>.trycloudflare.com`:
@@ -538,6 +567,7 @@ mod tests {
             server_port: 27477,
             max_players: 16,
             last_server: "https://demo-123.trycloudflare.com".into(),
+            master_url: "https://custom.master.example".into(),
         };
         edited.save(&ini_path).expect("save mp.ini");
 
@@ -565,6 +595,7 @@ mod tests {
             profile = 1
             empty_world = false
             last_server = 192.168.1.50:7777
+            master_url = https://servers.hykits.club///  ; trailing slashes trimmed
             [server]
             public = on
             use_tunnel = false
@@ -579,12 +610,14 @@ mod tests {
         assert!(cfg.public);
         assert!(!cfg.use_tunnel);
         assert_eq!(cfg.last_server, "192.168.1.50:7777");
+        assert_eq!(cfg.master_url, "https://servers.hykits.club");
 
         // Garbage values fall back cleanly to defaults without panicking.
-        let broken = "menu_key = not_a_key\npad_combo = bogus\nshow_hud = maybe\nempty_world = bogus\nplayer_name =   \n";
+        let broken = "menu_key = not_a_key\npad_combo = bogus\nshow_hud = maybe\nempty_world = bogus\nplayer_name =   \nmaster_url =   ///  \n";
         let fallback = MpConfig::parse_ini(broken);
         assert_eq!(fallback, MpConfig::default());
         assert!(fallback.empty_world);
+        assert_eq!(fallback.master_url, DEFAULT_MASTER_URL);
     }
 
     #[test]

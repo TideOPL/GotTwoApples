@@ -17,7 +17,62 @@ use crate::config::{
     vk_display_name,
 };
 use crate::host::HostStatusSnapshot;
+use crate::master::{MAX_DISPLAY_CHARS, ServerEntry as MasterServerEntry, sanitize_display_text};
 use crate::session::{RosterPlayer, SessionSnapshot, SessionState, parse_join_target};
+
+/// Maximum number of server rows displayed in the Server Browser.
+pub const MAX_BROWSER_ROWS: usize = 30;
+
+/// One sanitized, formatted row displayed on the Server Browser page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserRow {
+    pub name: String,
+    pub host_name: String,
+    pub players: u16,
+    pub max_players: u16,
+    pub mp_version: String,
+    pub address: String,
+    pub is_full: bool,
+    pub version_mismatch: bool,
+    pub label: String,
+}
+
+/// Sanitizes untrusted server metadata from the master and formats one Server Browser row.
+pub fn format_browser_row(entry: &MasterServerEntry) -> BrowserRow {
+    let mut name = sanitize_display_text(&entry.name, MAX_DISPLAY_CHARS);
+    if name.is_empty() {
+        name = "Unnamed".to_owned();
+    }
+    let host_name = sanitize_display_text(&entry.host_name, MAX_DISPLAY_CHARS);
+    let mp_version = sanitize_display_text(&entry.mp_version, MAX_DISPLAY_CHARS);
+    let is_full = entry.max_players == 0 || entry.players >= entry.max_players;
+    let version_mismatch = !mp_version.is_empty() && mp_version != MP_VERSION;
+
+    let mut label = if host_name.is_empty() {
+        format!("{name}   {}/{}", entry.players, entry.max_players)
+    } else {
+        format!("{name}   {}/{}   {host_name}", entry.players, entry.max_players)
+    };
+    if is_full {
+        label.push_str(" (full)");
+    }
+    if version_mismatch {
+        let ver = mp_version.trim_start_matches(['v', 'V']);
+        label.push_str(&format!(" (v{ver})"));
+    }
+
+    BrowserRow {
+        name,
+        host_name,
+        players: entry.players,
+        max_players: entry.max_players,
+        mp_version,
+        address: entry.address.clone(),
+        is_full,
+        version_mismatch,
+        label,
+    }
+}
 
 /// Confirm dialog ID shown when turning `Public` on while `Cloudflare Tunnel` is off.
 pub const CONFIRM_PUBLIC_NO_TUNNEL_ID: &str = "confirm_public_no_tunnel";
@@ -84,6 +139,8 @@ pub struct MenuSideEffects {
     pub session_action: Option<MenuSessionAction>,
     /// Menu key, chat key or controller combo changed (apply them to the input hooks).
     pub keybinds_changed: bool,
+    /// Server Browser opened or Refresh pressed: fetch `/v1/servers` on a background thread.
+    pub refresh_browser: bool,
 }
 
 /// Which key the Settings page is waiting for.
@@ -121,6 +178,12 @@ pub struct MpMenuController {
     quick_chat: bool,
     /// Waiting for a key press to rebind the menu or chat key.
     binding: Option<BindTarget>,
+    /// Sanitized public servers currently shown on the Server Browser page (capped at 30).
+    browser_rows: Vec<BrowserRow>,
+    /// True while a background `/v1/servers` fetch is in flight.
+    browser_loading: bool,
+    /// Last server-list fetch error, if any.
+    browser_error: Option<String>,
 }
 
 impl MpMenuController {
@@ -143,6 +206,9 @@ impl MpMenuController {
             selected_player_id: None,
             quick_chat: false,
             binding: None,
+            browser_rows: Vec::new(),
+            browser_loading: false,
+            browser_error: None,
         };
         ctrl.refresh_hud();
         ctrl
@@ -264,6 +330,31 @@ impl MpMenuController {
     /// Shows a plain-text error on the Join page status line.
     pub fn set_join_status(&mut self, msg: &str) {
         self.set_label_value("join", "join_status", msg);
+    }
+
+    /// Delivers the result of a background `/v1/servers` fetch to the Server Browser page.
+    pub fn apply_browser_result(&mut self, result: Result<Vec<MasterServerEntry>, String>) {
+        self.browser_loading = false;
+        match result {
+            Ok(entries) => {
+                self.browser_error = None;
+                self.browser_rows = entries
+                    .into_iter()
+                    .take(MAX_BROWSER_ROWS)
+                    .map(|e| format_browser_row(&e))
+                    .collect();
+            }
+            Err(reason) => {
+                self.browser_rows.clear();
+                self.browser_error = Some(sanitize_display_text(&reason, 96));
+            }
+        }
+        self.sync_browser_page();
+    }
+
+    /// Current formatted rows on the Server Browser page (up to [`MAX_BROWSER_ROWS`]).
+    pub fn browser_rows(&self) -> &[BrowserRow] {
+        &self.browser_rows
     }
 
     /// Steps held digital input (`PressTimer`) and applies all resulting actions.
@@ -490,6 +581,9 @@ impl MpMenuController {
             UiAction::Opened => {
                 self.sync_about_labels();
                 self.sync_host_page();
+                if self.ui.menu.current_page_id() == "browser" {
+                    self.begin_browser_refresh(fx);
+                }
             }
             UiAction::Closed => {
                 fx.menu_closed = true;
@@ -499,6 +593,8 @@ impl MpMenuController {
                     self.sync_about_labels();
                 } else if page_id == "host" {
                     self.sync_host_page();
+                } else if page_id == "browser" {
+                    self.begin_browser_refresh(fx);
                 } else if page_id == "players" {
                     self.selected_player_id = None;
                 } else if page_id == "player_action" {
@@ -524,28 +620,14 @@ impl MpMenuController {
                 }
             }
             UiAction::Triggered(id) => match id.as_str() {
+                "browser_refresh" => {
+                    self.begin_browser_refresh(fx);
+                }
                 "join_connect" => {
                     let raw = self
                         .read_text_field("join", "join_address")
                         .unwrap_or_default();
-                    let clean = sanitize_server_address(&raw);
-                    match parse_join_target(&clean) {
-                        Ok(target) => {
-                            if self.config.last_server != clean {
-                                self.config.last_server = clean.clone();
-                                fx.save_config = true;
-                            }
-                            self.set_label_value(
-                                "join",
-                                "join_status",
-                                &format!("Connecting to {}...", target.display()),
-                            );
-                            fx.session_action = Some(MenuSessionAction::Join(clean));
-                        }
-                        Err(err) => {
-                            self.set_label_value("join", "join_status", &err);
-                        }
-                    }
+                    let _ = self.request_join_address(&raw, fx);
                 }
                 "host_start" => {
                     self.host_copy_feedback = None;
@@ -583,7 +665,16 @@ impl MpMenuController {
                         });
                     }
                 }
-                _ => {}
+                other => {
+                    if let Some(idx) = parse_browser_server_item_id(other)
+                        && let Some(row) = self.browser_rows.get(idx).cloned()
+                        && !row.is_full
+                        && let Err(err) = self.request_join_address(&row.address, fx)
+                    {
+                        self.browser_error = Some(err);
+                        self.sync_browser_page();
+                    }
+                }
             },
             UiAction::TextSubmitted { id, value } => match id.as_str() {
                 "join_address" => {
@@ -726,6 +817,86 @@ impl MpMenuController {
             }
             UiAction::ServerSelected(_) => {}
         }
+    }
+
+    fn request_join_address(
+        &mut self,
+        raw: &str,
+        fx: &mut MenuSideEffects,
+    ) -> Result<(), String> {
+        let clean = sanitize_server_address(raw);
+        match parse_join_target(&clean) {
+            Ok(target) => {
+                if self.config.last_server != clean {
+                    self.config.last_server = clean.clone();
+                    self.set_text_field("join", "join_address", &clean);
+                    fx.save_config = true;
+                }
+                self.set_label_value(
+                    "join",
+                    "join_status",
+                    &format!("Connecting to {}...", target.display()),
+                );
+                fx.session_action = Some(MenuSessionAction::Join(clean));
+                Ok(())
+            }
+            Err(err) => {
+                self.set_label_value("join", "join_status", &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn begin_browser_refresh(&mut self, fx: &mut MenuSideEffects) {
+        self.browser_loading = true;
+        self.browser_error = None;
+        self.sync_browser_page();
+        fx.refresh_browser = true;
+    }
+
+    fn browser_status_text(&self) -> String {
+        if self.browser_loading {
+            "Loading".to_owned()
+        } else if let Some(ref reason) = self.browser_error {
+            format!("Couldn't reach the server list: {reason}")
+        } else if self.browser_rows.is_empty() {
+            "No public servers right now".to_owned()
+        } else if self.browser_rows.len() == 1 {
+            "1 server".to_owned()
+        } else {
+            format!("{} servers", self.browser_rows.len())
+        }
+    }
+
+    fn sync_browser_page(&mut self) {
+        let status_text = self.browser_status_text();
+        let mut items = Vec::with_capacity(2 + self.browser_rows.len());
+        items.push(MenuItem::action("browser_refresh", "Refresh"));
+        items.push(MenuItem::label("browser_status", status_text, ""));
+        for (idx, row) in self.browser_rows.iter().enumerate() {
+            items.push(
+                MenuItem::action(browser_server_item_id(idx), &row.label)
+                    .with_enabled(!row.is_full),
+            );
+        }
+
+        self.ui.with_menu_mut(|m| {
+            if let Some(page) = m.page_mut("browser") {
+                let prev_selected_id = page.selected_item().map(|i| i.id.clone());
+                page.items = items;
+                if let Some(prev_id) = prev_selected_id
+                    && let Some(idx) = page
+                        .items
+                        .iter()
+                        .position(|i| i.id == prev_id && i.is_selectable())
+                {
+                    page.selected = idx;
+                } else {
+                    page.select_first_selectable();
+                }
+                page.sync_scroll();
+            }
+        });
     }
 
     fn can_kick_player(&self, player_id: u16) -> bool {
@@ -910,6 +1081,7 @@ impl MpMenuController {
             .host_copy_feedback
             .clone()
             .unwrap_or_else(|| self.host.note_line.clone());
+        let browser_line = active.then(|| self.host.browser_line.clone()).flatten();
 
         self.ui.with_menu_mut(|m| {
             if let Some(page) = m.page_mut("host") {
@@ -929,6 +1101,21 @@ impl MpMenuController {
                             }
                         }
                         _ => {}
+                    }
+                }
+                match browser_line {
+                    Some(line) => {
+                        if let Some(item) = page.items.iter_mut().find(|i| i.id == "host_browser") {
+                            if let MenuItemKind::Label { value } = &mut item.kind {
+                                *value = line;
+                            }
+                        } else {
+                            page.items
+                                .push(MenuItem::label("host_browser", "Browser", line));
+                        }
+                    }
+                    None => {
+                        page.items.retain(|i| i.id != "host_browser");
                     }
                 }
                 if !page
@@ -1003,6 +1190,14 @@ impl MpMenuController {
     }
 }
 
+fn browser_server_item_id(index: usize) -> String {
+    format!("browser_server_{index}")
+}
+
+fn parse_browser_server_item_id(item_id: &str) -> Option<usize> {
+    item_id.strip_prefix("browser_server_")?.parse::<usize>().ok()
+}
+
 fn player_item_id(player_id: u16) -> String {
     format!("player_{player_id}")
 }
@@ -1067,22 +1262,28 @@ fn build_mp_menu(
     let browser = MenuPage::new(
         "browser",
         "Server Browser",
-        vec![MenuItem::label("browser_placeholder", "Coming soon", "")],
-    );
-
-    let host = MenuPage::new(
-        "host",
-        "Host",
         vec![
-            MenuItem::action("host_start", "Start Hosting").with_enabled(!host_status.active),
-            MenuItem::action("host_copy_link", "Copy Link")
-                .with_enabled(host_status.active && host_status.share_link.is_some()),
-            MenuItem::action("host_stop", "Stop Hosting").with_enabled(host_status.active),
-            MenuItem::label("host_status", "Status", &host_status.status_line),
-            MenuItem::label("host_note", "Network", &host_status.note_line),
+            MenuItem::action("browser_refresh", "Refresh"),
+            MenuItem::label("browser_status", "Loading", ""),
         ],
     )
+    .with_max_visible_rows(12)
     .with_wide(true);
+
+    let mut host_items = vec![
+        MenuItem::action("host_start", "Start Hosting").with_enabled(!host_status.active),
+        MenuItem::action("host_copy_link", "Copy Link")
+            .with_enabled(host_status.active && host_status.share_link.is_some()),
+        MenuItem::action("host_stop", "Stop Hosting").with_enabled(host_status.active),
+        MenuItem::label("host_status", "Status", &host_status.status_line),
+        MenuItem::label("host_note", "Network", &host_status.note_line),
+    ];
+    if host_status.active
+        && let Some(ref line) = host_status.browser_line
+    {
+        host_items.push(MenuItem::label("host_browser", "Browser", line));
+    }
+    let host = MenuPage::new("host", "Host", host_items).with_wide(true);
 
     let join = MenuPage::new(
         "join",
@@ -1429,6 +1630,7 @@ mod tests {
             status_line: "Hosting · share link: https://vice-demo.trycloudflare.com".into(),
             note_line: "Public IP hidden via Cloudflare Tunnel".into(),
             share_link: Some("https://vice-demo.trycloudflare.com".into()),
+            browser_line: None,
         };
 
         ctrl.sync_session(&connected_snap, &host_snap, None);
@@ -1640,12 +1842,17 @@ mod tests {
         let mut ctrl = test_controller_with_tunnel(false);
         ctrl.handle_event(InputEvent::ToggleOpen);
 
-        // Server Browser placeholder: "Coming soon".
-        ctrl.handle_event(InputEvent::Select);
+        // Server Browser opens with Refresh on top and requests a background fetch.
+        let fx_browser = ctrl.handle_event(InputEvent::Select);
+        assert!(fx_browser.refresh_browser);
         assert_eq!(ctrl.ui.menu.current_page_id(), "browser");
         assert_eq!(
             ctrl.ui.menu.current_page().unwrap().items[0].label,
-            "Coming soon"
+            "Refresh"
+        );
+        assert_eq!(
+            ctrl.ui.menu.current_page().unwrap().items[1].label,
+            "Loading"
         );
         ctrl.handle_event(InputEvent::Back);
 
@@ -1854,6 +2061,7 @@ mod tests {
             status_line: "Hosting on 127.0.0.1:27460".into(),
             note_line: DIRECT_HOST_NOTE.into(),
             share_link: Some("127.0.0.1:27460".into()),
+            browser_line: None,
         };
         let mut host_session = SessionSnapshot {
             state: SessionState::Connected,
@@ -2004,5 +2212,206 @@ mod tests {
         let fx_guest = guest_ctrl.handle_event(InputEvent::Select);
         assert_eq!(fx_guest.session_action, None);
         assert_eq!(guest_ctrl.ui.menu.current_page_id(), "players");
+    }
+
+    #[test]
+    fn browser_rows_format_sanitise_full_version_mismatch_cap_and_join() {
+        let mut ctrl = test_controller();
+        ctrl.handle_event(InputEvent::ToggleOpen);
+
+        // Open Server Browser -> triggers refresh_browser & shows Loading.
+        let fx_open = ctrl.handle_event(InputEvent::Select);
+        assert!(fx_open.refresh_browser);
+        assert_eq!(ctrl.ui.menu.current_page_id(), "browser");
+        assert_eq!(ctrl.ui.menu.page("browser").unwrap().items[0].label, "Refresh");
+        assert_eq!(ctrl.ui.menu.page("browser").unwrap().items[1].label, "Loading");
+
+        // Empty list -> "No public servers right now".
+        ctrl.apply_browser_result(Ok(vec![]));
+        assert_eq!(
+            ctrl.ui.menu.page("browser").unwrap().items[1].label,
+            "No public servers right now"
+        );
+
+        // Error -> "Couldn't reach the server list: <reason>".
+        ctrl.apply_browser_result(Err("timed out".into()));
+        assert_eq!(
+            ctrl.ui.menu.page("browser").unwrap().items[1].label,
+            "Couldn't reach the server list: timed out"
+        );
+
+        // Pressing Refresh triggers another fetch.
+        let fx_ref = ctrl.handle_event(InputEvent::Select);
+        assert!(fx_ref.refresh_browser);
+        assert_eq!(ctrl.ui.menu.page("browser").unwrap().items[1].label, "Loading");
+
+        // Deliver servers: normal, full, version mismatch, dirty untrusted name.
+        let make_entry = |id: &str, name: &str, host: &str, players: u16, max: u16, ver: &str, addr: &str| {
+            MasterServerEntry {
+                server_id: id.into(),
+                name: name.into(),
+                host_name: host.into(),
+                players,
+                max_players: max,
+                mp_version: ver.into(),
+                proto_version: 3,
+                address: addr.into(),
+                uses_tunnel: addr.starts_with("https://"),
+                region: None,
+                last_seen: 1_700_000_000,
+            }
+        };
+
+        let servers = vec![
+            make_entry(
+                "01",
+                "Full Lobby",
+                "Alice",
+                8,
+                8,
+                MP_VERSION,
+                "https://full-room.trycloudflare.com",
+            ),
+            make_entry(
+                "02",
+                "Tide's\n\x00 session",
+                "Tide\u{202E}",
+                3,
+                8,
+                MP_VERSION,
+                "https://tide-room.trycloudflare.com",
+            ),
+            make_entry(
+                "03",
+                "Older Build",
+                "Bob",
+                2,
+                8,
+                "1.0.0",
+                "203.0.113.5:27460",
+            ),
+        ];
+        ctrl.apply_browser_result(Ok(servers));
+
+        let page = ctrl.ui.menu.page("browser").unwrap();
+        assert_eq!(page.items[1].label, "3 servers");
+        assert_eq!(page.items[2].label, "Full Lobby   8/8   Alice (full)");
+        assert!(!page.items[2].is_selectable(), "full server must not be selectable");
+        assert_eq!(page.items[3].label, "Tide's session   3/8   Tide");
+        assert!(page.items[3].is_selectable());
+        assert_eq!(page.items[4].label, "Older Build   2/8   Bob (v1.0.0)");
+        assert!(page.items[4].is_selectable());
+
+        // Down from Refresh skips Status label AND skips Full Lobby, landing on Tide's session!
+        ctrl.handle_event(InputEvent::Down);
+        assert_eq!(ctrl.ui.menu.page("browser").unwrap().selected, 3);
+
+        // Selecting Tide's session joins via the exact Join by Link path and updates last_server.
+        let fx_join = ctrl.handle_event(InputEvent::Select);
+        assert_eq!(
+            fx_join.session_action,
+            Some(MenuSessionAction::Join(
+                "https://tide-room.trycloudflare.com".into()
+            ))
+        );
+        assert!(fx_join.save_config);
+        assert_eq!(
+            ctrl.config.last_server,
+            "https://tide-room.trycloudflare.com"
+        );
+
+        // Down to Older Build and select -> joins direct IP:port.
+        ctrl.handle_event(InputEvent::Down);
+        let fx_direct = ctrl.handle_event(InputEvent::Select);
+        assert_eq!(
+            fx_direct.session_action,
+            Some(MenuSessionAction::Join("203.0.113.5:27460".into()))
+        );
+
+        // Cap at 30 rows while preserving master's exact order.
+        let many: Vec<MasterServerEntry> = (0..45)
+            .map(|i| {
+                make_entry(
+                    &format!("{i:032x}"),
+                    &format!("Room #{i:02}"),
+                    "Host",
+                    1,
+                    8,
+                    MP_VERSION,
+                    "203.0.113.10:27460",
+                )
+            })
+            .collect();
+        ctrl.apply_browser_result(Ok(many));
+        let page = ctrl.ui.menu.page("browser").unwrap();
+        assert_eq!(ctrl.browser_rows().len(), MAX_BROWSER_ROWS);
+        assert_eq!(page.items.len(), 2 + MAX_BROWSER_ROWS);
+        assert_eq!(page.items[1].label, "30 servers");
+        assert!(page.items[2].label.starts_with("Room #00"));
+        assert!(page.items[31].label.starts_with("Room #29"));
+    }
+
+    #[test]
+    fn host_page_shows_browser_listing_line_only_when_present() {
+        let mut ctrl = test_controller();
+        let mut snap = HostStatusSnapshot {
+            active: true,
+            use_tunnel: true,
+            port: 27460,
+            status_line: "Hosting".into(),
+            note_line: "Tunnel".into(),
+            share_link: Some("https://abc.trycloudflare.com".into()),
+            browser_line: None,
+        };
+        ctrl.sync_session(&SessionSnapshot::default(), &snap, None);
+        assert!(
+            !ctrl
+                .ui
+                .menu
+                .page("host")
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.id == "host_browser")
+        );
+
+        snap.browser_line = Some("Listed in server browser".into());
+        ctrl.sync_session(&SessionSnapshot::default(), &snap, None);
+        let val = ctrl
+            .ui
+            .menu
+            .page("host")
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.id == "host_browser")
+            .and_then(MenuItem::right_text);
+        assert_eq!(val.as_deref(), Some("Listed in server browser"));
+
+        snap.browser_line = Some("Listing failed: timed out".into());
+        ctrl.sync_session(&SessionSnapshot::default(), &snap, None);
+        let val = ctrl
+            .ui
+            .menu
+            .page("host")
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.id == "host_browser")
+            .and_then(MenuItem::right_text);
+        assert_eq!(val.as_deref(), Some("Listing failed: timed out"));
+
+        snap.browser_line = None;
+        ctrl.sync_session(&SessionSnapshot::default(), &snap, None);
+        assert!(
+            !ctrl
+                .ui
+                .menu
+                .page("host")
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.id == "host_browser")
+        );
     }
 }

@@ -21,6 +21,7 @@ pub mod game_bridge;
 pub mod host;
 pub mod input;
 pub mod logger;
+pub mod master;
 pub mod menu;
 pub mod net;
 pub mod paths;

@@ -428,6 +428,10 @@ fn run_ui_input_loop(
     let mut host_mgr = HostManager::new();
     let mut active_net: Option<NetClient> = None;
     let mut host_error: Option<String> = None;
+    let (browser_tx, browser_rx) =
+        std::sync::mpsc::channel::<(u64, Result<Vec<crate::master::ServerEntry>, String>)>();
+    let mut browser_fetch_seq: u64 = 0;
+    let mut browser_fetch_in_flight = false;
     let empty_rvas = RvaTable::default();
     let mut headless_driver = SessionDriver::new(
         SyncRegistry::with_defaults(Some(logger.clone())),
@@ -510,6 +514,7 @@ fn run_ui_input_loop(
                 }
                 combined.menu_closed |= step_fx.menu_closed;
                 combined.text_edit_ended |= step_fx.text_edit_ended;
+                combined.refresh_browser |= step_fx.refresh_browser;
             }
             combined
         } else {
@@ -530,6 +535,7 @@ fn run_ui_input_loop(
             {
                 let pfx = ctrl.handle_event(paste_ev);
                 step_fx.save_config |= pfx.save_config;
+                step_fx.refresh_browser |= pfx.refresh_browser;
                 if pfx.session_action.is_some() {
                     step_fx.session_action = pfx.session_action;
                 }
@@ -566,6 +572,36 @@ fn run_ui_input_loop(
                 logger.warn(format!("Failed to save mp.ini: {e}"));
             } else {
                 logger.info("Saved mp.ini");
+            }
+        }
+
+        // Fetch public server list off the UI thread whenever the browser opens or Refresh is pressed.
+        if fx.refresh_browser && !browser_fetch_in_flight {
+            browser_fetch_in_flight = true;
+            browser_fetch_seq = browser_fetch_seq.wrapping_add(1);
+            let req_seq = browser_fetch_seq;
+            let master_url = ctrl.config.master_url.clone();
+            let tx = browser_tx.clone();
+            if let Err(e) = std::thread::Builder::new()
+                .name("mp-master-list".into())
+                .spawn(move || {
+                    let res = crate::master::fetch_servers(&master_url);
+                    let _ = tx.send((req_seq, res));
+                })
+            {
+                browser_fetch_in_flight = false;
+                ctrl.apply_browser_result(Err(format!("fetch thread failed: {e}")));
+            }
+        }
+
+        // Deliver any completed background server-list fetch without blocking.
+        while let Ok((seq, res)) = browser_rx.try_recv() {
+            if seq == browser_fetch_seq {
+                browser_fetch_in_flight = false;
+                if let Err(ref e) = res {
+                    logger.warn(format!("Server browser fetch failed: {e}"));
+                }
+                ctrl.apply_browser_result(res);
             }
         }
 
@@ -737,6 +773,8 @@ fn run_ui_input_loop(
                 logger.important("Session ended: stopped in-process mp-server");
             }
         }
+        // Keep public-server heartbeat worker synced with live Public toggle & player count.
+        host_mgr.sync_heartbeat(&ctrl.config);
         let host_snap = if let Some(ref err) = host_error {
             HostStatusSnapshot::error(ctrl.config.use_tunnel, err.clone())
         } else {
