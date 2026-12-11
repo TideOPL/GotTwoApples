@@ -1,0 +1,22 @@
+# Caddyfile used by docker-compose.yml. The domain comes from MASTER_DOMAIN
+# (default servers.hykits.club). Caddy gets and renews the HTTPS certificate.
+
+{$MASTER_DOMAIN} {
+	encode zstd gzip
+
+	request_body {
+		max_size 8KB
+	}
+
+	reverse_proxy master:8080
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+
+	log {
+		output stdout
+	}
+}

@@ -6,7 +6,7 @@
 # Or from inside `master/`:
 #   docker build -f deploy/Dockerfile -t gottwoapples-master .
 
-FROM rust:1.88-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /build
 

@@ -1,0 +1,58 @@
+# GotTwoApples MP public server list: list service + Caddy (automatic HTTPS).
+#
+#   cd master/deploy
+#   docker compose up -d --build
+#
+# Needs: a DNS A record for MASTER_DOMAIN pointing at this machine, and ports
+# 80 + 443 free and open. The list service itself is never published to the
+# host; only Caddy is reachable from outside.
+
+name: gottwoapples-master
+
+services:
+  master:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: gottwoapples-master:latest
+    restart: unless-stopped
+    environment:
+      BIND_ADDR: 0.0.0.0:8080
+      # Only Caddy (on the fixed subnet below) may set X-Forwarded-For.
+      TRUSTED_PROXY: 172.30.70.0/24
+      RUST_LOG: gottwoapples_master=info
+    expose:
+      - "8080"
+    networks:
+      - list
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - master
+    environment:
+      MASTER_DOMAIN: ${MASTER_DOMAIN:-servers.hykits.club}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile.compose:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - list
+
+networks:
+  list:
+    ipam:
+      config:
+        - subnet: 172.30.70.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -21,6 +21,31 @@ You need two things:
 
 ---
 
+## Quick Start: Docker Compose (recommended)
+
+This runs the list service and Caddy (automatic HTTPS) together. The list service is never exposed directly; only Caddy listens on 80/443. The game's default list address is `https://servers.hykits.club`.
+
+1. Point an **A record** for `servers.hykits.club` (or your own domain) at the server, and make sure ports **80** and **443** are free and open in the firewall.
+2. Install Docker with the Compose plugin (`docker compose version` should work).
+3. Clone and start:
+
+   ```bash
+   git clone --branch mp-v2 https://github.com/TideOPL/GotTwoApples.git /opt/gottwoapples-src
+   cd /opt/gottwoapples-src/master/deploy
+   docker compose up -d --build
+   ```
+
+   To use a different domain: `MASTER_DOMAIN=list.example.com docker compose up -d --build`.
+
+4. Check it: `curl -s https://servers.hykits.club/healthz` should print `{"status":"ok",...}`.
+5. Logs: `docker compose logs -f`. Update later: `git pull --ff-only && docker compose up -d --build`.
+
+> Already running a reverse proxy (nginx, Traefik, another Caddy) on 80/443? Remove the `caddy` service from `docker-compose.yml`, publish the `master` service as `127.0.0.1:8080:8080`, set `TRUSTED_PROXY` to your proxy's address, and proxy your domain to `127.0.0.1:8080`.
+
+The steps below are the manual alternative without Compose.
+
+---
+
 ## Step 1: Log In and Update the VPS
 
 From your computer's terminal (PowerShell on Windows, Terminal on macOS/Linux):
