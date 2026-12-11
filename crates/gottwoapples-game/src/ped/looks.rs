@@ -233,6 +233,10 @@ pub fn plan_dress(want: &PedLooks, worn: &[WornItem]) -> DressPlan {
     plan
 }
 
+/// Stack mode used when dressing remote copies item by item. Must stay `true`: non-stack
+/// mode (`2`) replaces the copy's whole layer set with the single item being applied.
+pub const REMOTE_COPY_STACK_MODE: bool = true;
+
 /// Computes the engine `r8b` mode byte for `apply_metaped_item_direct`:
 /// `2` (replace single item slot) for handle kind `1` in non-stack mode, `1` (additive merge)
 /// otherwise. Never returns `0` (which strips the ped's body & clothing).
@@ -1314,7 +1318,10 @@ impl MetaPedOps for GameMetaPedOps<'_> {
         };
         let zero_a = AlignedZero32::default();
         let zero_b = AlignedZero32::default();
-        let mode = metaped_apply_replace_flag(handle12b, false);
+        // Additive merge (mode 1), exactly like the menu's Wardrobe (METAPED_STACK_MODE = true).
+        // Mode 2 replaces the whole MetaPed layer set with this single item, which stripped
+        // remote copies down to one piece of clothing and left them invisible (beta 5 report).
+        let mode = metaped_apply_replace_flag(handle12b, REMOTE_COPY_STACK_MODE);
         // SAFETY: verified 6-arg `apply_metaped_item_direct(ped, &h12, mode, null, &zero32, &zero32) -> u8` (NOTES P1/P2).
         // Delegates MUST be valid non-null 32-byte buffers (copied by 32-byte load).
         let f: extern "system" fn(
@@ -1352,6 +1359,17 @@ pub fn step_metaped_item_queue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_copies_are_dressed_additively_never_replaced() {
+        // Mode 2 (replace) wiped copies down to one item and made them invisible (beta 5).
+        assert!(REMOTE_COPY_STACK_MODE);
+        for kind in 0u8..16 {
+            let mut h = [0u8; 12];
+            h[8] = kind;
+            assert_eq!(metaped_apply_replace_flag(&h, REMOTE_COPY_STACK_MODE), 1, "kind {kind}");
+        }
+    }
 
     fn item(cat: u32, id: u32, var: u32) -> WornItem {
         WornItem {
