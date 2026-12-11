@@ -13,6 +13,12 @@ use crate::{
 pub const MAX_CHAT_BYTES: usize = 200;
 /// Maximum shots in a single [`EventPayload::WeaponFire`] batch.
 pub const MAX_WEAPON_FIRE_BATCH: usize = 16;
+/// Maximum worn items in a single [`EventPayload::PedLooks`] event.
+pub const MAX_PED_LOOKS_ITEMS: usize = 48;
+/// Maximum serialized byte size of [`PedLooksState`] (excluding the 1-byte event tag).
+pub const MAX_PED_LOOKS_BYTES: usize = 9 + MAX_PED_LOOKS_ITEMS * PedLooksItem::SIZE;
+/// Maximum opaque payload bytes accepted for an [`EventPayload::Unknown`] future event.
+pub const MAX_UNKNOWN_EVENT_BYTES: usize = MAX_PACKET_SIZE - HEADER_SIZE - 6;
 /// Maximum reliable events packed into one `ReliableEvents` packet.
 pub const MAX_EVENTS_PER_PACKET: usize = 32;
 /// Maximum future sequence numbers buffered per sender before dropping far-future events.
@@ -105,6 +111,105 @@ impl WeaponFireEntry {
     }
 }
 
+/// One worn MetaPed clothing item inside [`PedLooksState`] (12 bytes on the wire).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PedLooksItem {
+    /// Item catalog JOAAT hash.
+    pub item_hash: u32,
+    /// Variation / colorway JOAAT hash (`0` = default / unspecified).
+    pub var_hash: u32,
+    /// Category / slot JOAAT hash (`0` = unspecified).
+    pub category_hash: u32,
+}
+
+impl PedLooksItem {
+    pub const SIZE: usize = 12;
+
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.item_hash).u32(self.var_hash).u32(self.category_hash);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            item_hash: r.u32()?,
+            var_hash: r.u32()?,
+            category_hash: r.u32()?,
+        })
+    }
+}
+
+/// Versioned player MetaPed appearance snapshot delivered over the reliable channel
+/// ([`EventPayload::PedLooks`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PedLooksState {
+    /// Monotonically increasing revision number for this player (bumps on real change).
+    pub version: u32,
+    /// Active MetaPed outfit preset hash (`0` = none / unknown).
+    pub outfit_hash: u32,
+    /// Equipped removable MetaPed items (capped at [`MAX_PED_LOOKS_ITEMS`]).
+    pub items: Vec<PedLooksItem>,
+}
+
+impl PedLooksState {
+    /// Fixed header bytes (`version: u32`, `outfit_hash: u32`, `count: u8`).
+    pub const HEAD_SIZE: usize = 9;
+
+    /// Serialized payload length excluding the 1-byte [`EventPayload`] tag.
+    #[inline]
+    pub fn payload_size(&self) -> usize {
+        Self::HEAD_SIZE + self.items.len() * PedLooksItem::SIZE
+    }
+
+    /// Returns a copy with zero-hash items removed and item count capped to [`MAX_PED_LOOKS_ITEMS`].
+    pub fn clamped(&self) -> Self {
+        let mut items = Vec::with_capacity(self.items.len().min(MAX_PED_LOOKS_ITEMS));
+        for &it in &self.items {
+            if it.item_hash == 0 {
+                continue;
+            }
+            if items.len() >= MAX_PED_LOOKS_ITEMS {
+                break;
+            }
+            items.push(it);
+        }
+        Self {
+            version: self.version,
+            outfit_hash: self.outfit_hash,
+            items,
+        }
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        if self.items.len() > MAX_PED_LOOKS_ITEMS {
+            return Err(EncodeError::TooManyItems {
+                count: self.items.len(),
+                max: MAX_PED_LOOKS_ITEMS,
+            });
+        }
+        w.u32(self.version)
+            .u32(self.outfit_hash)
+            .u8(self.items.len() as u8);
+        for it in &self.items {
+            it.write(w);
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let version = r.u32()?;
+        let outfit_hash = r.u32()?;
+        let n = usize::from(r.u8()?);
+        if n > MAX_PED_LOOKS_ITEMS {
+            return Err(DecodeError::Malformed("ped looks item count exceeds limit"));
+        }
+        let mut items = Vec::with_capacity(n);
+        for _ in 0..n {
+            items.push(PedLooksItem::read(r)?);
+        }
+        Ok(Self { version, outfit_hash, items })
+    }
+}
+
 /// Discriminant tags for [`EventPayload`].
 mod ev_tag {
     pub const JUMP: u8 = 1;
@@ -120,6 +225,7 @@ mod ev_tag {
     pub const WEAPON_FIRE: u8 = 11;
     pub const CHAT: u8 = 12;
     pub const WORLD: u8 = 13;
+    pub const PED_LOOKS: u8 = 14;
 }
 
 /// One-off gameplay event payload delivered over the reliable ordered channel.
@@ -151,6 +257,11 @@ pub enum EventPayload {
     Chat { text: String },
     /// Authoritative world time and weather update.
     World(WorldState),
+    /// Versioned player MetaPed outfit and worn items snapshot (at most [`MAX_PED_LOOKS_ITEMS`]).
+    PedLooks(PedLooksState),
+    /// Unrecognized future event tag preserved opaquely so older clients ignore it without
+    /// breaking the reliable channel and servers can relay it unchanged.
+    Unknown { tag: u8, data: Vec<u8> },
 }
 
 impl EventPayload {
@@ -166,6 +277,8 @@ impl EventPayload {
             Self::WeaponFire(shots) => 1 + shots.len() * WeaponFireEntry::SIZE,
             Self::Chat { text } => 1 + text.len(),
             Self::World(_) => 7,
+            Self::PedLooks(looks) => looks.payload_size(),
+            Self::Unknown { data, .. } => data.len(),
         }
     }
 
@@ -249,11 +362,27 @@ impl EventPayload {
                     .i32(world.weather)
                     .u8(world.flags);
             }
+            Self::PedLooks(looks) => {
+                w.u8(ev_tag::PED_LOOKS);
+                looks.write(w)?;
+            }
+            Self::Unknown { tag, data } => {
+                if *tag == 0 || *tag <= ev_tag::PED_LOOKS {
+                    return Err(EncodeError::InvalidValue("unknown event tag overlaps known tag"));
+                }
+                if data.len() > MAX_UNKNOWN_EVENT_BYTES {
+                    return Err(EncodeError::Oversize {
+                        len: data.len(),
+                        max: MAX_UNKNOWN_EVENT_BYTES,
+                    });
+                }
+                w.u8(*tag).bytes(data);
+            }
         }
         Ok(())
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    fn read(r: &mut Reader<'_>, is_last_in_packet: bool) -> Result<Self, DecodeError> {
         let tag = r.u8()?;
         Ok(match tag {
             ev_tag::JUMP => Self::Jump { pos: r.pos()?, heading_deg: r.f32()? },
@@ -303,7 +432,19 @@ impl EventPayload {
                 }
                 Self::World(WorldState { hour, minute, weather, flags })
             }
-            _ => return Err(DecodeError::Malformed("unknown reliable event tag")),
+            ev_tag::PED_LOOKS => Self::PedLooks(PedLooksState::read(r)?),
+            0 => return Err(DecodeError::Malformed("zero reliable event tag")),
+            other => {
+                if !is_last_in_packet {
+                    return Err(DecodeError::Malformed("unknown reliable event tag before end of batch"));
+                }
+                let rem = r.remaining();
+                if rem > MAX_UNKNOWN_EVENT_BYTES {
+                    return Err(DecodeError::Malformed("unknown reliable event exceeds limit"));
+                }
+                let data = r.slice(rem)?.to_vec();
+                Self::Unknown { tag: other, data }
+            }
         })
     }
 }
@@ -333,10 +474,10 @@ impl ReliableEvent {
         self.payload.write(w)
     }
 
-    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    pub(crate) fn read(r: &mut Reader<'_>, is_last_in_packet: bool) -> Result<Self, DecodeError> {
         let event_seq = r.u16()?;
         let sender_id = r.u16()?;
-        let payload = EventPayload::read(r)?;
+        let payload = EventPayload::read(r, is_last_in_packet)?;
         Ok(Self { event_seq, sender_id, payload })
     }
 }
@@ -368,8 +509,8 @@ impl ReliableEventsMsg {
             return Err(DecodeError::Malformed("too many reliable events in packet"));
         }
         let mut events = Vec::with_capacity(n);
-        for _ in 0..n {
-            events.push(ReliableEvent::read(r)?);
+        for i in 0..n {
+            events.push(ReliableEvent::read(r, i + 1 == n)?);
         }
         Ok(Self { events })
     }

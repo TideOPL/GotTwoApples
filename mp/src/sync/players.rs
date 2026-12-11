@@ -16,6 +16,7 @@
 //! - Emits 5-second `sync_players` counters to `profile.log` and event log lines for spawns,
 //!   despawns, and teleports with reasons.
 
+pub mod looks;
 pub mod seat;
 pub mod track;
 
@@ -23,23 +24,34 @@ use std::collections::HashMap;
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use gottwoapples_game::entity::{GameThread, read_position_in_slab, read_position_veh};
+use gottwoapples_game::entity::{
+    GameThread, read_matrix_in_slab, read_matrix_veh, read_position_in_slab, read_position_veh,
+};
 use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
 use gottwoapples_game::ped::{
-    CopyHandle, CopySpawnOptions, DiscreteApplyOptions, DiscreteFlags, JumpEdgeStatus,
-    LocalPlayerReader, ModelRequestBook, PedContext, PedOrderBudget, PedOrderTier, RemotePedTarget,
-    SpawnError, WalkHold, apply_copy_movement, apply_discrete_state, despawn_player_copy, dist_3d,
-    reap_model_requests, release_all_model_requests, rvas as ped_rvas, spawn_player_copy, speed_xy,
+    CopyHandle, CopySpawnOptions, DiscreteApplyOptions, DiscreteFlags, EnqueueResult,
+    JumpEdgeStatus, LocalPlayerReader, MetaPedItemQueue, MissingRvaLogOnce, ModelRequestBook,
+    OutfitApplyResult, PedContext, PedOrderBudget, PedOrderTier, RemotePedTarget, SpawnError,
+    WalkHold, apply_copy_movement, apply_discrete_state, apply_ped_outfit, check_item_rvas,
+    check_read_rvas, despawn_player_copy, dist_3d, plan_dress, poll_or_request_ped_model,
+    read_ped_looks, read_ped_outfit_hash, read_worn_items, reap_model_requests,
+    release_all_model_requests, remove_ped_categories, rvas as ped_rvas, spawn_player_copy,
+    speed_xy, step_metaped_item_queue,
 };
 use gottwoapples_game::pools::WorldPools;
 use gottwoapples_game::rva::RvaTable;
 use gottwoapples_mp_proto::{
-    DEFAULT_PLAYER_TICK_HZ, PlayerDiscreteState, PlayerState, pflag,
+    DEFAULT_PLAYER_TICK_HZ, EventPayload, PedLooksState, PlayerDiscreteState, PlayerState, caps,
+    pflag,
 };
 
 use crate::logger::{LogHandle, format_local_hms};
 use crate::net::InboundMsg;
 use crate::session::{RosterChange, RosterPlayer};
+use crate::sync::players::looks::{
+    LocalLooksTracker, ModelSwapAction, ModelSwapTracker, RemoteLooksAction, RemoteLooksController,
+    format_outcome_failures,
+};
 use crate::sync::players::seat::{
     SEAT_EXIT_GRACE, SEAT_LOST_GRACE, SEAT_RETRY_INTERVAL, SeatDecision, SeatInput,
     decide_vehicle_seat, detach_ped_from_vehicle, hide_ped_copy, is_vehicle_live,
@@ -156,6 +168,10 @@ struct RemotePlayer {
     /// Rate-limit timestamp for vehicle lookup miss logs while staying seated.
     last_veh_miss_log: Option<Instant>,
     was_remote_dead: bool,
+    /// Seamless mid-session model change pre-streaming tracker.
+    model_swap: ModelSwapTracker,
+    /// Per-copy MetaPed outfit & clothing item sync state machine.
+    looks: RemoteLooksController,
 }
 
 impl RemotePlayer {
@@ -180,6 +196,8 @@ impl RemotePlayer {
             last_jump_edge_log: None,
             last_veh_miss_log: None,
             was_remote_dead: false,
+            model_swap: ModelSwapTracker::new(),
+            looks: RemoteLooksController::new(),
         }
     }
 
@@ -204,6 +222,7 @@ pub struct PlayerSyncModule {
     logger: Option<LogHandle>,
     session_active: bool,
     local_player_id: u16,
+    negotiated_caps: u32,
     session_epoch: Instant,
     last_tick_now: Option<Instant>,
     frame: u64,
@@ -214,12 +233,17 @@ pub struct PlayerSyncModule {
     local_pos: [f32; 3],
     send_cadence: SendCadence,
     last_local_jump_flags: Option<LocalJumpFlagsSnapshot>,
+    local_looks: LocalLooksTracker,
 
-    // Remote players, async model book, per-frame order budget, and pools
+    // Remote players, async model book, per-frame order budget, looks queue, and pools
     remotes: HashMap<u16, RemotePlayer>,
     roster_names: HashMap<u16, String>,
+    /// Cached `PedLooks` received before a peer's first `PlayerState` creates its `RemotePlayer`.
+    pending_looks: HashMap<u16, PedLooksState>,
     pending_despawns: Vec<PendingDespawn>,
     models: ModelRequestBook,
+    looks_queue: MetaPedItemQueue,
+    missing_rva_log: MissingRvaLogOnce,
     order_budget: PedOrderBudget,
     pools: WorldPools,
 
@@ -240,6 +264,7 @@ impl PlayerSyncModule {
             logger,
             session_active: false,
             local_player_id: 0,
+            negotiated_caps: 0,
             session_epoch: Instant::now(),
             last_tick_now: None,
             frame: 0,
@@ -248,10 +273,14 @@ impl PlayerSyncModule {
             local_pos: [0.0; 3],
             send_cadence: SendCadence::new(DEFAULT_PLAYER_TICK_HZ),
             last_local_jump_flags: None,
+            local_looks: LocalLooksTracker::default(),
             remotes: HashMap::new(),
             roster_names: HashMap::new(),
+            pending_looks: HashMap::new(),
             pending_despawns: Vec::new(),
             models: ModelRequestBook::default(),
+            looks_queue: MetaPedItemQueue::default(),
+            missing_rva_log: MissingRvaLogOnce::new(),
             order_budget: PedOrderBudget::default(),
             pools: WorldPools::new(),
             game_thread_id: None,
@@ -287,6 +316,14 @@ impl PlayerSyncModule {
     /// Returns the most recently sampled interpolated target for `player_id` (updated in `on_tick`).
     pub fn remote_sampled_target(&self, player_id: u16) -> Option<SampledPlayerState> {
         self.remotes.get(&player_id).and_then(|r| r.last_sampled)
+    }
+
+    /// Returns the latest received [`PedLooksState`] for `player_id`, if any.
+    pub fn remote_looks(&self, player_id: u16) -> Option<&PedLooksState> {
+        self.remotes
+            .get(&player_id)
+            .and_then(|r| r.looks.desired())
+            .or_else(|| self.pending_looks.get(&player_id))
     }
 
     /// Current active 5-second window counters.
@@ -333,10 +370,14 @@ impl PlayerSyncModule {
             w.player_copies.remove(&player_id);
             w.player_positions.remove(&player_id);
         });
+        self.pending_looks.remove(&player_id);
         let Some(remote) = self.remotes.remove(&player_id) else {
             return;
         };
         let entity = remote.live_entity();
+        if entity != 0 {
+            self.looks_queue.cancel_ped(entity);
+        }
         let copy = match remote.copy {
             CopySlot::Live(h) => Some(h),
             CopySlot::PendingSpawn { .. } => None,
@@ -450,15 +491,19 @@ impl SyncModule for PlayerSyncModule {
         let now = Instant::now();
         self.session_active = true;
         self.local_player_id = info.local_player_id;
+        self.negotiated_caps = info.negotiated_caps;
         self.session_epoch = now;
         self.last_tick_now = Some(now);
         self.frame = 0;
         self.local_reader.invalidate();
         self.send_cadence.reset(info.player_tick_hz);
         self.last_local_jump_flags = None;
+        self.local_looks.reset();
         self.remotes.clear();
         self.roster_names.clear();
+        self.pending_looks.clear();
         self.pending_despawns.clear();
+        self.looks_queue.clear();
         self.diag = PlayerSyncDiag::default();
         self.last_flushed_diag = PlayerSyncDiag::default();
         self.diag_window_start = Some(now);
@@ -517,7 +562,11 @@ impl SyncModule for PlayerSyncModule {
         }
 
         self.roster_names.clear();
+        self.pending_looks.clear();
+        self.looks_queue.clear();
+        self.local_looks.reset();
         self.local_player_id = 0;
+        self.negotiated_caps = 0;
         self.last_tick_now = None;
         self.last_local_jump_flags = None;
         self.log_info(None, format!("[players] session ended: {reason}"));
@@ -543,6 +592,12 @@ impl SyncModule for PlayerSyncModule {
                     {
                         remote.name = name.clone();
                     }
+                    if *player_id != self.local_player_id
+                        && (self.negotiated_caps & caps::PED_LOOKS) != 0
+                    {
+                        let rx_at = self.current_rx_time();
+                        self.local_looks.on_newcomer_joined(rx_at);
+                    }
                 }
             }
             RosterChange::Left {
@@ -561,6 +616,33 @@ impl SyncModule for PlayerSyncModule {
     }
 
     fn on_message(&mut self, msg: &InboundMsg) {
+        if !self.session_active {
+            return;
+        }
+        match msg {
+            InboundMsg::ReliableEvent(ev) => {
+                if let EventPayload::PedLooks(looks) = &ev.payload {
+                    let sender_id = ev.sender_id;
+                    if sender_id == 0 || sender_id == self.local_player_id {
+                        return;
+                    }
+                    if let Some(remote) = self.remotes.get_mut(&sender_id) {
+                        let _ = remote.looks.on_received(looks.clone());
+                    } else {
+                        let should_store = self
+                            .pending_looks
+                            .get(&sender_id)
+                            .is_none_or(|prev| looks.version >= prev.version);
+                        if should_store {
+                            self.pending_looks.insert(sender_id, looks.clone());
+                        }
+                    }
+                }
+                return;
+            }
+            InboundMsg::PlayerState { .. } => {}
+            _ => return,
+        }
         let InboundMsg::PlayerState {
             seq,
             timestamp_ms,
@@ -569,8 +651,7 @@ impl SyncModule for PlayerSyncModule {
         else {
             return;
         };
-        if !self.session_active
-            || msg.player_id == 0
+        if msg.player_id == 0
             || msg.player_id == self.local_player_id
             || !msg.state.is_valid()
         {
@@ -586,12 +667,21 @@ impl SyncModule for PlayerSyncModule {
         } else {
             None
         };
+        let cached_looks = if is_new {
+            self.pending_looks.remove(&player_id)
+        } else {
+            None
+        };
 
         let remote = self.remotes.entry(player_id).or_insert_with(|| {
-            RemotePlayer::new(
+            let mut r = RemotePlayer::new(
                 display_name.unwrap_or_else(|| format!("Player #{player_id}")),
                 rx_at,
-            )
+            );
+            if let Some(looks) = cached_looks {
+                let _ = r.looks.on_received(looks);
+            }
+            r
         });
 
         match remote
@@ -656,6 +746,9 @@ impl SyncModule for PlayerSyncModule {
             if let Some(local) = self.local_reader.read(gt, &ped_ctx) {
                 self.local_pos = local.pos;
                 if local.model_hash != 0 {
+                    if self.local_model_hash != 0 && local.model_hash != self.local_model_hash {
+                        self.local_looks.trigger_immediate_poll(ctx.now);
+                    }
                     self.local_model_hash = local.model_hash;
                 }
                 let jump_snap = LocalJumpFlagsSnapshot::from_local(&local);
@@ -690,6 +783,52 @@ impl SyncModule for PlayerSyncModule {
                     self.send_cadence.mark_sent(ctx.now, out_state);
                     self.diag.states_out = self.diag.states_out.saturating_add(1);
                 }
+
+                // 2b. Poll local MetaPed looks (~500 ms, debounced) and send on join / change / newcomer.
+                if (self.negotiated_caps & caps::PED_LOOKS) != 0 && !ctx.budget.overrun() {
+                    if let Some(resend) = self.local_looks.take_newcomer_resend(ctx.now) {
+                        if ctx
+                            .outbound
+                            .send_reliable_event(EventPayload::PedLooks(resend.clone()))
+                        {
+                            self.log_info(
+                                ctx.logger,
+                                format!(
+                                    "[players] looks sent v{}: outfit={:#x} items={} (newcomer)",
+                                    resend.version,
+                                    resend.outfit_hash,
+                                    resend.items.len()
+                                ),
+                            );
+                        }
+                    } else if self.local_looks.poll_due(ctx.now) {
+                        if let Some(missing_key) = check_read_rvas(ctx.rvas) {
+                            if self.missing_rva_log.should_log(missing_key) {
+                                self.log_info(
+                                    ctx.logger,
+                                    format!(
+                                        "[players] looks read skipped: missing rvas key '{missing_key}'"
+                                    ),
+                                );
+                            }
+                        } else if let Some(reading) = read_ped_looks(gt, &ped_ctx, local.entity)
+                            && let Some(wire) = self.local_looks.observe(ctx.now, &reading)
+                            && ctx
+                                .outbound
+                                .send_reliable_event(EventPayload::PedLooks(wire.clone()))
+                        {
+                            self.log_info(
+                                ctx.logger,
+                                format!(
+                                    "[players] looks sent v{}: outfit={:#x} items={}",
+                                    wire.version,
+                                    wire.outfit_hash,
+                                    wire.items.len()
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -714,7 +853,7 @@ impl SyncModule for PlayerSyncModule {
             self.pending_despawns.clear();
         }
 
-        // 4. Reap async ped model streaming requests once per frame.
+        // 4. Reap async ped model streaming requests and advance MetaPed item streaming once per frame.
         if let Some(gt) = ctx.game
             && ctx.title_base != 0
         {
@@ -722,6 +861,9 @@ impl SyncModule for PlayerSyncModule {
             let veh_slab = self.pools.vehicles.as_ref().map(|v| &v.slab);
             let ped_ctx = PedContext::new(ctx.title_base, ctx.rvas, ped_slab, veh_slab);
             let _ = reap_model_requests(gt, &ped_ctx, &mut self.models, local_now_ms);
+            if !self.looks_queue.is_empty() && !ctx.budget.overrun() {
+                let _ = step_metaped_item_queue(gt, &ped_ctx, &mut self.looks_queue, self.frame);
+            }
         }
 
         // 5. Sort friends closest-first (friends always served first, deterministic tie-break).
@@ -778,7 +920,12 @@ impl SyncModule for PlayerSyncModule {
             let remote_is_dead = sampled.state.has_flag(pflag::DEAD)
                 || sampled.state.state_id == PlayerDiscreteState::Dead;
 
-            // 6a. Check if existing live copy vanished, died locally, or needs respawn on revive.
+            // 6a. Check if existing live copy vanished, died locally, needs respawn on revive,
+            //     or needs a seamless mid-session model swap.
+            let mut just_spawned = false;
+            let mut just_spawned_with_outfit = false;
+            let mut preserved_seat_veh: Option<(u64, u8)> = None;
+
             let respawn_reason: Option<&'static str> = {
                 let remote = self.remotes.get(&player_id).unwrap();
                 match &remote.copy {
@@ -825,12 +972,17 @@ impl SyncModule for PlayerSyncModule {
                     remote.seated_net_id = None;
                     remote.seat_lost_since = None;
                     remote.seat_exit_since = None;
+                    remote.model_swap.reset();
+                    remote.looks.on_copy_replaced();
                     let old_copy = match old_slot {
                         CopySlot::Live(h) => Some(h),
                         CopySlot::PendingSpawn { .. } => None,
                     };
                     (old_entity, remote.name.clone(), old_copy)
                 };
+                if old_entity != 0 {
+                    self.looks_queue.cancel_ped(old_entity);
+                }
                 if let Some(mut old_h) = old_copy {
                     let _ = despawn_player_copy(gt, &ped_ctx, &mut old_h);
                 }
@@ -844,10 +996,180 @@ impl SyncModule for PlayerSyncModule {
                         "[players] despawned copy {old_entity:#x} for '{name}' (#{player_id}) ({reason}); scheduling respawn"
                     ),
                 );
+            } else {
+                // 6a-swap. Seamless mid-session model change: pre-stream the new model while
+                // keeping the existing copy visible, then swap in a single frame at the exact
+                // same position/heading, preserving vehicle seat and re-applying looks.
+                let swap_probe: Option<(u64, u64)> = {
+                    let remote = self.remotes.get_mut(&player_id).unwrap();
+                    if let CopySlot::Live(ref copy) = remote.copy {
+                        match remote.model_swap.evaluate(
+                            copy.model_hash,
+                            sampled.state.model_hash,
+                            None,
+                            ctx.now,
+                        ) {
+                            ModelSwapAction::NeedPoll(target) => Some((copy.model_hash, target)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((cur_model, target_model)) = swap_probe {
+                    let poll = poll_or_request_ped_model(
+                        gt,
+                        &ped_ctx,
+                        &mut self.models,
+                        target_model,
+                        local_now_ms,
+                    );
+                    let action = {
+                        let remote = self.remotes.get_mut(&player_id).unwrap();
+                        remote.model_swap.evaluate(cur_model, target_model, Some(poll), ctx.now)
+                    };
+                    match action {
+                        ModelSwapAction::SwapNow {
+                            from_model,
+                            to_model,
+                        } if !spawned_this_frame => {
+                            let (
+                                old_entity,
+                                name,
+                                old_copy,
+                                swap_pos,
+                                swap_heading,
+                                old_seat_veh,
+                                desired_outfit,
+                            ) = {
+                                let remote = self.remotes.get_mut(&player_id).unwrap();
+                                let old_entity = remote.live_entity();
+                                let (swap_pos, swap_heading) = read_copy_pose(
+                                    ped_slab,
+                                    old_entity,
+                                    ctx.rvas,
+                                )
+                                .unwrap_or((sampled.state.pos, sampled.state.heading_deg));
+                                let old_seat_veh = match &remote.copy {
+                                    CopySlot::Live(h) if h.active_vehicle_ptr != 0 => {
+                                        Some((h.active_vehicle_ptr, h.active_seat.unwrap_or(sampled.state.seat)))
+                                    }
+                                    _ => None,
+                                };
+                                let desired_outfit = remote.looks.desired_outfit_hash();
+                                let old_slot = std::mem::replace(
+                                    &mut remote.copy,
+                                    CopySlot::PendingSpawn {
+                                        first_requested_at: ctx.now,
+                                        last_failure_at: None,
+                                        last_failure_logged: None,
+                                        reason: "model change",
+                                    },
+                                );
+                                remote.prev_target = None;
+                                remote.hidden_for_vehicle = false;
+                                remote.last_seat_try = None;
+                                remote.last_seat_target = None;
+                                remote.seated_net_id = None;
+                                remote.seat_lost_since = None;
+                                remote.seat_exit_since = None;
+                                remote.looks.on_copy_replaced();
+                                let old_copy = match old_slot {
+                                    CopySlot::Live(h) => Some(h),
+                                    CopySlot::PendingSpawn { .. } => None,
+                                };
+                                (
+                                    old_entity,
+                                    remote.name.clone(),
+                                    old_copy,
+                                    swap_pos,
+                                    swap_heading,
+                                    old_seat_veh,
+                                    desired_outfit,
+                                )
+                            };
+                            if old_entity != 0 {
+                                self.looks_queue.cancel_ped(old_entity);
+                            }
+                            if let Some(mut old_h) = old_copy {
+                                let _ = despawn_player_copy(gt, &ped_ctx, &mut old_h);
+                            }
+                            self.diag.despawns = self.diag.despawns.saturating_add(1);
+
+                            let swap_opts = CopySpawnOptions {
+                                tier: PedOrderTier::Friend,
+                                fallback_model_hash: from_model,
+                                allow_fallback_while_loading: false,
+                                initial_outfit_hash: desired_outfit,
+                                ..CopySpawnOptions::default()
+                            };
+                            match spawn_player_copy(
+                                gt,
+                                &ped_ctx,
+                                &mut self.models,
+                                to_model,
+                                swap_pos,
+                                swap_heading,
+                                swap_opts,
+                                local_now_ms,
+                            ) {
+                                Ok(new_handle) => {
+                                    let new_entity = new_handle.entity;
+                                    let actual_model = new_handle.model_hash;
+                                    spawned_this_frame = true;
+                                    just_spawned = true;
+                                    just_spawned_with_outfit = desired_outfit != 0;
+                                    preserved_seat_veh = old_seat_veh;
+                                    let remote = self.remotes.get_mut(&player_id).unwrap();
+                                    remote.copy = CopySlot::Live(new_handle);
+                                    with_world(|w| {
+                                        w.player_copies
+                                            .insert(player_id, PlayerCopy { entity: new_entity });
+                                    });
+                                    self.diag.spawns = self.diag.spawns.saturating_add(1);
+                                    self.log_info(
+                                        ctx.logger,
+                                        format!(
+                                            "[players] swapped model for '{name}' (#{player_id}): {from_model:#x} -> {actual_model:#x} (copy {old_entity:#x} -> {new_entity:#x}, seated={})",
+                                            old_seat_veh.is_some()
+                                        ),
+                                    );
+                                }
+                                Err(err) => {
+                                    with_world(|w| {
+                                        w.player_copies
+                                            .insert(player_id, PlayerCopy { entity: 0 });
+                                    });
+                                    self.log_info(
+                                        ctx.logger,
+                                        format!(
+                                            "[players] model swap spawn failed for '{name}' (#{player_id}) {from_model:#x} -> {to_model:#x}: {err:?}; retrying via respawn"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        ModelSwapAction::Failed {
+                            target_model,
+                            reason,
+                        } => {
+                            let name = self.remotes.get(&player_id).map(|r| r.name.clone()).unwrap_or_default();
+                            self.log_info(
+                                ctx.logger,
+                                format!(
+                                    "[players] model change skipped for '{name}' (#{player_id}) target={target_model:#x} ({reason})"
+                                ),
+                            );
+                        }
+                        ModelSwapAction::SwapNow { .. }
+                        | ModelSwapAction::Streaming
+                        | ModelSwapAction::KeepCurrent
+                        | ModelSwapAction::NeedPoll(_) => {}
+                    }
+                }
             }
 
             // 6b. Async across-frames spawn (at most 1 spawn per frame per S5 budget).
-            let mut just_spawned = false;
             let needs_spawn = matches!(
                 self.remotes.get(&player_id).map(|r| &r.copy),
                 Some(CopySlot::PendingSpawn { .. })
@@ -856,7 +1178,7 @@ impl SyncModule for PlayerSyncModule {
                 if spawned_this_frame {
                     continue;
                 }
-                let (allow_fallback, retry_ok, spawn_reason, name) = {
+                let (allow_fallback, retry_ok, spawn_reason, name, desired_outfit) = {
                     let remote = self.remotes.get(&player_id).unwrap();
                     let CopySlot::PendingSpawn {
                         first_requested_at,
@@ -872,7 +1194,13 @@ impl SyncModule for PlayerSyncModule {
                     let retry_ok = last_failure_at.is_none_or(|t| {
                         ctx.now.saturating_duration_since(t) >= SPAWN_FAILURE_BACKOFF
                     });
-                    (allow_fb, retry_ok, reason, remote.name.clone())
+                    (
+                        allow_fb,
+                        retry_ok,
+                        reason,
+                        remote.name.clone(),
+                        remote.looks.desired_outfit_hash(),
+                    )
                 };
                 if !retry_ok {
                     continue;
@@ -892,6 +1220,7 @@ impl SyncModule for PlayerSyncModule {
                     tier: PedOrderTier::Friend,
                     fallback_model_hash: fallback_hash,
                     allow_fallback_while_loading: allow_fallback,
+                    initial_outfit_hash: desired_outfit,
                     ..CopySpawnOptions::default()
                 };
 
@@ -910,6 +1239,7 @@ impl SyncModule for PlayerSyncModule {
                         let actual_model = handle.model_hash;
                         spawned_this_frame = true;
                         just_spawned = true;
+                        just_spawned_with_outfit = desired_outfit != 0;
                         let remote = self.remotes.get_mut(&player_id).unwrap();
                         remote.copy = CopySlot::Live(handle);
                         remote.prev_target = None;
@@ -919,6 +1249,8 @@ impl SyncModule for PlayerSyncModule {
                         remote.seated_net_id = None;
                         remote.seat_lost_since = None;
                         remote.seat_exit_since = None;
+                        remote.model_swap.reset();
+                        remote.looks.on_copy_replaced();
                         with_world(|w| {
                             w.player_copies.insert(player_id, PlayerCopy { entity });
                         });
@@ -972,10 +1304,20 @@ impl SyncModule for PlayerSyncModule {
                 target.snapped = false;
             }
             let remote_in_vehicle = !target.on_foot();
-            let (resolved_veh, local_veh, world_veh_count) = with_world(|w| {
+            let (mut resolved_veh, local_veh, world_veh_count) = with_world(|w| {
                 let veh = resolve_seat_vehicle(w, target.vehicle_net_id);
                 (veh, w.local_vehicle, w.vehicle_copies.len())
             });
+            if resolved_veh.is_none()
+                && remote_in_vehicle
+                && let Some((prev_veh, prev_seat)) = preserved_seat_veh
+                && is_vehicle_live(veh_slab, prev_veh)
+            {
+                resolved_veh = Some(prev_veh);
+                if target.vehicle_net_id == 0 {
+                    target.seat = prev_seat;
+                }
+            }
             let veh_live = resolved_veh.is_some_and(|v| is_vehicle_live(veh_slab, v));
             let local_same_seat = target.vehicle_net_id != 0
                 && local_veh == Some((target.vehicle_net_id, target.seat));
@@ -983,6 +1325,7 @@ impl SyncModule for PlayerSyncModule {
             let mut teleport_log: Option<String> = None;
             let mut seat_log: Option<String> = None;
             let mut jump_log: Option<String> = None;
+            let mut looks_log: Option<String> = None;
 
             if let Some(remote) = self.remotes.get_mut(&player_id)
                 && let CopySlot::Live(ref mut copy) = remote.copy
@@ -1218,6 +1561,179 @@ impl SyncModule for PlayerSyncModule {
 
                 remote.prev_target = Some(target);
                 remote.was_remote_dead = remote_is_dead;
+
+                // 6d. Apply & verify received MetaPed looks on the live copy (within frame budget).
+                if !ctx.budget.overrun() {
+                    let copy_entity = copy.entity;
+                    let copy_ent_id = copy.entity_id;
+                    let remote_name = remote.name.clone();
+                    match remote
+                        .looks
+                        .poll_action(copy_entity, just_spawned_with_outfit, ctx.now)
+                    {
+                        RemoteLooksAction::None => {}
+                        RemoteLooksAction::ApplyOutfit {
+                            version,
+                            outfit_hash,
+                            item_count,
+                        } => {
+                            let res = apply_ped_outfit(gt, &ped_ctx, copy_entity, outfit_hash);
+                            match res {
+                                OutfitApplyResult::Applied(_) => {
+                                    remote.looks.on_outfit_applied(true, ctx.now);
+                                    if item_count == 0 && remote.looks.allow_log(ctx.now) {
+                                        looks_log = Some(format!(
+                                            "[players] looks applied to player {player_id} ('{remote_name}') v{version}: outfit={outfit_hash:#x} 0/0 items"
+                                        ));
+                                    }
+                                }
+                                OutfitApplyResult::MissingRva(key) => {
+                                    remote.looks.on_outfit_applied(false, ctx.now);
+                                    if self.missing_rva_log.should_log(key) {
+                                        looks_log = Some(format!(
+                                            "[players] looks outfit skipped: missing rvas key '{key}'"
+                                        ));
+                                    }
+                                }
+                                other => {
+                                    remote.looks.on_outfit_applied(false, ctx.now);
+                                    if remote.looks.allow_log(ctx.now) {
+                                        looks_log = Some(format!(
+                                            "[players] looks outfit for player {player_id} ('{remote_name}') v{version} outfit={outfit_hash:#x} skipped ({other:?})"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        RemoteLooksAction::RunItemRound {
+                            version,
+                            round,
+                            want,
+                        } => {
+                            if let Some(missing_key) = check_item_rvas(ctx.rvas) {
+                                remote.looks.disable_items();
+                                if self.missing_rva_log.should_log(missing_key) {
+                                    looks_log = Some(format!(
+                                        "[players] looks items skipped (outfit only): missing rvas key '{missing_key}'"
+                                    ));
+                                }
+                            } else if let Some(worn) = read_worn_items(gt, &ped_ctx, copy_entity) {
+                                let plan = plan_dress(&want, &worn);
+                                if !plan.take_off.is_empty()
+                                    && let Err(reason) = remove_ped_categories(
+                                        gt,
+                                        &ped_ctx,
+                                        copy_entity,
+                                        &plan.take_off,
+                                    )
+                                    && reason == "metaped_remove_categories"
+                                    && self.missing_rva_log.should_log(reason)
+                                {
+                                    looks_log = Some(format!(
+                                        "[players] looks category removal skipped: missing rvas key '{reason}'"
+                                    ));
+                                }
+                                let mut queued = 0usize;
+                                let mut capped = 0usize;
+                                for &(item_hash, var_hash) in &plan.put_on {
+                                    match self.looks_queue.enqueue(copy_entity, item_hash, var_hash) {
+                                        EnqueueResult::Queued => queued += 1,
+                                        EnqueueResult::PedLimitReached
+                                        | EnqueueResult::GlobalLimitReached => capped += 1,
+                                        EnqueueResult::Duplicate | EnqueueResult::Invalid => {}
+                                    }
+                                }
+                                remote.looks.on_round_queued(round, &plan, queued, ctx.now);
+                                if queued == 0 && plan.take_off.is_empty() && remote.looks.allow_log(ctx.now) {
+                                    looks_log = Some(format!(
+                                        "[players] looks applied to player {player_id} ('{remote_name}') v{version}: {}/{} items",
+                                        plan.worn,
+                                        want.items.len()
+                                    ));
+                                } else if capped > 0 && remote.looks.allow_log(ctx.now) {
+                                    looks_log = Some(format!(
+                                        "[players] looks queue capped for player {player_id} ('{remote_name}') v{version}: queued={queued}, deferred={capped}"
+                                    ));
+                                }
+                            } else {
+                                remote.looks.on_round_no_metaped(round, ctx.now);
+                                if round > 0 && remote.looks.allow_log(ctx.now) {
+                                    looks_log = Some(format!(
+                                        "[players] looks items failed for player {player_id} ('{remote_name}') v{version}: reason=no_metaped_data"
+                                    ));
+                                }
+                            }
+                        }
+                        RemoteLooksAction::CheckItems {
+                            version,
+                            round,
+                            settled,
+                            timed_out,
+                            queued_count,
+                            want,
+                        } => {
+                            if !settled {
+                                if self.looks_queue.has_pending_for(copy_entity) && !timed_out {
+                                    remote.looks.on_items_still_pending(ctx.now);
+                                } else {
+                                    remote.looks.on_items_queue_drained(ctx.now);
+                                }
+                            } else {
+                                let outcomes = self.looks_queue.take_outcomes(copy_entity);
+                                let (applied_now, fail_summary) =
+                                    format_outcome_failures(&outcomes);
+                                let timeout_note = if timed_out { " (queue_timeout)" } else { "" };
+                                if let Some(worn) = read_worn_items(gt, &ped_ctx, copy_entity) {
+                                    let plan = plan_dress(&want, &worn);
+                                    let fell_back = remote.looks.on_items_verified(
+                                        round,
+                                        applied_now,
+                                        &plan,
+                                        ctx.now,
+                                    );
+                                    if remote.looks.allow_log(ctx.now) {
+                                        let fb_note = if fell_back {
+                                            " (fallback: outfit only)"
+                                        } else {
+                                            ""
+                                        };
+                                        looks_log = Some(format!(
+                                            "[players] looks applied to player {player_id} ('{remote_name}') v{version}: {}/{} items (queued={queued_count}, applied={applied_now}{fail_summary}{timeout_note}{fb_note})",
+                                            plan.worn,
+                                            want.items.len()
+                                        ));
+                                    }
+                                } else {
+                                    let empty_plan = plan_dress(&want, &[]);
+                                    let _ = remote.looks.on_items_verified(
+                                        round,
+                                        applied_now,
+                                        &empty_plan,
+                                        ctx.now,
+                                    );
+                                    if remote.looks.allow_log(ctx.now) {
+                                        looks_log = Some(format!(
+                                            "[players] looks verify failed for player {player_id} ('{remote_name}') v{version}: reason=read_back_unavailable{fail_summary}{timeout_note}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        RemoteLooksAction::DriftCheck { version, .. } => {
+                            let cur_outfit = read_ped_outfit_hash(gt, &ped_ctx, copy_ent_id);
+                            let cur_worn = read_worn_items(gt, &ped_ctx, copy_entity);
+                            if remote
+                                .looks
+                                .on_drift_checked(cur_outfit, cur_worn.as_deref(), ctx.now)
+                                && remote.looks.allow_log(ctx.now)
+                            {
+                                looks_log = Some(format!(
+                                    "[players] looks drift detected on player {player_id} ('{remote_name}') v{version}; re-applying once"
+                                ));
+                            }
+                        }
+                    }
+                }
             }
 
             if let Some(msg) = seat_log {
@@ -1227,6 +1743,9 @@ impl SyncModule for PlayerSyncModule {
                 self.log_info(ctx.logger, msg);
             }
             if let Some(msg) = teleport_log {
+                self.log_info(ctx.logger, msg);
+            }
+            if let Some(msg) = looks_log {
                 self.log_info(ctx.logger, msg);
             }
         }
@@ -1261,6 +1780,21 @@ fn read_copy_pos(
             .or_else(|| read_position_veh(ped as usize, rvas)),
         None => read_position_veh(ped as usize, rvas),
     }
+}
+
+/// Reads a live copy ped's exact `(position, heading_deg)` via Tier 1 `PoolSlab` (or Tier 2 VEH).
+#[inline]
+fn read_copy_pose(
+    ped_slab: Option<&gottwoapples_game::mem::PoolSlab>,
+    ped: u64,
+    rvas: &RvaTable,
+) -> Option<([f32; 3], f32)> {
+    let tf = match ped_slab {
+        Some(slab) => read_matrix_in_slab(slab, ped as usize, rvas)
+            .or_else(|| read_matrix_veh(ped as usize, rvas)),
+        None => read_matrix_veh(ped as usize, rvas),
+    }?;
+    Some((tf.pos, tf.heading_deg()))
 }
 
 /// Checks whether a live copy ped died locally using `fn_is_ped_dead(u32 ent_id) -> u8`
@@ -2787,5 +3321,266 @@ mod tests {
                 "standing jump (inferred_only={inferred_only}) must land cleanly"
             );
         }
+    }
+
+    #[test]
+    fn looks_received_before_player_state_attaches_and_survives_model_swap() {
+        use gottwoapples_game::ped::ModelPoll;
+        use gottwoapples_mp_proto::{PedLooksItem, PedLooksState, ReliableEvent};
+
+        world::clear();
+        let mut module = PlayerSyncModule::new(None);
+        module.on_session_start(&test_start_info(1));
+
+        let looks_v1 = PedLooksState {
+            version: 1,
+            outfit_hash: 0x2F68_63DD,
+            items: vec![
+                PedLooksItem {
+                    item_hash: 0x1111_AAAA,
+                    var_hash: 0x44E2_1C90,
+                    category_hash: 0xABCD_0001,
+                },
+                PedLooksItem {
+                    item_hash: 0x2222_BBBB,
+                    var_hash: 0x5555_0002,
+                    category_hash: 0xABCD_0002,
+                },
+            ],
+        };
+
+        // Late-joiner ordering: PedLooks arrives BEFORE PlayerState for player 2.
+        module.on_message(&InboundMsg::ReliableEvent(ReliableEvent {
+            event_seq: 0,
+            sender_id: 2,
+            payload: EventPayload::PedLooks(looks_v1.clone()),
+        }));
+        assert_eq!(module.remote_looks(2), Some(&looks_v1));
+        assert_eq!(module.remote_player_count(), 0);
+
+        // First PlayerState creates RemotePlayer #2 and attaches the cached PedLooks.
+        let model_a = 0x6b13_b6b4_3f95_9856u64;
+        let model_b = 0xfbf1_dae4_1545_b75du64;
+        let mut st = make_on_foot_state([10.0, 20.0, 5.0], [0.0; 3], 90.0);
+        st.model_hash = model_a;
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 100,
+            msg: PlayerStateMsg {
+                player_id: 2,
+                state: st,
+            },
+        });
+        assert_eq!(module.remote_player_count(), 1);
+        assert_eq!(module.remote_looks(2), Some(&looks_v1));
+
+        // Drive RemotePlayer #2 through initial dress on copy A, then mid-session model change to model_b.
+        let t0 = Instant::now();
+        let remote = module.remotes.get_mut(&2).expect("remote #2");
+        let copy_a = 0x4000_0010u64;
+        let copy_b = 0x4000_0020u64;
+        assert_eq!(remote.looks.desired_outfit_hash(), looks_v1.outfit_hash);
+        assert!(matches!(
+            remote.looks.poll_action(copy_a, false, t0),
+            RemoteLooksAction::ApplyOutfit {
+                version: 1,
+                outfit_hash: 0x2F68_63DD,
+                item_count: 2
+            }
+        ));
+        remote.looks.on_outfit_applied(true, t0);
+
+        // Model changes from model_a -> model_b: pre-streams, swaps, and re-applies looks v1 onto copy_b.
+        assert_eq!(
+            remote.model_swap.evaluate(model_a, model_b, None, t0),
+            ModelSwapAction::NeedPoll(model_b)
+        );
+        assert_eq!(
+            remote.model_swap.evaluate(
+                model_a,
+                model_b,
+                Some(ModelPoll::Ready(99)),
+                t0 + Duration::from_millis(100)
+            ),
+            ModelSwapAction::SwapNow {
+                from_model: model_a,
+                to_model: model_b
+            }
+        );
+        remote.looks.on_copy_replaced();
+        assert!(matches!(
+            remote.looks.poll_action(copy_b, false, t0 + Duration::from_millis(100)),
+            RemoteLooksAction::ApplyOutfit {
+                version: 1,
+                outfit_hash: 0x2F68_63DD,
+                item_count: 2
+            }
+        ));
+        world::clear();
+    }
+
+    #[test]
+    fn e2e_late_joiner_receives_current_looks_and_live_updates_over_server() {
+        use gottwoapples_mp_proto::{PedLooksItem, PedLooksState};
+
+        world::clear();
+        let port = alloc_e2e_port();
+        let server = start_server(ServerConfig {
+            name: "Looks E2E".into(),
+            host_name: Some("Alice".into()),
+            port,
+            max_players: 8,
+            ping_interval: Duration::from_millis(80),
+            roster_interval: Duration::from_millis(120),
+            ..ServerConfig::default()
+        })
+        .expect("start in-process mp-server");
+
+        let addr = format!("127.0.0.1:{}", server.port());
+        let cfg = NetConfig {
+            ping_interval: Duration::from_millis(80),
+            ..NetConfig::default()
+        };
+        let target = parse_join_target(&addr).expect("parse addr");
+
+        // 1. Alice joins first and sends her PedLooks v1.
+        let alice_net = NetClient::connect(target.clone(), "Alice".into(), cfg.clone(), None, None)
+            .expect("alice connect");
+        let mut alice_driver = SessionDriver::new(SyncRegistry::with_defaults(None), None);
+        alice_driver.attach_direct(Arc::clone(alice_net.queues()), &addr, "Alice", true);
+
+        let rvas = RvaTable::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let mut b = FrameBudget::start_frame();
+            alice_driver.tick(None, 0, &rvas, &mut b, None, Instant::now());
+            if alice_driver.session().is_connected() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(alice_driver.session().is_connected());
+        let alice_id = alice_driver.session().local_player_id;
+
+        let looks_v1 = PedLooksState {
+            version: 1,
+            outfit_hash: 0x2F68_63DD,
+            items: vec![PedLooksItem {
+                item_hash: 0xAA01_0001,
+                var_hash: 0x44E2_1C90,
+                category_hash: 0xBB01_0001,
+            }],
+        };
+        let alice_out = alice_driver.outbound().unwrap().clone();
+        assert!(alice_out.send_reliable_event(EventPayload::PedLooks(looks_v1.clone())));
+        // Give mp-net + server a moment to receive and cache Alice's looks before Bob joins.
+        for _ in 0..10 {
+            let mut b = FrameBudget::start_frame();
+            alice_driver.tick(None, 0, &rvas, &mut b, None, Instant::now());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // 2. Late joiner Bob connects and probes PlayerSyncModule::remote_looks(alice_id).
+        struct LooksProbe {
+            inner: PlayerSyncModule,
+            target_id: u16,
+            seen_looks: Arc<std::sync::Mutex<Option<PedLooksState>>>,
+        }
+        impl SyncModule for LooksProbe {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+            fn on_session_start(&mut self, info: &SessionStartInfo) {
+                self.inner.on_session_start(info);
+            }
+            fn on_session_end(&mut self, reason: &str) {
+                self.inner.on_session_end(reason);
+            }
+            fn on_message(&mut self, msg: &InboundMsg) {
+                self.inner.on_message(msg);
+                *self.seen_looks.lock().unwrap() = self.inner.remote_looks(self.target_id).cloned();
+            }
+            fn on_roster_change(&mut self, change: &RosterChange, roster: &[RosterPlayer]) {
+                self.inner.on_roster_change(change, roster);
+            }
+            fn on_tick(&mut self, ctx: &mut TickCtx<'_>) {
+                self.inner.on_tick(ctx);
+                *self.seen_looks.lock().unwrap() = self.inner.remote_looks(self.target_id).cloned();
+            }
+        }
+
+        let bob_seen = Arc::new(std::sync::Mutex::new(None));
+        let bob_net = NetClient::connect(target, "Bob".into(), cfg, None, None).expect("bob connect");
+        let bob_reg = SyncRegistry::new(
+            vec![Box::new(LooksProbe {
+                inner: PlayerSyncModule::new(None),
+                target_id: alice_id,
+                seen_looks: Arc::clone(&bob_seen),
+            })],
+            None,
+        );
+        let mut bob_driver = SessionDriver::new(bob_reg, None);
+        bob_driver.attach_direct(Arc::clone(bob_net.queues()), &addr, "Bob", false);
+
+        let late_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < late_deadline {
+            let now = Instant::now();
+            let mut b1 = FrameBudget::start_frame();
+            alice_driver.tick(None, 0, &rvas, &mut b1, None, now);
+            let mut b2 = FrameBudget::start_frame();
+            bob_driver.tick(None, 0, &rvas, &mut b2, None, now);
+            if bob_seen.lock().unwrap().as_ref() == Some(&looks_v1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            bob_seen.lock().unwrap().clone(),
+            Some(looks_v1),
+            "late joiner Bob must receive Alice's cached v1 PedLooks"
+        );
+
+        // 3. Alice changes clothes to v2 -> Bob receives v2 live!
+        let looks_v2 = PedLooksState {
+            version: 2,
+            outfit_hash: 0x9999_8888,
+            items: vec![
+                PedLooksItem {
+                    item_hash: 0xCC01_0001,
+                    var_hash: 0xDD01_0001,
+                    category_hash: 0xEE01_0001,
+                },
+                PedLooksItem {
+                    item_hash: 0xCC02_0002,
+                    var_hash: 0,
+                    category_hash: 0xEE02_0002,
+                },
+            ],
+        };
+        assert!(alice_out.send_reliable_event(EventPayload::PedLooks(looks_v2.clone())));
+        let update_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < update_deadline {
+            let now = Instant::now();
+            let mut b1 = FrameBudget::start_frame();
+            alice_driver.tick(None, 0, &rvas, &mut b1, None, now);
+            let mut b2 = FrameBudget::start_frame();
+            bob_driver.tick(None, 0, &rvas, &mut b2, None, now);
+            if bob_seen.lock().unwrap().as_ref() == Some(&looks_v2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            bob_seen.lock().unwrap().clone(),
+            Some(looks_v2),
+            "Bob must receive Alice's live v2 looks update"
+        );
+
+        alice_driver.detach_direct("test end");
+        bob_driver.detach_direct("test end");
+        alice_net.leave();
+        bob_net.leave();
+        let _ = server.stop();
+        world::clear();
     }
 }

@@ -26,6 +26,7 @@
 //!    ensuring remote friends are always served first.
 
 pub mod loco;
+pub mod looks;
 pub mod model_req;
 pub mod rvas;
 pub mod state;
@@ -47,6 +48,15 @@ pub use loco::{
     correction_threshold_m, dist_3d, dist_xy, heading_delta_deg, heading_of, hermite, horizon_m,
     is_copy_animating, lead_point, lead_time_s, lerp_heading_deg, pick_blend,
     prioritize_ped_indices, slerp, soft_converge, speed_xy, sprint_move_rate, target_speed_mps,
+};
+pub use looks::{
+    APPLY_COOLDOWN_TICKS, DressOutcome, DressPlan, EnqueueResult, ITEM_STREAM_TIMEOUT_TICKS,
+    ItemStepOutcome, MAX_ENCODED_LOOKS_BYTES, MAX_LOOKS_ITEMS, MAX_PENDING_GLOBAL,
+    MAX_PENDING_PER_PED, MetaPedItemQueue, MetaPedOps, MissingRvaLogOnce, OutfitApplyResult,
+    PedLooks, WornItem, apply_ped_outfit, check_item_rvas, check_outfit_rvas, check_read_rvas,
+    decode_looks_bytes, encode_looks_bytes, metaped_apply_replace_flag, ped_has_metaped,
+    plan_dress, read_ped_looks, read_ped_outfit_hash, read_worn_items, remove_ped_categories,
+    step_metaped_item_queue,
 };
 pub use model_req::{
     DEFAULT_MAX_INFLIGHT_MODELS, DEFAULT_MODEL_TIMEOUT_MS, ModelBookStats, ModelPoll,
@@ -159,6 +169,10 @@ pub struct CopySpawnOptions {
     /// requested model finishes streaming; if `true`, spawns immediately with
     /// `fallback_model_hash` while keeping the async request running.
     pub allow_fallback_while_loading: bool,
+    /// Optional MetaPed outfit preset hash (`0` = pick a random valid outfit).
+    /// When set, `spawn_player_copy` attempts to dress the copy in this exact
+    /// outfit immediately on spawn instead of flashing a random outfit first.
+    pub initial_outfit_hash: u32,
 }
 
 impl Default for CopySpawnOptions {
@@ -169,6 +183,7 @@ impl Default for CopySpawnOptions {
             invincibility: InvincibilityMode::Full,
             fallback_model_hash: 0,
             allow_fallback_while_loading: false,
+            initial_outfit_hash: 0,
         }
     }
 }
@@ -364,7 +379,7 @@ pub struct DiscreteApplyOutcome {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn read_entity_field<T: Copy>(slab: Option<&PoolSlab>, ent: u64, off: u64) -> Option<T> {
+pub(crate) fn read_entity_field<T: Copy>(slab: Option<&PoolSlab>, ent: u64, off: u64) -> Option<T> {
     let ent_u = ent as usize;
     if ent_u < USER_MIN_ADDR {
         return None;
@@ -1120,6 +1135,20 @@ pub fn reap_model_requests(
     models.reap(now_ms, &mut ops)
 }
 
+/// Non-blocking poll/request for `model_hash` through `models`, allowing callers
+/// (e.g. seamless mid-session model swaps) to pre-stream a new model while keeping
+/// the existing copy visible until [`ModelPoll::Ready`].
+pub fn poll_or_request_ped_model(
+    gt: &GameThread,
+    ctx: &PedContext<'_>,
+    models: &mut ModelRequestBook,
+    model_hash: u64,
+    now_ms: f64,
+) -> ModelPoll {
+    let mut ops = GameModelOps::new(gt, ctx);
+    models.poll_or_request(model_hash, now_ms, &mut ops)
+}
+
 /// Releases every outstanding ped model streaming token on session teardown.
 pub fn release_all_model_requests(
     gt: &GameThread,
@@ -1254,7 +1283,7 @@ pub fn spawn_player_copy(
     }
     // Story characters (the player models) have no default clothes: without an outfit the copy
     // exists but is never drawn (Gate 2: players invisible to each other). Same as the trainer.
-    dress_metaped(gt, ctx, new_ped);
+    dress_metaped(gt, ctx, new_ped, opts.initial_outfit_hash);
     let fn_reset_alpha = resolve_rva(
         ctx.rvas,
         "reset_entity_alpha",
@@ -1322,63 +1351,9 @@ struct MetaPedOutfitHandle {
 #[derive(Clone, Copy, Default)]
 struct AlignedZero32([u64; 4]);
 
-/// First outfit for `metaped_key` in `g_MetaPedOutfitStore` (selectable first), as the trainer's
-/// `first_metaped_outfit_for_key`.
-fn first_metaped_outfit_for_key(ctx: &PedContext<'_>, metaped_key: u32) -> Option<u32> {
-    let store_rva = ctx.rvas.get("meta_ped_outfit_store")?;
-    if metaped_key == 0 {
-        return None;
-    }
-    let store = veh_read::<u64>((ctx.base + store_rva) as usize)?;
-    if (store as usize) < USER_MIN_ADDR {
-        return None;
-    }
-    let cap = veh_read::<u32>(store as usize)?;
-    let buckets = veh_read::<u64>((store + 0x08) as usize)?;
-    if cap == 0 || !cap.is_power_of_two() || cap > 65_536 || (buckets as usize) < USER_MIN_ADDR {
-        return None;
-    }
-    let mask = cap - 1;
-    let mut idx = metaped_key & mask;
-    let mut bucket = None;
-    for _ in 0..cap.min(4096) {
-        let b = buckets + u64::from(idx) * 0x18;
-        let k = veh_read::<u32>(b as usize)?;
-        if k == 0 {
-            break;
-        }
-        if k == metaped_key {
-            bucket = Some(b);
-            break;
-        }
-        idx = (idx + 1) & mask;
-    }
-    let b = bucket?;
-    let count = veh_read::<u32>((b + 0x0c) as usize)?;
-    let arr = veh_read::<u64>((b + 0x10) as usize)?;
-    if count == 0 || (arr as usize) < USER_MIN_ADDR {
-        return None;
-    }
-    let mut fallback = None;
-    for k in 0..count.min(128) {
-        let entry = arr + u64::from(k) * 0x20;
-        let Some(oh) = veh_read::<u32>(entry as usize) else {
-            break;
-        };
-        if oh == 0 {
-            continue;
-        }
-        if veh_read::<u8>((entry + 0x18) as usize).unwrap_or(0) != 0 {
-            return Some(oh);
-        }
-        fallback.get_or_insert(oh);
-    }
-    fallback
-}
-
-/// Puts a random valid outfit on a freshly created MetaPed copy (port of the trainer's
-/// `apply_metaped_outfit_for_ped(.., 0)` for non-local peds). No-op for non-MetaPeds (animals).
-fn dress_metaped(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
+/// Puts `preferred_outfit` (or a random valid outfit if `0` or not found for this model) on a
+/// freshly created MetaPed copy. No-op for non-MetaPeds (animals).
+fn dress_metaped(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64, preferred_outfit: u32) {
     if ctx.base == 0 || (ped as usize) < USER_MIN_ADDR {
         return;
     }
@@ -1409,7 +1384,17 @@ fn dress_metaped(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
     };
 
     let mut oh = MetaPedOutfitHandle::default();
-    if let Some(pick) = ctx.rvas.get("pick_random_metaped_outfit") {
+    if preferred_outfit != 0
+        && let Some(lookup) = ctx.rvas.get("lookup_metaped_outfit")
+    {
+        // SAFETY: verified `LookupMetaPedOutfit(&mut handle12, u32 model_id, u32 outfit_hash)`.
+        let f: extern "system" fn(*mut MetaPedOutfitHandle, u32, u32) -> *mut MetaPedOutfitHandle =
+            unsafe { core::mem::transmute((ctx.base + lookup) as usize) };
+        f(&mut oh, model_id, preferred_outfit);
+    }
+    if oh.outfit_hash == 0
+        && let Some(pick) = ctx.rvas.get("pick_random_metaped_outfit")
+    {
         // SAFETY: verified `PickRandomMetaPedOutfit(&mut handle12, u32 model_id, *const u8 filter=null)`.
         let f: extern "system" fn(*mut MetaPedOutfitHandle, u32, *const u8) -> *mut MetaPedOutfitHandle =
             unsafe { core::mem::transmute((ctx.base + pick) as usize) };
@@ -1418,7 +1403,7 @@ fn dress_metaped(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
     if oh.outfit_hash == 0
         && let Some(lookup) = ctx.rvas.get("lookup_metaped_outfit")
         && let Some(mp_key) = veh_read::<u32>((model_info + 0x21c) as usize)
-        && let Some(store_oh) = first_metaped_outfit_for_key(ctx, mp_key)
+        && let Some(store_oh) = looks::first_metaped_outfit_for_key(ctx, mp_key)
     {
         // SAFETY: verified `LookupMetaPedOutfit(&mut handle12, u32 model_id, u32 outfit_hash)`.
         let f: extern "system" fn(*mut MetaPedOutfitHandle, u32, u32) -> *mut MetaPedOutfitHandle =

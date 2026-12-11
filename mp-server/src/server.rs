@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use gottwoapples_mp_proto::{
     Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, EventPayload, Header, Hello,
     InfoRequest, InfoResponse, MAX_REASON_BYTES, MP_VERSION, PROTO_VERSION, Packet, PacketType,
-    Payload, Ping, PlayerState, PlayerStateMsg, Pong, Refuse, RefuseReason, ReliableChannel,
-    ReliableEventsMsg, VehicleState, Welcome, WorldState, seq_newer, version_mismatch_message,
+    Payload, PedLooksState, Ping, PlayerState, PlayerStateMsg, Pong, Refuse, RefuseReason,
+    ReliableChannel, ReliableEventsMsg, VehicleState, Welcome, WorldState, caps, seq_newer,
+    version_mismatch_message,
 };
 
 use crate::config::{Config, sanitize_player_name, truncate_utf8};
@@ -58,6 +59,8 @@ pub struct Client {
     pub last_player_seq: Option<u16>,
     pub last_vehicle_seq: HashMap<u32, u16>,
     pub last_state: Option<PlayerState>,
+    /// Latest versioned [`PedLooksState`] received from this client, replayed to late joiners.
+    pub last_looks: Option<PedLooksState>,
     pub reliable: ReliableChannel,
     pub needs_reliable_ack: bool,
     /// Smoothed round-trip time in milliseconds (`0` until first sample).
@@ -466,6 +469,11 @@ impl Server {
 
         let existing_players: Vec<(u16, String)> =
             self.clients.iter().map(|c| (c.id, c.name.clone())).collect();
+        let existing_looks: Vec<(u16, PedLooksState)> = self
+            .clients
+            .iter()
+            .filter_map(|c| c.last_looks.clone().map(|l| (c.id, l)))
+            .collect();
 
         self.clients.push(Client {
             id,
@@ -479,6 +487,7 @@ impl Server {
             last_player_seq: None,
             last_vehicle_seq: HashMap::new(),
             last_state: None,
+            last_looks: None,
             reliable,
             needs_reliable_ack: false,
             ping_ms: 0,
@@ -534,6 +543,14 @@ impl Server {
                 .reliable
                 .enqueue(host_id, EventPayload::World(world));
             flush_new = true;
+        }
+        if (negotiated_caps & caps::PED_LOOKS) != 0 {
+            for (pid, looks) in existing_looks {
+                self.clients[new_idx]
+                    .reliable
+                    .enqueue(pid, EventPayload::PedLooks(looks));
+                flush_new = true;
+            }
         }
         if flush_new {
             out.extend(self.flush_reliable_for(new_idx, now));
@@ -814,6 +831,17 @@ impl Server {
         let mut out = Vec::new();
 
         if !delivered.is_empty() {
+            for ev in &delivered {
+                if let EventPayload::PedLooks(ref looks) = ev.payload {
+                    let should_update = self.clients[idx]
+                        .last_looks
+                        .as_ref()
+                        .is_none_or(|prev| looks.version >= prev.version);
+                    if should_update {
+                        self.clients[idx].last_looks = Some(looks.clone());
+                    }
+                }
+            }
             if self.host_player_id() == Some(sender_id) {
                 for ev in &delivered {
                     if let EventPayload::World(world) = ev.payload {
@@ -825,12 +853,22 @@ impl Server {
                 if self.clients[i].id == sender_id {
                     continue;
                 }
+                let mut enqueued_any = false;
                 for ev in &delivered {
+                    if matches!(ev.payload, EventPayload::PedLooks(_))
+                        && (self.clients[i].caps & caps::PED_LOOKS) == 0
+                    {
+                        // Do not send tag 14 to legacy 1.0.1 clients that did not negotiate PED_LOOKS.
+                        continue;
+                    }
                     // Stamp authoritative non-zero sender_id; per-recipient ReliableChannel
                     // assigns monotonic per-sender event_seq starting at 0 for each recipient.
                     self.clients[i].reliable.enqueue(sender_id, ev.payload.clone());
+                    enqueued_any = true;
                 }
-                out.extend(self.flush_reliable_for(i, now));
+                if enqueued_any {
+                    out.extend(self.flush_reliable_for(i, now));
+                }
             }
         }
 
@@ -1514,5 +1552,189 @@ mod tests {
             .flatten()
             .any(|ev| matches!(ev.payload, EventPayload::World(_)));
         assert!(!g3_has_world, "stale host World must not be sent after host leaves");
+    }
+
+    #[test]
+    fn ped_looks_relays_caches_for_late_joiners_and_skips_legacy_1_0_1_clients() {
+        use gottwoapples_mp_proto::{PedLooksItem, PedLooksState, ReliableEvent};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        // Alice (modern) and LegacyBob (1.0.1 caps without PED_LOOKS) join.
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        let legacy_caps = caps::ALL_V3 & !caps::PED_LOOKS;
+        let legacy_hello = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 2,
+                mp_version: "1.0.1".into(),
+                player_name: "LegacyBob".into(),
+                caps: legacy_caps,
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &legacy_hello, t0 + Duration::from_millis(5));
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "ModernCarol"), t0 + Duration::from_millis(10));
+
+        let alice_id = srv.clients[0].id;
+
+        let looks_v1 = PedLooksState {
+            version: 1,
+            outfit_hash: 0x2F68_63DD,
+            items: vec![PedLooksItem {
+                item_hash: 0x1111_2222,
+                var_hash: 0x44E2_1C90,
+                category_hash: 0xAAAA_BBBB,
+            }],
+        };
+        let looks_v2 = PedLooksState {
+            version: 2,
+            outfit_hash: 0xABCD_0002,
+            items: vec![
+                PedLooksItem {
+                    item_hash: 0x3333_4444,
+                    var_hash: 0x5555_6666,
+                    category_hash: 0x7777_8888,
+                },
+            ],
+        };
+
+        let send_looks = |seq: u16, ev_seq: u16, looks: PedLooksState| {
+            Packet::new(
+                seq,
+                0,
+                0,
+                100 + u32::from(seq),
+                Payload::ReliableEvents(ReliableEventsMsg {
+                    events: vec![ReliableEvent {
+                        event_seq: ev_seq,
+                        sender_id: 0, // server must stamp authoritative sender_id
+                        payload: EventPayload::PedLooks(looks),
+                    }],
+                }),
+            )
+            .encode()
+            .unwrap()
+        };
+
+        // Alice sends v1 -> Carol receives it verbatim with sender_id == alice_id; LegacyBob does NOT.
+        let out1 = srv.on_datagram(
+            addr(1),
+            &send_looks(2, 0, looks_v1.clone()),
+            t0 + Duration::from_millis(20),
+        );
+        let carol_evs: Vec<_> = decode_for(&out1, addr(3))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(carol_evs.len(), 1);
+        assert_eq!(carol_evs[0].sender_id, alice_id);
+        assert_eq!(carol_evs[0].payload, EventPayload::PedLooks(looks_v1.clone()));
+
+        let legacy_bob_has_looks = decode_for(&out1, addr(2))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::PedLooks(_)));
+        assert!(!legacy_bob_has_looks, "1.0.1 client must never receive PedLooks tag 14");
+
+        // Alice sends v2, then a stale v1 -> cache keeps v2.
+        let _ = srv.on_datagram(
+            addr(1),
+            &send_looks(3, 1, looks_v2.clone()),
+            t0 + Duration::from_millis(30),
+        );
+        let _ = srv.on_datagram(
+            addr(1),
+            &send_looks(4, 2, looks_v1),
+            t0 + Duration::from_millis(40),
+        );
+
+        // Late joiner Dave (modern) joins and receives Alice's cached v2 AFTER PlayerJoined.
+        let out_dave = srv.on_datagram(addr(4), &hello_bytes(4, "Dave"), t0 + Duration::from_millis(50));
+        let dave_evs: Vec<_> = decode_for(&out_dave, addr(4))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let join_idx = dave_evs
+            .iter()
+            .position(|ev| {
+                decode_session_event(ev)
+                    == Some(SessionEvent::PlayerJoined {
+                        player_id: alice_id,
+                        name: "Alice".into(),
+                    })
+            })
+            .expect("late joiner must receive Alice PlayerJoined");
+        let looks_idx = dave_evs
+            .iter()
+            .position(|ev| ev.payload == EventPayload::PedLooks(looks_v2.clone()))
+            .expect("late joiner must receive Alice's cached v2 PedLooks");
+        assert_eq!(dave_evs[looks_idx].sender_id, alice_id);
+        assert!(join_idx < looks_idx, "PlayerJoined must precede cached PedLooks");
+
+        // Legacy 1.0.1 late joiner Eve does NOT receive cached PedLooks.
+        let legacy_eve = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 5,
+                mp_version: "1.0.1".into(),
+                player_name: "LegacyEve".into(),
+                caps: legacy_caps,
+            }),
+        )
+        .encode()
+        .unwrap();
+        let out_eve = srv.on_datagram(addr(5), &legacy_eve, t0 + Duration::from_millis(60));
+        let eve_has_looks = decode_for(&out_eve, addr(5))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::PedLooks(_)));
+        assert!(!eve_has_looks, "1.0.1 late joiner must not receive cached PedLooks");
+
+        // After Alice leaves, a new joiner Frank must not receive Alice's old looks.
+        let bye_alice = Packet::new(
+            5,
+            0,
+            0,
+            150,
+            Payload::Bye(Bye { reason: ByeReason::Leaving, session_token: 0 }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &bye_alice, t0 + Duration::from_millis(70));
+        let out_frank = srv.on_datagram(addr(6), &hello_bytes(6, "Frank"), t0 + Duration::from_millis(80));
+        let frank_has_alice_looks = decode_for(&out_frank, addr(6))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| ev.sender_id == alice_id && matches!(ev.payload, EventPayload::PedLooks(_)));
+        assert!(!frank_has_alice_looks, "departed player's cached looks must be dropped");
     }
 }

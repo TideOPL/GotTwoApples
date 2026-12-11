@@ -470,6 +470,22 @@ fn all_reliable_event_types_roundtrip() {
             weather: 7,
             flags: wflag::APPLY_TIME | wflag::APPLY_WEATHER,
         }),
+        EventPayload::PedLooks(PedLooksState {
+            version: 3,
+            outfit_hash: 0x2F68_63DD,
+            items: vec![
+                PedLooksItem {
+                    item_hash: 0x1111_AAAA,
+                    var_hash: 0x44E2_1C90,
+                    category_hash: 0xABCD_0001,
+                },
+                PedLooksItem {
+                    item_hash: 0x2222_BBBB,
+                    var_hash: 0,
+                    category_hash: 0xABCD_0002,
+                },
+            ],
+        }),
     ];
 
     for (i, payload) in all_payloads.into_iter().enumerate() {
@@ -667,6 +683,28 @@ fn max_packet_sizes_never_exceed_1200_bytes() {
             event_seq: 1,
             sender_id: 1,
             payload: EventPayload::Chat { text: "C".repeat(MAX_CHAT_BYTES) },
+        }],
+    }));
+    assert!(raw.len() <= MAX_PACKET_SIZE);
+
+    // Worst-case PedLooks event (MAX_PED_LOOKS_ITEMS = 48)
+    let max_looks = PedLooksState {
+        version: u32::MAX,
+        outfit_hash: 0xCAFE_BABE,
+        items: (1..=MAX_PED_LOOKS_ITEMS as u32)
+            .map(|i| PedLooksItem {
+                item_hash: 0x1000 + i,
+                var_hash: 0x2000 + i,
+                category_hash: 0x3000 + i,
+            })
+            .collect(),
+    };
+    assert_eq!(max_looks.payload_size(), MAX_PED_LOOKS_BYTES);
+    let raw = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+        events: vec![ReliableEvent {
+            event_seq: 2,
+            sender_id: 1,
+            payload: EventPayload::PedLooks(max_looks),
         }],
     }));
     assert!(raw.len() <= MAX_PACKET_SIZE);
@@ -1145,4 +1183,98 @@ fn randomized_bytes_never_panic() {
         }
         let _ = Packet::decode(&buf);
     }
+}
+
+#[test]
+fn ped_looks_caps_clamping_and_unknown_future_events() {
+    // 1. Over-cap PedLooksState is rejected on encode and decode, and clamped() enforces the cap.
+    let over_cap = PedLooksState {
+        version: 7,
+        outfit_hash: 0x1234_5678,
+        items: (0..=(MAX_PED_LOOKS_ITEMS as u32 + 5))
+            .map(|i| PedLooksItem {
+                item_hash: i, // includes 0 which clamped() drops
+                var_hash: i * 2,
+                category_hash: i * 3,
+            })
+            .collect(),
+    };
+    let pkt_over = Packet::new(
+        1,
+        0,
+        0,
+        0,
+        Payload::ReliableEvents(ReliableEventsMsg {
+            events: vec![ReliableEvent {
+                event_seq: 0,
+                sender_id: 2,
+                payload: EventPayload::PedLooks(over_cap.clone()),
+            }],
+        }),
+    );
+    assert_eq!(
+        pkt_over.encode().unwrap_err(),
+        EncodeError::TooManyItems { count: over_cap.items.len(), max: MAX_PED_LOOKS_ITEMS }
+    );
+
+    let clamped = over_cap.clamped();
+    assert_eq!(clamped.items.len(), MAX_PED_LOOKS_ITEMS);
+    assert!(clamped.items.iter().all(|it| it.item_hash != 0));
+    let raw_clamped = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+        events: vec![ReliableEvent {
+            event_seq: 0,
+            sender_id: 2,
+            payload: EventPayload::PedLooks(clamped),
+        }],
+    }));
+    assert!(raw_clamped.len() <= MAX_PACKET_SIZE);
+
+    // Crafted datagram claiming MAX_PED_LOOKS_ITEMS + 1 items fails decode cleanly.
+    let mut bad_count = raw_clamped.clone();
+    // Offset: HEADER_SIZE(18) + n_events(1) + event_seq(2) + sender_id(2) + tag(1) + version(4) + outfit(4) = 32
+    bad_count[HEADER_SIZE + 14] = (MAX_PED_LOOKS_ITEMS + 1) as u8;
+    assert!(matches!(Packet::decode(&bad_count), Err(DecodeError::Malformed(_))));
+
+    // 2. Capability bit PED_LOOKS is distinct from 1.0.1 bits (0..=5) and present in ALL_V3.
+    let legacy_1_0_1_caps = caps::RELIABLE_EVENTS
+        | caps::TRAFFIC_REGISTRY
+        | caps::AIRCRAFT_SYNC
+        | caps::VEHICLE_RADIO
+        | caps::CHAT
+        | caps::WORLD_SYNC;
+    assert_eq!(legacy_1_0_1_caps & caps::PED_LOOKS, 0);
+    assert_ne!(caps::ALL_V3 & caps::PED_LOOKS, 0);
+
+    // 3. Unknown future reliable event tag (>= 15) decodes cleanly as EventPayload::Unknown
+    //    when single or trailing, and round-trips through ReliableChannel without stalling.
+    let unknown_ev = ReliableEvent {
+        event_seq: 0,
+        sender_id: 5,
+        payload: EventPayload::Unknown { tag: 99, data: vec![0xDE, 0xAD, 0xBE, 0xEF] },
+    };
+    let raw_unk = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+        events: vec![unknown_ev.clone()],
+    }));
+    let decoded = Packet::decode(&raw_unk).expect("unknown event must decode");
+    let Payload::ReliableEvents(msg) = decoded.payload else {
+        panic!("expected ReliableEvents");
+    };
+    let mut rx = ReliableChannel::new();
+    let delivered = rx.on_receive(&decoded.header, &msg.events, 100);
+    assert_eq!(delivered, vec![unknown_ev]);
+
+    // Known event followed by trailing unknown event in the same packet both decode cleanly.
+    let pair = vec![
+        ReliableEvent {
+            event_seq: 1,
+            sender_id: 5,
+            payload: EventPayload::Chat { text: "hello".into() },
+        },
+        ReliableEvent {
+            event_seq: 2,
+            sender_id: 5,
+            payload: EventPayload::Unknown { tag: 200, data: vec![1, 2, 3] },
+        },
+    ];
+    let _ = roundtrip(Payload::ReliableEvents(ReliableEventsMsg { events: pair }));
 }

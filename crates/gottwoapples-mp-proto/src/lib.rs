@@ -52,8 +52,9 @@ pub use conn::{
     Welcome,
 };
 pub use events::{
-    EventPayload, INITIAL_RTO_MS, MAX_CHAT_BYTES, MAX_EVENTS_PER_PACKET, MAX_REORDER_WINDOW,
-    MAX_RTO_MS, MAX_WEAPON_FIRE_BATCH, MIN_RTO_MS, ReliableChannel, ReliableEvent,
+    EventPayload, INITIAL_RTO_MS, MAX_CHAT_BYTES, MAX_EVENTS_PER_PACKET, MAX_PED_LOOKS_BYTES,
+    MAX_PED_LOOKS_ITEMS, MAX_REORDER_WINDOW, MAX_RTO_MS, MAX_UNKNOWN_EVENT_BYTES,
+    MAX_WEAPON_FIRE_BATCH, MIN_RTO_MS, PedLooksItem, PedLooksState, ReliableChannel, ReliableEvent,
     ReliableEventsMsg, WeaponFireEntry, WorldState, anim, is_seq_acked, wflag,
 };
 pub use math::{
@@ -125,9 +126,16 @@ pub mod caps {
     pub const CHAT: u32 = 1 << 4;
     /// Authoritative world time/weather sync over the reliable channel.
     pub const WORLD_SYNC: u32 = 1 << 5;
-    /// All capabilities supported by MP 1.0.0 (protocol v3).
-    pub const ALL_V3: u32 =
-        RELIABLE_EVENTS | TRAFFIC_REGISTRY | AIRCRAFT_SYNC | VEHICLE_RADIO | CHAT | WORLD_SYNC;
+    /// Real-time player MetaPed outfit & clothing sync over the reliable channel.
+    pub const PED_LOOKS: u32 = 1 << 6;
+    /// All capabilities supported by MP v3 (backward-compatible with 1.0.1 via capability bits).
+    pub const ALL_V3: u32 = RELIABLE_EVENTS
+        | TRAFFIC_REGISTRY
+        | AIRCRAFT_SYNC
+        | VEHICLE_RADIO
+        | CHAT
+        | WORLD_SYNC
+        | PED_LOOKS;
 }
 
 /// Returns `true` if wrapping 16-bit sequence `a` is strictly newer than `b`.
