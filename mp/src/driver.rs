@@ -71,10 +71,32 @@ pub enum GameCommand {
     },
     /// `/time`: print the current game time.
     ShowTime,
-    /// `/weather`: print the current weather ID.
+    /// `/weather`: print the current weather.
     ShowWeather,
+    /// `/weather <name>` (host/OP): find the name in our weather table and ask the server to set
+    /// that weather ID.
+    SetWeatherNamed {
+        name: String,
+    },
     /// `/tp @a` with no player: read our waypoint and ask the server to move everyone there.
     TeleportAllToWaypoint,
+}
+
+/// `"Rain (36)"`, or `"weather 15"` when the type isn't a known name.
+fn describe_weather_short(id: i32, hash: Option<u32>) -> String {
+    match hash.and_then(gottwoapples_game::weather_names::label_for_hash) {
+        Some(label) => format!("{label} ({id})"),
+        None => format!("weather {id}"),
+    }
+}
+
+/// The `/weather` readout: name, ID and the keyword to type for it.
+fn describe_weather(id: i32, hash: Option<u32>) -> String {
+    let what = describe_weather_short(id, hash);
+    match hash.and_then(gottwoapples_game::weather_names::keyword_for_hash) {
+        Some(k) => format!("Current weather: {what} \u{2014} /weather {k}."),
+        None => format!("Current weather: {what}."),
+    }
 }
 
 /// Most queued game commands kept at once (extra ones are dropped).
@@ -818,12 +840,50 @@ impl SessionDriver {
                 }
             }
             GameCommand::ShowWeather => {
-                match game
-                    .filter(|_| world_ready)
-                    .and_then(|gt| gottwoapples_game::env::read_weather(gt, title_base, rvas))
-                {
-                    Some(w) => say(&format!("Current weather ID: {w}.")),
-                    None => say("Cannot read the weather right now."),
+                let Some(gt) = game.filter(|_| world_ready) else {
+                    say("Cannot read the weather right now.");
+                    return;
+                };
+                let Some(w) = gottwoapples_game::env::read_weather(gt, title_base, rvas) else {
+                    say("Cannot read the weather right now.");
+                    return;
+                };
+                let hash = gottwoapples_game::env::read_weather_type_hashes(gt, title_base, rvas)
+                    .and_then(|t| t.get(w as usize).copied());
+                say(&describe_weather(w, hash));
+            }
+            GameCommand::SetWeatherNamed { name } => {
+                let Some(gt) = game.filter(|_| world_ready) else {
+                    say("Cannot read the weather list right now (game world not ready).");
+                    return;
+                };
+                let Some(table) =
+                    gottwoapples_game::env::read_weather_type_hashes(gt, title_base, rvas)
+                else {
+                    say("Cannot read the game's weather list; use /weather <17-167> instead.");
+                    return;
+                };
+                let Some(id) =
+                    gottwoapples_game::weather_names::resolve_weather_id(&table, &name)
+                else {
+                    say(&format!(
+                        "No weather called '{name}'. Press Tab after /weather for names."
+                    ));
+                    return;
+                };
+                if let Some(log) = &self.logger {
+                    log.info(format!("/weather {name} -> ID {id}"));
+                }
+                let sent = self.outbound.as_ref().is_some_and(|o| {
+                    o.send_reliable_event(gottwoapples_mp_proto::EventPayload::Admin(
+                        gottwoapples_mp_proto::AdminCommand::SetWeather { weather: id },
+                    ))
+                });
+                if sent {
+                    let what = describe_weather_short(id, table.get(id as usize).copied());
+                    say(&format!("Setting the weather to {what}."));
+                } else {
+                    say("Could not send the command (not connected).");
                 }
             }
         }
@@ -1009,5 +1069,27 @@ impl Drop for SessionDriver {
         if self.registry.is_session_active() {
             self.registry.on_session_end("Driver stopped");
         }
+    }
+}
+
+#[cfg(test)]
+mod weather_text_tests {
+    use gottwoapples_game::weather_names::joaat_lower;
+
+    #[test]
+    fn weather_readout_names_the_weather() {
+        assert_eq!(
+            super::describe_weather(36, Some(joaat_lower("am_rain"))),
+            "Current weather: Rain (36) \u{2014} /weather rain."
+        );
+        assert_eq!(
+            super::describe_weather(61, Some(joaat_lower("am_shower_w"))),
+            "Current weather: Showers (winter) (61)."
+        );
+        assert_eq!(
+            super::describe_weather(15, Some(0xA528_5968)),
+            "Current weather: weather 15."
+        );
+        assert_eq!(super::describe_weather_short(44, None), "weather 44");
     }
 }

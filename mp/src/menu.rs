@@ -1405,6 +1405,14 @@ impl MpMenuController {
                     }));
                 }
             }
+            C::SetWeatherNamed { name } => {
+                // The name is matched against our game's weather table on the game thread, then
+                // sent as an ID (every player runs the same game build).
+                if self.admin_ready(false, now) {
+                    fx.session_action =
+                        Some(MenuSessionAction::Game(GameCommand::SetWeatherNamed { name }));
+                }
+            }
             C::UsageError { usage } => say(&usage),
             C::Unknown { command } => say(&format!(
                 "Unknown command '{command}'. Type /help for available commands."
@@ -3524,6 +3532,12 @@ mod tests {
             Some(MenuSessionAction::Admin(AdminCommand::SetTime {
                 hour: 6,
                 minute: 30
+            }))
+        );
+        assert_eq!(
+            submit(&mut ctrl, "/weather Rain").session_action,
+            Some(MenuSessionAction::Game(GameCommand::SetWeatherNamed {
+                name: "rain".into()
             }))
         );
         assert_eq!(

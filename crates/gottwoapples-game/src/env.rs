@@ -171,6 +171,39 @@ pub fn read_weather(_gt: &GameThread, title_base: u64, rvas: &RvaTable) -> Optio
     (count > 0 && next >= 0 && (next as u32) < count).then_some(next)
 }
 
+/// Offset of the weather type array pointer inside `g_Weather` (`rvas.json`
+/// `weather_types_ptr_off`), and the size of one weather type entry.
+const DEFAULT_WEATHER_TYPES_PTR_OFF: u64 = 0x38;
+const WEATHER_TYPE_STRIDE: usize = 0x38;
+/// More weather types than this means the table pointer is wrong.
+const MAX_WEATHER_TYPES: u32 = 512;
+
+/// Reads the name hash of every weather type in `g_Weather`, in ID order (the first `u32` of
+/// each `0x38`-byte entry is the lowercase joaat hash of the type's name). Match them with
+/// [`crate::weather_names`].
+pub fn read_weather_type_hashes(
+    _gt: &GameThread,
+    title_base: u64,
+    rvas: &RvaTable,
+) -> Option<Vec<u32>> {
+    let ws_rva = lookup_rva(rvas, "weather_struct", rvas.weather_struct)?;
+    let wb = resolve_addr(title_base, ws_rva)?;
+    let ptr_off = rvas
+        .get("weather_types_ptr_off")
+        .unwrap_or(DEFAULT_WEATHER_TYPES_PTR_OFF) as usize;
+    let count = veh_read::<u32>(wb)?;
+    if count == 0 || count > MAX_WEATHER_TYPES {
+        return None;
+    }
+    let arr = veh_read::<u64>(wb.checked_add(ptr_off)?)?;
+    if arr < USER_MIN_ADDR as u64 {
+        return None;
+    }
+    (0..count as usize)
+        .map(|i| veh_read::<u32>((arr as usize).checked_add(i * WEATHER_TYPE_STRIDE)?))
+        .collect()
+}
+
 fn call_weather_set_lock(title_base: u64, rvas: &RvaTable, lock: bool) -> bool {
     if let Some(lock_rva) = rvas.get("weather_set_lock")
         && let Some(addr) = resolve_addr(title_base, lock_rva)

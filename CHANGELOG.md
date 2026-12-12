@@ -17,12 +17,12 @@ All notable updates to **GotTwoApples MP** (standalone multiplayer mod `GotTwoAp
   - `/list`: shows the players, e.g. `Players (3/8): Tide (host), Andy (OP), Lucia`.
   - `/tp`: teleports you to your map waypoint.
   - `/tp <player>`: teleports you to that player.
-  - `/time` and `/weather`: show the current time and weather ID.
+  - `/time` and `/weather`: show the current time and weather, e.g. `Current weather: Rain (36) — /weather rain`.
 - **Host & OP Commands:**
   - `/tp <player> <player>`: moves the first player to the second.
   - `/tp @a [player]`: moves everyone to that player, or to your waypoint. `all` and `*` work the same as `@a`, for keyboards where `@` is awkward.
   - `/time set <day|noon|night|midnight|HH:MM>`
-  - `/weather <thunder|reset|17-167>`
+  - `/weather <name|reset|17-167>`: names include `clear`, `sunny`, `cloudy`, `overcast`, `fog`, `thickfog`, `seafog`, `haze`, `drizzle`, `showers`, `rain`, `heavyrain`, `thunder`, `lightning`, `thunderstorm`, `tropicalstorm`, `hurricane`, `hail` and `sandstorm` (Tab lists them all). Seasonal and mission weathers work by their game name, e.g. `/weather shower_w`.
   - `/kick <player> [reason]`: the host and yourself can't be kicked.
 - **Operators:**
   - The host can give players OP with `/op <player>` and remove it with `/deop <player>`. A dedicated server's console has `op` and `deop` too.
@@ -43,12 +43,15 @@ All notable updates to **GotTwoApples MP** (standalone multiplayer mod `GotTwoAp
   - 1440p and 4K text used to be the 18 px font stretched up, which looked soft. 1080p text is unchanged.
   - The glyph atlas grows from `256 × 128` (32 KiB) to `1024 × 512` (512 KiB).
 
+#### Named Weathers (`crates/gottwoapples-game`, `mp`)
+- **167 of the game's 168 weather types named:** matched by name hash between the game's live weather table and Kerosene's weather list (see `docs/research/weather-types.md`).
+- **Looked Up at Run Time:** `/weather <name>` finds the name in the game's own weather table, so it keeps working if a game update moves the IDs.
+
 #### Version
 - `MP_VERSION` is now **1.0.2**. 1.0.1 and 1.0.2 players can still join each other's games, but older clients don't get the new commands.
 
 ### Known Issues
 
-- **Weather Names:** `/weather clear` and `/weather rain` aren't mapped to weather IDs yet; use a number (`17`–`167`) or `thunder`.
 - **Waypoints Without a Height:** If a waypoint has no ground height of its own, the teleport falls back to the rough world height estimate, so a high landing is still possible.
 - **ViceHook Console on UK Keyboards:** With Kerosene loaded, the `'` / `@` key also opens the ViceHook console (its console key can't be changed). Use `/tp all` instead of `/tp @a`, or switch Windows to the US keyboard layout while playing.
 

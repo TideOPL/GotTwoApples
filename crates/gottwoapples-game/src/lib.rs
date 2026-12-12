@@ -32,3 +32,4 @@ pub mod population;
 pub mod rva;
 pub mod vehicle;
 pub mod waypoint;
+pub mod weather_names;

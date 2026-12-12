@@ -62,7 +62,7 @@ pub const CHAT_COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         usage: "/time \u{00B7} /weather",
-        description: "show the time or weather ID",
+        description: "show the time or weather",
         access: CommandAccess::Everyone,
     },
     CommandInfo {
@@ -76,7 +76,7 @@ pub const CHAT_COMMANDS: &[CommandInfo] = &[
         access: CommandAccess::Admin,
     },
     CommandInfo {
-        usage: "/weather <thunder|reset|17-167>",
+        usage: "/weather <name|reset|17-167>",
         description: "",
         access: CommandAccess::Admin,
     },
@@ -113,11 +113,6 @@ pub const TIME_PRESETS: &[(&str, (u8, u8))] = &[
     ("midnight", (0, 0)),
 ];
 
-/// Named weathers for `/weather`. `None` means the game's ID for it isn't known yet; use
-/// `/weather <ID>` (about 17–167) and fill the confirmed ID in here.
-pub const WEATHER_PRESETS: &[(&str, Option<i32>)] =
-    &[("clear", None), ("rain", None), ("thunder", Some(44))];
-
 /// Lowest and highest weather IDs accepted by `/weather <ID>` (live composite weathers).
 pub const WEATHER_ID_RANGE: (i32, i32) = (17, 167);
 
@@ -147,10 +142,12 @@ pub enum ChatCommand {
     ShowTime,
     /// `/time set <...>` (host/OP).
     SetTime { hour: u8, minute: u8 },
-    /// `/weather` — show the current weather ID.
+    /// `/weather` — show the current weather.
     ShowWeather,
-    /// `/weather <...>` (host/OP); `-1` restores the natural cycle.
+    /// `/weather <ID|reset>` (host/OP); `-1` restores the natural cycle.
     SetWeather { weather: i32 },
+    /// `/weather <name>` (host/OP): looked up in the game's weather table before sending.
+    SetWeatherNamed { name: String },
     /// A known command with bad or missing arguments.
     UsageError { usage: String },
     /// Unrecognized `/...` command name.
@@ -203,23 +200,26 @@ pub enum WeatherValue {
     Id(i32),
     /// Back to the natural weather cycle.
     Reset,
-    /// A known name whose game ID hasn't been confirmed yet.
-    Unmapped(&'static str),
+    /// A weather name (a keyword such as `rain`, or a type name such as `am_shower_w`), matched
+    /// against the game's weather table when the command runs.
+    Named(String),
 }
 
-/// Parses `reset`, a weather ID, or a [`WEATHER_PRESETS`] name.
+/// Parses `reset`, a weather ID, or a weather name.
 pub fn parse_weather_value(raw: &str) -> Option<WeatherValue> {
     let v = raw.trim().to_ascii_lowercase();
     if matches!(v.as_str(), "reset" | "natural" | "normal" | "auto") {
         return Some(WeatherValue::Reset);
     }
-    if let Some(&(name, id)) = WEATHER_PRESETS.iter().find(|(n, _)| *n == v) {
-        return Some(id.map_or(WeatherValue::Unmapped(name), WeatherValue::Id));
+    if let Ok(id) = v.parse::<i32>() {
+        return (WEATHER_ID_RANGE.0..=WEATHER_ID_RANGE.1)
+            .contains(&id)
+            .then_some(WeatherValue::Id(id));
     }
-    let id = v.parse::<i32>().ok()?;
-    (WEATHER_ID_RANGE.0..=WEATHER_ID_RANGE.1)
-        .contains(&id)
-        .then_some(WeatherValue::Id(id))
+    let is_name = !v.is_empty()
+        && v.len() <= 40
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    is_name.then_some(WeatherValue::Named(v))
 }
 
 struct ChatLine {
@@ -352,16 +352,13 @@ pub fn parse_command(raw: &str) -> Option<ChatCommand> {
             [v] => match parse_weather_value(v) {
                 Some(WeatherValue::Id(id)) => ChatCommand::SetWeather { weather: id },
                 Some(WeatherValue::Reset) => ChatCommand::SetWeather { weather: -1 },
-                Some(WeatherValue::Unmapped(name)) => usage(&format!(
-                    "The weather ID for '{name}' isn't known yet \u{2014} try /weather <{}-{}> and note which looks right.",
-                    WEATHER_ID_RANGE.0, WEATHER_ID_RANGE.1
-                )),
+                Some(WeatherValue::Named(name)) => ChatCommand::SetWeatherNamed { name },
                 None => usage(&format!(
-                    "Usage: /weather <thunder|reset|{}-{}>",
+                    "Usage: /weather <name|reset|{}-{}> \u{2014} press Tab after /weather for names",
                     WEATHER_ID_RANGE.0, WEATHER_ID_RANGE.1
                 )),
             },
-            _ => usage("Usage: /weather <thunder|reset|ID>"),
+            _ => usage("Usage: /weather <name|reset|ID>"),
         },
         _ => ChatCommand::Unknown {
             command: format!("/{cmd_raw}"),
@@ -550,9 +547,9 @@ pub fn completion_candidates(
                 TIME_PRESETS.iter().map(|(n, _)| (*n).to_owned()).collect()
             }
             ("weather", 0) if admin => {
-                let mut v: Vec<String> = WEATHER_PRESETS
+                let mut v: Vec<String> = gottwoapples_game::weather_names::WEATHER_KEYWORDS
                     .iter()
-                    .map(|(n, _)| (*n).to_owned())
+                    .map(|(k, _)| (*k).to_owned())
                     .collect();
                 v.push("reset".to_owned());
                 v
@@ -938,8 +935,16 @@ mod tests {
             Some(C::SetWeather { weather: 44 })
         );
         assert_eq!(
-            parse_command("/weather thunder"),
-            Some(C::SetWeather { weather: 44 })
+            parse_command("/weather Thunder"),
+            Some(C::SetWeatherNamed {
+                name: "thunder".into()
+            })
+        );
+        assert_eq!(
+            parse_command("/weather am_shower_w"),
+            Some(C::SetWeatherNamed {
+                name: "am_shower_w".into()
+            })
         );
         assert_eq!(
             parse_command("/weather reset"),
@@ -949,10 +954,10 @@ mod tests {
             parse_command("/weather 5"),
             Some(C::UsageError { .. })
         ));
-        let Some(C::UsageError { usage }) = parse_command("/weather rain") else {
+        let Some(C::UsageError { usage }) = parse_command("/weather heavy-rain!") else {
             panic!()
         };
-        assert!(usage.contains("isn't known yet"));
+        assert!(usage.contains("Tab"));
 
         assert_eq!(
             parse_command("/"),
@@ -1067,9 +1072,13 @@ mod tests {
         );
         tc.reset();
         assert_eq!(
-            tc.tab("/weather th", &admin).unwrap().line,
-            "/weather thunder "
+            tc.tab("/weather hurr", &admin).unwrap().line,
+            "/weather hurricane "
         );
+        tc.reset();
+        let th = tc.tab("/weather thu", &admin).unwrap();
+        assert_eq!(th.line, "/weather thunder", "shared start of thunder/thunderstorm");
+        assert!(th.options.unwrap().contains("thunderstorm"));
         tc.reset();
         assert_eq!(
             tc.tab("hello", &admin),
