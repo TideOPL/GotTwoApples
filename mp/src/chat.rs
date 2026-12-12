@@ -66,7 +66,7 @@ pub const CHAT_COMMANDS: &[CommandInfo] = &[
         access: CommandAccess::Everyone,
     },
     CommandInfo {
-        usage: "/tp <player> <player> \u{00B7} /tp @a [player]",
+        usage: "/tp <player> <player> \u{00B7} /tp all [player]",
         description: "move players",
         access: CommandAccess::Admin,
     },
@@ -134,7 +134,8 @@ pub enum ChatCommand {
     Teleport { target: String },
     /// `/tp <player> <player>` — move one player to another (host/OP).
     TeleportPlayer { player: String, target: String },
-    /// `/tp @a [player]` — move everyone to a player, or to your waypoint (host/OP).
+    /// `/tp @a [player]` (or `all` / `*`) — move everyone to a player, or to your waypoint
+    /// (host/OP).
     TeleportAll { target: Option<String> },
     /// `/op <player>` (host).
     Op { target: String },
@@ -265,6 +266,16 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
+/// Words that mean "every player" in `/tp`: Minecraft's `@a`, plus `all` and `*` for keyboards
+/// where `@` is awkward (on a UK layout the `'`/`@` key also opens the ViceHook console).
+const ALL_PLAYERS_SELECTORS: [&str; 3] = ["@a", "all", "*"];
+
+fn is_all_players(word: &str) -> bool {
+    ALL_PLAYERS_SELECTORS
+        .iter()
+        .any(|sel| word.eq_ignore_ascii_case(sel))
+}
+
 /// Parses a leading-slash chat command (e.g. `/help`, `/tp Alex`, `/tp @a Andy`).
 ///
 /// Returns `None` if `raw` does not start with `'/'` after stripping control characters and
@@ -289,16 +300,16 @@ pub fn parse_command(raw: &str) -> Option<ChatCommand> {
         "list" | "players" | "who" => ChatCommand::List,
         "tp" | "teleport" => match args.as_slice() {
             [] => ChatCommand::TeleportToWaypoint,
-            [all] if all.eq_ignore_ascii_case("@a") => ChatCommand::TeleportAll { target: None },
-            [all, target] if all.eq_ignore_ascii_case("@a") => ChatCommand::TeleportAll {
+            [all] if is_all_players(all) => ChatCommand::TeleportAll { target: None },
+            [all, target] if is_all_players(all) => ChatCommand::TeleportAll {
                 target: Some(target.clone()),
             },
             [target] => ChatCommand::Teleport {
                 target: target.clone(),
             },
             [player, target] => {
-                if target.eq_ignore_ascii_case("@a") {
-                    usage("Usage: /tp @a [player]")
+                if is_all_players(target) {
+                    usage("Usage: /tp all [player]")
                 } else {
                     ChatCommand::TeleportPlayer {
                         player: player.clone(),
@@ -522,7 +533,8 @@ pub fn completion_candidates(
         let args = &typed[1..];
         match (cmd.as_str(), args.len()) {
             ("tp" | "teleport", 0) if admin => {
-                let mut v = vec!["@a".to_owned()];
+                let mut v: Vec<String> =
+                    ALL_PLAYERS_SELECTORS.iter().map(|s| (*s).to_owned()).collect();
                 v.extend(everyone());
                 v
             }
@@ -826,6 +838,25 @@ mod tests {
             parse_command("/tp Andy @a"),
             Some(C::UsageError { .. })
         ));
+        // `all` and `*` work like `@a` (no `@` needed).
+        for sel in ["all", "ALL", "*"] {
+            assert_eq!(
+                parse_command(&format!("/tp {sel}")),
+                Some(C::TeleportAll { target: None }),
+                "{sel}"
+            );
+            assert_eq!(
+                parse_command(&format!("/tp {sel} Andy")),
+                Some(C::TeleportAll {
+                    target: Some("Andy".into())
+                }),
+                "{sel}"
+            );
+            assert!(matches!(
+                parse_command(&format!("/tp Andy {sel}")),
+                Some(C::UsageError { .. })
+            ));
+        }
         assert!(matches!(
             parse_command("/tp a b c"),
             Some(C::UsageError { .. })
@@ -1019,6 +1050,12 @@ mod tests {
         // @a only for host/OP; second /tp argument; keywords.
         assert_eq!(tc.tab("/tp @", &player), None);
         assert_eq!(tc.tab("/tp @", &admin).unwrap().line, "/tp @a ");
+        tc.reset();
+        assert_eq!(tc.tab("/tp all", &admin).unwrap().line, "/tp all ");
+        tc.reset();
+        assert_eq!(tc.tab("/tp *", &admin).unwrap().line, "/tp * ");
+        tc.reset();
+        assert_eq!(tc.tab("/tp all", &player), None, "all is host/OP only");
         tc.reset();
         assert_eq!(tc.tab("/tp Andy T", &admin).unwrap().line, "/tp Andy Tide ");
         tc.reset();

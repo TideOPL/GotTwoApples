@@ -3499,6 +3499,17 @@ mod tests {
             submit(&mut ctrl, "/tp @a").session_action,
             Some(MenuSessionAction::Game(GameCommand::TeleportAllToWaypoint))
         );
+        // `all` and `*` do the same as `@a`.
+        assert_eq!(
+            submit(&mut ctrl, "/tp all Tide").session_action,
+            Some(MenuSessionAction::Admin(
+                AdminCommand::TeleportAllToPlayer { target_id: 1 }
+            ))
+        );
+        assert_eq!(
+            submit(&mut ctrl, "/tp *").session_action,
+            Some(MenuSessionAction::Game(GameCommand::TeleportAllToWaypoint))
+        );
         assert_eq!(
             submit(&mut ctrl, "/kick luc spamming").session_action,
             Some(MenuSessionAction::Admin(AdminCommand::Kick {
