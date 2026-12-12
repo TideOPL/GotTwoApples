@@ -4,6 +4,56 @@ All notable updates to **GotTwoApples MP** (standalone multiplayer mod `GotTwoAp
 
 ---
 
+## 1.0.2 — 2026-12-12
+
+### What's New
+
+#### Minecraft-Style Chat Commands (`mp`, `mp-server`, `gottwoapples-mp-proto`)
+- **Open Chat with `/`:** Pressing `/` (or numpad `/`) opens the chat box with `/` already typed. The game no longer sees the key while you're in a session.
+- **Tab Completion:** `Tab` completes command names, player names and keywords. With several matches it fills in their shared start and lists them; pressing `Tab` again cycles through them.
+- **Command History:** `Up` / `Down` in the chat box recall your last 50 sent lines (commands and messages). Going past the newest line gives back what you were typing.
+- **Commands for Everyone:**
+  - `/help`: lists only the commands you can use.
+  - `/list`: shows the players, e.g. `Players (3/8): Tide (host), Andy (OP), Lucia`.
+  - `/tp`: teleports you to your map waypoint.
+  - `/tp <player>`: teleports you to that player.
+  - `/time` and `/weather`: show the current time and weather ID.
+- **Host & OP Commands:**
+  - `/tp <player> <player>`: moves the first player to the second.
+  - `/tp @a [player]`: moves everyone to that player, or to your waypoint. `all` and `*` work the same as `@a`, for keyboards where `@` is awkward.
+  - `/time set <day|noon|night|midnight|HH:MM>`
+  - `/weather <thunder|reset|17-167>`
+  - `/kick <player> [reason]`: the host and yourself can't be kicked.
+- **Operators:**
+  - The host can give players OP with `/op <player>` and remove it with `/deop <player>`. A dedicated server's console has `op` and `deop` too.
+  - OP status shows as `(OP)` in `/list` and on the Players page.
+  - OPs are cleared when the host leaves a dedicated server, and OP isn't kept when a player rejoins.
+- **Server-Side Permission Checks:** Admin commands go through the server, which checks the sender is the host or an OP, so a modified client can't skip the check. Servers without chat-command support (older than this build) tell the player the command isn't supported yet.
+
+#### Waypoint Teleports (`crates/gottwoapples-game`, `mp`)
+- **Finds Your Waypoint Reliably:** `/tp` now reads the map waypoint from every place the game can keep it (the waypoint, map marker, pins, GPS route and routed blips) instead of saying "Set a waypoint on the map first".
+- **Lands on the Ground:** Teleports use the waypoint's own ground height and put you 1.2 m above it. Before, a rough world height estimate placed players up to ~30 m in the air, so they could die from the fall. If the ground hasn't loaded yet and you fall through, you're put back once.
+
+#### UI Scale & Sharper Text (`crates/gottwoapples-mp-ui`, `mp`)
+- **UI Scale Setting:**
+  - New **Settings → UI Scale** choice (`50%` to `200%`, default **125%**), saved as `ui_scale` in `mp.ini`.
+  - It multiplies on top of the automatic resolution scale (screen height ÷ 1080) and resizes the menu, HUD, chat and nameplates straight away.
+- **Sharp Text at 1440p & 4K:**
+  - Segoe UI is now baked at 24, 32 and 44 px as well as 14 and 18 px, and each text size is drawn from the closest one.
+  - 1440p and 4K text used to be the 18 px font stretched up, which looked soft. 1080p text is unchanged.
+  - The glyph atlas grows from `256 × 128` (32 KiB) to `1024 × 512` (512 KiB).
+
+#### Version
+- `MP_VERSION` is now **1.0.2**. 1.0.1 and 1.0.2 players can still join each other's games, but older clients don't get the new commands.
+
+### Known Issues
+
+- **Weather Names:** `/weather clear` and `/weather rain` aren't mapped to weather IDs yet; use a number (`17`–`167`) or `thunder`.
+- **Waypoints Without a Height:** If a waypoint has no ground height of its own, the teleport falls back to the rough world height estimate, so a high landing is still possible.
+- **ViceHook Console on UK Keyboards:** With Kerosene loaded, the `'` / `@` key also opens the ViceHook console (its console key can't be changed). Use `/tp all` instead of `/tp @a`, or switch Windows to the US keyboard layout while playing.
+
+---
+
 ## MP v2 (`mp-v2-seperate`) — 2026-12-11
 
 ### What's New
