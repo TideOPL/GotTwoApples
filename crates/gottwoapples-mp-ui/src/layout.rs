@@ -100,6 +100,14 @@ pub fn resolution_scale(viewport_h: u32) -> f32 {
     (viewport_h as f32 / 1080.0).clamp(0.5, 4.0)
 }
 
+/// The scale everything is drawn at: the resolution scale times the user's UI Scale setting
+/// (`user_scale` `1.0` = default size).
+#[inline]
+pub fn effective_scale(viewport_h: u32, user_scale: f32) -> f32 {
+    let user = if user_scale.is_finite() { user_scale.clamp(0.5, 2.0) } else { 1.0 };
+    resolution_scale(viewport_h) * user
+}
+
 /// Resolves the screen-space `(x, y)` origin for a menu panel given its [`MenuPlacement`],
 /// clamped strictly within safe viewport margins.
 pub fn resolve_panel_origin(
@@ -156,7 +164,7 @@ pub fn build_layout(
 ) -> LayoutOutput {
     let mut out = LayoutOutput {
         quads: Vec::new(),
-        scale: resolution_scale(viewport_h),
+        scale: effective_scale(viewport_h, state.ui_scale()),
         hud_top_left: None,
         hud_bottom_right: None,
         hud_chat: None,

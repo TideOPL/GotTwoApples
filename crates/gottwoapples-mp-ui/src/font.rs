@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 32 KiB `R8_UNORM` glyph atlas (`256 × 128`) with `2×2` solid-white texel,
-//! dual ~14 px / ~18 px tiers, advance/kerning tables, and text measurement.
+//! 512 KiB `R8_UNORM` glyph atlas (`1024 × 512`, five size tiers) with `2×2` solid-white texel,
+//! 14 / 18 / 24 / 32 / 44 px tiers, advance/kerning tables, and text measurement.
 //!
 //! On Windows, [`FontAtlas::bake_segoe_ui`] bakes real antialiased `Segoe UI`
 //! glyphs once at init via Win32 GDI (`GetGlyphOutlineW` + `GetKerningPairsW`).
@@ -13,8 +13,20 @@ use crate::quad::{ATLAS_BYTE_SIZE, ATLAS_HEIGHT, ATLAS_WIDTH, pack_uv_norm};
 
 /// Small tier nominal pixel height (1080p HUD & menu items).
 pub const FONT_SIZE_SMALL_PX: f32 = 14.0;
-/// Large tier nominal pixel height (1080p headers & 1440p/4K scaling).
+/// Large tier nominal pixel height (1080p headers).
 pub const FONT_SIZE_LARGE_PX: f32 = 18.0;
+/// Extra tiers baked so 1440p, 4K and enlarged UI text is drawn near its real size instead
+/// of being stretched from 18 px.
+pub const FONT_SIZE_XLARGE_PX: f32 = 24.0;
+pub const FONT_SIZE_XXLARGE_PX: f32 = 32.0;
+pub const FONT_SIZE_HUGE_PX: f32 = 44.0;
+
+/// Number of baked size tiers.
+pub const FONT_TIER_COUNT: usize = 5;
+
+/// Upper `target_px` bound for each tier but the last (geometric midpoints between tiers, with
+/// the original 16 px Small/Large split kept so 1080p text is unchanged).
+const TIER_UPPER_PX: [f32; FONT_TIER_COUNT - 1] = [16.0, 20.8, 27.7, 37.5];
 
 /// Common Latin-1 and typographic characters (beyond ASCII `0x20..=0x7E`) baked into the atlas.
 /// Includes middle dot `·` (`U+00B7`) and em-dash `—` (`U+2014`) for `— ms · 1/8 · Host: Tide`.
@@ -35,21 +47,78 @@ pub fn canonical_charset() -> Vec<char> {
     chars
 }
 
-/// Baked font size tier inside the shared 32 KiB atlas.
+/// Baked font size tier inside the shared glyph atlas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontTier {
     /// ~14 px em height.
     Small = 0,
     /// ~18 px em height.
     Large = 1,
+    /// ~24 px em height (1440p body text).
+    XLarge = 2,
+    /// ~32 px em height (4K body text).
+    XXLarge = 3,
+    /// ~44 px em height (4K headers, enlarged UI).
+    Huge = 4,
 }
 
 impl FontTier {
+    /// Every tier, smallest first.
+    pub const ALL: [FontTier; FONT_TIER_COUNT] =
+        [Self::Small, Self::Large, Self::XLarge, Self::XXLarge, Self::Huge];
+
     #[inline]
     pub const fn nominal_px(self) -> f32 {
         match self {
             Self::Small => FONT_SIZE_SMALL_PX,
             Self::Large => FONT_SIZE_LARGE_PX,
+            Self::XLarge => FONT_SIZE_XLARGE_PX,
+            Self::XXLarge => FONT_SIZE_XXLARGE_PX,
+            Self::Huge => FONT_SIZE_HUGE_PX,
+        }
+    }
+
+    /// The tier whose baked size is closest to `px`.
+    pub fn for_px(px: f32) -> Self {
+        let i = TIER_UPPER_PX.iter().take_while(|&&upper| px > upper).count();
+        Self::ALL[i]
+    }
+
+    /// Tiers to try when a glyph is missing from `self`: `self` first, then the nearest sizes
+    /// (a larger one before a smaller one at the same distance).
+    fn fallback_order(self) -> [FontTier; FONT_TIER_COUNT] {
+        let p = self.index() as isize;
+        let mut order = Self::ALL;
+        order.sort_unstable_by_key(|t| ((t.index() as isize - p).abs(), std::cmp::Reverse(t.index())));
+        order
+    }
+
+    /// Packing priority (lower is placed first): Small and the Large ASCII set are guaranteed;
+    /// the bigger tiers and their Latin-1 extras fill the remaining room.
+    fn bake_priority(self, ch: char) -> u8 {
+        let core = ch.is_ascii() || ch == '·' || ch == '—';
+        match self {
+            Self::Small => 0,
+            Self::Large if core => 0,
+            Self::Large => 1,
+            _ if core => 1,
+            _ => 2,
+        }
+    }
+
+    /// Fallback vertical metrics (the built-in font; GDI replaces them with real ones).
+    fn default_metrics(self) -> TierMetrics {
+        let n = self.nominal_px();
+        let (ascent, descent, line_height) = match self {
+            Self::Small => (11.0, 3.0, 16.0),
+            Self::Large => (14.0, 4.0, 21.0),
+            _ => ((n * 0.78).round(), (n * 0.22).round(), (n * 1.16).round()),
+        };
+        TierMetrics {
+            nominal_px: n,
+            ascent,
+            descent,
+            line_height,
         }
     }
 
@@ -62,7 +131,7 @@ impl FontTier {
 /// Metrics and atlas placement for a single baked glyph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphMetrics {
-    /// Pixel position in the `256 × 128` atlas (0 if empty bitmap such as space).
+    /// Pixel position in the atlas (0 if empty bitmap such as space).
     pub atlas_x: u16,
     pub atlas_y: u16,
     /// Tight bitmap width/height in atlas texels (excluding 1 px transparent gutter).
@@ -122,16 +191,17 @@ pub struct TextExtent {
     pub line_height: f32,
 }
 
-/// Single-texture `256 × 128` `R8_UNORM` glyph atlas (32 KiB) + metrics & kerning tables.
+/// Single-texture `R8_UNORM` glyph atlas (see [`crate::quad::ATLAS_WIDTH`]) + metrics &
+/// kerning tables for every [`FontTier`].
 #[derive(Clone, Debug)]
 pub struct FontAtlas {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
     white_uv: [u16; 2],
-    tiers: [TierMetrics; 2],
-    glyphs: [HashMap<char, GlyphMetrics>; 2],
-    kerning: [HashMap<(char, char), f32>; 2],
+    tiers: [TierMetrics; FONT_TIER_COUNT],
+    glyphs: [HashMap<char, GlyphMetrics>; FONT_TIER_COUNT],
+    kerning: [HashMap<(char, char), f32>; FONT_TIER_COUNT],
 }
 
 impl FontAtlas {
@@ -147,7 +217,7 @@ impl FontAtlas {
         Self::builtin()
     }
 
-    /// Raw `R8_UNORM` atlas bytes (`width * height` = `32,768` bytes = 32 KiB).
+    /// Raw `R8_UNORM` atlas bytes (`width * height`).
     #[inline]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
@@ -190,32 +260,21 @@ impl FontAtlas {
     #[inline]
     pub fn choose_tier(&self, target_px: f32) -> (FontTier, f32) {
         let px = target_px.max(6.0);
-        if px <= 16.0 {
-            (FontTier::Small, px / self.tiers[FontTier::Small.index()].nominal_px)
-        } else {
-            (FontTier::Large, px / self.tiers[FontTier::Large.index()].nominal_px)
-        }
+        let tier = FontTier::for_px(px);
+        (tier, px / self.tiers[tier.index()].nominal_px)
     }
 
-    /// Resolves `ch` for `target_px`, falling back to the alternate tier or `'?'` if absent.
+    /// Resolves `ch` for `target_px`, falling back to the nearest other tier or `'?'` if absent.
     pub fn resolve_glyph(&self, target_px: f32, ch: char) -> Option<ResolvedGlyph> {
-        let (primary, primary_scale) = self.choose_tier(target_px);
-        if let Some(&m) = self.glyphs[primary.index()].get(&ch) {
-            return Some(ResolvedGlyph {
-                metrics: m,
-                scale: primary_scale,
-            });
-        }
-        let alt = match primary {
-            FontTier::Small => FontTier::Large,
-            FontTier::Large => FontTier::Small,
-        };
-        let alt_scale = target_px.max(6.0) / self.tiers[alt.index()].nominal_px;
-        if let Some(&m) = self.glyphs[alt.index()].get(&ch) {
-            return Some(ResolvedGlyph {
-                metrics: m,
-                scale: alt_scale,
-            });
+        let (primary, _) = self.choose_tier(target_px);
+        let px = target_px.max(6.0);
+        for tier in primary.fallback_order() {
+            if let Some(&m) = self.glyphs[tier.index()].get(&ch) {
+                return Some(ResolvedGlyph {
+                    metrics: m,
+                    scale: px / self.tiers[tier.index()].nominal_px,
+                });
+            }
         }
         if ch != '?' {
             return self.resolve_glyph(target_px, '?');
@@ -225,17 +284,12 @@ impl FontAtlas {
 
     /// Kerning adjustment (in pixels at `target_px`) between `left` and `right`.
     pub fn kerning(&self, target_px: f32, left: char, right: char) -> f32 {
-        let (tier, scale) = self.choose_tier(target_px);
-        if let Some(&k) = self.kerning[tier.index()].get(&(left, right)) {
-            return k * scale;
-        }
-        let alt = match tier {
-            FontTier::Small => FontTier::Large,
-            FontTier::Large => FontTier::Small,
-        };
-        if let Some(&k) = self.kerning[alt.index()].get(&(left, right)) {
-            let alt_scale = target_px.max(6.0) / self.tiers[alt.index()].nominal_px;
-            return k * alt_scale;
+        let (primary, _) = self.choose_tier(target_px);
+        let px = target_px.max(6.0);
+        for tier in primary.fallback_order() {
+            if let Some(&k) = self.kerning[tier.index()].get(&(left, right)) {
+                return k * px / self.tiers[tier.index()].nominal_px;
+            }
         }
         0.0
     }
@@ -348,52 +402,35 @@ impl FontAtlas {
         out
     }
 
-    /// Deterministic pure-Rust 32 KiB (`256 × 128`) bitmap font atlas with 14 px and 18 px tiers,
+    /// Deterministic pure-Rust bitmap font atlas with every [`FontTier`],
     /// `2×2` white texel at `(0, 0)`, ASCII + `·` + common Latin-1, and kerning pairs.
     pub fn builtin() -> Self {
         let chars = canonical_charset();
-        let mut raw_glyphs = Vec::with_capacity(chars.len() * 2);
+        let mut raw_glyphs = Vec::with_capacity(chars.len() * FONT_TIER_COUNT);
+        let mut kerning: [HashMap<(char, char), f32>; FONT_TIER_COUNT] =
+            std::array::from_fn(|_| HashMap::new());
 
-        let small_metrics = TierMetrics {
-            nominal_px: FONT_SIZE_SMALL_PX,
-            ascent: 11.0,
-            descent: 3.0,
-            line_height: 16.0,
-        };
-        let large_metrics = TierMetrics {
-            nominal_px: FONT_SIZE_LARGE_PX,
-            ascent: 14.0,
-            descent: 4.0,
-            line_height: 21.0,
-        };
-
-        for &ch in &chars {
-            raw_glyphs.push(rasterize_builtin_glyph(FontTier::Small, ch, 0));
-        }
-        for &ch in &chars {
-            let prio = if ch.is_ascii() || ch == '·' || ch == '—' { 0 } else { 1 };
-            raw_glyphs.push(rasterize_builtin_glyph(FontTier::Large, ch, prio));
-        }
-
-        let mut kerning = [HashMap::new(), HashMap::new()];
-        for (l, r, k14) in BUILTIN_KERNING {
-            kerning[FontTier::Small.index()].insert((*l, *r), *k14);
-            kerning[FontTier::Large.index()]
-                .insert((*l, *r), (*k14) * (FONT_SIZE_LARGE_PX / FONT_SIZE_SMALL_PX));
+        for tier in FontTier::ALL {
+            for &ch in &chars {
+                raw_glyphs.push(rasterize_builtin_glyph(tier, ch, tier.bake_priority(ch)));
+            }
+            let k = tier.nominal_px() / FONT_SIZE_SMALL_PX;
+            for (l, r, k14) in BUILTIN_KERNING {
+                kerning[tier.index()].insert((*l, *r), *k14 * k);
+            }
         }
 
         pack_atlas(
             ATLAS_WIDTH,
             ATLAS_HEIGHT,
-            [small_metrics, large_metrics],
+            FontTier::ALL.map(FontTier::default_metrics),
             raw_glyphs,
             kerning,
         )
     }
 
-    /// Bakes real antialiased `Segoe UI` glyphs at ~14 px and ~18 px ONCE via Win32 GDI
-    /// into a 32 KiB (`256 × 128`) `R8_UNORM` atlas with a `2×2` white texel at `(0, 0)`
-    /// and TrueType kerning pairs.
+    /// Bakes real antialiased `Segoe UI` glyphs at every [`FontTier`] size ONCE via Win32 GDI
+    /// into an `R8_UNORM` atlas with a `2×2` white texel at `(0, 0)` and TrueType kerning pairs.
     #[cfg(windows)]
     pub fn bake_segoe_ui() -> Option<Self> {
         gdi_bake::bake_font_family("Segoe UI")
@@ -418,9 +455,9 @@ struct RawGlyph {
 fn pack_atlas(
     atlas_w: u32,
     atlas_h: u32,
-    tiers: [TierMetrics; 2],
+    tiers: [TierMetrics; FONT_TIER_COUNT],
     mut items: Vec<RawGlyph>,
-    kerning: [HashMap<(char, char), f32>; 2],
+    kerning: [HashMap<(char, char), f32>; FONT_TIER_COUNT],
 ) -> FontAtlas {
     let mut pixels = vec![0u8; (atlas_w as usize) * (atlas_h as usize)];
     // 2×2 solid white block at (0, 0) for flat rectangles.
@@ -445,7 +482,8 @@ fn pack_atlas(
             .then_with(|| a.ch.cmp(&b.ch))
     });
 
-    let mut glyphs: [HashMap<char, GlyphMetrics>; 2] = [HashMap::new(), HashMap::new()];
+    let mut glyphs: [HashMap<char, GlyphMetrics>; FONT_TIER_COUNT] =
+        std::array::from_fn(|_| HashMap::new());
 
     // Shelf packer: track open shelves `(y, height, cursor_x)` so shorter glyphs reuse
     // remaining horizontal room on earlier shelves before opening new rows.
@@ -533,8 +571,8 @@ fn pack_atlas(
                 },
             );
         }
-        // If a low-priority Large Latin-1 glyph runs out of 32 KiB space, `resolve_glyph`
-        // automatically falls back to the Small tier scaled up cleanly.
+        // If a low-priority glyph runs out of atlas space, `resolve_glyph` falls back to the
+        // nearest tier that has it (Small always does).
     }
 
     debug_assert_eq!(pixels.len(), ATLAS_BYTE_SIZE);
@@ -592,6 +630,7 @@ fn rasterize_builtin_glyph(tier: FontTier, ch: char, priority: u8) -> RawGlyph {
         let adv = match tier {
             FontTier::Small => 4.0,
             FontTier::Large => 5.0,
+            _ => (tier.nominal_px() * 0.28).round(),
         };
         return RawGlyph {
             tier,
@@ -681,11 +720,12 @@ fn rasterize_builtin_glyph(tier: FontTier, ch: char, priority: u8) -> RawGlyph {
     let src_w = max_x - min_x;
     let src_h = max_y - min_y;
 
-    // Resample tightly to match 14px (~1.3x) or 18px (~1.7x) cleanly while keeping
-    // the entire 2-tier atlas comfortably inside 256×128 (32 KiB).
+    // Resample the 5×9 grid to the tier's size (14 px ~1.35x, 18 px ~1.72x, larger tiers
+    // proportionally).
     let scale = match tier {
         FontTier::Small => 1.35f32,
         FontTier::Large => 1.72f32,
+        _ => tier.nominal_px() / 10.45,
     };
     let dst_w = ((src_w as f32 * scale).ceil() as usize).max(1);
     let dst_h = ((src_h as f32 * scale).ceil() as usize).max(1);
@@ -724,6 +764,7 @@ fn rasterize_builtin_glyph(tier: FontTier, ch: char, priority: u8) -> RawGlyph {
     let pad_x = match tier {
         FontTier::Small => 1.5,
         FontTier::Large => 2.0,
+        _ => (tier.nominal_px() / 9.0).round(),
     };
     let descender_shift = match ch {
         'g' | 'j' | 'p' | 'q' | 'y' | ',' | ';' | 'ÿ' => 1.5 * scale,
@@ -953,8 +994,8 @@ mod gdi_bake {
     use windows::core::PCWSTR;
 
     use super::{
-        FONT_SIZE_LARGE_PX, FONT_SIZE_SMALL_PX, FontAtlas, FontTier, RawGlyph, TierMetrics,
-        canonical_charset, pack_atlas,
+        FONT_TIER_COUNT, FontAtlas, FontTier, RawGlyph, TierMetrics, canonical_charset,
+        pack_atlas,
     };
     use crate::quad::{ATLAS_HEIGHT, ATLAS_WIDTH};
 
@@ -981,25 +1022,14 @@ mod gdi_bake {
                 return None;
             }
 
-            let mut raw_glyphs = Vec::with_capacity(chars.len() * 2);
-            let mut tier_metrics = [
-                TierMetrics {
-                    nominal_px: FONT_SIZE_SMALL_PX,
-                    ascent: 11.0,
-                    descent: 3.0,
-                    line_height: 16.0,
-                },
-                TierMetrics {
-                    nominal_px: FONT_SIZE_LARGE_PX,
-                    ascent: 14.0,
-                    descent: 4.0,
-                    line_height: 21.0,
-                },
-            ];
-            let mut kerning = [HashMap::new(), HashMap::new()];
+            let mut raw_glyphs = Vec::with_capacity(chars.len() * FONT_TIER_COUNT);
+            let mut tier_metrics: [TierMetrics; FONT_TIER_COUNT] =
+                FontTier::ALL.map(FontTier::default_metrics);
+            let mut kerning: [HashMap<(char, char), f32>; FONT_TIER_COUNT] =
+                std::array::from_fn(|_| HashMap::new());
             let mat = identity_mat2();
 
-            for tier in [FontTier::Small, FontTier::Large] {
+            for tier in FontTier::ALL {
                 let px_h = tier.nominal_px().round() as i32;
                 let hfont: HFONT = CreateFontW(
                     -px_h,
@@ -1054,16 +1084,7 @@ mod gdi_bake {
                 }
 
                 for &ch in &chars {
-                    let prio = match tier {
-                        FontTier::Small => 0,
-                        FontTier::Large => {
-                            if ch.is_ascii() || ch == '·' || ch == '—' {
-                                0
-                            } else {
-                                1
-                            }
-                        }
-                    };
+                    let prio = tier.bake_priority(ch);
 
                     let mut gm = GLYPHMETRICS::default();
                     let bytes_needed =

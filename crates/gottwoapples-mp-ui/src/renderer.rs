@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal D3D12 instanced overlay renderer:
-//! - One `256 × 128` `DXGI_FORMAT_R8_UNORM` glyph atlas (32 KiB) uploaded ONCE at init.
+//! - One `1024 × 512` `DXGI_FORMAT_R8_UNORM` glyph atlas (512 KiB) uploaded ONCE at init.
 //! - One persistently mapped `256 KiB` instance upload ring (`4 × 2048 × 32 B`).
 //! - One PSO (per swapchain RTV format) and ONE `DrawInstanced(4, N, 0, 0)` per frame.
 //! - Zero work when nothing is shown (atomic `quad_count` / `wants_draw` check).
@@ -325,7 +325,7 @@ mod d3d12_impl {
     }
 
     impl OverlayRenderer {
-        /// Creates a renderer using the platform's default 32 KiB glyph atlas
+        /// Creates a renderer using the platform's default glyph atlas
         /// (one-time GDI `Segoe UI` bake on Windows). GPU resources are initialized lazily
         /// on the first visible [`Self::record`] call.
         pub fn new() -> Self {
@@ -359,7 +359,7 @@ mod d3d12_impl {
             }
         }
 
-        /// Returns the baked 32 KiB glyph atlas.
+        /// Returns the baked glyph atlas.
         #[inline]
         pub fn atlas(&self) -> &FontAtlas {
             &self.atlas
@@ -474,6 +474,7 @@ mod d3d12_impl {
                         &self.atlas,
                         width,
                         height,
+                        cpu.snapshot.ui_scale(),
                         MAX_NAMEPLATE_QUADS,
                     )
                 };
@@ -551,7 +552,7 @@ mod d3d12_impl {
                 gpu.pso_format = rtv_fmt;
             }
 
-            // One-time 32 KiB glyph atlas upload onto the GPU.
+            // One-time glyph atlas upload onto the GPU.
             if !gpu.atlas_uploaded {
                 if let Some(staging) = gpu.atlas_staging.as_ref() {
                     record_atlas_upload(cmd_list, &gpu.atlas_tex, staging, &self.atlas);
@@ -842,7 +843,7 @@ mod d3d12_impl {
             ..Default::default()
         };
 
-        // 1. 32 KiB DEFAULT-heap R8_UNORM glyph atlas.
+        // 1. DEFAULT-heap R8_UNORM glyph atlas.
         let atlas_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(atlas.width()),
@@ -859,7 +860,7 @@ mod d3d12_impl {
             ..Default::default()
         };
 
-        // Row pitch for 256-wide R8_UNORM is 256 bytes (already D3D12_TEXTURE_DATA_PITCH_ALIGNMENT aligned).
+        // Row pitch rounded up to D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (1024-wide R8 is already aligned).
         let atlas_row_pitch = (atlas.width().div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))
             * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
         let staging_bytes = u64::from(atlas_row_pitch) * u64::from(atlas.height());

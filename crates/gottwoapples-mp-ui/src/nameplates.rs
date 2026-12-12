@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Instant;
 
 use crate::font::FontAtlas;
-use crate::layout::{QuadBuilder, resolution_scale};
+use crate::layout::{QuadBuilder, effective_scale};
 use crate::quad::{QuadInstance, Rgba};
 
 /// Maximum number of player nameplates stored and drawn per frame.
@@ -94,6 +94,7 @@ pub fn build_nameplate_quads(
     atlas: &FontAtlas,
     viewport_w: u32,
     viewport_h: u32,
+    ui_scale: f32,
     max_quads: usize,
 ) -> Vec<QuadInstance> {
     if entries.is_empty() || viewport_w == 0 || viewport_h == 0 || max_quads == 0 {
@@ -107,7 +108,7 @@ pub fn build_nameplate_quads(
         return Vec::new();
     }
 
-    let scale = resolution_scale(viewport_h);
+    let scale = effective_scale(viewport_h, ui_scale);
     let font_px = (NAMEPLATE_FONT_BASE_PX * scale).round();
     let cap = max_quads.min(crate::quad::MAX_QUADS);
     let mut builder = QuadBuilder::with_limit(atlas, cap);
@@ -337,7 +338,7 @@ mod tests {
             },
         ];
 
-        let quads = build_nameplate_quads(&entries, &atlas, 1920, 1080, MAX_NAMEPLATE_QUADS);
+        let quads = build_nameplate_quads(&entries, &atlas, 1920, 1080, 1.0, MAX_NAMEPLATE_QUADS);
         // "Lucia" has 5 visible characters; zero boxes, pills, icons, or background rects!
         assert_eq!(quads.len(), 5, "expected exactly 5 text quads for 'Lucia'");
         assert!(

@@ -96,6 +96,9 @@ pub const KICKED_BY_HOST_REASON: &str = "You were kicked by the host.";
 
 const MAX_PLAYERS_CHOICES: &[u8] = &[2, 4, 8, 12, 16, 32];
 
+/// UI Scale choices in percent (100 = the default size for the screen resolution).
+const UI_SCALE_STEPS: [u16; 12] = [50, 60, 70, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
 const UI_OFFSET_STEPS: [i8; 17] = [
     -40, -35, -30, -25, -20, -15, -10, -5, 0, 5, 10, 15, 20, 25, 30, 35, 40,
 ];
@@ -221,6 +224,7 @@ impl MpMenuController {
         let host = HostStatusSnapshot::idle(config.use_tunnel);
         let mut ui = UiState::new();
         ui.menu = build_mp_menu(&config, false, &about, &host);
+        ui.set_ui_scale_pct(config.ui_scale_pct);
         ui.set_hud_visible(true);
         let mut ctrl = Self {
             ui,
@@ -948,6 +952,13 @@ impl MpMenuController {
                     self.config.ui_offset_y = pct;
                     let placement = self.config.menu_placement();
                     self.ui.set_menu_placement(placement);
+                    fx.save_config = true;
+                } else if id == "settings_ui_scale"
+                    && let Some(&pct) = UI_SCALE_STEPS.get(index)
+                    && self.config.ui_scale_pct != pct
+                {
+                    self.config.ui_scale_pct = pct;
+                    self.ui.set_ui_scale_pct(pct);
                     fx.save_config = true;
                 } else if id == "settings_max_players"
                     && let Some(&n) = MAX_PLAYERS_CHOICES.get(index)
@@ -1822,6 +1833,15 @@ fn format_offset_pct(pct: i8) -> String {
     }
 }
 
+fn ui_scale_choice_index(pct: u16) -> usize {
+    UI_SCALE_STEPS
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &step)| step.abs_diff(pct))
+        .map(|(i, _)| i)
+        .unwrap_or(6) // 100%
+}
+
 fn ui_offset_choice_index(pct: i8) -> usize {
     UI_OFFSET_STEPS
         .iter()
@@ -1935,6 +1955,12 @@ fn build_mp_menu(
             MenuItem::toggle("settings_tunnel", "Cloudflare Tunnel", config.use_tunnel),
             MenuItem::toggle("settings_preview_hud", "Preview HUD", preview_hud),
             MenuItem::toggle("settings_profiler", "Profiler", config.profile),
+            MenuItem::choice(
+                "settings_ui_scale",
+                "UI Scale",
+                UI_SCALE_STEPS.iter().map(|p| format!("{p}%")).collect(),
+                ui_scale_choice_index(config.ui_scale_pct),
+            ),
             MenuItem::choice(
                 "settings_ui_anchor",
                 "Menu Position",
@@ -3109,6 +3135,54 @@ mod tests {
             .menu_panel
             .expect("offset panel");
         assert!(shifted_rect.y > center_rect.y);
+    }
+
+    #[test]
+    fn ui_scale_setting_resizes_the_menu_and_is_saved() {
+        let mut ctrl = test_controller();
+        assert_eq!(ctrl.config.ui_scale_pct, 100);
+        assert_eq!(ctrl.ui.ui_scale_pct(), 100);
+        ctrl.handle_event(InputEvent::ToggleOpen);
+        assert!(ctrl.ui.menu.push_page("settings"));
+        let atlas = FontAtlas::builtin();
+        let w100 = build_layout(&ctrl.ui, &atlas, 1920, 1080).menu_panel.unwrap().w;
+
+        let idx = ctrl
+            .ui
+            .menu
+            .page("settings")
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id == "settings_ui_scale")
+            .unwrap();
+        ctrl.ui.menu.page_mut("settings").unwrap().selected = idx;
+        assert_eq!(val("settings_ui_scale", &ctrl).as_deref(), Some("100%"));
+
+        // Right twice: 100% -> 110% -> 125%.
+        ctrl.handle_event(InputEvent::Right);
+        let fx = ctrl.handle_event(InputEvent::Right);
+        assert!(fx.save_config);
+        assert_eq!(ctrl.config.ui_scale_pct, 125);
+        assert_eq!(ctrl.ui.ui_scale_pct(), 125);
+        assert_eq!(val("settings_ui_scale", &ctrl).as_deref(), Some("125%"));
+        let w125 = build_layout(&ctrl.ui, &atlas, 1920, 1080).menu_panel.unwrap().w;
+        assert!((w125 / w100 - 1.25).abs() < 0.03, "{w125} vs {w100}");
+        assert!(ctrl.config.to_ini_string().contains("ui_scale = 125"));
+
+        // A saved scale is applied on start-up.
+        let mut cfg = MpConfig::default();
+        cfg.ui_scale_pct = 75;
+        let restored = MpMenuController::new(cfg, AboutSnapshot::default());
+        assert_eq!(restored.ui.ui_scale_pct(), 75);
+        assert_eq!(val("settings_ui_scale", &restored).as_deref(), Some("75%"));
+
+        fn val(id: &str, c: &MpMenuController) -> Option<String> {
+            c.ui.menu.page("settings")?.items.iter().find(|i| i.id == id).and_then(|i| match &i.kind {
+                MenuItemKind::Choice { options, selected } => options.get(*selected).cloned(),
+                _ => None,
+            })
+        }
     }
 
     #[test]

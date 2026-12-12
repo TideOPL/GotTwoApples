@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gottwoapples_mp_proto::MAX_NAME_BYTES;
 use gottwoapples_mp_server::{DEFAULT_MAX_PLAYERS, DEFAULT_PORT, config::MAX_PLAYERS_LIMIT};
-use gottwoapples_mp_ui::{MAX_OFFSET_PCT, MIN_OFFSET_PCT, MenuAnchor, MenuPlacement};
+use gottwoapples_mp_ui::{
+    MAX_OFFSET_PCT, MIN_OFFSET_PCT, MenuAnchor, MenuPlacement, UI_SCALE_MAX_PCT, UI_SCALE_MIN_PCT,
+};
 
 /// Default menu toggle virtual-key code: `VK_F11` (`0x7A`), free in LarpCity v1.2.4 and Trainer.
 pub const DEFAULT_MENU_KEY_VK: u32 = 0x7A;
@@ -169,6 +171,8 @@ pub struct MpConfig {
     pub ui_offset_x: i8,
     /// Vertical offset from anchor in percent of screen height (`-40..=40`, default `-25`).
     pub ui_offset_y: i8,
+    /// UI Scale in percent on top of the resolution scale (50..=200, default 100).
+    pub ui_scale_pct: u16,
     /// List hosted session in public server browser.
     pub public: bool,
     /// Route hosted session through Cloudflare Tunnel to hide host IP (default `true`).
@@ -216,6 +220,7 @@ impl Default for MpConfig {
             ui_anchor: MenuAnchor::Left,
             ui_offset_x: 0,
             ui_offset_y: -25,
+            ui_scale_pct: 100,
             public: false,
             use_tunnel: true,
             server_port: DEFAULT_PORT,
@@ -328,6 +333,11 @@ impl MpConfig {
                         cfg.ui_offset_y = pct;
                     }
                 }
+                "ui_scale" | "menu_scale" | "hud_scale" => {
+                    if let Some(pct) = parse_scale_pct(val) {
+                        cfg.ui_scale_pct = pct;
+                    }
+                }
                 "public" | "public_server" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.public = b;
@@ -436,6 +446,10 @@ impl MpConfig {
         out.push_str(&format!(
             "ui_offset_y = {} ; -40..40 percent of screen height\r\n",
             self.ui_offset_y.clamp(MIN_OFFSET_PCT, MAX_OFFSET_PCT)
+        ));
+        out.push_str(&format!(
+            "ui_scale = {} ; 50..200 percent, 100 = default size for your resolution\r\n",
+            self.ui_scale_pct.clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT)
         ));
         out.push_str(&format!("last_server = {}\r\n", self.last_server));
         out.push_str(&format!(
@@ -620,6 +634,17 @@ fn parse_offset_pct(raw: &str) -> Option<i8> {
     Some(v.clamp(i16::from(MIN_OFFSET_PCT), i16::from(MAX_OFFSET_PCT)) as i8)
 }
 
+/// Parses a UI scale as a percentage (`125`, `125%`) or a multiplier (`1.25`), clamped to
+/// 50..=200 %.
+fn parse_scale_pct(raw: &str) -> Option<u16> {
+    let v = raw.trim().trim_end_matches('%').trim().parse::<f32>().ok()?;
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    let pct = if v <= 4.0 { v * 100.0 } else { v };
+    Some((pct.round() as u16).clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT))
+}
+
 /// Parses a Win32 virtual-key code from hex (`0x7A`), decimal (`122`), or key name (`F11`, `F3`).
 pub fn parse_vk(raw: &str) -> Option<u32> {
     let s = raw.trim();
@@ -749,6 +774,7 @@ mod tests {
             ui_anchor: MenuAnchor::TopRight,
             ui_offset_x: -10,
             ui_offset_y: 15,
+            ui_scale_pct: 125,
             public: true,
             use_tunnel: true,
             server_port: 27477,
@@ -853,6 +879,14 @@ mod tests {
         assert_eq!(reparsed.ui_anchor, MenuAnchor::BottomRight);
         assert_eq!(reparsed.ui_offset_x, MAX_OFFSET_PCT);
         assert_eq!(reparsed.ui_offset_y, MIN_OFFSET_PCT);
+
+        assert_eq!(def.ui_scale_pct, 100);
+        for (raw, want) in [("125", 125), ("150%", 150), ("1.75", 175), ("10", 50), ("900", 200)] {
+            let cfg = MpConfig::parse_ini(&format!("ui_scale = {raw}\n"));
+            assert_eq!(cfg.ui_scale_pct, want, "ui_scale = {raw}");
+            assert_eq!(MpConfig::parse_ini(&cfg.to_ini_string()).ui_scale_pct, want, "round trip {raw}");
+        }
+        assert_eq!(MpConfig::parse_ini("ui_scale = big\n").ui_scale_pct, 100);
 
         let garbage = "ui_anchor = nowhere\nui_offset_x = abc\nui_offset_y = xyz\n";
         let fb = MpConfig::parse_ini(garbage);

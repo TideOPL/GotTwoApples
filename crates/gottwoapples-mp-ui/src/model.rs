@@ -1062,12 +1062,18 @@ impl Menu {
     }
 }
 
+/// Smallest and largest user UI scale, in percent of the resolution-based size.
+pub const UI_SCALE_MIN_PCT: u16 = 50;
+pub const UI_SCALE_MAX_PCT: u16 = 200;
+
 /// Top-level retained UI state (HUD + Menu + change generation counter).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiState {
     pub hud: Hud,
     pub hud_visible: bool,
     pub menu: Menu,
+    /// User UI scale in percent (100 = the size picked for the screen resolution).
+    ui_scale_pct: u16,
     generation: u64,
 }
 
@@ -1083,7 +1089,31 @@ impl UiState {
             hud: Hud::default(),
             hud_visible: true,
             menu: Menu::mp_default(false),
+            ui_scale_pct: 100,
             generation: 1,
+        }
+    }
+
+    /// User UI scale multiplier on top of the resolution scale (`1.0` = default size).
+    #[inline]
+    pub fn ui_scale(&self) -> f32 {
+        f32::from(self.ui_scale_pct) / 100.0
+    }
+
+    #[inline]
+    pub fn ui_scale_pct(&self) -> u16 {
+        self.ui_scale_pct
+    }
+
+    /// Sets the user UI scale (clamped to 50..=200 %), bumping generation on change.
+    pub fn set_ui_scale_pct(&mut self, pct: u16) -> bool {
+        let pct = pct.clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT);
+        if self.ui_scale_pct != pct {
+            self.ui_scale_pct = pct;
+            self.mark_dirty();
+            true
+        } else {
+            false
         }
     }
 

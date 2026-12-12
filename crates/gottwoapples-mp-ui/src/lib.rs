@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal D3D12 instanced overlay and pure-Rust retained UI model for GotTwoApples MP.
 //!
-//! - **Font ([`font`]):** 32 KiB `R8_UNORM` glyph atlas (`256 × 128`) with a `2×2` white texel,
+//! - **Font ([`font`]):** 512 KiB `R8_UNORM` glyph atlas (`1024 × 512`, five size tiers) with a `2×2` white texel,
 //!   ~14 px and ~18 px tiers, advance/kerning tables, and one-time GDI `Segoe UI` baking on Windows.
 //! - **Model & Input ([`model`], [`input`]):** Pure-Rust retained [`Hud`], multi-page [`Menu`],
 //!   scrolling server browser, text-input field, modal [`ConfirmDialog`], and deterministic [`PressTimer`].
@@ -18,14 +18,16 @@ pub mod quad;
 pub mod renderer;
 
 pub use font::{
-    COMMON_LATIN1, FONT_SIZE_LARGE_PX, FONT_SIZE_SMALL_PX, FontAtlas, FontTier, GlyphMetrics,
-    ResolvedGlyph, TextExtent, TierMetrics, canonical_charset,
+    COMMON_LATIN1, FONT_SIZE_HUGE_PX, FONT_SIZE_LARGE_PX, FONT_SIZE_SMALL_PX,
+    FONT_SIZE_XLARGE_PX, FONT_SIZE_XXLARGE_PX, FONT_TIER_COUNT, FontAtlas, FontTier,
+    GlyphMetrics, ResolvedGlyph, TextExtent, TierMetrics, canonical_charset,
 };
 pub use input::{InputEvent, InputState, PressTimer, handle_menu_input, handle_ui_input};
-pub use layout::{LayoutOutput, Rect, build_layout, resolution_scale};
+pub use layout::{LayoutOutput, Rect, build_layout, effective_scale, resolution_scale};
 pub use model::{
     ConfirmDialog, Hud, MAX_OFFSET_PCT, MIN_OFFSET_PCT, Menu, MenuAnchor, MenuItem,
-    MenuItemKind, MenuPage, MenuPlacement, ServerEntry, TextInputField, UiAction, UiState,
+    MenuItemKind, MenuPage, MenuPlacement, ServerEntry, TextInputField, UI_SCALE_MAX_PCT,
+    UI_SCALE_MIN_PCT, UiAction, UiState,
 };
 pub use nameplates::{
     COLOR_NAMEPLATE, MAX_NAMEPLATE_LABEL_CHARS, MAX_NAMEPLATE_QUADS, MAX_NAMEPLATES,
@@ -52,7 +54,7 @@ mod tests {
         assert_eq!(atlas.width(), ATLAS_WIDTH);
         assert_eq!(atlas.height(), ATLAS_HEIGHT);
         assert_eq!(atlas.pixels().len(), ATLAS_BYTE_SIZE);
-        assert_eq!(ATLAS_BYTE_SIZE, 32 * 1024);
+        assert_eq!(ATLAS_BYTE_SIZE, 512 * 1024);
 
         // Verify 2×2 opaque white texel at (0, 0)..(2, 2) and 1 px transparent gutter.
         let w = atlas.width() as usize;
@@ -80,22 +82,21 @@ mod tests {
             }
         }
 
-        // Large tier must contain all ASCII + middle dot `·`.
-        for code in 0x20u8..=0x7Eu8 {
-            let ch = code as char;
-            assert!(
-                atlas.glyph_in_tier(FontTier::Large, ch).is_some(),
-                "missing large ASCII glyph {ch:?}"
-            );
+        // Every larger tier must fit the whole character set, so 1440p/4K text never falls
+        // back to a stretched smaller tier.
+        for tier in FontTier::ALL {
+            for ch in canonical_charset() {
+                assert!(
+                    atlas.glyph_in_tier(tier, ch).is_some(),
+                    "missing {tier:?} glyph U+{:04X} ({ch})",
+                    ch as u32
+                );
+            }
         }
-        assert!(
-            atlas.glyph_in_tier(FontTier::Large, '·').is_some(),
-            "missing large middle dot `·`"
-        );
 
-        // No two placed glyph rectangles across both tiers may overlap each other or (0..2, 0..2).
+        // No two placed glyph rectangles across all tiers may overlap each other or (0..2, 0..2).
         let mut rects: Vec<(u16, u16, u16, u16)> = vec![(0, 0, 2, 2)];
-        for tier in [FontTier::Small, FontTier::Large] {
+        for tier in FontTier::ALL {
             for ch in canonical_charset() {
                 if let Some(g) = atlas.glyph_in_tier(tier, ch)
                     && g.width > 0
@@ -113,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_atlas_is_32kib_valid_and_non_overlapping() {
+    fn builtin_atlas_is_valid_and_non_overlapping() {
         let atlas = FontAtlas::builtin();
         assert_atlas_invariants(&atlas);
         assert!(atlas.measure_text(14.0, "46 ms · 3/8 · Host: Tide").width > 0.0);
@@ -122,13 +123,36 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn segoe_ui_gdi_bake_fits_32kib_atlas() {
+    fn segoe_ui_gdi_bake_fits_atlas() {
         let atlas = FontAtlas::bake_segoe_ui().expect("Segoe UI GDI bake must succeed on Windows");
         assert_atlas_invariants(&atlas);
         // Verify real non-zero antialiased alpha pixels were written beyond the white block.
         let non_zero = atlas.pixels().iter().filter(|&&b| b > 0).count();
         assert!(non_zero > 500, "expected rasterized Segoe UI coverage, got {non_zero} px");
         assert!(atlas.measure_text(14.0, "46 ms · 3/8 · Host: Tide").width > 80.0);
+    }
+
+    #[test]
+    fn text_uses_the_closest_baked_size() {
+        let atlas = FontAtlas::builtin();
+        // 1080p sizes keep the original 14/18 px tiers.
+        assert_eq!(atlas.choose_tier(12.0).0, FontTier::Small);
+        assert_eq!(atlas.choose_tier(15.5).0, FontTier::Small);
+        assert_eq!(atlas.choose_tier(18.0).0, FontTier::Large);
+        // 1440p (x1.33) and 4K (x2) body text use their own tiers instead of a stretched 18 px.
+        assert_eq!(atlas.choose_tier((15.5f32 * 1.333).round()).0, FontTier::XLarge);
+        assert_eq!(atlas.choose_tier(31.0).0, FontTier::XXLarge);
+        assert_eq!(atlas.choose_tier(36.0).0, FontTier::XXLarge);
+        assert_eq!(atlas.choose_tier(54.0).0, FontTier::Huge);
+        // The stretch factor stays close to 1 across the whole range.
+        for px in [11.0f32, 14.0, 16.0, 19.0, 21.0, 24.0, 28.0, 31.0, 36.0, 40.0, 48.0] {
+            let (_, k) = atlas.choose_tier(px);
+            assert!((0.75..=1.2).contains(&k), "{px} px drawn at x{k}");
+        }
+        // Text width grows in proportion to the requested size whichever tier is used.
+        let w14 = atlas.measure_text(14.0, "Multiplayer Settings").width;
+        let w28 = atlas.measure_text(28.0, "Multiplayer Settings").width;
+        assert!((w28 / w14 - 2.0).abs() < 0.2, "14 px {w14} vs 28 px {w28}");
     }
 
     #[test]
@@ -243,6 +267,19 @@ mod tests {
         let p4k = out_4k.menu_panel.expect("menu panel at 4K");
         assert!((p4k.w / p1080.w - 2.0).abs() < 0.05);
         assert!((p4k.h / p1080.h - 2.0).abs() < 0.05);
+
+        // The UI Scale setting multiplies on top of the resolution scale.
+        let mut bigger = state.clone();
+        assert!(bigger.set_ui_scale_pct(150));
+        assert!(bigger.generation() != state.generation(), "scale change must redraw");
+        let p150 = build_layout(&bigger, &atlas, 1920, 1080).menu_panel.expect("panel at 150%");
+        assert!((p150.w / p1080.w - 1.5).abs() < 0.05, "{} vs {}", p150.w, p1080.w);
+        assert!(!bigger.set_ui_scale_pct(150), "same value is not a change");
+        bigger.set_ui_scale_pct(10);
+        assert_eq!(bigger.ui_scale_pct(), UI_SCALE_MIN_PCT);
+        bigger.set_ui_scale_pct(999);
+        assert_eq!(bigger.ui_scale_pct(), UI_SCALE_MAX_PCT);
+        assert!((effective_scale(2160, 0.5) - 1.0).abs() < 1e-6, "4K at 50% = 1080p size");
 
         // Must contain both flat rects (flags == 0, white_uv) and menu glyphs.
         let rect_count = out_1080
