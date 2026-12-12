@@ -1926,3 +1926,114 @@ fn player_pose_malformed_and_fuzz_inputs_never_panic() {
         let _ = Packet::decode(&buf);
     }
 }
+
+#[test]
+fn admin_commands_roundtrip_validate_and_use_a_new_cap_bit() {
+    let cmds = vec![
+        AdminCommand::Kick {
+            player_id: 3,
+            reason: "You were kicked by Tide.".into(),
+        },
+        AdminCommand::Kick {
+            player_id: 4,
+            reason: String::new(),
+        },
+        AdminCommand::Op { player_id: 2 },
+        AdminCommand::Deop { player_id: 2 },
+        AdminCommand::TeleportPlayerToPlayer {
+            player_id: 2,
+            target_id: 5,
+        },
+        AdminCommand::TeleportAllToPlayer { target_id: 1 },
+        AdminCommand::TeleportAllToPos {
+            pos: [1234.5, -987.25, 31.0],
+        },
+        AdminCommand::SetTime {
+            hour: 19,
+            minute: 30,
+        },
+        AdminCommand::SetWeather { weather: 44 },
+        AdminCommand::SetWeather { weather: -1 },
+    ];
+    let events: Vec<ReliableEvent> = cmds
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ReliableEvent {
+            event_seq: i as u16,
+            sender_id: 0,
+            payload: EventPayload::Admin(c.clone()),
+        })
+        .collect();
+    for ev in &events {
+        let raw = roundtrip(Payload::ReliableEvents(ReliableEventsMsg {
+            events: vec![ev.clone()],
+        }));
+        // header + count(1) + [seq(2) + sender(2) + payload]
+        assert_eq!(raw.len(), HEADER_SIZE + 1 + 4 + ev.payload.wire_size());
+    }
+    // All commands batched in one packet decode in order.
+    let _ = roundtrip(Payload::ReliableEvents(ReliableEventsMsg { events }));
+
+    // Out-of-range values are refused on encode.
+    for bad in [
+        AdminCommand::SetTime {
+            hour: 24,
+            minute: 0,
+        },
+        AdminCommand::SetTime {
+            hour: 3,
+            minute: 60,
+        },
+        AdminCommand::SetWeather { weather: -2 },
+        AdminCommand::TeleportAllToPos {
+            pos: [f32::NAN, 0.0, 0.0],
+        },
+        AdminCommand::Kick {
+            player_id: 1,
+            reason: "x".repeat(MAX_KICK_REASON_BYTES + 1),
+        },
+    ] {
+        let pkt = Packet::new(
+            1,
+            0,
+            0,
+            0,
+            Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![ReliableEvent {
+                    event_seq: 0,
+                    sender_id: 1,
+                    payload: EventPayload::Admin(bad.clone()),
+                }],
+            }),
+        );
+        assert!(pkt.encode().is_err(), "{bad:?} must not encode");
+    }
+
+    // Unknown tags may no longer overlap the ADMIN tag (16).
+    let overlap = Packet::new(
+        1,
+        0,
+        0,
+        0,
+        Payload::ReliableEvents(ReliableEventsMsg {
+            events: vec![ReliableEvent {
+                event_seq: 0,
+                sender_id: 1,
+                payload: EventPayload::Unknown {
+                    tag: 16,
+                    data: vec![1],
+                },
+            }],
+        }),
+    );
+    assert!(matches!(
+        overlap.encode(),
+        Err(EncodeError::InvalidValue(_))
+    ));
+
+    // CHAT_COMMANDS is a new bit, separate from every earlier capability, and part of ALL_V3.
+    let before = caps::ALL_V3 & !caps::CHAT_COMMANDS;
+    assert_eq!(before & caps::CHAT_COMMANDS, 0);
+    assert_eq!(caps::CHAT_COMMANDS, 1 << 9);
+    assert_ne!(caps::ALL_V3 & caps::CHAT_COMMANDS, 0);
+}

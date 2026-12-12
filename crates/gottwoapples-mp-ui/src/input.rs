@@ -32,6 +32,8 @@ pub enum InputEvent {
     Home,
     End,
     Paste(String),
+    /// Tab key while typing (chat command completion).
+    Tab,
 }
 
 /// Pure key-repeat timer matching `src/lib.rs` `PressTimer`:

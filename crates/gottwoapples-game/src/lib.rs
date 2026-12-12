@@ -31,3 +31,4 @@ pub mod pools;
 pub mod population;
 pub mod rva;
 pub mod vehicle;
+pub mod waypoint;

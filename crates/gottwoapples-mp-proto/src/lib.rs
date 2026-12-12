@@ -53,12 +53,12 @@ pub use conn::{
     Welcome,
 };
 pub use events::{
-    EventPayload, INITIAL_RTO_MS, MAX_CHAT_BYTES, MAX_EVENTS_PER_PACKET, MAX_PED_LOOKS_BYTES,
-    MAX_PED_LOOKS_ITEMS, MAX_REORDER_WINDOW, MAX_RTO_MS, MAX_UNKNOWN_EVENT_BYTES,
-    MAX_VEHICLE_LOOKS_BYTES, MAX_VEHICLE_LOOKS_PARTS, MAX_WEAPON_FIRE_BATCH, MIN_RTO_MS,
-    PedLooksItem, PedLooksState, ReliableChannel, ReliableEvent, ReliableEventsMsg,
-    VehicleLooksPart, VehicleLooksState, WeaponFireEntry, WorldState, anim, is_seq_acked,
-    vlook_flag, wflag,
+    AdminCommand, EventPayload, INITIAL_RTO_MS, MAX_CHAT_BYTES, MAX_EVENTS_PER_PACKET,
+    MAX_KICK_REASON_BYTES, MAX_PED_LOOKS_BYTES, MAX_PED_LOOKS_ITEMS, MAX_REORDER_WINDOW,
+    MAX_RTO_MS, MAX_UNKNOWN_EVENT_BYTES, MAX_VEHICLE_LOOKS_BYTES, MAX_VEHICLE_LOOKS_PARTS,
+    MAX_WEAPON_FIRE_BATCH, MIN_RTO_MS, PedLooksItem, PedLooksState, ReliableChannel, ReliableEvent,
+    ReliableEventsMsg, VehicleLooksPart, VehicleLooksState, WeaponFireEntry, WorldState, anim,
+    is_seq_acked, vlook_flag, wflag,
 };
 pub use math::{
     BlendedMotion, MIN_SNAP_THRESHOLD_M, SNAP_THRESHOLD_SPEED_FACTOR, heading_diff_deg,
@@ -141,6 +141,8 @@ pub mod caps {
     pub const VEHICLE_LOOKS: u32 = 1 << 7;
     /// Real-time 1:1 ped skeleton pose streaming (`PacketType::PlayerPose`).
     pub const PED_POSE: u32 = 1 << 8;
+    /// Host/operator chat commands (`EventPayload::Admin`) handled by the server.
+    pub const CHAT_COMMANDS: u32 = 1 << 9;
     /// All capabilities supported by MP v3 (backward-compatible with 1.0.1 via capability bits).
     pub const ALL_V3: u32 = RELIABLE_EVENTS
         | TRAFFIC_REGISTRY
@@ -150,7 +152,8 @@ pub mod caps {
         | WORLD_SYNC
         | PED_LOOKS
         | VEHICLE_LOOKS
-        | PED_POSE;
+        | PED_POSE
+        | CHAT_COMMANDS;
 }
 
 /// Returns `true` if wrapping 16-bit sequence `a` is strictly newer than `b`.

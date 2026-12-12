@@ -38,7 +38,7 @@ Environment variables (overridden by flags): MP_NAME, MP_HOST_NAME, MP_PORT, MP_
   MP_PUBLIC, MP_MASTER_URL, MP_PUBLIC_ADDRESS.
 
 Interactive commands while running:
-  status | players | kick <id|name> [reason] | stop | help";
+  status | players | kick <id|name> [reason] | op <id|name> | deop <id|name> | stop | help";
 
 fn main() {
     let mut ini_path: Option<PathBuf> = None;
@@ -203,7 +203,9 @@ fn main() {
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         match cmd.as_str() {
             "help" | "?" => {
-                println!("Commands: status, players, kick <id|name> [reason], stop");
+                println!(
+                    "Commands: status, players, kick <id|name> [reason], op <id|name>, deop <id|name>, stop"
+                );
             }
             "status" => {
                 let info = handle.info();
@@ -238,6 +240,13 @@ fn main() {
                 } else {
                     handle.kick_by_name(target, reason);
                 }
+            }
+            "op" | "deop" => {
+                let Some(target) = parts.next() else {
+                    println!("Usage: {cmd} <id|name>");
+                    continue;
+                };
+                handle.set_op(target, cmd == "op");
             }
             "stop" | "quit" | "exit" => {
                 stop_requested = true;

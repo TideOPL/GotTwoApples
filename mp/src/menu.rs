@@ -121,7 +121,7 @@ impl Default for AboutSnapshot {
 }
 
 /// High-level session action requested by the user through the MP menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MenuSessionAction {
     StartHosting,
     StopHosting,
@@ -139,10 +139,14 @@ pub enum MenuSessionAction {
     },
     /// Send a chat message (already sanitized) to everyone in the session.
     SendChat(String),
+    /// Send a host/OP chat command to the server (which checks permissions and runs it).
+    Admin(gottwoapples_mp_proto::AdminCommand),
+    /// Run a chat command on the game thread (waypoint teleport, show time/weather, ...).
+    Game(crate::driver::GameCommand),
 }
 
 /// Side effects requested by [`MpMenuController`] after processing input events.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MenuSideEffects {
     /// Persist updated [`MpConfig`] to `mp.ini`.
     pub save_config: bool,
@@ -205,6 +209,8 @@ pub struct MpMenuController {
     browser_error: Option<String>,
     /// Last observed `crate::chat::generation()` so incoming/system chat updates the HUD promptly.
     last_chat_gen: u64,
+    /// Tab completion state for the chat box.
+    tab: crate::chat::TabCompleter,
 }
 
 impl MpMenuController {
@@ -231,6 +237,7 @@ impl MpMenuController {
             browser_loading: false,
             browser_error: None,
             last_chat_gen: crate::chat::generation(),
+            tab: crate::chat::TabCompleter::default(),
         };
         ctrl.refresh_hud();
         ctrl
@@ -408,6 +415,11 @@ impl MpMenuController {
 
     /// Applies a single discrete [`InputEvent`] (typing, Ctrl+V paste, cursor keys, tests).
     pub fn handle_event(&mut self, event: InputEvent) -> MenuSideEffects {
+        if matches!(event, InputEvent::Tab) {
+            self.handle_chat_tab();
+            self.refresh_hud();
+            return MenuSideEffects::default();
+        }
         let was_open = self.ui.menu.is_open();
         let was_typing = self.ui.is_typing_text();
         let is_paste = matches!(event, InputEvent::Paste(_));
@@ -534,6 +546,55 @@ impl MpMenuController {
         self.quick_chat = opened;
         self.refresh_hud();
         opened
+    }
+
+    /// Opens the chat box (like the chat key) with `initial` already typed, e.g. `"/"` when the
+    /// player presses the `/` key. Returns whether it opened.
+    pub fn open_chat_with(&mut self, initial: &str) -> bool {
+        if !self.open_chat() {
+            return false;
+        }
+        self.ui.with_menu_mut(|m| {
+            if let Some(page) = m.page_mut("chat")
+                && let Some(item) = page.items.iter_mut().find(|i| i.id == "chat_input")
+                && let MenuItemKind::TextInput(field) = &mut item.kind
+            {
+                for ch in initial.chars() {
+                    field.insert_char(ch);
+                }
+            }
+        });
+        self.tab.reset();
+        self.refresh_hud();
+        true
+    }
+
+    /// Tab in the chat box: complete a command, player name or keyword.
+    fn handle_chat_tab(&mut self) {
+        if !self.ui.menu.is_open()
+            || self.ui.menu.current_page_id() != "chat"
+            || !self.ui.is_typing_text()
+            || !self.session.is_connected()
+        {
+            return;
+        }
+        let Some(line) = self.read_text_field("chat", "chat_input") else {
+            return;
+        };
+        let local = self.session.local_player_id;
+        let ctx = crate::chat::CompletionCtx {
+            players: self.session.roster.iter().map(|p| p.name.clone()).collect(),
+            local_name: self.session.local_player_name.clone(),
+            can_admin: self.session.local_can_admin(),
+            is_host: self.session.is_host(local),
+        };
+        if let Some(result) = self.tab.tab(&line, &ctx) {
+            self.set_text_field("chat", "chat_input", &result.line);
+            if let Some(options) = result.options {
+                crate::chat::push_system_line(&options, std::time::Instant::now());
+                self.last_chat_gen = crate::chat::generation();
+            }
+        }
     }
 
     /// After a quick-chat message is sent or cancelled, close the menu and go back to root.
@@ -727,62 +788,11 @@ impl MpMenuController {
                     }
                 }
                 "chat_input" => {
+                    self.tab.reset();
                     if self.session.is_connected() {
                         let now = std::time::Instant::now();
                         match crate::chat::parse_command(&value) {
-                            Some(crate::chat::ChatCommand::Help) => {
-                                crate::chat::push_help_lines(now);
-                            }
-                            Some(crate::chat::ChatCommand::Teleport { target }) => {
-                                match resolve_teleport_target(
-                                    &self.session.roster,
-                                    self.session.local_player_id,
-                                    &target,
-                                ) {
-                                    TeleportTargetMatch::Found {
-                                        player_id,
-                                        player_name,
-                                    } => {
-                                        fx.session_action =
-                                            Some(MenuSessionAction::TeleportToPlayer {
-                                                player_id,
-                                                player_name,
-                                            });
-                                    }
-                                    TeleportTargetMatch::IsSelf => {
-                                        crate::chat::push_system_line(
-                                            "You cannot teleport to yourself.",
-                                            now,
-                                        );
-                                    }
-                                    TeleportTargetMatch::NotFound(q) => {
-                                        crate::chat::push_system_line(
-                                            &format!("Player '{q}' not found in session."),
-                                            now,
-                                        );
-                                    }
-                                    TeleportTargetMatch::Ambiguous { query, matches } => {
-                                        crate::chat::push_system_line(
-                                            &format!(
-                                                "Multiple players match '{query}': {}",
-                                                matches.join(", ")
-                                            ),
-                                            now,
-                                        );
-                                    }
-                                }
-                            }
-                            Some(crate::chat::ChatCommand::UsageError { usage }) => {
-                                crate::chat::push_system_line(usage, now);
-                            }
-                            Some(crate::chat::ChatCommand::Unknown { command }) => {
-                                crate::chat::push_system_line(
-                                    &format!(
-                                        "Unknown command '{command}'. Type /help for available commands."
-                                    ),
-                                    now,
-                                );
-                            }
+                            Some(cmd) => self.run_chat_command(cmd, now, fx),
                             None => {
                                 if let Some(text) = crate::chat::sanitize_message(&value) {
                                     fx.session_action = Some(MenuSessionAction::SendChat(text));
@@ -1127,6 +1137,241 @@ impl MpMenuController {
         });
     }
 
+    /// Checks that host/OP commands can be used right now, printing why not if they can't.
+    fn admin_ready(&self, host_only: bool, now: std::time::Instant) -> bool {
+        if !self.session.commands_supported {
+            crate::chat::push_system_line(
+                "This server doesn't support host commands yet (it needs the updated mod).",
+                now,
+            );
+            return false;
+        }
+        let local = self.session.local_player_id;
+        let ok = if host_only {
+            self.session.is_host(local)
+        } else {
+            self.session.local_can_admin()
+        };
+        if !ok {
+            crate::chat::push_system_line(
+                if host_only {
+                    "Only the host can do that."
+                } else {
+                    "You need to be the host or an OP to do that."
+                },
+                now,
+            );
+        }
+        ok
+    }
+
+    /// Resolves a typed name to a player, printing an error line if it fails.
+    fn resolve_or_say(&self, query: &str, now: std::time::Instant) -> Option<(u16, String)> {
+        match resolve_player(&self.session.roster, query) {
+            PlayerMatch::Found {
+                player_id,
+                player_name,
+            } => Some((player_id, player_name)),
+            PlayerMatch::NotFound(q) => {
+                crate::chat::push_system_line(&format!("Player '{q}' not found in session."), now);
+                None
+            }
+            PlayerMatch::Ambiguous { query, matches } => {
+                crate::chat::push_system_line(
+                    &format!("Multiple players match '{query}': {}", matches.join(", ")),
+                    now,
+                );
+                None
+            }
+        }
+    }
+
+    /// `/op <player>` (`op == true`) or `/deop <player>`: host only.
+    fn op_command(
+        &mut self,
+        target: &str,
+        op: bool,
+        now: std::time::Instant,
+        fx: &mut MenuSideEffects,
+    ) {
+        use gottwoapples_mp_proto::AdminCommand;
+        if !self.admin_ready(true, now) {
+            return;
+        }
+        let Some((pid, _)) = self.resolve_or_say(target, now) else {
+            return;
+        };
+        if pid == self.session.local_player_id {
+            crate::chat::push_system_line(
+                "You're the host: you already have every permission.",
+                now,
+            );
+            return;
+        }
+        fx.session_action = Some(MenuSessionAction::Admin(if op {
+            AdminCommand::Op { player_id: pid }
+        } else {
+            AdminCommand::Deop { player_id: pid }
+        }));
+    }
+
+    /// Runs one parsed chat command: local ones right away, server ones as session actions.
+    fn run_chat_command(
+        &mut self,
+        cmd: crate::chat::ChatCommand,
+        now: std::time::Instant,
+        fx: &mut MenuSideEffects,
+    ) {
+        use crate::chat::ChatCommand as C;
+        use crate::driver::{GameCommand, TeleportTarget};
+        use gottwoapples_mp_proto::AdminCommand;
+        let say = |text: &str| crate::chat::push_system_line(text, now);
+        let local = self.session.local_player_id;
+        match cmd {
+            C::Help => crate::chat::push_help_lines(
+                now,
+                self.session.local_can_admin(),
+                self.session.is_host(local),
+            ),
+            C::List => {
+                let names: Vec<(String, bool, bool)> = self
+                    .session
+                    .roster
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.name.clone(),
+                            self.session.is_host(p.id),
+                            self.session.is_op(p.id),
+                        )
+                    })
+                    .collect();
+                say(&crate::chat::format_player_list(
+                    &names,
+                    self.session.max_players,
+                ));
+            }
+            C::TeleportToWaypoint => {
+                fx.session_action = Some(MenuSessionAction::Game(GameCommand::Teleport(
+                    TeleportTarget::Waypoint,
+                )));
+            }
+            C::Teleport { target } => {
+                match resolve_teleport_target(&self.session.roster, local, &target) {
+                    TeleportTargetMatch::Found {
+                        player_id,
+                        player_name,
+                    } => {
+                        fx.session_action = Some(MenuSessionAction::TeleportToPlayer {
+                            player_id,
+                            player_name,
+                        });
+                    }
+                    TeleportTargetMatch::IsSelf => say("You cannot teleport to yourself."),
+                    TeleportTargetMatch::NotFound(q) => {
+                        say(&format!("Player '{q}' not found in session."));
+                    }
+                    TeleportTargetMatch::Ambiguous { query, matches } => say(&format!(
+                        "Multiple players match '{query}': {}",
+                        matches.join(", ")
+                    )),
+                }
+            }
+            C::TeleportPlayer { player, target } => {
+                if !self.admin_ready(false, now) {
+                    return;
+                }
+                let Some((pid, _)) = self.resolve_or_say(&player, now) else {
+                    return;
+                };
+                let Some((tid, tname)) = self.resolve_or_say(&target, now) else {
+                    return;
+                };
+                if pid == tid {
+                    say("Pick two different players.");
+                } else if pid == local {
+                    fx.session_action = Some(MenuSessionAction::TeleportToPlayer {
+                        player_id: tid,
+                        player_name: tname,
+                    });
+                } else {
+                    fx.session_action = Some(MenuSessionAction::Admin(
+                        AdminCommand::TeleportPlayerToPlayer {
+                            player_id: pid,
+                            target_id: tid,
+                        },
+                    ));
+                }
+            }
+            C::TeleportAll { target } => {
+                if !self.admin_ready(false, now) {
+                    return;
+                }
+                match target {
+                    Some(t) => {
+                        let Some((tid, _)) = self.resolve_or_say(&t, now) else {
+                            return;
+                        };
+                        fx.session_action = Some(MenuSessionAction::Admin(
+                            AdminCommand::TeleportAllToPlayer { target_id: tid },
+                        ));
+                    }
+                    None => {
+                        fx.session_action =
+                            Some(MenuSessionAction::Game(GameCommand::TeleportAllToWaypoint));
+                    }
+                }
+            }
+            C::Op { target } => self.op_command(&target, true, now, fx),
+            C::Deop { target } => self.op_command(&target, false, now, fx),
+            C::Kick { target, reason } => {
+                if !self.admin_ready(false, now) {
+                    return;
+                }
+                let Some((pid, _)) = self.resolve_or_say(&target, now) else {
+                    return;
+                };
+                if pid == local {
+                    say("You can't kick yourself.");
+                } else if self.session.is_host(pid) {
+                    say("You can't kick the host.");
+                } else {
+                    let reason = truncate_chars_to_bytes(
+                        &reason,
+                        gottwoapples_mp_proto::MAX_KICK_REASON_BYTES,
+                    );
+                    fx.session_action = Some(MenuSessionAction::Admin(AdminCommand::Kick {
+                        player_id: pid,
+                        reason,
+                    }));
+                }
+            }
+            C::ShowTime => fx.session_action = Some(MenuSessionAction::Game(GameCommand::ShowTime)),
+            C::ShowWeather => {
+                fx.session_action = Some(MenuSessionAction::Game(GameCommand::ShowWeather));
+            }
+            C::SetTime { hour, minute } => {
+                if self.admin_ready(false, now) {
+                    fx.session_action = Some(MenuSessionAction::Admin(AdminCommand::SetTime {
+                        hour,
+                        minute,
+                    }));
+                }
+            }
+            C::SetWeather { weather } => {
+                if self.admin_ready(false, now) {
+                    fx.session_action = Some(MenuSessionAction::Admin(AdminCommand::SetWeather {
+                        weather,
+                    }));
+                }
+            }
+            C::UsageError { usage } => say(&usage),
+            C::Unknown { command } => say(&format!(
+                "Unknown command '{command}'. Type /help for available commands."
+            )),
+        }
+    }
+
     fn sync_players_page(&mut self) {
         let items: Vec<MenuItem> = if !self.session.is_connected() || self.session.roster.is_empty()
         {
@@ -1139,7 +1384,8 @@ impl MpMenuController {
                 .map(|p| {
                     let is_self = p.id == self.session.local_player_id;
                     let is_host = is_host_player(&self.session, p);
-                    let base_label = format_player_name_tags(p, is_self, is_host);
+                    let is_op = !is_host && self.session.is_op(p.id);
+                    let base_label = format_player_name_tags(p, is_self, is_host, is_op);
                     let ping = format_player_ping(&self.session, p);
                     let id = player_item_id(p.id);
                     if can_kick {
@@ -1436,12 +1682,73 @@ pub fn resolve_teleport_target(
     TeleportTargetMatch::NotFound(query.to_owned())
 }
 
-fn is_host_player(session: &SessionSnapshot, player: &RosterPlayer) -> bool {
-    if session.is_hosting {
-        player.id == session.local_player_id
-    } else {
-        !session.host_name.is_empty() && player.name.eq_ignore_ascii_case(&session.host_name)
+/// Result of matching a typed name against every player (yourself included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayerMatch {
+    Found { player_id: u16, player_name: String },
+    NotFound(String),
+    Ambiguous { query: String, matches: Vec<String> },
+}
+
+/// Resolves `<player>` for host/OP commands: exact case-insensitive name, then a unique prefix,
+/// then a unique substring.
+pub fn resolve_player(roster: &[RosterPlayer], raw_query: &str) -> PlayerMatch {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return PlayerMatch::NotFound(String::new());
     }
+    if let Some(p) = roster.iter().find(|p| p.name.eq_ignore_ascii_case(query)) {
+        return PlayerMatch::Found {
+            player_id: p.id,
+            player_name: p.name.clone(),
+        };
+    }
+    let q = query.to_ascii_lowercase();
+    for pass in [true, false] {
+        let hits: Vec<&RosterPlayer> = roster
+            .iter()
+            .filter(|p| {
+                let n = p.name.to_ascii_lowercase();
+                if pass {
+                    n.starts_with(&q)
+                } else {
+                    n.contains(&q)
+                }
+            })
+            .collect();
+        match hits.len() {
+            0 => {}
+            1 => {
+                return PlayerMatch::Found {
+                    player_id: hits[0].id,
+                    player_name: hits[0].name.clone(),
+                };
+            }
+            _ => {
+                return PlayerMatch::Ambiguous {
+                    query: query.to_owned(),
+                    matches: hits.into_iter().map(|p| p.name.clone()).collect(),
+                };
+            }
+        }
+    }
+    PlayerMatch::NotFound(query.to_owned())
+}
+
+/// Cuts `s` to at most `max_bytes` UTF-8 bytes on a character boundary.
+fn truncate_chars_to_bytes(s: &str, max_bytes: usize) -> String {
+    let mut end = 0;
+    for (i, ch) in s.char_indices() {
+        if i + ch.len_utf8() > max_bytes {
+            break;
+        }
+        end = i + ch.len_utf8();
+    }
+    s[..end].trim().to_owned()
+}
+
+fn is_host_player(session: &SessionSnapshot, player: &RosterPlayer) -> bool {
+    session.is_host(player.id)
 }
 
 fn format_player_ping(session: &SessionSnapshot, player: &RosterPlayer) -> Option<String> {
@@ -1453,13 +1760,20 @@ fn format_player_ping(session: &SessionSnapshot, player: &RosterPlayer) -> Optio
     (player.ping_ms > 0).then(|| format!("{} ms", player.ping_ms))
 }
 
-fn format_player_name_tags(player: &RosterPlayer, is_self: bool, is_host: bool) -> String {
+fn format_player_name_tags(
+    player: &RosterPlayer,
+    is_self: bool,
+    is_host: bool,
+    is_op: bool,
+) -> String {
     let mut s = player.name.clone();
     if is_self {
         s.push_str(" (you)");
     }
     if is_host {
         s.push_str(" (host)");
+    } else if is_op {
+        s.push_str(" (OP)");
     }
     s
 }
@@ -1563,7 +1877,7 @@ fn build_mp_menu(
             "chat_input",
             "Message",
             TextInputField::new(
-                "Type a message or /help, Enter to send",
+                "Type a message or /help (Tab completes), Enter to send",
                 crate::chat::MAX_CHAT_INPUT_CHARS,
             ),
         )],
@@ -1903,6 +2217,7 @@ mod tests {
             is_hosting: true,
             target_display: "127.0.0.1:27460".into(),
             roster: vec![],
+            ..Default::default()
         };
         let host_snap = HostStatusSnapshot {
             active: true,
@@ -2268,6 +2583,7 @@ mod tests {
                     ping_ms: 38,
                 },
             ],
+            ..Default::default()
         };
         ctrl.sync_session(&connected, &HostStatusSnapshot::idle(true), None);
         assert_eq!(
@@ -2373,6 +2689,7 @@ mod tests {
                     ping_ms: 0,
                 },
             ],
+            ..Default::default()
         };
         host_ctrl.sync_session(&host_session, &host_snap, None);
 
@@ -2472,6 +2789,7 @@ mod tests {
                     ping_ms: 0,
                 },
             ],
+            ..Default::default()
         };
         guest_ctrl.sync_session(&guest_session, &HostStatusSnapshot::idle(false), None);
         guest_ctrl.handle_event(InputEvent::ToggleOpen);
@@ -2847,6 +3165,7 @@ mod tests {
                     ping_ms: 40,
                 },
             ],
+            ..Default::default()
         };
         ctrl.sync_session(&connected, &HostStatusSnapshot::idle(true), None);
         assert!(ctrl.ui.hud.chat_background);
@@ -2864,7 +3183,7 @@ mod tests {
         assert_eq!(fx_help.session_action, None, "/help must never broadcast to peers");
         assert!(!ctrl.ui.menu.is_open());
         assert!(ctrl.ui.hud.chat.iter().any(|l| l.contains("/help")));
-        assert!(ctrl.ui.hud.chat.iter().any(|l| l.contains("/tp <username>")));
+        assert!(ctrl.ui.hud.chat.iter().any(|l| l.contains("/tp [player]")));
 
         // 2. `/tp luc` matches unique prefix `Lucia_VP` (id=2).
         let fx_tp_prefix = submit_quick_chat(&mut ctrl, "/tp luc");
@@ -2955,16 +3274,218 @@ mod tests {
         );
 
         let bridge = crate::driver::SharedSessionBridge::new();
-        assert_eq!(bridge.take_teleport_request(), None);
+        assert!(bridge.take_game_commands().is_empty());
         bridge.request_teleport(3, "Alex".into());
+        bridge.request_game_command(crate::driver::GameCommand::ShowTime);
         assert_eq!(
-            bridge.take_teleport_request(),
-            Some(crate::driver::TeleportRequest {
+            bridge.take_game_commands(),
+            vec![
+                crate::driver::GameCommand::Teleport(crate::driver::TeleportTarget::Player {
+                    player_id: 3,
+                    player_name: "Alex".into(),
+                }),
+                crate::driver::GameCommand::ShowTime,
+            ]
+        );
+        assert!(bridge.take_game_commands().is_empty());
+        crate::chat::clear();
+    }
+
+    fn command_session(local_id: u16, ops: Vec<u16>, supported: bool) -> SessionSnapshot {
+        let p = |id: u16, name: &str| RosterPlayer {
+            id,
+            name: name.into(),
+            ping_ms: 20,
+        };
+        SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: local_id,
+            local_player_name: ["", "Tide", "Andy", "Lucia"][usize::from(local_id)].into(),
+            server_name: "Tide's game".into(),
+            host_name: "Tide".into(),
+            max_players: 8,
+            player_count: 3,
+            is_hosting: local_id == 1,
+            roster: vec![p(1, "Tide"), p(2, "Andy"), p(3, "Lucia")],
+            op_ids: ops,
+            commands_supported: supported,
+            ..Default::default()
+        }
+    }
+
+    fn submit(ctrl: &mut MpMenuController, msg: &str) -> MenuSideEffects {
+        assert!(ctrl.open_chat());
+        for ch in msg.chars() {
+            ctrl.handle_event(InputEvent::Char(ch));
+        }
+        ctrl.handle_event(InputEvent::Select)
+    }
+
+    fn last_line(ctrl: &MpMenuController) -> String {
+        ctrl.ui.hud.chat.last().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn admin_chat_commands_check_rights_locally_and_route_to_server_or_game() {
+        use crate::driver::{GameCommand, TeleportTarget};
+        use gottwoapples_mp_proto::AdminCommand;
+        crate::chat::clear();
+        let idle = HostStatusSnapshot::idle(true);
+
+        // Plain player (Andy, id 2): self teleports work, host/OP commands are refused locally.
+        let mut ctrl = test_controller();
+        ctrl.sync_session(&command_session(2, vec![], true), &idle, None);
+        assert_eq!(
+            submit(&mut ctrl, "/tp").session_action,
+            Some(MenuSessionAction::Game(GameCommand::Teleport(
+                TeleportTarget::Waypoint
+            )))
+        );
+        assert_eq!(
+            submit(&mut ctrl, "/tp Lucia").session_action,
+            Some(MenuSessionAction::TeleportToPlayer {
                 player_id: 3,
-                player_name: "Alex".into(),
+                player_name: "Lucia".into()
             })
         );
-        assert_eq!(bridge.take_teleport_request(), None);
+        for cmd in [
+            "/tp Lucia Tide",
+            "/tp @a",
+            "/kick Lucia",
+            "/time set night",
+            "/weather 44",
+        ] {
+            assert_eq!(submit(&mut ctrl, cmd).session_action, None, "{cmd}");
+            assert!(last_line(&ctrl).contains("host or an OP"), "{cmd}");
+        }
+        assert_eq!(submit(&mut ctrl, "/op Lucia").session_action, None);
+        assert!(last_line(&ctrl).contains("Only the host"));
+        assert_eq!(
+            submit(&mut ctrl, "/time").session_action,
+            Some(MenuSessionAction::Game(GameCommand::ShowTime))
+        );
+        submit(&mut ctrl, "/list");
+        assert!(last_line(&ctrl).contains("Players (3/8): Tide (host), Andy, Lucia"));
+
+        // Same player once made OP: commands go to the server.
+        ctrl.sync_session(&command_session(2, vec![2], true), &idle, None);
+        assert_eq!(
+            submit(&mut ctrl, "/tp Lucia Tide").session_action,
+            Some(MenuSessionAction::Admin(
+                AdminCommand::TeleportPlayerToPlayer {
+                    player_id: 3,
+                    target_id: 1
+                }
+            ))
+        );
+        // Moving yourself to someone is just a normal self-teleport.
+        assert_eq!(
+            submit(&mut ctrl, "/tp Andy Lucia").session_action,
+            Some(MenuSessionAction::TeleportToPlayer {
+                player_id: 3,
+                player_name: "Lucia".into()
+            })
+        );
+        assert_eq!(
+            submit(&mut ctrl, "/tp @a Tide").session_action,
+            Some(MenuSessionAction::Admin(
+                AdminCommand::TeleportAllToPlayer { target_id: 1 }
+            ))
+        );
+        assert_eq!(
+            submit(&mut ctrl, "/tp @a").session_action,
+            Some(MenuSessionAction::Game(GameCommand::TeleportAllToWaypoint))
+        );
+        assert_eq!(
+            submit(&mut ctrl, "/kick luc spamming").session_action,
+            Some(MenuSessionAction::Admin(AdminCommand::Kick {
+                player_id: 3,
+                reason: "spamming".into()
+            }))
+        );
+        assert_eq!(submit(&mut ctrl, "/kick Tide").session_action, None);
+        assert!(last_line(&ctrl).contains("can't kick the host"));
+        assert_eq!(
+            submit(&mut ctrl, "/time set 6:30").session_action,
+            Some(MenuSessionAction::Admin(AdminCommand::SetTime {
+                hour: 6,
+                minute: 30
+            }))
+        );
+        assert_eq!(
+            submit(&mut ctrl, "/weather reset").session_action,
+            Some(MenuSessionAction::Admin(AdminCommand::SetWeather {
+                weather: -1
+            }))
+        );
+        submit(&mut ctrl, "/list");
+        assert!(last_line(&ctrl).contains("Andy (OP)"));
+        assert_eq!(
+            submit(&mut ctrl, "/deop Andy").session_action,
+            None,
+            "OPs can't deop"
+        );
+
+        // Host (Tide): can give and take OP.
+        let mut host = test_controller();
+        host.sync_session(&command_session(1, vec![], true), &idle, None);
+        assert_eq!(
+            submit(&mut host, "/op andy").session_action,
+            Some(MenuSessionAction::Admin(AdminCommand::Op { player_id: 2 }))
+        );
+        assert_eq!(
+            submit(&mut host, "/deop Andy").session_action,
+            Some(MenuSessionAction::Admin(AdminCommand::Deop {
+                player_id: 2
+            }))
+        );
+
+        // Older server without the command capability: explain instead of sending.
+        host.sync_session(&command_session(1, vec![], false), &idle, None);
+        assert_eq!(submit(&mut host, "/kick Andy").session_action, None);
+        assert!(last_line(&host).contains("doesn't support host commands"));
+        crate::chat::clear();
+    }
+
+    #[test]
+    fn slash_opens_chat_prefilled_and_tab_completes_in_the_chat_box() {
+        crate::chat::clear();
+        let mut ctrl = test_controller();
+        ctrl.sync_session(
+            &command_session(2, vec![], true),
+            &HostStatusSnapshot::idle(true),
+            None,
+        );
+        assert!(ctrl.open_chat_with("/"));
+        assert_eq!(
+            ctrl.read_text_field("chat", "chat_input").as_deref(),
+            Some("/")
+        );
+        for ch in "te".chars() {
+            ctrl.handle_event(InputEvent::Char(ch));
+        }
+        let fx = ctrl.handle_event(InputEvent::Tab);
+        assert_eq!(fx, MenuSideEffects::default());
+        assert_eq!(
+            ctrl.read_text_field("chat", "chat_input").as_deref(),
+            Some("/teleport ")
+        );
+        for ch in "Lu".chars() {
+            ctrl.handle_event(InputEvent::Char(ch));
+        }
+        ctrl.handle_event(InputEvent::Tab);
+        assert_eq!(
+            ctrl.read_text_field("chat", "chat_input").as_deref(),
+            Some("/teleport Lucia ")
+        );
+        let fx = ctrl.handle_event(InputEvent::Select);
+        assert_eq!(
+            fx.session_action,
+            Some(MenuSessionAction::TeleportToPlayer {
+                player_id: 3,
+                player_name: "Lucia".into()
+            })
+        );
         crate::chat::clear();
     }
 }

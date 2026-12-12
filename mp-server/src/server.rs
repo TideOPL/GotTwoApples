@@ -5,7 +5,7 @@
 //! datagrams, making the core server logic deterministic and straightforward to test both in-memory
 //! and behind real UDP / WebSocket transports.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,11 @@ use gottwoapples_mp_proto::{
 use crate::config::{Config, PoseRelayTier, StateRelayTier, sanitize_player_name, truncate_utf8};
 use crate::registry::EntityRegistry;
 use crate::session_events::{
-    RosterEntry, encode_player_joined, encode_player_left, encode_roster_events,
+    RosterEntry, encode_notice, encode_op_list, encode_player_joined, encode_player_left,
+    encode_roster_events, encode_set_time, encode_set_weather, encode_teleport_to_player,
+    encode_teleport_to_pos,
 };
+use gottwoapples_mp_proto::AdminCommand;
 
 /// An outbound datagram addressed to either a real UDP peer or a synthetic `127.0.2.x` WS peer.
 pub type Datagram = (SocketAddr, Vec<u8>);
@@ -346,6 +349,11 @@ pub struct Server {
     pose_stripped_targets: Vec<usize>,
     /// Set when snapshots (`info` / `roster`) need refreshing (join, leave, rename, 1 Hz tick).
     snapshots_dirty: bool,
+    /// Player IDs given operator rights by the host. Cleared when the host leaves; tied to the
+    /// player ID, so leaving and rejoining drops OP.
+    ops: BTreeSet<u16>,
+    /// Host id last sent with the operator list, to re-announce it when the host changes.
+    announced_host: Option<u16>,
 }
 
 impl Server {
@@ -376,6 +384,8 @@ impl Server {
             tx_scratch: [0u8; MAX_PACKET_SIZE],
             pose_stripped_targets: Vec::with_capacity(cap),
             snapshots_dirty: true,
+            ops: BTreeSet::new(),
+            announced_host: None,
         }
     }
 
@@ -920,6 +930,15 @@ impl Server {
                 .enqueue(host_id, EventPayload::World(world));
             flush_new = true;
         }
+        let host_changed = self.host_player_id() != self.announced_host;
+        if (negotiated_caps & caps::CHAT_COMMANDS) != 0 && !host_changed {
+            let ids: Vec<u16> = self.ops.iter().copied().collect();
+            let host = self.host_player_id().unwrap_or(0);
+            self.clients[new_idx]
+                .reliable
+                .enqueue(0, encode_op_list(host, &ids));
+            flush_new = true;
+        }
         if (negotiated_caps & caps::PED_LOOKS) != 0 {
             for (pid, looks) in existing_looks {
                 self.clients[new_idx]
@@ -938,6 +957,10 @@ impl Server {
         }
         if flush_new {
             out.extend(self.flush_reliable_for(new_idx, now));
+        }
+        if host_changed {
+            // First player in, or the configured host arrived: tell everyone who the host is.
+            out.extend(self.broadcast_op_list(now));
         }
 
         out
@@ -1490,6 +1513,10 @@ impl Server {
             Self::sync_reliable_rtt(c);
             (c.id, evs)
         };
+        // Admin commands are handled by the server and never relayed to other players.
+        let (admin_cmds, delivered): (Vec<_>, Vec<_>) = delivered
+            .into_iter()
+            .partition(|ev| matches!(ev.payload, EventPayload::Admin(_)));
 
         let mut out = Vec::new();
 
@@ -1572,6 +1599,311 @@ impl Server {
             self.clients[idx].needs_reliable_ack = false;
         }
 
+        // Run admin commands last: a kick removes a client and shifts `idx`.
+        for ev in admin_cmds {
+            if let EventPayload::Admin(cmd) = ev.payload {
+                out.extend(self.handle_admin(sender_id, cmd, now));
+            }
+        }
+
+        out
+    }
+
+    /// Whether `player_id` is the session host or an operator.
+    pub fn is_op_or_host(&self, player_id: u16) -> bool {
+        self.host_player_id() == Some(player_id) || self.ops.contains(&player_id)
+    }
+
+    /// Current operator player IDs (ascending).
+    pub fn op_ids(&self) -> Vec<u16> {
+        self.ops.iter().copied().collect()
+    }
+
+    /// Queues a server-originated (`sender_id == 0`) session event for one player that negotiated
+    /// [`caps::CHAT_COMMANDS`] and flushes it. Returns `None` if the player is gone or their mod
+    /// is too old to understand it.
+    fn send_command_event(
+        &mut self,
+        player_id: u16,
+        payload: EventPayload,
+        now: Instant,
+    ) -> Option<Vec<Datagram>> {
+        let idx = self.client_idx_by_id(player_id)?;
+        if (self.clients[idx].caps & caps::CHAT_COMMANDS) == 0 {
+            return None;
+        }
+        self.clients[idx].reliable.enqueue(0, payload);
+        Some(self.flush_reliable_for(idx, now))
+    }
+
+    fn notice(&mut self, player_id: u16, text: &str, now: Instant) -> Vec<Datagram> {
+        self.send_command_event(player_id, encode_notice(text), now)
+            .unwrap_or_default()
+    }
+
+    fn broadcast_op_list(&mut self, now: Instant) -> Vec<Datagram> {
+        let ids = self.op_ids();
+        self.announced_host = self.host_player_id();
+        let host = self.announced_host.unwrap_or(0);
+        let mut out = Vec::new();
+        let targets: Vec<u16> = self.clients.iter().map(|c| c.id).collect();
+        for id in targets {
+            if let Some(d) = self.send_command_event(id, encode_op_list(host, &ids), now) {
+                out.extend(d);
+            }
+        }
+        out
+    }
+
+    fn player_name(&self, player_id: u16) -> Option<String> {
+        self.client_idx_by_id(player_id)
+            .map(|i| self.clients[i].name.clone())
+    }
+
+    /// Grants (`op == true`) or revokes operator rights from `player_id` (server console / host).
+    /// Returns outbound datagrams and a short result message.
+    pub fn set_op(&mut self, player_id: u16, op: bool, now: Instant) -> (Vec<Datagram>, String) {
+        let Some(name) = self.player_name(player_id) else {
+            return (Vec::new(), format!("No player with id {player_id}."));
+        };
+        if self.host_player_id() == Some(player_id) {
+            return (
+                Vec::new(),
+                format!("{name} is the host and already has every permission."),
+            );
+        }
+        let changed = if op {
+            self.ops.insert(player_id)
+        } else {
+            self.ops.remove(&player_id)
+        };
+        if !changed {
+            let msg = if op {
+                format!("{name} is already an OP.")
+            } else {
+                format!("{name} is not an OP.")
+            };
+            return (Vec::new(), msg);
+        }
+        self.cfg.logger.info(format!(
+            "{} OP for '{name}' (id={player_id}).",
+            if op { "Granted" } else { "Removed" }
+        ));
+        let mut out = self.broadcast_op_list(now);
+        let to_target = if op {
+            "You are now an OP. Type /help to see your commands."
+        } else {
+            "You are no longer an OP."
+        };
+        out.extend(self.notice(player_id, to_target, now));
+        let msg = if op {
+            format!("{name} is now an OP.")
+        } else {
+            format!("{name} is no longer an OP.")
+        };
+        (out, msg)
+    }
+
+    /// Grants or revokes OP by case-insensitive display name.
+    pub fn set_op_by_name(
+        &mut self,
+        name: &str,
+        op: bool,
+        now: Instant,
+    ) -> (Vec<Datagram>, String) {
+        match self
+            .clients
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .map(|c| c.id)
+        {
+            Some(id) => self.set_op(id, op, now),
+            None => (Vec::new(), format!("No player named '{name}'.")),
+        }
+    }
+
+    /// Checks permissions for and runs one [`AdminCommand`] sent by `sender_id`.
+    pub fn handle_admin(
+        &mut self,
+        sender_id: u16,
+        cmd: AdminCommand,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(sender_name) = self.player_name(sender_id) else {
+            return Vec::new();
+        };
+        let host_id = self.host_player_id();
+        let is_host = host_id == Some(sender_id);
+        let mut out = Vec::new();
+
+        if let AdminCommand::Op { player_id } | AdminCommand::Deop { player_id } = cmd {
+            if !is_host {
+                out.extend(self.notice(sender_id, "Only the host can give or remove OP.", now));
+                return out;
+            }
+            let (d, msg) = self.set_op(player_id, matches!(cmd, AdminCommand::Op { .. }), now);
+            out.extend(d);
+            out.extend(self.notice(sender_id, &msg, now));
+            return out;
+        }
+
+        if !self.is_op_or_host(sender_id) {
+            out.extend(self.notice(
+                sender_id,
+                "You need to be the host or an OP to do that.",
+                now,
+            ));
+            return out;
+        }
+
+        let missing = |id: u16| format!("Player #{id} is no longer in the session.");
+        match cmd {
+            AdminCommand::Op { .. } | AdminCommand::Deop { .. } => {}
+            AdminCommand::Kick { player_id, reason } => {
+                let Some(target) = self.player_name(player_id) else {
+                    out.extend(self.notice(sender_id, &missing(player_id), now));
+                    return out;
+                };
+                if player_id == sender_id {
+                    out.extend(self.notice(sender_id, "You can't kick yourself.", now));
+                } else if host_id == Some(player_id) {
+                    out.extend(self.notice(sender_id, "You can't kick the host.", now));
+                } else {
+                    let reason = reason.trim();
+                    let msg = if reason.is_empty() {
+                        format!("You were kicked by {sender_name}.")
+                    } else {
+                        format!("You were kicked by {sender_name}: {reason}")
+                    };
+                    self.cfg.logger.info(format!(
+                        "'{sender_name}' (id={sender_id}) kicked '{target}' (id={player_id})."
+                    ));
+                    out.extend(self.kick(player_id, Some(&msg), now));
+                    out.extend(self.notice(sender_id, &format!("Kicked {target}."), now));
+                }
+            }
+            AdminCommand::TeleportPlayerToPlayer {
+                player_id,
+                target_id,
+            } => {
+                let (Some(who), Some(to)) =
+                    (self.player_name(player_id), self.player_name(target_id))
+                else {
+                    let gone = if self.player_name(player_id).is_none() {
+                        player_id
+                    } else {
+                        target_id
+                    };
+                    out.extend(self.notice(sender_id, &missing(gone), now));
+                    return out;
+                };
+                if player_id == target_id {
+                    out.extend(self.notice(sender_id, "Pick two different players.", now));
+                    return out;
+                }
+                match self.send_command_event(player_id, encode_teleport_to_player(target_id), now)
+                {
+                    Some(d) => {
+                        out.extend(d);
+                        if player_id != sender_id {
+                            out.extend(self.notice(
+                                player_id,
+                                &format!("{sender_name} teleported you to {to}."),
+                                now,
+                            ));
+                        }
+                        out.extend(self.notice(
+                            sender_id,
+                            &format!("Teleporting {who} to {to}."),
+                            now,
+                        ));
+                    }
+                    None => out.extend(self.notice(
+                        sender_id,
+                        &format!("{who}'s mod is too old for teleport commands."),
+                        now,
+                    )),
+                }
+            }
+            AdminCommand::TeleportAllToPlayer { target_id } => {
+                let Some(to) = self.player_name(target_id) else {
+                    out.extend(self.notice(sender_id, &missing(target_id), now));
+                    return out;
+                };
+                let movers: Vec<u16> = self
+                    .clients
+                    .iter()
+                    .map(|c| c.id)
+                    .filter(|&id| id != target_id)
+                    .collect();
+                let mut moved = 0usize;
+                for id in movers {
+                    if let Some(d) =
+                        self.send_command_event(id, encode_teleport_to_player(target_id), now)
+                    {
+                        out.extend(d);
+                        moved += 1;
+                    }
+                }
+                out.extend(self.notice(
+                    sender_id,
+                    &format!("Teleporting {moved} player(s) to {to}."),
+                    now,
+                ));
+            }
+            AdminCommand::TeleportAllToPos { pos } => {
+                let movers: Vec<u16> = self.clients.iter().map(|c| c.id).collect();
+                let mut moved = 0usize;
+                for id in movers {
+                    if let Some(d) = self.send_command_event(id, encode_teleport_to_pos(pos), now) {
+                        out.extend(d);
+                        moved += 1;
+                    }
+                }
+                out.extend(self.notice(
+                    sender_id,
+                    &format!("Teleporting {moved} player(s) to {sender_name}'s waypoint."),
+                    now,
+                ));
+            }
+            AdminCommand::SetTime { hour, minute } => {
+                let Some(hid) = host_id else { return out };
+                match self.send_command_event(hid, encode_set_time(hour, minute), now) {
+                    Some(d) => {
+                        out.extend(d);
+                        out.extend(self.notice(
+                            sender_id,
+                            &format!("Time set to {hour:02}:{minute:02}."),
+                            now,
+                        ));
+                    }
+                    None => out.extend(self.notice(
+                        sender_id,
+                        "The host's mod is too old for /time.",
+                        now,
+                    )),
+                }
+            }
+            AdminCommand::SetWeather { weather } => {
+                let Some(hid) = host_id else { return out };
+                match self.send_command_event(hid, encode_set_weather(weather), now) {
+                    Some(d) => {
+                        out.extend(d);
+                        let what = if weather < 0 {
+                            "back to the natural cycle".to_owned()
+                        } else {
+                            format!("to {weather}")
+                        };
+                        out.extend(self.notice(sender_id, &format!("Weather set {what}."), now));
+                    }
+                    None => out.extend(self.notice(
+                        sender_id,
+                        "The host's mod is too old for /weather.",
+                        now,
+                    )),
+                }
+            }
+        }
         out
     }
 
@@ -1680,7 +2012,15 @@ impl Server {
     /// Removes client `idx`, broadcasts a reliable `PlayerLeft` event, and transfers/despawns
     /// any traffic entities owned by that player.
     fn remove_client(&mut self, idx: usize, reason: ByeReason, now: Instant) -> Vec<Datagram> {
+        let was_host = self.host_player_id() == Some(self.clients[idx].id);
         let leaving = self.clients.remove(idx);
+        let ops_changed = if was_host {
+            let had_ops = !self.ops.is_empty();
+            self.ops.clear();
+            had_ops
+        } else {
+            self.ops.remove(&leaving.id)
+        };
         self.client_pos.remove(idx);
         self.rebuild_client_indices();
         self.snapshots_dirty = true;
@@ -1709,6 +2049,12 @@ impl Server {
             self.clients[i].reliable.forget_sender(leaving.id);
             self.clients[i].reliable.enqueue(0, leave_ev.clone());
             out.extend(self.flush_reliable_for(i, now));
+        }
+        if was_host && ops_changed {
+            self.cfg.logger.info("Host left: operator list cleared.");
+        }
+        if ops_changed || self.host_player_id() != self.announced_host {
+            out.extend(self.broadcast_op_list(now));
         }
 
         // Transfer or despawn traffic entities owned by the departing player.
@@ -1901,6 +2247,8 @@ impl Server {
         self.registry.clear();
         self.last_world = None;
         self.vehicle_looks.clear();
+        self.ops.clear();
+        self.announced_host = None;
         self.snapshots_dirty = true;
         out
     }
@@ -2096,6 +2444,357 @@ mod tests {
         let out = srv.on_datagram(addr(1), &p1_state, t0);
         assert_eq!(decode_for(&out, addr(2)).len(), 1);
         assert_eq!(decode_for(&out, addr(3)).len(), 0);
+    }
+
+    fn admin_bytes(event_seq: u16, cmd: AdminCommand) -> Vec<u8> {
+        Packet::new(
+            event_seq + 2,
+            0,
+            0,
+            50,
+            Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![gottwoapples_mp_proto::ReliableEvent {
+                    event_seq,
+                    sender_id: 0,
+                    payload: EventPayload::Admin(cmd),
+                }],
+            }),
+        )
+        .encode()
+        .unwrap()
+    }
+
+    fn hello_caps(nonce: u32, name: &str, client_caps: u32) -> Vec<u8> {
+        Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce,
+                mp_version: MP_VERSION.into(),
+                player_name: name.into(),
+                caps: client_caps,
+            }),
+        )
+        .encode()
+        .unwrap()
+    }
+
+    fn events_for(
+        out: &[Datagram],
+        target: SocketAddr,
+    ) -> Vec<gottwoapples_mp_proto::ReliableEvent> {
+        decode_for(out, target)
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn session_for(out: &[Datagram], target: SocketAddr) -> Vec<SessionEvent> {
+        events_for(out, target)
+            .iter()
+            .filter_map(decode_session_event)
+            .collect()
+    }
+
+    fn notices(evs: &[SessionEvent]) -> Vec<String> {
+        evs.iter()
+            .filter_map(|e| match e {
+                SessionEvent::Notice { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn admin_commands_check_permissions_and_route_orders() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Tide"), t0);
+        let _ = srv.on_datagram(
+            addr(2),
+            &hello_bytes(2, "Andy"),
+            t0 + Duration::from_millis(1),
+        );
+        let _ = srv.on_datagram(
+            addr(3),
+            &hello_bytes(3, "Bob"),
+            t0 + Duration::from_millis(2),
+        );
+        let (host, andy, bob) = (srv.clients[0].id, srv.clients[1].id, srv.clients[2].id);
+        assert_eq!(srv.host_player_id(), Some(host));
+        let t = t0 + Duration::from_millis(100);
+        let mut andy_seq = 0u16;
+        let mut andy_send = |srv: &mut Server, cmd| {
+            let out = srv.on_datagram(addr(2), &admin_bytes(andy_seq, cmd), t);
+            andy_seq += 1;
+            out
+        };
+
+        // 1. A regular player can't kick, and can't give themselves OP.
+        let out = andy_send(
+            &mut srv,
+            AdminCommand::Kick {
+                player_id: bob,
+                reason: String::new(),
+            },
+        );
+        assert_eq!(srv.clients.len(), 3);
+        assert_eq!(
+            notices(&session_for(&out, addr(2))),
+            vec!["You need to be the host or an OP to do that."]
+        );
+        assert!(
+            events_for(&out, addr(3)).is_empty(),
+            "admin events are never relayed"
+        );
+        let out = andy_send(&mut srv, AdminCommand::Op { player_id: andy });
+        assert_eq!(
+            notices(&session_for(&out, addr(2))),
+            vec!["Only the host can give or remove OP."]
+        );
+        assert!(srv.op_ids().is_empty());
+
+        // 2. The host makes Andy an OP: everyone learns the new OP list.
+        let out = srv.on_datagram(
+            addr(1),
+            &admin_bytes(0, AdminCommand::Op { player_id: andy }),
+            t,
+        );
+        assert_eq!(srv.op_ids(), vec![andy]);
+        for a in [addr(1), addr(2), addr(3)] {
+            assert!(session_for(&out, a).contains(&SessionEvent::OpList {
+                host_id: host,
+                player_ids: vec![andy]
+            }));
+        }
+        assert!(notices(&session_for(&out, addr(1))).contains(&"Andy is now an OP.".to_string()));
+        assert!(notices(&session_for(&out, addr(2)))[0].starts_with("You are now an OP"));
+
+        // 3. OPs can't kick the host or themselves.
+        let out = andy_send(
+            &mut srv,
+            AdminCommand::Kick {
+                player_id: host,
+                reason: String::new(),
+            },
+        );
+        assert_eq!(
+            notices(&session_for(&out, addr(2))),
+            vec!["You can't kick the host."]
+        );
+        let out = andy_send(
+            &mut srv,
+            AdminCommand::Kick {
+                player_id: andy,
+                reason: String::new(),
+            },
+        );
+        assert_eq!(
+            notices(&session_for(&out, addr(2))),
+            vec!["You can't kick yourself."]
+        );
+
+        // 4. /tp @a Andy: everyone except Andy gets an order to go to Andy.
+        let out = andy_send(
+            &mut srv,
+            AdminCommand::TeleportAllToPlayer { target_id: andy },
+        );
+        for a in [addr(1), addr(3)] {
+            assert!(
+                session_for(&out, a).contains(&SessionEvent::TeleportToPlayer { target_id: andy })
+            );
+        }
+        assert!(
+            !session_for(&out, addr(2))
+                .iter()
+                .any(|e| matches!(e, SessionEvent::TeleportToPlayer { .. }))
+        );
+        assert_eq!(
+            notices(&session_for(&out, addr(2))),
+            vec!["Teleporting 2 player(s) to Andy."]
+        );
+
+        // 5. /tp Bob Tide: only Bob moves, and is told who moved him.
+        let out = andy_send(
+            &mut srv,
+            AdminCommand::TeleportPlayerToPlayer {
+                player_id: bob,
+                target_id: host,
+            },
+        );
+        let bob_evs = session_for(&out, addr(3));
+        assert!(bob_evs.contains(&SessionEvent::TeleportToPlayer { target_id: host }));
+        assert_eq!(notices(&bob_evs), vec!["Andy teleported you to Tide."]);
+        assert!(
+            !session_for(&out, addr(1))
+                .iter()
+                .any(|e| matches!(e, SessionEvent::TeleportToPlayer { .. }))
+        );
+
+        // 6. /tp @a from a waypoint: everyone, including the sender, gets the position.
+        let pos = [100.5, -200.25, 30.0];
+        let out = andy_send(&mut srv, AdminCommand::TeleportAllToPos { pos });
+        for a in [addr(1), addr(2), addr(3)] {
+            assert!(session_for(&out, a).contains(&SessionEvent::TeleportToPos { pos }));
+        }
+
+        // 7. Time and weather go only to the host's game, which applies and syncs them.
+        let out = andy_send(
+            &mut srv,
+            AdminCommand::SetTime {
+                hour: 19,
+                minute: 30,
+            },
+        );
+        assert!(session_for(&out, addr(1)).contains(&SessionEvent::SetTime {
+            hour: 19,
+            minute: 30
+        }));
+        assert!(session_for(&out, addr(3)).is_empty());
+        assert_eq!(
+            notices(&session_for(&out, addr(2))),
+            vec!["Time set to 19:30."]
+        );
+        let out = andy_send(&mut srv, AdminCommand::SetWeather { weather: -1 });
+        assert!(session_for(&out, addr(1)).contains(&SessionEvent::SetWeather { weather: -1 }));
+
+        // 8. An OP kicks Bob with a reason; Bob sees who kicked him and why.
+        let out = andy_send(
+            &mut srv,
+            AdminCommand::Kick {
+                player_id: bob,
+                reason: "spam".into(),
+            },
+        );
+        assert_eq!(srv.clients.len(), 2);
+        assert!(decode_for(&out, addr(3)).iter().any(|p| matches!(
+            &p.payload,
+            Payload::Refuse(Refuse { reason: RefuseReason::Kicked, message }) if message == "You were kicked by Andy: spam"
+        )));
+        assert!(notices(&session_for(&out, addr(2))).contains(&"Kicked Bob.".to_string()));
+
+        // 9. The host removes OP again; Andy loses his permissions.
+        let out = srv.on_datagram(
+            addr(1),
+            &admin_bytes(1, AdminCommand::Deop { player_id: andy }),
+            t,
+        );
+        assert!(srv.op_ids().is_empty());
+        assert!(session_for(&out, addr(2)).contains(&SessionEvent::OpList {
+            host_id: host,
+            player_ids: vec![]
+        }));
+        let out = andy_send(&mut srv, AdminCommand::SetTime { hour: 1, minute: 0 });
+        assert_eq!(
+            notices(&session_for(&out, addr(2))),
+            vec!["You need to be the host or an OP to do that."]
+        );
+        assert!(session_for(&out, addr(1)).is_empty());
+
+        // No raw Admin event ever reaches another client.
+        assert!(
+            !events_for(&out, addr(1))
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::Admin(_)))
+        );
+    }
+
+    #[test]
+    fn ops_reset_when_host_leaves_and_leavers_lose_op() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Tide"), t0);
+        let _ = srv.on_datagram(
+            addr(2),
+            &hello_bytes(2, "Andy"),
+            t0 + Duration::from_millis(1),
+        );
+        let _ = srv.on_datagram(
+            addr(3),
+            &hello_bytes(3, "Bob"),
+            t0 + Duration::from_millis(2),
+        );
+        let (host, andy, bob) = (srv.clients[0].id, srv.clients[1].id, srv.clients[2].id);
+        let t = t0 + Duration::from_millis(100);
+
+        let _ = srv.on_datagram(
+            addr(1),
+            &admin_bytes(0, AdminCommand::Op { player_id: andy }),
+            t,
+        );
+        let _ = srv.on_datagram(
+            addr(1),
+            &admin_bytes(1, AdminCommand::Op { player_id: bob }),
+            t,
+        );
+        assert_eq!(srv.op_ids(), vec![andy, bob]);
+
+        // A late joiner is told the current OP list.
+        let out = srv.on_datagram(addr(4), &hello_bytes(4, "Cara"), t);
+        assert!(session_for(&out, addr(4)).contains(&SessionEvent::OpList {
+            host_id: host,
+            player_ids: vec![andy, bob]
+        }));
+
+        // An OP who leaves loses OP (a rejoin gets a new id).
+        let out = srv.kick(bob, None, t);
+        assert_eq!(srv.op_ids(), vec![andy]);
+        assert!(session_for(&out, addr(2)).contains(&SessionEvent::OpList {
+            host_id: host,
+            player_ids: vec![andy]
+        }));
+
+        // The host leaving a dedicated server clears every OP, and everyone learns the new host.
+        let out = srv.kick(host, None, t);
+        assert!(srv.op_ids().is_empty());
+        assert!(session_for(&out, addr(2)).contains(&SessionEvent::OpList {
+            host_id: andy,
+            player_ids: vec![]
+        }));
+        // The earliest remaining player is the new host.
+        assert_eq!(srv.host_player_id(), Some(andy));
+    }
+
+    #[test]
+    fn admin_orders_skip_players_with_older_mods() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Tide"), t0);
+        let old_caps = caps::ALL_V3 & !caps::CHAT_COMMANDS;
+        let _ = srv.on_datagram(
+            addr(2),
+            &hello_caps(2, "Oldie", old_caps),
+            t0 + Duration::from_millis(1),
+        );
+        let (host, oldie) = (srv.clients[0].id, srv.clients[1].id);
+        let t = t0 + Duration::from_millis(100);
+
+        let out = srv.on_datagram(
+            addr(1),
+            &admin_bytes(
+                0,
+                AdminCommand::TeleportPlayerToPlayer {
+                    player_id: oldie,
+                    target_id: host,
+                },
+            ),
+            t,
+        );
+        assert!(events_for(&out, addr(2)).is_empty());
+        assert_eq!(
+            notices(&session_for(&out, addr(1))),
+            vec!["Oldie's mod is too old for teleport commands."]
+        );
+
+        // OP lists are never sent to old mods (they would show up as raw text).
+        let (out, _) = srv.set_op(oldie, true, t);
+        assert!(events_for(&out, addr(2)).is_empty());
     }
 
     #[test]

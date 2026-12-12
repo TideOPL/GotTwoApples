@@ -24,7 +24,7 @@ pub struct RosterEntry {
 }
 
 /// Structured server-originated session event carried over the reliable ordered channel.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SessionEvent {
     PlayerJoined {
         player_id: u16,
@@ -40,6 +40,33 @@ pub enum SessionEvent {
         part: u8,
         parts: u8,
         entries: Vec<RosterEntry>,
+    },
+    /// Current operator player IDs (sent to clients that negotiated `caps::CHAT_COMMANDS`).
+    /// Current host player id (`0` = none) and operator ids.
+    OpList {
+        host_id: u16,
+        player_ids: Vec<u16>,
+    },
+    /// Order from the server (on behalf of the host or an operator): teleport to a player.
+    TeleportToPlayer {
+        target_id: u16,
+    },
+    /// Order from the server: teleport to a world position.
+    TeleportToPos {
+        pos: [f32; 3],
+    },
+    /// Host only: set the game clock (the host's world sync then broadcasts it).
+    SetTime {
+        hour: u8,
+        minute: u8,
+    },
+    /// Host only: set the weather ID, or `-1` to restore the natural weather cycle.
+    SetWeather {
+        weather: i32,
+    },
+    /// A one-line server message for this player (command results and errors).
+    Notice {
+        text: String,
     },
 }
 
@@ -157,6 +184,66 @@ pub fn encode_roster_events(generation: u32, entries: &[RosterEntry]) -> Vec<Eve
         .collect()
 }
 
+/// Encodes the host id and operator list (`$G2MP:O:1;4,7`, host `0` = none).
+pub fn encode_op_list(host_id: u16, player_ids: &[u16]) -> EventPayload {
+    let mut ids: Vec<String> = Vec::new();
+    let mut len = PREFIX.len() + 8;
+    for id in player_ids {
+        let s = id.to_string();
+        if len + s.len() + 1 > MAX_CHAT_BYTES {
+            break;
+        }
+        len += s.len() + 1;
+        ids.push(s);
+    }
+    EventPayload::Chat {
+        text: format!("{PREFIX}O:{host_id};{}", ids.join(",")),
+    }
+}
+
+/// Encodes an order to teleport to `target_id` (`$G2MP:T:P:<id>`).
+pub fn encode_teleport_to_player(target_id: u16) -> EventPayload {
+    EventPayload::Chat {
+        text: format!("{PREFIX}T:P:{target_id}"),
+    }
+}
+
+/// Encodes an order to teleport to a world position (`$G2MP:T:X:<x>:<y>:<z>`).
+pub fn encode_teleport_to_pos(pos: [f32; 3]) -> EventPayload {
+    EventPayload::Chat {
+        text: format!("{PREFIX}T:X:{:.2}:{:.2}:{:.2}", pos[0], pos[1], pos[2]),
+    }
+}
+
+/// Encodes a time-of-day change for the host (`$G2MP:W:T:<h>:<m>`).
+pub fn encode_set_time(hour: u8, minute: u8) -> EventPayload {
+    EventPayload::Chat {
+        text: format!("{PREFIX}W:T:{}:{}", hour.min(23), minute.min(59)),
+    }
+}
+
+/// Encodes a weather change for the host (`$G2MP:W:W:<id>`, `-1` = natural cycle).
+pub fn encode_set_weather(weather: i32) -> EventPayload {
+    EventPayload::Chat {
+        text: format!("{PREFIX}W:W:{}", weather.max(-1)),
+    }
+}
+
+/// Encodes a one-line notice for one player (`$G2MP:N:<text>`), truncated to fit.
+pub fn encode_notice(text: &str) -> EventPayload {
+    let head = format!("{PREFIX}N:");
+    let escaped = escape_field(text);
+    let body = truncate_escaped(&escaped, MAX_CHAT_BYTES.saturating_sub(head.len()));
+    EventPayload::Chat {
+        text: format!("{head}{body}"),
+    }
+}
+
+fn finite_coord(s: &str) -> Option<f32> {
+    let v = s.parse::<f32>().ok()?;
+    (v.is_finite() && v.abs() < 100_000.0).then_some(v)
+}
+
 /// Truncates an already-escaped string to at most `max_bytes` UTF-8 bytes without cutting a
 /// multi-byte UTF-8 sequence or a `%XX` escape sequence in half.
 fn truncate_escaped(s: &str, max_bytes: usize) -> &str {
@@ -230,6 +317,60 @@ pub fn decode_session_event(ev: &ReliableEvent) -> Option<SessionEvent> {
             }
             Some(SessionEvent::RosterPart { generation, part, parts, entries })
         }
+        "O" => {
+            let (host, list) = body.split_once(';')?;
+            let host_id = host.parse::<u16>().ok()?;
+            let mut player_ids = Vec::new();
+            if !list.is_empty() {
+                for id in list.split(',') {
+                    player_ids.push(id.parse::<u16>().ok()?);
+                }
+            }
+            Some(SessionEvent::OpList {
+                host_id,
+                player_ids,
+            })
+        }
+        "T" => {
+            let (mode, args) = body.split_once(':')?;
+            match mode {
+                "P" => Some(SessionEvent::TeleportToPlayer {
+                    target_id: args.parse().ok()?,
+                }),
+                "X" => {
+                    let mut it = args.split(':');
+                    let pos = [
+                        finite_coord(it.next()?)?,
+                        finite_coord(it.next()?)?,
+                        finite_coord(it.next()?)?,
+                    ];
+                    if it.next().is_some() {
+                        return None;
+                    }
+                    Some(SessionEvent::TeleportToPos { pos })
+                }
+                _ => None,
+            }
+        }
+        "W" => {
+            let (mode, args) = body.split_once(':')?;
+            match mode {
+                "T" => {
+                    let (h, m) = args.split_once(':')?;
+                    let hour = h.parse::<u8>().ok().filter(|&h| h <= 23)?;
+                    let minute = m.parse::<u8>().ok().filter(|&m| m <= 59)?;
+                    Some(SessionEvent::SetTime { hour, minute })
+                }
+                "W" => {
+                    let weather = args.parse::<i32>().ok().filter(|&w| w >= -1)?;
+                    Some(SessionEvent::SetWeather { weather })
+                }
+                _ => None,
+            }
+        }
+        "N" => Some(SessionEvent::Notice {
+            text: unescape_field(body)?,
+        }),
         _ => None,
     }
 }
@@ -301,6 +442,76 @@ mod tests {
                 reason: ByeReason::Kicked,
             })
         );
+    }
+
+    #[test]
+    fn command_session_events_roundtrip_and_reject_bad_values() {
+        let ev = |payload| ReliableEvent {
+            event_seq: 0,
+            sender_id: 0,
+            payload,
+        };
+        assert_eq!(
+            decode_session_event(&ev(encode_op_list(1, &[2, 9]))),
+            Some(SessionEvent::OpList {
+                host_id: 1,
+                player_ids: vec![2, 9]
+            })
+        );
+        assert_eq!(
+            decode_session_event(&ev(encode_op_list(0, &[]))),
+            Some(SessionEvent::OpList {
+                host_id: 0,
+                player_ids: vec![]
+            })
+        );
+        assert_eq!(
+            decode_session_event(&ev(encode_teleport_to_player(4))),
+            Some(SessionEvent::TeleportToPlayer { target_id: 4 })
+        );
+        assert_eq!(
+            decode_session_event(&ev(encode_teleport_to_pos([-1203.5, 455.25, 12.0]))),
+            Some(SessionEvent::TeleportToPos {
+                pos: [-1203.5, 455.25, 12.0]
+            })
+        );
+        assert_eq!(
+            decode_session_event(&ev(encode_set_time(19, 30))),
+            Some(SessionEvent::SetTime {
+                hour: 19,
+                minute: 30
+            })
+        );
+        assert_eq!(
+            decode_session_event(&ev(encode_set_weather(-1))),
+            Some(SessionEvent::SetWeather { weather: -1 })
+        );
+        assert_eq!(
+            decode_session_event(&ev(encode_notice("Kicked Bob: spam; 100% sure"))),
+            Some(SessionEvent::Notice {
+                text: "Kicked Bob: spam; 100% sure".into()
+            })
+        );
+        let long = encode_notice(&"é".repeat(300));
+        let EventPayload::Chat { text } = &long else {
+            panic!()
+        };
+        assert!(text.len() <= MAX_CHAT_BYTES);
+
+        let bad = |t: &str| decode_session_event(&ev(EventPayload::Chat { text: t.into() }));
+        assert_eq!(bad("$G2MP:W:T:24:00"), None);
+        assert_eq!(bad("$G2MP:W:W:-5"), None);
+        assert_eq!(bad("$G2MP:T:X:NaN:0:0"), None);
+        assert_eq!(bad("$G2MP:T:X:1:2"), None);
+        assert_eq!(bad("$G2MP:O:1,x"), None);
+
+        // Players cannot forge orders: anything with a non-zero sender is ordinary chat.
+        let forged = ReliableEvent {
+            event_seq: 0,
+            sender_id: 3,
+            payload: encode_teleport_to_player(1),
+        };
+        assert_eq!(decode_session_event(&forged), None);
     }
 
     #[test]

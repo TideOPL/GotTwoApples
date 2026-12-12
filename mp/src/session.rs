@@ -237,12 +237,51 @@ pub struct SessionSnapshot {
     pub is_hosting: bool,
     pub target_display: String,
     pub roster: Vec<RosterPlayer>,
+    /// Player IDs the host made operators (server-reported).
+    pub op_ids: Vec<u16>,
+    /// Host player ID as last reported by the server (follows host changes on dedicated servers).
+    pub server_host_id: Option<u16>,
+    /// Whether the server handles host/OP chat commands (`caps::CHAT_COMMANDS`).
+    pub commands_supported: bool,
 }
 
 impl SessionSnapshot {
     #[inline]
     pub fn is_connected(&self) -> bool {
         matches!(self.state, SessionState::Connected)
+    }
+
+    /// Player ID of the session host, if known: ourselves when hosting, otherwise the roster
+    /// entry whose name matches the server's host name.
+    pub fn host_player_id(&self) -> Option<u16> {
+        if let Some(id) = self.server_host_id {
+            return Some(id);
+        }
+        if self.is_hosting {
+            return (self.local_player_id != 0).then_some(self.local_player_id);
+        }
+        if self.host_name.is_empty() {
+            return None;
+        }
+        self.roster
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&self.host_name))
+            .map(|p| p.id)
+    }
+
+    /// Whether `player_id` is the session host.
+    pub fn is_host(&self, player_id: u16) -> bool {
+        self.host_player_id() == Some(player_id)
+    }
+
+    /// Whether `player_id` was made an operator.
+    pub fn is_op(&self, player_id: u16) -> bool {
+        self.op_ids.contains(&player_id)
+    }
+
+    /// Whether the local player may use host/OP commands.
+    pub fn local_can_admin(&self) -> bool {
+        self.is_host(self.local_player_id) || self.is_op(self.local_player_id)
     }
 
     #[inline]
@@ -269,6 +308,10 @@ pub struct Session {
     pub clock_offset_ms: i64,
     pub is_hosting: bool,
     pub target_display: String,
+    /// Operator player IDs reported by the server.
+    pub op_ids: Vec<u16>,
+    /// Host player ID reported by the server with the operator list.
+    pub server_host_id: Option<u16>,
 }
 
 impl Session {
@@ -445,6 +488,10 @@ impl Session {
             is_hosting: self.is_hosting,
             target_display: self.target_display.clone(),
             roster: self.roster.clone(),
+            op_ids: self.op_ids.clone(),
+            server_host_id: self.server_host_id,
+            commands_supported: (self.negotiated_caps & gottwoapples_mp_proto::caps::CHAT_COMMANDS)
+                != 0,
         }
     }
 
@@ -457,6 +504,8 @@ impl Session {
         self.vehicle_tick_hz = 0;
         self.traffic_tick_hz = 0;
         self.negotiated_caps = 0;
+        self.op_ids.clear();
+        self.server_host_id = None;
         self.roster.clear();
         self.rtt_ms = None;
         self.clock_offset_ms = 0;

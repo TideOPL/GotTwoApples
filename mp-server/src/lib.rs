@@ -159,8 +159,19 @@ fn wait_udp_readable(socks: &Sockets, timeout: Duration) {
 
 /// Internal control messages sent from [`ServerHandle`] to the server thread.
 enum Control {
-    KickId { player_id: u16, reason: Option<String> },
-    KickName { name: String, reason: Option<String> },
+    KickId {
+        player_id: u16,
+        reason: Option<String>,
+    },
+    KickName {
+        name: String,
+        reason: Option<String>,
+    },
+    /// Grant (`op == true`) or remove operator rights; `target` is a player id or name.
+    SetOp {
+        target: String,
+        op: bool,
+    },
     Stop,
 }
 
@@ -427,6 +438,16 @@ impl ServerHandle {
     /// Kicks a connected player by `player_id` with an optional human-readable reason.
     pub fn kick(&self, player_id: u16, reason: Option<String>) {
         let _ = self.ctrl_tx.send(Control::KickId { player_id, reason });
+        self.intake.wake();
+    }
+
+    /// Grants (`op == true`) or removes operator rights by player id or case-insensitive name.
+    /// The result is written to the server log.
+    pub fn set_op(&self, target: impl Into<String>, op: bool) {
+        let _ = self.ctrl_tx.send(Control::SetOp {
+            target: target.into(),
+            op,
+        });
         self.intake.wake();
     }
 
@@ -749,6 +770,17 @@ fn serve(
                     if server.take_snapshots_dirty() {
                         sync_snapshots(&server);
                     }
+                    for d in &out {
+                        send_slice(d.0, &d.1, &mut socks, ws_hub.as_ref());
+                    }
+                    socks.flush();
+                }
+                Control::SetOp { target, op } => {
+                    let (out, msg) = match target.parse::<u16>() {
+                        Ok(id) => server.set_op(id, op, now),
+                        Err(_) => server.set_op_by_name(&target, op, now),
+                    };
+                    server.cfg.logger.info(msg);
                     for d in &out {
                         send_slice(d.0, &d.1, &mut socks, ws_hub.as_ref());
                     }

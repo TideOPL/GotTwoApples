@@ -11,6 +11,8 @@ use crate::{
 
 /// Maximum UTF-8 bytes in a [`EventPayload::Chat`] message.
 pub const MAX_CHAT_BYTES: usize = 200;
+/// Maximum UTF-8 bytes in an [`AdminCommand::Kick`] reason.
+pub const MAX_KICK_REASON_BYTES: usize = 120;
 /// Maximum shots in a single [`EventPayload::WeaponFire`] batch.
 pub const MAX_WEAPON_FIRE_BATCH: usize = 16;
 /// Maximum worn items in a single [`EventPayload::PedLooks`] event.
@@ -431,6 +433,139 @@ mod ev_tag {
     pub const WORLD: u8 = 13;
     pub const PED_LOOKS: u8 = 14;
     pub const VEHICLE_LOOKS: u8 = 15;
+    pub const ADMIN: u8 = 16;
+}
+
+/// Sub-tags for [`AdminCommand`] inside an [`EventPayload::Admin`] event.
+mod admin_tag {
+    pub const KICK: u8 = 1;
+    pub const OP: u8 = 2;
+    pub const DEOP: u8 = 3;
+    pub const TP_PLAYER_TO_PLAYER: u8 = 4;
+    pub const TP_ALL_TO_PLAYER: u8 = 5;
+    pub const TP_ALL_TO_POS: u8 = 6;
+    pub const SET_TIME: u8 = 7;
+    pub const SET_WEATHER: u8 = 8;
+}
+
+/// A host/operator chat command (`/kick`, `/op`, `/tp A B`, `/time set`, ...) sent by a client to
+/// the server ([`EventPayload::Admin`]). The server checks the sender's permission, runs it, and
+/// never relays the event itself to other players.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdminCommand {
+    /// Remove `player_id` from the session, showing them `reason` (at most [`MAX_KICK_REASON_BYTES`]).
+    Kick { player_id: u16, reason: String },
+    /// Grant operator rights to `player_id` (host only).
+    Op { player_id: u16 },
+    /// Revoke operator rights from `player_id` (host only).
+    Deop { player_id: u16 },
+    /// Teleport `player_id` to `target_id`.
+    TeleportPlayerToPlayer { player_id: u16, target_id: u16 },
+    /// Teleport every player except `target_id` to `target_id`.
+    TeleportAllToPlayer { target_id: u16 },
+    /// Teleport every player to a world position (the sender's waypoint).
+    TeleportAllToPos { pos: [f32; 3] },
+    /// Set the session's time of day (`0..=23`, `0..=59`); applied by the host's game.
+    SetTime { hour: u8, minute: u8 },
+    /// Set the session weather ID (`>= 0`), or `-1` to restore the natural cycle.
+    SetWeather { weather: i32 },
+}
+
+impl AdminCommand {
+    fn payload_size(&self) -> usize {
+        1 + match self {
+            Self::Kick { reason, .. } => 2 + 1 + reason.len(),
+            Self::Op { .. } | Self::Deop { .. } | Self::TeleportAllToPlayer { .. } => 2,
+            Self::TeleportPlayerToPlayer { .. } => 4,
+            Self::TeleportAllToPos { .. } => 12,
+            Self::SetTime { .. } => 2,
+            Self::SetWeather { .. } => 4,
+        }
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            Self::Kick { player_id, reason } => {
+                w.u8(admin_tag::KICK).u16(*player_id);
+                w.str_u8(reason, MAX_KICK_REASON_BYTES)?;
+            }
+            Self::Op { player_id } => {
+                w.u8(admin_tag::OP).u16(*player_id);
+            }
+            Self::Deop { player_id } => {
+                w.u8(admin_tag::DEOP).u16(*player_id);
+            }
+            Self::TeleportPlayerToPlayer {
+                player_id,
+                target_id,
+            } => {
+                w.u8(admin_tag::TP_PLAYER_TO_PLAYER)
+                    .u16(*player_id)
+                    .u16(*target_id);
+            }
+            Self::TeleportAllToPlayer { target_id } => {
+                w.u8(admin_tag::TP_ALL_TO_PLAYER).u16(*target_id);
+            }
+            Self::TeleportAllToPos { pos } => {
+                if !valid_pos(pos) {
+                    return Err(EncodeError::InvalidValue("invalid teleport position"));
+                }
+                w.u8(admin_tag::TP_ALL_TO_POS).f32s(pos)?;
+            }
+            Self::SetTime { hour, minute } => {
+                if *hour > 23 || *minute > 59 {
+                    return Err(EncodeError::InvalidValue("admin time out of range"));
+                }
+                w.u8(admin_tag::SET_TIME).u8(*hour).u8(*minute);
+            }
+            Self::SetWeather { weather } => {
+                if *weather < -1 {
+                    return Err(EncodeError::InvalidValue("admin weather out of range"));
+                }
+                w.u8(admin_tag::SET_WEATHER).i32(*weather);
+            }
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(match r.u8()? {
+            admin_tag::KICK => Self::Kick {
+                player_id: r.u16()?,
+                reason: r.str_u8(MAX_KICK_REASON_BYTES)?,
+            },
+            admin_tag::OP => Self::Op {
+                player_id: r.u16()?,
+            },
+            admin_tag::DEOP => Self::Deop {
+                player_id: r.u16()?,
+            },
+            admin_tag::TP_PLAYER_TO_PLAYER => Self::TeleportPlayerToPlayer {
+                player_id: r.u16()?,
+                target_id: r.u16()?,
+            },
+            admin_tag::TP_ALL_TO_PLAYER => Self::TeleportAllToPlayer {
+                target_id: r.u16()?,
+            },
+            admin_tag::TP_ALL_TO_POS => Self::TeleportAllToPos { pos: r.pos()? },
+            admin_tag::SET_TIME => {
+                let hour = r.u8()?;
+                let minute = r.u8()?;
+                if hour > 23 || minute > 59 {
+                    return Err(DecodeError::Malformed("admin time out of range"));
+                }
+                Self::SetTime { hour, minute }
+            }
+            admin_tag::SET_WEATHER => {
+                let weather = r.i32()?;
+                if weather < -1 {
+                    return Err(DecodeError::Malformed("admin weather out of range"));
+                }
+                Self::SetWeather { weather }
+            }
+            _ => return Err(DecodeError::Malformed("unknown admin command")),
+        })
+    }
 }
 
 /// One-off gameplay event payload delivered over the reliable ordered channel.
@@ -466,6 +601,8 @@ pub enum EventPayload {
     PedLooks(PedLooksState),
     /// Versioned vehicle kit, preset, and fitted mod parts snapshot (at most [`MAX_VEHICLE_LOOKS_PARTS`]).
     VehicleLooks(VehicleLooksState),
+    /// Host/operator chat command for the server (never relayed to other players).
+    Admin(AdminCommand),
     /// Unrecognized future event tag preserved opaquely so older clients ignore it without
     /// breaking the reliable channel and servers can relay it unchanged.
     Unknown { tag: u8, data: Vec<u8> },
@@ -486,6 +623,7 @@ impl EventPayload {
             Self::World(_) => 7,
             Self::PedLooks(looks) => looks.payload_size(),
             Self::VehicleLooks(looks) => looks.payload_size(),
+            Self::Admin(cmd) => cmd.payload_size(),
             Self::Unknown { data, .. } => data.len(),
         }
     }
@@ -578,9 +716,15 @@ impl EventPayload {
                 w.u8(ev_tag::VEHICLE_LOOKS);
                 looks.write(w)?;
             }
+            Self::Admin(cmd) => {
+                w.u8(ev_tag::ADMIN);
+                cmd.write(w)?;
+            }
             Self::Unknown { tag, data } => {
-                if *tag == 0 || *tag <= ev_tag::VEHICLE_LOOKS {
-                    return Err(EncodeError::InvalidValue("unknown event tag overlaps known tag"));
+                if *tag == 0 || *tag <= ev_tag::ADMIN {
+                    return Err(EncodeError::InvalidValue(
+                        "unknown event tag overlaps known tag",
+                    ));
                 }
                 if data.len() > MAX_UNKNOWN_EVENT_BYTES {
                     return Err(EncodeError::Oversize {
@@ -646,6 +790,7 @@ impl EventPayload {
             }
             ev_tag::PED_LOOKS => Self::PedLooks(PedLooksState::read(r)?),
             ev_tag::VEHICLE_LOOKS => Self::VehicleLooks(VehicleLooksState::read(r)?),
+            ev_tag::ADMIN => Self::Admin(AdminCommand::read(r)?),
             0 => return Err(DecodeError::Malformed("zero reliable event tag")),
             other => {
                 if !is_last_in_packet {

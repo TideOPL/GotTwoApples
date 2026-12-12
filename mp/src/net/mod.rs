@@ -119,6 +119,24 @@ pub enum NetEvent {
         reason: ByeReason,
     },
     RosterUpdated(Vec<RosterPlayer>),
+    /// Server's current host player ID (`0` = none) and operator player IDs.
+    OpList {
+        host_id: u16,
+        op_ids: Vec<u16>,
+    },
+    /// One-line server message for this player (chat command results).
+    Notice(String),
+    /// Server order: teleport to a player (`/tp A B`, `/tp @a <player>`).
+    TeleportToPlayer(u16),
+    /// Server order: teleport to a world position (`/tp @a` to a waypoint).
+    TeleportToPos([f32; 3]),
+    /// Host only: set the game clock.
+    SetTime {
+        hour: u8,
+        minute: u8,
+    },
+    /// Host only: set the weather ID (`-1` = natural cycle).
+    SetWeather(i32),
     Message(InboundMsg),
 }
 
@@ -1129,6 +1147,39 @@ fn run_net_thread(
                                                 .inbound_events
                                                 .try_push(NetEvent::RosterUpdated(players));
                                         }
+                                    }
+                                    SessionEvent::OpList {
+                                        host_id,
+                                        player_ids,
+                                    } => {
+                                        let _ = queues.inbound_events.try_push(NetEvent::OpList {
+                                            host_id,
+                                            op_ids: player_ids,
+                                        });
+                                    }
+                                    SessionEvent::Notice { text } => {
+                                        let _ =
+                                            queues.inbound_events.try_push(NetEvent::Notice(text));
+                                    }
+                                    SessionEvent::TeleportToPlayer { target_id } => {
+                                        let _ = queues
+                                            .inbound_events
+                                            .try_push(NetEvent::TeleportToPlayer(target_id));
+                                    }
+                                    SessionEvent::TeleportToPos { pos } => {
+                                        let _ = queues
+                                            .inbound_events
+                                            .try_push(NetEvent::TeleportToPos(pos));
+                                    }
+                                    SessionEvent::SetTime { hour, minute } => {
+                                        let _ = queues
+                                            .inbound_events
+                                            .try_push(NetEvent::SetTime { hour, minute });
+                                    }
+                                    SessionEvent::SetWeather { weather } => {
+                                        let _ = queues
+                                            .inbound_events
+                                            .try_push(NetEvent::SetWeather(weather));
                                     }
                                 }
                             } else {

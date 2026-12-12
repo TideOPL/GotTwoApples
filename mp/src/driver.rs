@@ -45,11 +45,69 @@ pub struct UiSessionSnapshot {
     pub hud_notice: Option<String>,
 }
 
-/// Game-thread teleport request queued from a `/tp <username>` chat command.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TeleportRequest {
-    pub player_id: u16,
-    pub player_name: String,
+/// Where a queued teleport goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TeleportTarget {
+    /// Beside a player in the session (`/tp <name>`, or a server order from `/tp A B`).
+    Player { player_id: u16, player_name: String },
+    /// A world position sent by the server (`/tp @a` to someone's waypoint).
+    Position { pos: [f32; 3] },
+    /// The local player's own map waypoint (`/tp`).
+    Waypoint,
+}
+
+/// Work queued from the UI thread (chat commands) or from server orders, run on `MainTick`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GameCommand {
+    Teleport(TeleportTarget),
+    /// Host only (sent by the server): set the clock; world sync then broadcasts it.
+    SetTime {
+        hour: u8,
+        minute: u8,
+    },
+    /// Host only (sent by the server): set the weather ID, or `-1` for the natural cycle.
+    SetWeather {
+        weather: i32,
+    },
+    /// `/time`: print the current game time.
+    ShowTime,
+    /// `/weather`: print the current weather ID.
+    ShowWeather,
+    /// `/tp @a` with no player: read our waypoint and ask the server to move everyone there.
+    TeleportAllToWaypoint,
+}
+
+/// Most queued game commands kept at once (extra ones are dropped).
+const MAX_PENDING_GAME_COMMANDS: usize = 16;
+
+fn push_command(queue: &mut Vec<GameCommand>, cmd: GameCommand) {
+    if queue.len() < MAX_PENDING_GAME_COMMANDS {
+        queue.push(cmd);
+    }
+}
+
+/// Height added to a waypoint's stored ground height so players land on, not in, the ground.
+const WAYPOINT_LANDING_HEIGHT_M: f32 = 1.0;
+
+/// Validates a server/waypoint position and spreads players around it (by player id) so several
+/// players teleported to the same spot don't land inside each other.
+pub fn compute_position_destination(
+    pos: [f32; 3],
+    in_driven_vehicle: bool,
+    spread_index: u16,
+) -> Option<[f32; 3]> {
+    if !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0)
+        || (pos[0].abs() < 1e-3 && pos[1].abs() < 1e-3)
+    {
+        return None;
+    }
+    let radius = if in_driven_vehicle { 4.0 } else { 1.5 };
+    let angle = f32::from(spread_index % 12) * (std::f32::consts::TAU / 12.0);
+    Some([
+        pos[0] + radius * angle.cos(),
+        pos[1] + radius * angle.sin(),
+        pos[2] + WAYPOINT_LANDING_HEIGHT_M,
+    ])
 }
 
 /// Validates `target_pos` and computes a safe arrival offset beside `target_pos` so teleported
@@ -84,8 +142,8 @@ pub struct SharedSessionBridge {
     active_conn: Mutex<Option<ActiveConnection>>,
     ui_snap: Mutex<UiSessionSnapshot>,
     main_tick_active: AtomicBool,
-    has_teleport: AtomicBool,
-    pending_teleport: Mutex<Option<TeleportRequest>>,
+    has_commands: AtomicBool,
+    pending_commands: Mutex<Vec<GameCommand>>,
 }
 
 impl SharedSessionBridge {
@@ -95,8 +153,8 @@ impl SharedSessionBridge {
             active_conn: Mutex::new(None),
             ui_snap: Mutex::new(UiSessionSnapshot::default()),
             main_tick_active: AtomicBool::new(false),
-            has_teleport: AtomicBool::new(false),
-            pending_teleport: Mutex::new(None),
+            has_commands: AtomicBool::new(false),
+            pending_commands: Mutex::new(Vec::new()),
         }
     }
 
@@ -157,38 +215,45 @@ impl SharedSessionBridge {
         *ui = UiSessionSnapshot::default();
         drop(ui);
 
-        self.has_teleport.store(false, Ordering::Release);
-        *self
-            .pending_teleport
+        self.has_commands.store(false, Ordering::Release);
+        self.pending_commands
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         next_gen
+    }
+
+    /// Queues a chat-command action from the UI thread to run safely on `MainTick`.
+    pub fn request_game_command(&self, cmd: GameCommand) {
+        let mut guard = self
+            .pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_PENDING_GAME_COMMANDS {
+            guard.push(cmd);
+        }
+        self.has_commands.store(true, Ordering::Release);
     }
 
     /// Queues a `/tp <username>` request from the UI thread to run safely on `MainTick`.
     pub fn request_teleport(&self, player_id: u16, player_name: String) {
-        let mut guard = self
-            .pending_teleport
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(TeleportRequest {
+        self.request_game_command(GameCommand::Teleport(TeleportTarget::Player {
             player_id,
             player_name,
-        });
-        self.has_teleport.store(true, Ordering::Release);
+        }));
     }
 
-    /// Lock-free fast-path drain of a queued `/tp` request from `MainTick`.
-    pub fn take_teleport_request(&self) -> Option<TeleportRequest> {
-        if !self.has_teleport.load(Ordering::Acquire) {
-            return None;
+    /// Lock-free fast-path drain of queued chat-command actions from `MainTick`.
+    pub fn take_game_commands(&self) -> Vec<GameCommand> {
+        if !self.has_commands.load(Ordering::Acquire) {
+            return Vec::new();
         }
         let mut guard = self
-            .pending_teleport
+            .pending_commands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.has_teleport.store(false, Ordering::Release);
-        guard.take()
+        self.has_commands.store(false, Ordering::Release);
+        std::mem::take(&mut *guard)
     }
 
     /// Queues a reliable event on the active connection from any thread (chat from the UI
@@ -256,7 +321,7 @@ pub struct SessionDriver {
     last_tick_at: Option<Instant>,
     last_published: UiSessionSnapshot,
     disconnect_notice: Option<(String, Instant)>,
-    pending_teleport: Option<TeleportRequest>,
+    pending_commands: Vec<GameCommand>,
     logger: Option<LogHandle>,
 }
 
@@ -273,17 +338,21 @@ impl SessionDriver {
             last_tick_at: None,
             last_published: UiSessionSnapshot::default(),
             disconnect_notice: None,
-            pending_teleport: None,
+            pending_commands: Vec::new(),
             logger,
         }
     }
 
     /// Queues a `/tp` request directly on this driver (used in headless unit tests).
     pub fn request_teleport(&mut self, player_id: u16, player_name: impl Into<String>) {
-        self.pending_teleport = Some(TeleportRequest {
+        self.queue_command(GameCommand::Teleport(TeleportTarget::Player {
             player_id,
             player_name: player_name.into(),
-        });
+        }));
+    }
+
+    fn queue_command(&mut self, cmd: GameCommand) {
+        push_command(&mut self.pending_commands, cmd);
     }
 
     /// Registers all sync modules' `sync_<name>` profiler rings ahead of time.
@@ -332,7 +401,7 @@ impl SessionDriver {
         }
         self.session.leave();
         self.disconnect_notice = None;
-        self.pending_teleport = None;
+        self.pending_commands.clear();
         self.queues = None;
         self.outbound = None;
     }
@@ -344,8 +413,8 @@ impl SessionDriver {
         bridge: &SharedSessionBridge,
         profiler: Option<&MpProfiler>,
     ) {
-        if let Some(req) = bridge.take_teleport_request() {
-            self.pending_teleport = Some(req);
+        for cmd in bridge.take_game_commands() {
+            self.queue_command(cmd);
         }
         let generation = bridge.current_generation();
         if generation == self.attached_gen {
@@ -359,7 +428,7 @@ impl SessionDriver {
         }
 
         self.disconnect_notice = None;
-        self.pending_teleport = None;
+        self.pending_commands.clear();
         match conn {
             Some(c) => {
                 if let Some(prof) = profiler {
@@ -514,6 +583,48 @@ impl SessionDriver {
                         }
                     }
                 }
+                NetEvent::OpList { host_id, op_ids } => {
+                    self.session.op_ids = op_ids;
+                    self.session.server_host_id = (host_id != 0).then_some(host_id);
+                    self.registry
+                        .on_host_changed(self.session.server_host_id, &self.session.roster);
+                }
+                NetEvent::Notice(text) => {
+                    crate::chat::push_system_line(&text, now);
+                }
+                NetEvent::TeleportToPlayer(target_id) => {
+                    let player_name = self
+                        .session
+                        .roster
+                        .iter()
+                        .find(|p| p.id == target_id)
+                        .map_or_else(|| format!("Player {target_id}"), |p| p.name.clone());
+                    push_command(
+                        &mut self.pending_commands,
+                        GameCommand::Teleport(TeleportTarget::Player {
+                            player_id: target_id,
+                            player_name,
+                        }),
+                    );
+                }
+                NetEvent::TeleportToPos(pos) => {
+                    push_command(
+                        &mut self.pending_commands,
+                        GameCommand::Teleport(TeleportTarget::Position { pos }),
+                    );
+                }
+                NetEvent::SetTime { hour, minute } => {
+                    push_command(
+                        &mut self.pending_commands,
+                        GameCommand::SetTime { hour, minute },
+                    );
+                }
+                NetEvent::SetWeather(weather) => {
+                    push_command(
+                        &mut self.pending_commands,
+                        GameCommand::SetWeather { weather },
+                    );
+                }
                 NetEvent::Message(msg) => {
                     if let InboundMsg::ReliableEvent(ev) = &msg
                         && let gottwoapples_mp_proto::EventPayload::Chat { text } = &ev.payload
@@ -561,91 +672,211 @@ impl SessionDriver {
                 self.registry.on_tick(&mut ctx, profiler);
             }
 
-            if let Some(req) = self.pending_teleport.take() {
-                self.execute_teleport_request(req, game, title_base, rvas, now);
+            for cmd in std::mem::take(&mut self.pending_commands) {
+                self.execute_game_command(cmd, game, title_base, rvas, now);
             }
         } else {
             self.state_scratch.clear();
-            self.pending_teleport = None;
+            self.pending_commands.clear();
         }
     }
 
-    fn execute_teleport_request(
+    fn execute_game_command(
         &self,
-        req: TeleportRequest,
+        cmd: GameCommand,
         game: Option<&GameThread>,
         title_base: u64,
         rvas: &RvaTable,
         now: Instant,
     ) {
-        if req.player_id == 0 || req.player_id == self.session.local_player_id {
-            crate::chat::push_system_line("You cannot teleport to yourself.", now);
-            return;
+        let say = |text: &str| crate::chat::push_system_line(text, now);
+        let world_ready = game.is_some() && title_base >= USER_MIN_ADDR as u64;
+        match cmd {
+            GameCommand::Teleport(target) => {
+                self.execute_teleport(target, game, title_base, rvas, now);
+            }
+            GameCommand::TeleportAllToWaypoint => {
+                let Some(gt) = game.filter(|_| world_ready) else {
+                    say("Cannot read your waypoint right now (game world not ready).");
+                    return;
+                };
+                match gottwoapples_game::waypoint::read_waypoint(gt, title_base, rvas) {
+                    None => say("Set a waypoint on the map first."),
+                    Some(wp) if !wp.has_height() => {
+                        self.log_waypoint(wp.pos);
+                        say(
+                            "Waypoint height unknown \u{2014} teleport everyone to a player instead.",
+                        );
+                    }
+                    Some(wp) => {
+                        self.log_waypoint(wp.pos);
+                        let sent = self.outbound.as_ref().is_some_and(|o| {
+                            o.send_reliable_event(gottwoapples_mp_proto::EventPayload::Admin(
+                                gottwoapples_mp_proto::AdminCommand::TeleportAllToPos {
+                                    pos: wp.pos,
+                                },
+                            ))
+                        });
+                        if !sent {
+                            say("Could not send the command (not connected).");
+                        }
+                    }
+                }
+            }
+            GameCommand::SetTime { hour, minute } => {
+                let ok = game.filter(|_| world_ready).is_some_and(|gt| {
+                    gottwoapples_game::env::set_clock(gt, title_base, rvas, hour, minute, 0)
+                });
+                if let Some(log) = &self.logger {
+                    log.info(format!("/time set {hour:02}:{minute:02} applied={ok}"));
+                }
+                if !ok {
+                    say("Could not change the time on the host's game.");
+                }
+            }
+            GameCommand::SetWeather { weather } => {
+                let ok = game.filter(|_| world_ready).is_some_and(|gt| {
+                    if weather < 0 {
+                        gottwoapples_game::env::release_weather(gt, title_base, rvas)
+                    } else {
+                        gottwoapples_game::env::set_weather_persist(gt, title_base, rvas, weather)
+                    }
+                });
+                if let Some(log) = &self.logger {
+                    log.info(format!("/weather {weather} applied={ok}"));
+                }
+                if !ok {
+                    say(&format!(
+                        "Could not set weather {weather} (valid IDs are about 17\u{2013}167)."
+                    ));
+                }
+            }
+            GameCommand::ShowTime => {
+                match game
+                    .filter(|_| world_ready)
+                    .and_then(|gt| gottwoapples_game::env::read_clock(gt, title_base, rvas))
+                {
+                    Some((h, m)) => say(&format!("The time is {h:02}:{m:02}.")),
+                    None => say("Cannot read the game time right now."),
+                }
+            }
+            GameCommand::ShowWeather => {
+                match game
+                    .filter(|_| world_ready)
+                    .and_then(|gt| gottwoapples_game::env::read_weather(gt, title_base, rvas))
+                {
+                    Some(w) => say(&format!("Current weather ID: {w}.")),
+                    None => say("Cannot read the weather right now."),
+                }
+            }
         }
-        let Some(roster_entry) = self.session.roster.iter().find(|p| p.id == req.player_id) else {
-            crate::chat::push_system_line(
-                &format!("Player '{}' is no longer in the session.", req.player_name),
-                now,
-            );
-            return;
-        };
-        let target_name = roster_entry.name.clone();
+    }
 
-        let (copy_ped, synced_pos, local_veh, local_veh_ent) =
-            crate::sync::world::with_world(|w| {
-                (
-                    w.player_entity(req.player_id),
-                    w.player_positions.get(&req.player_id).map(|p| p.pos),
-                    w.local_vehicle,
-                    w.local_vehicle_entity,
-                )
-            });
+    fn log_waypoint(&self, pos: [f32; 3]) {
+        if let Some(log) = &self.logger {
+            log.info(format!(
+                "Waypoint read at ({:.1}, {:.1}, {:.1})",
+                pos[0], pos[1], pos[2]
+            ));
+        }
+    }
 
-        let live_copy_pos = copy_ped
-            .and_then(|ped| read_position_veh(ped as usize, rvas))
-            .filter(|&p| p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0);
-        let Some(raw_target_pos) = live_copy_pos.or(synced_pos) else {
-            crate::chat::push_system_line(
-                &format!("Waiting for {target_name}'s position \u{2014} try again in a moment."),
-                now,
-            );
-            return;
-        };
-
+    fn execute_teleport(
+        &self,
+        target: TeleportTarget,
+        game: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        now: Instant,
+    ) {
+        let say = |text: &str| crate::chat::push_system_line(text, now);
+        let (local_veh, local_veh_ent) =
+            crate::sync::world::with_world(|w| (w.local_vehicle, w.local_vehicle_entity));
         let in_driven_vehicle =
             matches!(local_veh, Some((_, 0))) && (local_veh_ent as usize) >= USER_MIN_ADDR;
-        let Some(dest) = compute_teleport_destination(raw_target_pos, in_driven_vehicle) else {
-            crate::chat::push_system_line(
-                &format!("Waiting for {target_name}'s position \u{2014} try again in a moment."),
-                now,
-            );
-            return;
-        };
 
         let Some(gt) = game else {
-            crate::chat::push_system_line(
-                "Cannot teleport right now (game world not ready).",
-                now,
-            );
+            say("Cannot teleport right now (game world not ready).");
             return;
         };
         if title_base < USER_MIN_ADDR as u64 || rvas.local_player_ped == 0 {
-            crate::chat::push_system_line(
-                "Cannot teleport right now (game world not ready).",
-                now,
-            );
+            say("Cannot teleport right now (game world not ready).");
             return;
         }
+
+        let (dest, label) = match target {
+            TeleportTarget::Player {
+                player_id,
+                player_name,
+            } => {
+                if player_id == 0 || player_id == self.session.local_player_id {
+                    say("You cannot teleport to yourself.");
+                    return;
+                }
+                let Some(roster_entry) = self.session.roster.iter().find(|p| p.id == player_id)
+                else {
+                    say(&format!(
+                        "Player '{player_name}' is no longer in the session."
+                    ));
+                    return;
+                };
+                let target_name = roster_entry.name.clone();
+                let (copy_ped, synced_pos) = crate::sync::world::with_world(|w| {
+                    (
+                        w.player_entity(player_id),
+                        w.player_positions.get(&player_id).map(|p| p.pos),
+                    )
+                });
+                let live_copy_pos = copy_ped
+                    .and_then(|ped| read_position_veh(ped as usize, rvas))
+                    .filter(|&p| p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0);
+                let Some(dest) = live_copy_pos
+                    .or(synced_pos)
+                    .and_then(|p| compute_teleport_destination(p, in_driven_vehicle))
+                else {
+                    say(&format!(
+                        "Waiting for {target_name}'s position \u{2014} try again in a moment."
+                    ));
+                    return;
+                };
+                (dest, target_name)
+            }
+            TeleportTarget::Position { pos } => {
+                let Some(dest) = compute_position_destination(
+                    pos,
+                    in_driven_vehicle,
+                    self.session.local_player_id,
+                ) else {
+                    say("That teleport position is not valid.");
+                    return;
+                };
+                (dest, "the waypoint".to_owned())
+            }
+            TeleportTarget::Waypoint => {
+                let Some(wp) = gottwoapples_game::waypoint::read_waypoint(gt, title_base, rvas)
+                else {
+                    say("Set a waypoint on the map first.");
+                    return;
+                };
+                self.log_waypoint(wp.pos);
+                if !wp.has_height() {
+                    say("Waypoint height unknown \u{2014} cannot teleport there safely yet.");
+                    return;
+                }
+                let Some(dest) = compute_position_destination(wp.pos, in_driven_vehicle, 0) else {
+                    say("Your waypoint position is not valid.");
+                    return;
+                };
+                (dest, "your waypoint".to_owned())
+            }
+        };
 
         let local_ped = (title_base as usize)
             .checked_add(rvas.local_player_ped as usize)
             .and_then(veh_read::<u64>)
             .unwrap_or(0);
         if (local_ped as usize) < USER_MIN_ADDR {
-            crate::chat::push_system_line(
-                "Cannot teleport right now (player ped unavailable).",
-                now,
-            );
+            say("Cannot teleport right now (player ped unavailable).");
             return;
         }
 
@@ -660,15 +891,15 @@ impl SessionDriver {
         };
 
         if ok {
-            crate::chat::push_system_line(&format!("Teleported to {target_name}."), now);
+            say(&format!("Teleported to {label}."));
             if let Some(log) = &self.logger {
                 log.info(format!(
-                    "Teleported to '{target_name}' (id={}) at ({:.1}, {:.1}, {:.1})",
-                    req.player_id, dest[0], dest[1], dest[2]
+                    "Teleported to {label} at ({:.1}, {:.1}, {:.1})",
+                    dest[0], dest[1], dest[2]
                 ));
             }
         } else {
-            crate::chat::push_system_line(&format!("Failed to teleport to {target_name}."), now);
+            say(&format!("Failed to teleport to {label}."));
         }
     }
 

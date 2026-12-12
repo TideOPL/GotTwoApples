@@ -286,6 +286,8 @@ pub struct WorldEnvModule {
     host_name: String,
     is_hosting: bool,
     host_player_id: Option<u16>,
+    /// Host id reported by the server; wins over matching the welcome's host name.
+    server_host_id: Option<u16>,
     // Host transmit state
     send_pending: bool,
     last_sent_at: Option<Instant>,
@@ -322,6 +324,7 @@ impl WorldEnvModule {
             host_name: String::new(),
             is_hosting: false,
             host_player_id: None,
+            server_host_id: None,
             send_pending: false,
             last_sent_at: None,
             last_sent_weather: None,
@@ -363,7 +366,9 @@ impl WorldEnvModule {
     }
 
     fn refresh_host_id(&mut self, roster: &[RosterPlayer]) {
-        if self.is_hosting {
+        if let Some(hid) = self.server_host_id {
+            self.host_player_id = Some(hid);
+        } else if self.is_hosting {
             self.host_player_id = (self.local_player_id != 0).then_some(self.local_player_id);
         } else if !self.host_name.is_empty() {
             let remote_match = roster
@@ -647,6 +652,7 @@ impl SyncModule for WorldEnvModule {
         self.host_name.clear();
         self.is_hosting = false;
         self.host_player_id = None;
+        self.server_host_id = None;
         self.send_pending = false;
         self.last_sent_at = None;
         self.last_sent_weather = None;
@@ -655,6 +661,22 @@ impl SyncModule for WorldEnvModule {
         self.keeper.reset();
         self.pending_world = None;
         self.unresolved_worlds.clear();
+    }
+
+    fn on_host_changed(&mut self, host_id: Option<u16>, roster: &[RosterPlayer]) {
+        if !self.active || host_id.is_none() || host_id == self.server_host_id {
+            return;
+        }
+        let was_host = self.is_local_host();
+        self.server_host_id = host_id;
+        self.refresh_host_id(roster);
+        if self.is_local_host() && !was_host {
+            // We just became the host: start sending our time and weather to everyone.
+            self.send_pending = true;
+        }
+        if let Some(log) = &self.logger {
+            log.info(format!("World sync: server host is player {:?}", host_id));
+        }
     }
 
     fn on_roster_change(&mut self, change: &RosterChange, roster: &[RosterPlayer]) {
@@ -868,6 +890,34 @@ mod tests {
             s.pause_sets.push(paused);
             true
         }
+    }
+
+    #[test]
+    fn server_reported_host_overrides_the_welcome_host_name() {
+        let mut module = WorldEnvModule::new(None);
+        let p = |id: u16, name: &str| RosterPlayer {
+            id,
+            name: name.into(),
+            ping_ms: 20,
+        };
+        let roster = vec![p(1, "Host"), p(2, "Guest"), p(3, "Other")];
+        module.on_session_start(&make_start_info(2, "Guest", "Host", false));
+        module.on_roster_change(&RosterChange::Synced, &roster);
+        assert_eq!(module.host_player_id, Some(1));
+        assert!(!module.is_local_host());
+
+        // The dedicated server's host left and Guest (2) is the new host.
+        let after_leave = vec![p(2, "Guest"), p(3, "Other")];
+        module.on_host_changed(Some(2), &after_leave);
+        assert!(module.is_local_host());
+        assert!(
+            module.send_pending,
+            "the new host starts sending time and weather"
+        );
+
+        // Later roster updates don't fall back to the stale host name.
+        module.on_roster_change(&RosterChange::Synced, &after_leave);
+        assert_eq!(module.host_player_id, Some(2));
     }
 
     fn make_start_info(

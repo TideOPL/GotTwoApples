@@ -483,6 +483,7 @@ fn run_ui_input_loop(
     let mut silent_proxy_since: Option<Instant> = None;
     let mut silent_proxy_checked = !matches!(host_mode, Some(PresentHostMode::DeferredToDxgiProxy));
     let mut chat_key_was_down = false;
+    let mut slash_key_was_down = false;
     let mut key_capture = input::KeyCapture::default();
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
@@ -526,6 +527,18 @@ fn run_ui_input_loop(
             poller.clear_typing_state();
         }
         chat_key_was_down = chat_key_down;
+
+        // `/` (main keyboard or numpad) opens chat with the slash already typed, like Minecraft.
+        let slash_down = chat_key != input::VK_SLASH
+            && chat_key != input::VK_NUMPAD_DIVIDE
+            && !ctrl.ui.menu.is_open()
+            && crate::input::foreground_is_our_process()
+            && (crate::input::key_down(input::VK_SLASH as i32)
+                || crate::input::key_down(input::VK_NUMPAD_DIVIDE as i32));
+        if slash_down && !slash_key_was_down && ctrl.open_chat_with("/") {
+            poller.clear_typing_state();
+        }
+        slash_key_was_down = slash_down;
 
         let typing = ctrl.ui.is_typing_text();
         let fx = if ctrl.is_binding() {
@@ -803,6 +816,20 @@ fn run_ui_input_loop(
                     } else {
                         logger.warn("Chat message not sent (not connected or queue full)");
                     }
+                }
+                MenuSessionAction::Admin(cmd) => {
+                    logger.info(format!("Chat command sent to server: {cmd:?}"));
+                    if !bridge.send_reliable_event(gottwoapples_mp_proto::EventPayload::Admin(cmd))
+                    {
+                        crate::chat::push_system_line(
+                            "Command not sent (not connected).",
+                            Instant::now(),
+                        );
+                        ctrl.refresh_hud();
+                    }
+                }
+                MenuSessionAction::Game(cmd) => {
+                    bridge.request_game_command(cmd);
                 }
             }
         }

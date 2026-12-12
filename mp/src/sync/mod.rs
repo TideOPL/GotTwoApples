@@ -110,6 +110,10 @@ pub trait SyncModule: Send {
     /// Called when a player joins, leaves, or the authoritative roster updates.
     fn on_roster_change(&mut self, _change: &RosterChange, _roster: &[RosterPlayer]) {}
 
+    /// Called when the server reports who the host is (it changes on dedicated servers when
+    /// the host leaves). `None` means the server has no host right now.
+    fn on_host_changed(&mut self, _host_id: Option<u16>, _roster: &[RosterPlayer]) {}
+
     /// Optional short plain-text HUD notice line (e.g., `"Alex joined"`).
     fn hud_notice(&self, _now: Instant) -> Option<&str> {
         None
@@ -215,6 +219,15 @@ impl SyncRegistry {
         }
         for m in &mut self.modules {
             m.on_roster_change(change, roster);
+        }
+    }
+
+    pub fn on_host_changed(&mut self, host_id: Option<u16>, roster: &[RosterPlayer]) {
+        if !self.session_active {
+            return;
+        }
+        for m in &mut self.modules {
+            m.on_host_changed(host_id, roster);
         }
     }
 
