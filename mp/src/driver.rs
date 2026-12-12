@@ -80,6 +80,85 @@ pub enum GameCommand {
     },
     /// `/tp @a` with no player: read our waypoint and ask the server to move everyone there.
     TeleportAllToWaypoint,
+    /// `/changemodel <word>`: a model, a category (random pick) or `restore`.
+    ChangeModel {
+        word: String,
+    },
+    /// `/vehicle <word>`: a vehicle or a category (random pick).
+    SpawnVehicle {
+        word: String,
+    },
+}
+
+/// Most other models tried when a random `/changemodel <category>` pick isn't in this build.
+const MAX_RANDOM_MODEL_TRIES: u8 = 6;
+/// How long a borrowed ped stays dead before the player gets their own character back.
+const DEAD_RESTORE_DELAY: Duration = Duration::from_millis(2500);
+
+/// A model change in progress, for its chat message (and retries of random picks).
+#[derive(Clone, Debug)]
+struct ModelChangeJob {
+    /// `None` for `restore`.
+    model: Option<&'static str>,
+    shown: String,
+    random: Option<(gottwoapples_game::model_names::PedCategory, u8)>,
+}
+
+/// A seed for random picks.
+fn random_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// `"cs_mandy (Story)"`, or just the name for an unlisted model.
+fn describe_ped(model: &str) -> String {
+    match gottwoapples_game::model_names::ped_category(model) {
+        Some(c) => format!("{model} ({})", c.label()),
+        None => model.to_owned(),
+    }
+}
+
+fn random_ped(cat: gottwoapples_game::model_names::PedCategory, seed: u64) -> Option<&'static str> {
+    let all: Vec<&'static str> = gottwoapples_game::model_names::peds_in(cat).collect();
+    all.get(gottwoapples_game::model_names::pick_index(seed, all.len()))
+        .copied()
+}
+
+/// Turns a `/vehicle` word into a spawn request, or the chat text explaining why not.
+fn vehicle_request(word: &str, seed: u64) -> Result<crate::sync::vehicles::local_spawn::LocalSpawnRequest, String> {
+    use gottwoapples_game::model_names::{VehicleModel, VehiclePick, pick_index, resolve_vehicle, vehicles_in};
+    use crate::sync::vehicles::local_spawn::LocalSpawnRequest;
+    let from = |v: &VehicleModel| LocalSpawnRequest {
+        model: v.key,
+        label: v.label.to_owned(),
+        preset: v
+            .presets
+            .get(pick_index(seed.rotate_left(17), v.presets.len()))
+            .copied()
+            .unwrap_or(0),
+    };
+    match resolve_vehicle(word) {
+        VehiclePick::Model(v) => Ok(from(&v)),
+        VehiclePick::Category(c) => {
+            let all: Vec<&VehicleModel> = vehicles_in(c).collect();
+            all.get(pick_index(seed, all.len()))
+                .map(|v| from(v))
+                .ok_or_else(|| format!("No {} vehicles listed.", c.label()))
+        }
+        VehiclePick::Unlisted { name, key } => Ok(LocalSpawnRequest {
+            model: key,
+            label: name,
+            preset: 0,
+        }),
+        VehiclePick::Ambiguous(names) => Err(format!(
+            "Several vehicles match '{word}': {} \u{2014} press Tab to pick one.",
+            names.join(", ")
+        )),
+        VehiclePick::Unknown => Err(format!(
+            "No vehicle called '{word}'. Type /help vehicle for categories."
+        )),
+    }
 }
 
 /// `"Rain (36)"`, or `"weather 15"` when the type isn't a known name.
@@ -357,6 +436,11 @@ pub struct SessionDriver {
     disconnect_notice: Option<(String, Instant)>,
     pending_commands: Vec<GameCommand>,
     landing_settle: Option<LandingSettle>,
+    /// `/changemodel`: the swap state machine, the job it runs, and when a borrowed ped died.
+    player_swap: gottwoapples_game::ped::player_swap::PlayerSwap,
+    model_job: Option<ModelChangeJob>,
+    borrowed_dead_since: Option<Instant>,
+    swap_clock: Instant,
     logger: Option<LogHandle>,
 }
 
@@ -375,6 +459,10 @@ impl SessionDriver {
             disconnect_notice: None,
             pending_commands: Vec::new(),
             landing_settle: None,
+            player_swap: gottwoapples_game::ped::player_swap::PlayerSwap::new(),
+            model_job: None,
+            borrowed_dead_since: None,
+            swap_clock: Instant::now(),
             logger,
         }
     }
@@ -712,10 +800,14 @@ impl SessionDriver {
                 self.execute_game_command(cmd, game, title_base, rvas, now);
             }
             self.step_landing_settle(game, title_base, rvas);
+            self.step_model_change(game, title_base, rvas, now);
         } else {
             self.state_scratch.clear();
             self.pending_commands.clear();
             self.landing_settle = None;
+            self.player_swap.drop_pending();
+            self.model_job = None;
+            self.borrowed_dead_since = None;
         }
     }
 
@@ -730,6 +822,145 @@ impl SessionDriver {
             .checked_add(rvas.local_player_ped as usize)
             .and_then(veh_read::<u64>)
             .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+    }
+
+    /// Starts `/changemodel <word>` (or explains why it can't).
+    fn start_model_change(&mut self, word: &str, gt: &GameThread, ctx: &PedContext<'_>) {
+        use gottwoapples_game::model_names::{PedPick, resolve_ped};
+        let say = |text: &str| crate::chat::push_system_line(text, Instant::now());
+        if self.player_swap.is_busy() {
+            say("A model change is already loading.");
+            return;
+        }
+        let now_ms = self.swap_clock.elapsed().as_secs_f64() * 1000.0;
+        let w = word.trim().to_ascii_lowercase();
+        if matches!(w.as_str(), "restore" | "reset" | "default" | "me") {
+            match self.player_swap.start_restore(gt, ctx, now_ms, false) {
+                Ok(()) => {
+                    self.model_job = Some(ModelChangeJob {
+                        model: None,
+                        shown: "your own character".into(),
+                        random: None,
+                    });
+                }
+                Err(e) => say(e.message()),
+            }
+            return;
+        }
+        let (name, random) = match resolve_ped(&w) {
+            PedPick::Model { name, .. } => (name, None),
+            PedPick::Category(c) => match random_ped(c, random_seed()) {
+                Some(m) => (m.to_owned(), Some((c, 0u8))),
+                None => {
+                    say(&format!("No {} models listed.", c.label()));
+                    return;
+                }
+            },
+            PedPick::Ambiguous(names) => {
+                say(&format!(
+                    "Several models match '{w}': {} \u{2014} press Tab to pick one.",
+                    names.join(", ")
+                ));
+                return;
+            }
+            PedPick::Unknown => {
+                say(&format!(
+                    "No model called '{w}'. Type /help changemodel for categories."
+                ));
+                return;
+            }
+        };
+        self.begin_model(gt, ctx, name, random, now_ms);
+    }
+
+    fn begin_model(
+        &mut self,
+        gt: &GameThread,
+        ctx: &PedContext<'_>,
+        name: String,
+        random: Option<(gottwoapples_game::model_names::PedCategory, u8)>,
+        now_ms: f64,
+    ) {
+        let key = gottwoapples_game::model_names::model_key(&name);
+        match self.player_swap.start(gt, ctx, key, now_ms) {
+            Ok(()) => {
+                let listed = gottwoapples_game::model_names::ped_models()
+                    .iter()
+                    .find(|(m, _)| *m == name)
+                    .map(|&(m, _)| m);
+                self.model_job = Some(ModelChangeJob {
+                    model: listed,
+                    shown: describe_ped(&name),
+                    random,
+                });
+            }
+            Err(e) => crate::chat::push_system_line(e.message(), Instant::now()),
+        }
+    }
+
+    /// Advances a pending model change and switches a dead borrowed ped back to the player's own.
+    fn step_model_change(&mut self, game: Option<&GameThread>, title_base: u64, rvas: &RvaTable, now: Instant) {
+        use gottwoapples_game::ped::player_swap::SwapError;
+        let Some(gt) = game else { return };
+        if title_base < USER_MIN_ADDR as u64 {
+            return;
+        }
+        let ctx = PedContext::new(title_base, rvas, None, None);
+        let now_ms = self.swap_clock.elapsed().as_secs_f64() * 1000.0;
+        let say = |text: &str| crate::chat::push_system_line(text, Instant::now());
+
+        if let Some(result) = self.player_swap.poll(gt, &ctx, now_ms) {
+            let job = self.model_job.take();
+            match (result, job) {
+                (Ok(_), Some(job)) => {
+                    self.borrowed_dead_since = None;
+                    say(&format!("You're now {}.", job.shown));
+                    if let Some(log) = &self.logger {
+                        log.info(format!("/changemodel -> {}", job.shown));
+                    }
+                }
+                (Ok(_), None) => {}
+                (Err(SwapError::ModelInvalid), Some(job))
+                    if job.random.is_some_and(|(_, n)| n < MAX_RANDOM_MODEL_TRIES) =>
+                {
+                    // A listed model this build doesn't have: pick another from the category.
+                    let (cat, n) = job.random.unwrap_or((gottwoapples_game::model_names::PedCategory::Other, 0));
+                    let next = random_ped(cat, random_seed().wrapping_add(u64::from(n)))
+                        .unwrap_or(job.model.unwrap_or_default());
+                    self.begin_model(gt, &ctx, next.to_owned(), Some((cat, n + 1)), now_ms);
+                }
+                (Err(e), job) => {
+                    let what = job.map_or(String::new(), |j| format!(" ({})", j.shown));
+                    say(&format!("{}{what}", e.message()));
+                }
+            }
+            return;
+        }
+        if self.player_swap.is_busy() || self.player_swap.original().is_none() {
+            return;
+        }
+        // A borrowed ped that dies would leave the player in a stranger's death flow: after a
+        // moment, switch back to their own character (as Kerosene does).
+        let dead_borrowed = gottwoapples_game::ped::read_local_player(gt, &ctx).is_some_and(|p| {
+            p.max_health > 0.0
+                && p.health <= 0.0
+                && self.player_swap.original().is_some_and(|o| o.model_key != p.model_hash)
+        });
+        if !dead_borrowed {
+            self.borrowed_dead_since = None;
+            return;
+        }
+        let since = *self.borrowed_dead_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= DEAD_RESTORE_DELAY
+            && self.player_swap.start_restore(gt, &ctx, now_ms, true).is_ok()
+        {
+            self.borrowed_dead_since = None;
+            self.model_job = Some(ModelChangeJob {
+                model: None,
+                shown: "your own character".into(),
+                random: None,
+            });
+        }
     }
 
     fn step_landing_settle(&mut self, game: Option<&GameThread>, title_base: u64, rvas: &RvaTable) {
@@ -774,6 +1005,29 @@ impl SessionDriver {
         let say = |text: &str| crate::chat::push_system_line(text, now);
         let world_ready = game.is_some() && title_base >= USER_MIN_ADDR as u64;
         match cmd {
+            GameCommand::ChangeModel { word } => {
+                let Some(gt) = game.filter(|_| world_ready) else {
+                    say("Can't change model right now (game world not ready).");
+                    return;
+                };
+                let ctx = PedContext::new(title_base, rvas, None, None);
+                self.start_model_change(&word, gt, &ctx);
+            }
+            GameCommand::SpawnVehicle { word } => {
+                if !world_ready {
+                    say("Can't spawn a vehicle right now (game world not ready).");
+                    return;
+                }
+                match vehicle_request(&word, random_seed()) {
+                    Ok(req) => {
+                        if let Some(log) = &self.logger {
+                            log.info(format!("/vehicle {word} -> {} {:#x}", req.label, req.model));
+                        }
+                        crate::sync::vehicles::local_spawn::request(req);
+                    }
+                    Err(text) => say(&text),
+                }
+            }
             GameCommand::Teleport(target) => {
                 self.execute_teleport(target, game, title_base, rvas, now);
             }

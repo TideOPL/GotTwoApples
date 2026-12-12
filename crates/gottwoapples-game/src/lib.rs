@@ -25,6 +25,7 @@ pub mod camera;
 pub mod entity;
 pub mod env;
 pub mod mem;
+pub mod model_names;
 pub mod missions;
 pub mod ped;
 pub mod pools;

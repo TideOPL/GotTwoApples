@@ -23,6 +23,7 @@
 //! - Ports v2 car radio sync (`vehicles/radio.rs`) so passengers and nearby players hear the
 //!   driver's station and track in sync.
 
+pub mod local_spawn;
 pub mod radio;
 
 use std::collections::{HashMap, VecDeque};
@@ -1689,6 +1690,8 @@ pub struct VehiclesModule {
     /// Game-thread pool slabs & guaranteed-fallback spawner.
     pools: WorldPools,
     spawner: VehicleSpawner,
+    /// `/vehicle` spawns for the local player.
+    local_spawner: local_spawn::LocalSpawner,
     apply_opts: ApplyVehicleOptions,
     radio: RadioController,
 
@@ -1743,6 +1746,7 @@ impl VehiclesModule {
             pending_releases: Vec::new(),
             pools: WorldPools::new(),
             spawner: VehicleSpawner::new(),
+            local_spawner: local_spawn::LocalSpawner::default(),
             apply_opts: ApplyVehicleOptions::default(),
             radio: RadioController::new(),
             game_thread_id: None,
@@ -3254,6 +3258,22 @@ impl VehiclesModule {
         let completions = self.spawner.poll_spawns(gt, base, rvas, veh_slab);
         for comp in completions {
             match comp {
+                SpawnCompletion::Spawned { tag, .. } | SpawnCompletion::Failed { tag, .. }
+                    if local_spawn::is_local_tag(tag) =>
+                {
+                    let veh_slab = self.pools.vehicles.as_ref().map(|p| &p.slab);
+                    match comp {
+                        SpawnCompletion::Spawned { entity, .. } => {
+                            self.local_spawner
+                                .on_spawned(gt, base, rvas, veh_slab, tag, entity);
+                        }
+                        _ => {
+                            self.local_spawner.on_failed(tag);
+                        }
+                    }
+                }
+                SpawnCompletion::RetryingOnCheatFallback { tag, .. }
+                    if local_spawn::is_local_tag(tag) => {}
                 SpawnCompletion::Spawned {
                     tag,
                     model,
@@ -4231,6 +4251,7 @@ impl SyncModule for VehiclesModule {
     }
 
     fn on_session_end(&mut self, reason: &str) {
+        self.local_spawner.reset();
         // Queue all live remote copies for release.
         let remotes = core::mem::take(&mut self.remotes);
         for (_, rv) in remotes {
@@ -4386,6 +4407,17 @@ impl SyncModule for VehiclesModule {
 
             // Drain completed async/cheat spawns.
             self.poll_spawns_game(gt, ctx.title_base, ctx.rvas, ctx.now, ctx.logger);
+            {
+                let veh_slab = self.pools.vehicles.as_ref().map(|p| &p.slab);
+                self.local_spawner.step(
+                    gt,
+                    ctx.title_base,
+                    ctx.rvas,
+                    veh_slab,
+                    &mut self.spawner,
+                    ctx.now,
+                );
+            }
 
             // Read local player vehicle & seat, update `world.local_vehicle`, handle takeover,
             // and send local `VehicleState` at 30 Hz.

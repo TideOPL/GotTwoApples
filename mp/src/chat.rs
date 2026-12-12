@@ -71,12 +71,12 @@ pub const CHAT_COMMANDS: &[CommandInfo] = &[
         access: CommandAccess::Admin,
     },
     CommandInfo {
-        usage: "/time set <day|noon|night|midnight|HH:MM>",
-        description: "",
-        access: CommandAccess::Admin,
+        usage: "/changemodel \u{00B7} /vehicle",
+        description: "change your model \u{00B7} spawn a vehicle",
+        access: CommandAccess::Everyone,
     },
     CommandInfo {
-        usage: "/weather <name|reset|17-167>",
+        usage: "/time set <day|night|HH:MM> \u{00B7} /weather <name|reset>",
         description: "",
         access: CommandAccess::Admin,
     },
@@ -94,6 +94,8 @@ pub const CHAT_COMMANDS: &[CommandInfo] = &[
 
 /// Command names offered by Tab completion (aliases included).
 const COMPLETION_NAMES: &[(&str, CommandAccess)] = &[
+    ("changemodel", CommandAccess::Everyone),
+    ("chm", CommandAccess::Everyone),
     ("deop", CommandAccess::Host),
     ("help", CommandAccess::Everyone),
     ("kick", CommandAccess::Admin),
@@ -102,6 +104,8 @@ const COMPLETION_NAMES: &[(&str, CommandAccess)] = &[
     ("teleport", CommandAccess::Everyone),
     ("time", CommandAccess::Everyone),
     ("tp", CommandAccess::Everyone),
+    ("v", CommandAccess::Everyone),
+    ("vehicle", CommandAccess::Everyone),
     ("weather", CommandAccess::Everyone),
 ];
 
@@ -121,8 +125,13 @@ pub const WEATHER_ID_RANGE: (i32, i32) = (17, 167);
 pub enum ChatCommand {
     /// `/help` — list the commands this player can use.
     Help,
-    /// `/help <command>` — explain one command and the values it takes.
+    /// `/help <command> [more]` — explain one command and the values it takes
+    /// (`topic` is everything after `/help`, e.g. `chm police 2`).
     HelpTopic { topic: String },
+    /// `/changemodel <name|category|restore>` (alias `/chm`).
+    ChangeModel { word: String },
+    /// `/vehicle <name|category>` (alias `/v`).
+    SpawnVehicle { word: String },
     /// `/list` — list the players in the session.
     List,
     /// `/tp` — teleport to your own map waypoint.
@@ -300,9 +309,17 @@ pub fn parse_command(raw: &str) -> Option<ChatCommand> {
     Some(match cmd.as_str() {
         "help" | "?" => match args.first() {
             None => ChatCommand::Help,
-            Some(topic) => ChatCommand::HelpTopic {
-                topic: topic.trim_start_matches('/').to_ascii_lowercase(),
+            Some(_) => ChatCommand::HelpTopic {
+                topic: args.join(" ").trim_start_matches('/').to_ascii_lowercase(),
             },
+        },
+        "changemodel" | "chm" => match args.as_slice() {
+            [w] => ChatCommand::ChangeModel { word: w.to_ascii_lowercase() },
+            _ => usage("Usage: /changemodel <name|category|restore> \u{2014} /help chm lists categories"),
+        },
+        "vehicle" | "v" => match args.as_slice() {
+            [w] => ChatCommand::SpawnVehicle { word: w.to_ascii_lowercase() },
+            _ => usage("Usage: /vehicle <name|category> \u{2014} /help vehicle lists categories"),
         },
         "list" | "players" | "who" => ChatCommand::List,
         "tp" | "teleport" => match args.as_slice() {
@@ -506,6 +523,22 @@ pub fn command_help(topic: &str) -> Option<Vec<String>> {
             );
             v
         }
+        "changemodel" | "chm" => vec![
+            "/changemodel <name|category|restore> (or /chm) \u{2014} become another ped; a category picks one at random."
+                .into(),
+            format!("Categories: {}", ped_category_words().join(" ")),
+            "e.g. /chm mandy, /chm jason, /chm police. /chm restore gives you your own character back."
+                .into(),
+            "List a category: /help chm police. Get out of vehicles first; everyone sees your new look."
+                .into(),
+        ],
+        "vehicle" | "v" => vec![
+            "/vehicle <name|category> (or /v) \u{2014} spawn a vehicle and get in; a category picks one at random."
+                .into(),
+            format!("Categories: {}", vehicle_category_words().join(" ")),
+            "e.g. /v banshee, /v police, /v heli. Your previous spawned vehicle is removed.".into(),
+            "List a category: /help v sports.".into(),
+        ],
         "kick" => vec![
             "Host/OP: /kick <player> [reason] \u{2014} removes a player from the session.".into(),
             "The reason is shown to them. The host and you can't be kicked.".into(),
@@ -521,8 +554,114 @@ pub fn command_help(topic: &str) -> Option<Vec<String>> {
     Some(lines)
 }
 
+fn ped_category_words() -> Vec<&'static str> {
+    gottwoapples_game::model_names::PedCategory::ALL
+        .iter()
+        .map(|c| c.keyword())
+        .collect()
+}
+
+fn vehicle_category_words() -> Vec<&'static str> {
+    gottwoapples_game::model_names::VehCategory::ALL
+        .iter()
+        .map(|c| c.keyword())
+        .collect()
+}
+
+/// Longest line of names on a `/help chm <category>` page (in bytes, about two chat rows).
+const LIST_LINE_MAX: usize = 84;
+/// Lines of names on one page (plus a title and a "next page" line, the page fits the chat box).
+const LIST_LINES_PER_PAGE: usize = 4;
+
+/// Packs `names` into lines of at most [`LIST_LINE_MAX`] bytes.
+fn pack_names(names: &[&str]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for n in names {
+        if !cur.is_empty() && cur.len() + 2 + n.len() > LIST_LINE_MAX {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push_str(", ");
+        }
+        cur.push_str(n);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// One page of a category list: a title, up to [`LIST_LINES_PER_PAGE`] lines of names, and how
+/// to see the next page. `page` counts from 1; past the end gives the last page.
+fn list_page(title: &str, names: &[&str], page: usize, next_cmd: &str) -> Vec<String> {
+    let lines = pack_names(names);
+    let pages = lines.len().div_ceil(LIST_LINES_PER_PAGE).max(1);
+    let page = page.clamp(1, pages);
+    let mut out = vec![if pages > 1 {
+        format!("{title} ({}) \u{2014} page {page}/{pages}:", names.len())
+    } else {
+        format!("{title} ({}):", names.len())
+    }];
+    out.extend(
+        lines
+            .into_iter()
+            .skip((page - 1) * LIST_LINES_PER_PAGE)
+            .take(LIST_LINES_PER_PAGE),
+    );
+    if page < pages {
+        out.push(format!("Next page: /help {next_cmd} {}", page + 1));
+    }
+    out
+}
+
+/// `/help changemodel <category> [page]` and `/help vehicle <category> [page]`: the names in a
+/// category, a page at a time. `None` if `topic` isn't a category list.
+pub fn category_help(topic: &str) -> Option<Vec<String>> {
+    use gottwoapples_game::model_names::{PedCategory, VehCategory, ped_short_name, peds_in, vehicles_in};
+    let words: Vec<&str> = topic.split_whitespace().collect();
+    let (cmd, cat, page) = match words.as_slice() {
+        [cmd, cat] => (*cmd, *cat, 1),
+        [cmd, cat, page] => (*cmd, *cat, page.parse::<usize>().ok()?),
+        _ => return None,
+    };
+    let cmd = cmd.trim_start_matches('/');
+    match cmd {
+        "changemodel" | "chm" => {
+            let c = PedCategory::from_keyword(cat)?;
+            let names: Vec<&str> = peds_in(c).map(ped_short_name).collect();
+            let next = format!("{cmd} {}", c.keyword());
+            Some(list_page(&format!("{} models", c.label()), &names, page, &next))
+        }
+        "vehicle" | "v" => {
+            let c = VehCategory::from_keyword(cat)?;
+            let names: Vec<&str> = vehicles_in(c).map(|v| v.name).collect();
+            let next = format!("{cmd} {}", c.keyword());
+            Some(list_page(&format!("{} vehicles", c.label()), &names, page, &next))
+        }
+        _ => None,
+    }
+}
+
 /// Pushes the `/help <command>` text into the chat window.
 pub fn push_command_help(topic: &str, now: Instant) {
+    if let Some(lines) = category_help(topic) {
+        for line in lines {
+            push_system_line(&line, now);
+        }
+        return;
+    }
+    if topic.split_whitespace().count() > 1 {
+        let cmd = topic.split_whitespace().next().unwrap_or_default();
+        if matches!(cmd.trim_start_matches('/'), "changemodel" | "chm" | "vehicle" | "v") {
+            push_system_line(
+                &format!("Unknown category. Type /help {cmd} for the list."),
+                now,
+            );
+            return;
+        }
+    }
+    let topic = topic.split_whitespace().next().unwrap_or_default();
     match command_help(topic) {
         Some(lines) => {
             for line in lines {
@@ -652,6 +791,13 @@ pub fn completion_candidates(
                 .filter(|(_, access)| has_access(*access, ctx.can_admin, ctx.is_host))
                 .map(|(name, _)| (*name).to_owned())
                 .collect(),
+            ("help" | "?", 1) => match args[0].trim_start_matches('/').to_ascii_lowercase().as_str() {
+                "changemodel" | "chm" => ped_category_words().iter().map(|w| (*w).to_owned()).collect(),
+                "vehicle" | "v" => vehicle_category_words().iter().map(|w| (*w).to_owned()).collect(),
+                _ => Vec::new(),
+            },
+            ("changemodel" | "chm", 0) => ped_completions(partial.is_empty()),
+            ("vehicle" | "v", 0) => vehicle_completions(partial.is_empty()),
             ("tp" | "teleport", 0) if admin => {
                 let mut v: Vec<String> =
                     ALL_PLAYERS_SELECTORS.iter().map(|s| (*s).to_owned()).collect();
@@ -681,6 +827,46 @@ pub fn completion_candidates(
         }
     };
     Some((before.to_owned(), partial.to_owned(), candidates))
+}
+
+/// `/changemodel` Tab words: categories, `restore`, Jason/Lucia, and (once something is typed)
+/// every listed model by its short name.
+fn ped_completions(nothing_typed: bool) -> Vec<String> {
+    use gottwoapples_game::model_names::{PED_ALIASES, ped_models, ped_short_name};
+    let mut v: Vec<String> = ped_category_words().iter().map(|w| (*w).to_owned()).collect();
+    v.push("restore".to_owned());
+    v.extend(PED_ALIASES.iter().map(|(a, _)| (*a).to_owned()));
+    if !nothing_typed {
+        v.extend(ped_models().iter().map(|&(m, _)| ped_short_name(m).to_owned()));
+    }
+    v
+}
+
+/// `/vehicle` Tab words: categories, and (once something is typed) every listed vehicle.
+fn vehicle_completions(nothing_typed: bool) -> Vec<String> {
+    let mut v: Vec<String> = vehicle_category_words().iter().map(|w| (*w).to_owned()).collect();
+    if !nothing_typed {
+        v.extend(
+            gottwoapples_game::model_names::vehicle_models()
+                .iter()
+                .map(|m| m.name.to_owned()),
+        );
+    }
+    v
+}
+
+/// Most options listed after a Tab press; the rest are counted.
+const MAX_TAB_OPTIONS_SHOWN: usize = 12;
+
+fn options_line(matches: &[String]) -> String {
+    if matches.len() <= MAX_TAB_OPTIONS_SHOWN {
+        return matches.join(", ");
+    }
+    format!(
+        "{} \u{2026} and {} more",
+        matches[..MAX_TAB_OPTIONS_SHOWN].join(", "),
+        matches.len() - MAX_TAB_OPTIONS_SHOWN
+    )
 }
 
 /// Case-insensitive longest common prefix, keeping the first string's casing.
@@ -769,7 +955,7 @@ impl TabCompleter {
                 })
             }
             _ => {
-                let shown = Some(matches.join(", "));
+                let shown = Some(options_line(&matches));
                 let shared = common_prefix(&matches);
                 let (out, index) = if shared.chars().count() > partial.chars().count() {
                     // If the shared start is itself an option, the next Tab moves past it.
@@ -1146,6 +1332,39 @@ mod tests {
             }
         }
 
+        // Category pages fit the chat box too.
+        let mut topics: Vec<String> = Vec::new();
+        for c in gottwoapples_game::model_names::PedCategory::ALL {
+            let first = category_help(&format!("chm {}", c.keyword())).unwrap();
+            let pages = first[0]
+                .rsplit_once('/')
+                .and_then(|(_, n)| n.trim_end_matches(':').parse::<usize>().ok())
+                .unwrap_or(1);
+            for p in 1..=pages {
+                topics.push(format!("chm {} {p}", c.keyword()));
+            }
+        }
+        for c in gottwoapples_game::model_names::VehCategory::ALL {
+            topics.push(format!("v {}", c.keyword()));
+            topics.push(format!("v {} 2", c.keyword()));
+        }
+        for scale in [1.0f32, 1.25, 2.0] {
+            let font_px = (15.5 * scale).round();
+            let inner_w = (440.0 * scale).round() - (12.0 * scale).round() * 2.0;
+            for t in &topics {
+                let lines = category_help(t).unwrap();
+                assert!(lines.len() <= MAX_VISIBLE_LINES, "/help {t}");
+                let rows: usize = lines
+                    .iter()
+                    .map(|l| {
+                        assert!(l.len() <= MAX_CHAT_BYTES);
+                        atlas.wrap_text(font_px, &format!("{SYSTEM_PREFIX} {l}"), inner_w).len()
+                    })
+                    .sum();
+                assert!(rows <= 12, "/help {t} wraps to {rows} rows at x{scale}");
+            }
+        }
+
         clear();
         let now = Instant::now();
         push_command_help("kick", now);
@@ -1156,6 +1375,76 @@ mod tests {
             visible_lines(now, true),
             vec![format!("{SYSTEM_PREFIX} There's no /fly command. Type /help for the list.")]
         );
+        clear();
+    }
+
+    #[test]
+    fn model_and_vehicle_commands_parse_complete_and_list() {
+        use ChatCommand as C;
+        assert_eq!(
+            parse_command("/chm Mandy"),
+            Some(C::ChangeModel { word: "mandy".into() })
+        );
+        assert_eq!(
+            parse_command("/changemodel restore"),
+            Some(C::ChangeModel { word: "restore".into() })
+        );
+        assert_eq!(
+            parse_command("/v Police"),
+            Some(C::SpawnVehicle { word: "police".into() })
+        );
+        assert_eq!(
+            parse_command("/vehicle banshee"),
+            Some(C::SpawnVehicle { word: "banshee".into() })
+        );
+        assert!(matches!(parse_command("/chm"), Some(C::UsageError { .. })));
+        assert!(matches!(parse_command("/v a b"), Some(C::UsageError { .. })));
+        assert_eq!(
+            parse_command("/help chm Police 2"),
+            Some(C::HelpTopic { topic: "chm police 2".into() })
+        );
+
+        let player = CompletionCtx {
+            players: vec!["Me".into()],
+            local_name: "Me".into(),
+            can_admin: false,
+            is_host: false,
+        };
+        let mut tc = TabCompleter::default();
+        assert!(tc.tab("/chm mand", &player).unwrap().line.starts_with("/chm mandy"));
+        tc.reset();
+        assert_eq!(tc.tab("/chm jaso", &player).unwrap().line, "/chm jason ");
+        tc.reset();
+        assert_eq!(tc.tab("/v bans", &player).unwrap().line, "/v banshee ");
+        tc.reset();
+        assert!(tc.tab("/v hel", &player).unwrap().line.starts_with("/v heli"));
+        tc.reset();
+        assert_eq!(tc.tab("/help chm pol", &player).unwrap().line, "/help chm police ");
+        tc.reset();
+        // Many matches: the options line is capped.
+        let many = tc.tab("/chm s_m_x", &player).unwrap();
+        assert!(many.options.unwrap().contains("more"));
+        tc.reset();
+        // Nothing typed: categories only, not 2000 model names.
+        let cats = tc.tab("/chm ", &player).unwrap();
+        assert!(cats.options.unwrap().contains("police"));
+
+        let page1 = category_help("chm police").unwrap();
+        assert!(page1[0].starts_with("Police models (111)"), "{}", page1[0]);
+        assert!(page1.last().unwrap().starts_with("Next page: /help chm police 2"));
+        let last = category_help("chm police 99").unwrap();
+        assert!(!last.last().unwrap().starts_with("Next page"));
+        let story = category_help("changemodel story").unwrap().join("\n");
+        assert!(story.contains("abel") && !story.contains("cs_"), "{story}");
+        let heli = category_help("v heli").unwrap();
+        assert_eq!(heli.len(), 2, "one short page: {heli:?}");
+        assert!(category_help("chm planets").is_none());
+        assert!(category_help("tp police").is_none());
+
+        clear();
+        let now = Instant::now();
+        push_command_help("chm planets", now);
+        assert!(visible_lines(now, true)[0].contains("Unknown category"));
         clear();
     }
 
@@ -1295,9 +1584,9 @@ mod tests {
         // No shared extension possible: cycle starts on the first option straight away.
         let mut tc = TabCompleter::default();
         let r = tc.tab("/", &player).unwrap();
-        assert_eq!(r.line, "/help");
+        assert_eq!(r.line, "/changemodel");
         assert!(r.options.unwrap().contains("/list"));
-        assert_eq!(tc.tab("/help", &player).unwrap().line, "/list");
+        assert_eq!(tc.tab("/changemodel", &player).unwrap().line, "/chm");
     }
 
     #[test]

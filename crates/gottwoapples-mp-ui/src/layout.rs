@@ -468,7 +468,14 @@ fn draw_revamp_header(
     b.push_rect(panel.x, panel.y + header_h, panel.w, sep_h, REV_DIVIDER);
 }
 
+/// Footer while typing in the chat box: the keys that send, complete and recall messages.
+pub const CHAT_FOOTER_HINT: &str =
+    "ENTER SEND  \u{00B7}  TAB COMPLETE  \u{00B7}  UP/DOWN HISTORY  \u{00B7}  ESC CLOSE";
+
 fn revamp_footer_hint(menu: &Menu, page: &MenuPage) -> &'static str {
+    if menu.is_editing_text() && page.id == "chat" {
+        return CHAT_FOOTER_HINT;
+    }
     if menu.is_editing_text() {
         return "TYPE TO EDIT  \u{00B7}  CTRL+V PASTE  \u{00B7}  ENTER CONFIRM  \u{00B7}  ESC CANCEL";
     }
@@ -1580,5 +1587,40 @@ impl<'a> QuadBuilder<'a> {
 
     pub(crate) fn finish(self) -> Vec<QuadInstance> {
         self.quads
+    }
+}
+
+#[cfg(test)]
+mod footer_hint_tests {
+    use super::*;
+    use crate::model::{MenuItem, MenuItemKind, TextInputField};
+
+    fn editing_menu(page_id: &str) -> Menu {
+        let page = MenuPage::new(
+            page_id,
+            "T",
+            vec![MenuItem::text_input("f", "F", TextInputField::new("", 10))],
+        );
+        let mut menu = Menu::new(vec![page]);
+        menu.open = true;
+        if let Some(MenuItemKind::TextInput(f)) = menu
+            .current_page_mut()
+            .and_then(|p| p.items.first_mut())
+            .map(|i| &mut i.kind)
+        {
+            f.begin_edit();
+        }
+        menu
+    }
+
+    #[test]
+    fn chat_footer_shows_history_keys_while_typing() {
+        let chat = editing_menu("chat");
+        let page = chat.current_page().unwrap();
+        assert_eq!(revamp_footer_hint(&chat, page), CHAT_FOOTER_HINT);
+        assert!(CHAT_FOOTER_HINT.contains("UP/DOWN HISTORY"));
+        let other = editing_menu("settings");
+        let page = other.current_page().unwrap();
+        assert!(revamp_footer_hint(&other, page).starts_with("TYPE TO EDIT"));
     }
 }

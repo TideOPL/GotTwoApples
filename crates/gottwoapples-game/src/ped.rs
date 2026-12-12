@@ -28,6 +28,7 @@
 pub mod loco;
 pub mod looks;
 pub mod model_req;
+pub mod player_swap;
 pub mod pose;
 pub mod rvas;
 pub mod skeleton;

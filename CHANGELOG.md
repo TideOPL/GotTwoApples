@@ -11,7 +11,7 @@ All notable updates to **GotTwoApples MP** (standalone multiplayer mod `GotTwoAp
 #### Minecraft-Style Chat Commands (`mp`, `mp-server`, `gottwoapples-mp-proto`)
 - **Open Chat with `/`:** Pressing `/` (or numpad `/`) opens the chat box with `/` already typed. The game no longer sees the key while you're in a session.
 - **Tab Completion:** `Tab` completes command names, player names and keywords. With several matches it fills in their shared start and lists them; pressing `Tab` again cycles through them.
-- **Command History:** `Up` / `Down` in the chat box recall your last 50 sent lines (commands and messages). Going past the newest line gives back what you were typing.
+- **Command History:** `Up` / `Down` in the chat box recall your last 50 sent lines (commands and messages). Going past the newest line gives back what you were typing. The chat box footer shows the keys while you type (`ENTER SEND · TAB COMPLETE · UP/DOWN HISTORY · ESC CLOSE`).
 - **Commands for Everyone:**
   - `/help`: lists only the commands you can use.
   - `/help <command>`: explains one command and the values it takes, e.g. `/help weather` lists every weather name and `/help time` the time presets. Tab completes the command name.
@@ -19,6 +19,9 @@ All notable updates to **GotTwoApples MP** (standalone multiplayer mod `GotTwoAp
   - `/tp`: teleports you to your map waypoint.
   - `/tp <player>`: teleports you to that player.
   - `/time` and `/weather`: show the current time and weather, e.g. `Current weather: Rain (36) — /weather rain`.
+  - `/changemodel <name|category|restore>` (short `/chm`): become another ped, e.g. `/chm mandy`, `/chm jason`, `/chm lucia`. A category (`player`, `story`, `police`, `military`, `emergency`, `gang`, `worker`, `male`, `female`, `other`) picks a random model from it. `/chm restore` gives you your own character and outfit back. Everyone sees your new look. Get out of vehicles first; if a borrowed ped dies you're switched back after 2.5 s.
+  - `/vehicle <name|category>` (short `/v`): spawn a vehicle and get in as the driver, e.g. `/v banshee`, `/v police_buffalo`. A category (`super`, `sports`, `classic`, `muscle`, `sedan`, `suv`, `offroad`, `bike`, `van`, `industrial`, `emergency`, `police`, `military`, `taxi`, `boat`, `plane`, `heli`) picks a random vehicle. Police and taxi versions get their livery. Spawning again removes your previous spawned vehicle; in a vehicle, the new one appears 7 m ahead.
+  - `/help changemodel <category>` and `/help vehicle <category>` list every name in a category, a page at a time (`/help chm police 2`). Tab completes categories and names.
 - **Host & OP Commands:**
   - `/tp <player> <player>`: moves the first player to the second.
   - `/tp @a [player]`: moves everyone to that player, or to your waypoint. `all` and `*` work the same as `@a`, for keyboards where `@` is awkward.
@@ -48,10 +51,18 @@ All notable updates to **GotTwoApples MP** (standalone multiplayer mod `GotTwoAp
 - **167 of the game's 168 weather types named:** matched by name hash between the game's live weather table and Kerosene's weather list (see `docs/research/weather-types.md`).
 - **Looked Up at Run Time:** `/weather <name>` finds the name in the game's own weather table, so it keeps working if a game update moves the IDs.
 
+#### Model Changer & Vehicle Spawner (`crates/gottwoapples-game`, `mp`)
+- **Model Keys From Names:** model names are turned into the game's 64-bit model key (MurmurHash3), so any ped or vehicle model name works, listed or not. 2,226 ped models and 317 vehicles are listed with categories (from Kerosene's lists; animals, trailers and trains left out).
+- **Player Model Swap:** a port of the old GotTwoApples Trainer's skin swap (`change_player_ped` and its post-swap refreshes). Nothing new is sent over the network: other players' copies of you already follow your model.
+- **Own Vehicle Spawns:** `/vehicle` spawns go through the vehicle sync's own spawner with a reserved tag, so they're never mistaken for another player's car. Your spawned car isn't damage-proof, and it syncs to others like any car you drive.
+- See `docs/research/model-swap.md`.
+
 #### Version
 - `MP_VERSION` is now **1.0.2**. 1.0.1 and 1.0.2 players can still join each other's games, but older clients don't get the new commands.
 
 ### Known Issues
+
+- **Other Models:** Some story interactions only work as Jason or Lucia, and getting in as a passenger can fail with other models. Not every listed ped exists in this game build: a missing one says so, and a random pick tries another.
 
 - **Waypoints Without a Height:** If a waypoint has no ground height of its own, the teleport falls back to the rough world height estimate, so a high landing is still possible.
 - **ViceHook Console on UK Keyboards:** With Kerosene loaded, the `'` / `@` key also opens the ViceHook console (its console key can't be changed). Use `/tp all` instead of `/tp @a`, or switch Windows to the US keyboard layout while playing.

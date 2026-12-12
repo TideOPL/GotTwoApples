@@ -1274,6 +1274,12 @@ impl MpMenuController {
                 self.session.is_host(local),
             ),
             C::HelpTopic { topic } => crate::chat::push_command_help(&topic, now),
+            C::ChangeModel { word } => {
+                fx.session_action = Some(MenuSessionAction::Game(GameCommand::ChangeModel { word }));
+            }
+            C::SpawnVehicle { word } => {
+                fx.session_action = Some(MenuSessionAction::Game(GameCommand::SpawnVehicle { word }));
+            }
             C::List => {
                 let names: Vec<(String, bool, bool)> = self
                     .session
@@ -1935,7 +1941,7 @@ fn build_mp_menu(
             "chat_input",
             "Message",
             TextInputField::new(
-                "Type a message or /help (Tab completes), Enter to send",
+                "Type a message or /help \u{2014} Tab completes, Up/Down for history",
                 crate::chat::MAX_CHAT_INPUT_CHARS,
             ),
         )],
