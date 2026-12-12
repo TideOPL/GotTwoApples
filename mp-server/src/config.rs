@@ -249,6 +249,10 @@ pub struct Config {
     pub name: String,
     /// Optional configured host display name. When `None`, the first connected player's name is used.
     pub host_name: Option<String>,
+    /// Whether the session host gets command rights (OP, kick, teleport, time, weather) in chat.
+    /// `None` = yes (in-game hosting); the standalone server sets `Some(false)` unless configured,
+    /// so on a dedicated server only OPs granted from the server console can run commands.
+    pub host_admin: Option<bool>,
     /// UDP port to bind (`0` lets the OS pick an ephemeral port).
     pub port: u16,
     /// Maximum simultaneous connected players (default 8).
@@ -311,6 +315,7 @@ impl Default for Config {
         Self {
             name: "GotTwoApples MP Server".to_owned(),
             host_name: None,
+            host_admin: None,
             port: DEFAULT_PORT,
             max_players: DEFAULT_MAX_PLAYERS,
             public: false,
@@ -349,6 +354,11 @@ name = GotTwoApples MP Server
 
 ; Optional fixed host name (leave blank to use the first connected player's name).
 ; host_name =
+
+; Give the host chat-command rights (kick, teleport, time, weather, OP). Default false here:
+; on a dedicated server anyone could be first in, so grant OP from this console instead
+; (op <id|name>). Set true only for a private server where the host is trusted.
+; host_admin = false
 
 ; UDP port to listen on (default 27460).
 port = 27460
@@ -465,6 +475,11 @@ impl Config {
                     return Err("max_players: must be at least 1".into());
                 }
                 self.max_players = n.clamp(1, MAX_PLAYERS_LIMIT);
+            }
+            "host_admin" => {
+                self.host_admin = Some(
+                    parse_bool(v).ok_or_else(|| format!("host_admin: true or false, not {v}"))?,
+                );
             }
             "public" => {
                 self.public = parse_bool(v).ok_or_else(|| format!("public: true or false, not {v}"))?;

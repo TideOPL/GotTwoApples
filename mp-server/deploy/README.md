@@ -45,6 +45,7 @@ It restarts by itself after crashes and reboots (`restart: unless-stopped`).
 ## How it behaves
 
 - **Host role:** there is no in-game host. The longest-connected player drives time of day and weather, and this passes on automatically when they leave.
+- **Chat commands (kick, /tp, time, weather):** nobody gets them automatically on a dedicated server. Give OP from the server console: `docker attach gottwoapples-mp`, then `op <id|name>` (`deop` to remove, `players` to list). Detach with Ctrl+P then Ctrl+Q; Ctrl+C would stop the server. OP is lost when that player leaves. Set `MP_HOST_ADMIN=true` only on a private server whose first player is trusted.
 - **Kicking:** players can't kick each other. Only the console can.
 - **Unlisting:** set `LISTED=false` in `.env` and run `docker compose up -d`. The server is then reachable only by address. A stopped server also drops out of the list, after at most 90 s.
 

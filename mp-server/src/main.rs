@@ -34,8 +34,8 @@ Options:
   --public-address <IP:PORT> Address players connect to, sent to the server list (direct UDP only)
   --help, -h                 Show this help message
 
-Environment variables (overridden by flags): MP_NAME, MP_HOST_NAME, MP_PORT, MP_MAX_PLAYERS,
-  MP_PUBLIC, MP_MASTER_URL, MP_PUBLIC_ADDRESS.
+Environment variables (overridden by flags): MP_NAME, MP_HOST_NAME, MP_HOST_ADMIN, MP_PORT,
+  MP_MAX_PLAYERS, MP_PUBLIC, MP_MASTER_URL, MP_PUBLIC_ADDRESS.
 
 Interactive commands while running:
   status | players | kick <id|name> [reason] | op <id|name> | deop <id|name> | stop | help";
@@ -47,6 +47,7 @@ fn main() {
     for (var, key) in [
         ("MP_NAME", "name"),
         ("MP_HOST_NAME", "host_name"),
+        ("MP_HOST_ADMIN", "host_admin"),
         ("MP_PORT", "port"),
         ("MP_MAX_PLAYERS", "max_players"),
         ("MP_PUBLIC", "public"),
@@ -107,6 +108,12 @@ fn main() {
             eprintln!("Invalid option {k}: {e}");
             std::process::exit(2);
         }
+    }
+
+    // Dedicated server: anyone can be first in, so the host gets no chat-command rights unless
+    // host_admin is set. OPs come from this console (op <id|name>).
+    if cfg.host_admin.is_none() {
+        cfg.host_admin = Some(false);
     }
 
     if cfg.tunnel && cfg.tunnel_url_file.is_none() {

@@ -930,10 +930,10 @@ impl Server {
                 .enqueue(host_id, EventPayload::World(world));
             flush_new = true;
         }
-        let host_changed = self.host_player_id() != self.announced_host;
+        let host_changed = self.admin_host_id() != self.announced_host;
         if (negotiated_caps & caps::CHAT_COMMANDS) != 0 && !host_changed {
             let ids: Vec<u16> = self.ops.iter().copied().collect();
-            let host = self.host_player_id().unwrap_or(0);
+            let host = self.admin_host_id().unwrap_or(0);
             self.clients[new_idx]
                 .reliable
                 .enqueue(0, encode_op_list(host, &ids));
@@ -1611,7 +1611,17 @@ impl Server {
 
     /// Whether `player_id` is the session host or an operator.
     pub fn is_op_or_host(&self, player_id: u16) -> bool {
-        self.host_player_id() == Some(player_id) || self.ops.contains(&player_id)
+        self.admin_host_id() == Some(player_id) || self.ops.contains(&player_id)
+    }
+
+    /// The host when it has command rights (`host_admin`), else `None`: on a dedicated server
+    /// the longest-connected player still drives time and weather but gets no commands.
+    pub fn admin_host_id(&self) -> Option<u16> {
+        if self.cfg.host_admin.unwrap_or(true) {
+            self.host_player_id()
+        } else {
+            None
+        }
     }
 
     /// Current operator player IDs (ascending).
@@ -1643,7 +1653,7 @@ impl Server {
 
     fn broadcast_op_list(&mut self, now: Instant) -> Vec<Datagram> {
         let ids = self.op_ids();
-        self.announced_host = self.host_player_id();
+        self.announced_host = self.admin_host_id();
         let host = self.announced_host.unwrap_or(0);
         let mut out = Vec::new();
         let targets: Vec<u16> = self.clients.iter().map(|c| c.id).collect();
@@ -1666,7 +1676,7 @@ impl Server {
         let Some(name) = self.player_name(player_id) else {
             return (Vec::new(), format!("No player with id {player_id}."));
         };
-        if self.host_player_id() == Some(player_id) {
+        if self.admin_host_id() == Some(player_id) {
             return (
                 Vec::new(),
                 format!("{name} is the host and already has every permission."),
@@ -1732,7 +1742,7 @@ impl Server {
         let Some(sender_name) = self.player_name(sender_id) else {
             return Vec::new();
         };
-        let host_id = self.host_player_id();
+        let host_id = self.admin_host_id();
         let is_host = host_id == Some(sender_id);
         let mut out = Vec::new();
 
@@ -2012,7 +2022,7 @@ impl Server {
     /// Removes client `idx`, broadcasts a reliable `PlayerLeft` event, and transfers/despawns
     /// any traffic entities owned by that player.
     fn remove_client(&mut self, idx: usize, reason: ByeReason, now: Instant) -> Vec<Datagram> {
-        let was_host = self.host_player_id() == Some(self.clients[idx].id);
+        let was_host = self.admin_host_id() == Some(self.clients[idx].id);
         let leaving = self.clients.remove(idx);
         let ops_changed = if was_host {
             let had_ops = !self.ops.is_empty();
@@ -2053,7 +2063,7 @@ impl Server {
         if was_host && ops_changed {
             self.cfg.logger.info("Host left: operator list cleared.");
         }
-        if ops_changed || self.host_player_id() != self.announced_host {
+        if ops_changed || self.admin_host_id() != self.announced_host {
             out.extend(self.broadcast_op_list(now));
         }
 
@@ -2759,6 +2769,47 @@ mod tests {
         }));
         // The earliest remaining player is the new host.
         assert_eq!(srv.host_player_id(), Some(andy));
+    }
+
+    #[test]
+    fn dedicated_server_host_gets_no_commands_and_console_ops_survive() {
+        let t0 = Instant::now();
+        let cfg = Config {
+            host_admin: Some(false),
+            ..Config::default()
+        };
+        let mut srv = Server::new(cfg, t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "First"), t0);
+        let _ = srv.on_datagram(
+            addr(2),
+            &hello_bytes(2, "Andy"),
+            t0 + Duration::from_millis(1),
+        );
+        let (first, andy) = (srv.clients[0].id, srv.clients[1].id);
+        let t = t0 + Duration::from_millis(100);
+
+        // The first player still drives time/weather, but has no command rights.
+        assert_eq!(srv.host_player_id(), Some(first));
+        assert_eq!(srv.admin_host_id(), None);
+        assert!(!srv.is_op_or_host(first));
+        let _ = srv.on_datagram(
+            addr(1),
+            &admin_bytes(0, AdminCommand::Op { player_id: first }),
+            t,
+        );
+        let _ = srv.on_datagram(
+            addr(1),
+            &admin_bytes(1, AdminCommand::Kick { player_id: andy, reason: String::new() }),
+            t,
+        );
+        assert!(srv.op_ids().is_empty());
+        assert_eq!(srv.clients.len(), 2);
+
+        // OP from the server console works, and survives the first player leaving.
+        let _ = srv.set_op(andy, true, t);
+        assert!(srv.is_op_or_host(andy));
+        let _ = srv.kick(first, None, t);
+        assert_eq!(srv.op_ids(), vec![andy]);
     }
 
     #[test]
