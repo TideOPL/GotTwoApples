@@ -171,7 +171,7 @@ pub struct MpConfig {
     pub ui_offset_x: i8,
     /// Vertical offset from anchor in percent of screen height (`-40..=40`, default `-25`).
     pub ui_offset_y: i8,
-    /// UI Scale in percent on top of the resolution scale (50..=200, default 100).
+    /// UI Scale in percent on top of the resolution scale (50..=200, default 125).
     pub ui_scale_pct: u16,
     /// List hosted session in public server browser.
     pub public: bool,
@@ -220,7 +220,7 @@ impl Default for MpConfig {
             ui_anchor: MenuAnchor::Left,
             ui_offset_x: 0,
             ui_offset_y: -25,
-            ui_scale_pct: 100,
+            ui_scale_pct: DEFAULT_UI_SCALE_PCT,
             public: false,
             use_tunnel: true,
             server_port: DEFAULT_PORT,
@@ -448,7 +448,7 @@ impl MpConfig {
             self.ui_offset_y.clamp(MIN_OFFSET_PCT, MAX_OFFSET_PCT)
         ));
         out.push_str(&format!(
-            "ui_scale = {} ; 50..200 percent, 100 = default size for your resolution\r\n",
+            "ui_scale = {} ; 50..200 percent of the size for your resolution (default 125)\r\n",
             self.ui_scale_pct.clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT)
         ));
         out.push_str(&format!("last_server = {}\r\n", self.last_server));
@@ -633,6 +633,9 @@ fn parse_offset_pct(raw: &str) -> Option<i8> {
     let v = trimmed.parse::<i16>().ok()?;
     Some(v.clamp(i16::from(MIN_OFFSET_PCT), i16::from(MAX_OFFSET_PCT)) as i8)
 }
+
+/// Default UI Scale: 125 % reads better than the bare resolution size.
+pub const DEFAULT_UI_SCALE_PCT: u16 = 125;
 
 /// Parses a UI scale as a percentage (`125`, `125%`) or a multiplier (`1.25`), clamped to
 /// 50..=200 %.
@@ -880,13 +883,15 @@ mod tests {
         assert_eq!(reparsed.ui_offset_x, MAX_OFFSET_PCT);
         assert_eq!(reparsed.ui_offset_y, MIN_OFFSET_PCT);
 
-        assert_eq!(def.ui_scale_pct, 100);
+        assert_eq!(def.ui_scale_pct, 125);
         for (raw, want) in [("125", 125), ("150%", 150), ("1.75", 175), ("10", 50), ("900", 200)] {
             let cfg = MpConfig::parse_ini(&format!("ui_scale = {raw}\n"));
             assert_eq!(cfg.ui_scale_pct, want, "ui_scale = {raw}");
             assert_eq!(MpConfig::parse_ini(&cfg.to_ini_string()).ui_scale_pct, want, "round trip {raw}");
         }
-        assert_eq!(MpConfig::parse_ini("ui_scale = big\n").ui_scale_pct, 100);
+        assert_eq!(MpConfig::parse_ini("ui_scale = big\n").ui_scale_pct, 125);
+        assert_eq!(MpConfig::parse_ini("").ui_scale_pct, 125, "missing key uses the default");
+        assert_eq!(MpConfig::parse_ini("ui_scale = 100\n").ui_scale_pct, 100, "saved value is kept");
 
         let garbage = "ui_anchor = nowhere\nui_offset_x = abc\nui_offset_y = xyz\n";
         let fb = MpConfig::parse_ini(garbage);

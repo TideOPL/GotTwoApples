@@ -1839,7 +1839,7 @@ fn ui_scale_choice_index(pct: u16) -> usize {
         .enumerate()
         .min_by_key(|&(_, &step)| step.abs_diff(pct))
         .map(|(i, _)| i)
-        .unwrap_or(6) // 100%
+        .unwrap_or(8) // 125%
 }
 
 fn ui_offset_choice_index(pct: i8) -> usize {
@@ -3140,12 +3140,12 @@ mod tests {
     #[test]
     fn ui_scale_setting_resizes_the_menu_and_is_saved() {
         let mut ctrl = test_controller();
-        assert_eq!(ctrl.config.ui_scale_pct, 100);
-        assert_eq!(ctrl.ui.ui_scale_pct(), 100);
+        assert_eq!(ctrl.config.ui_scale_pct, 125, "default is 125%");
+        assert_eq!(ctrl.ui.ui_scale_pct(), 125);
         ctrl.handle_event(InputEvent::ToggleOpen);
         assert!(ctrl.ui.menu.push_page("settings"));
         let atlas = FontAtlas::builtin();
-        let w100 = build_layout(&ctrl.ui, &atlas, 1920, 1080).menu_panel.unwrap().w;
+        let w125 = build_layout(&ctrl.ui, &atlas, 1920, 1080).menu_panel.unwrap().w;
 
         let idx = ctrl
             .ui
@@ -3157,18 +3157,18 @@ mod tests {
             .position(|i| i.id == "settings_ui_scale")
             .unwrap();
         ctrl.ui.menu.page_mut("settings").unwrap().selected = idx;
-        assert_eq!(val("settings_ui_scale", &ctrl).as_deref(), Some("100%"));
-
-        // Right twice: 100% -> 110% -> 125%.
-        ctrl.handle_event(InputEvent::Right);
-        let fx = ctrl.handle_event(InputEvent::Right);
-        assert!(fx.save_config);
-        assert_eq!(ctrl.config.ui_scale_pct, 125);
-        assert_eq!(ctrl.ui.ui_scale_pct(), 125);
         assert_eq!(val("settings_ui_scale", &ctrl).as_deref(), Some("125%"));
-        let w125 = build_layout(&ctrl.ui, &atlas, 1920, 1080).menu_panel.unwrap().w;
+
+        // Left twice: 125% -> 110% -> 100%.
+        ctrl.handle_event(InputEvent::Left);
+        let fx = ctrl.handle_event(InputEvent::Left);
+        assert!(fx.save_config);
+        assert_eq!(ctrl.config.ui_scale_pct, 100);
+        assert_eq!(ctrl.ui.ui_scale_pct(), 100);
+        assert_eq!(val("settings_ui_scale", &ctrl).as_deref(), Some("100%"));
+        let w100 = build_layout(&ctrl.ui, &atlas, 1920, 1080).menu_panel.unwrap().w;
         assert!((w125 / w100 - 1.25).abs() < 0.03, "{w125} vs {w100}");
-        assert!(ctrl.config.to_ini_string().contains("ui_scale = 125"));
+        assert!(ctrl.config.to_ini_string().contains("ui_scale = 100"));
 
         // A saved scale is applied on start-up.
         let mut cfg = MpConfig::default();
