@@ -91,9 +91,9 @@ const LANDING_SETTLE_TICKS: u8 = 18;
 /// Falling this far below the landing height during the settle counts as falling through.
 const LANDING_SINK_RESCUE_M: f32 = 3.5;
 
-/// Watches the player briefly after a waypoint teleport (Tide's Trainer `step_waypoint_settle`):
-/// raises the landing height as detailed ground streams in, and puts the player back on top if
-/// they start falling through not-yet-loaded terrain.
+/// Watches the player briefly after a waypoint teleport (like Tide's Trainer
+/// `step_waypoint_settle`) and puts them back on top, once, if they start falling through
+/// terrain that hasn't loaded yet.
 #[derive(Clone, Copy, Debug)]
 struct LandingSettle {
     target: [f32; 3],
@@ -725,19 +725,8 @@ impl SessionDriver {
         let Some(live) = read_position_veh(ent as usize, rvas) else {
             return;
         };
-        // Detailed ground streams in over the first frames: raise the target if it's higher.
-        let refined = gottwoapples_game::waypoint::landing_z(
-            gt,
-            title_base,
-            rvas,
-            [settle.target[0], settle.target[1], 0.0],
-            settle.target[2],
-        );
-        if refined.is_finite() && refined > settle.target[2] + 0.5 && refined < 1200.0 {
-            settle.target[2] = refined;
-        }
         if live[2] < settle.target[2] - LANDING_SINK_RESCUE_M {
-            let rescue = [settle.target[0], settle.target[1], settle.target[2] + 1.5];
+            let rescue = [settle.target[0], settle.target[1], settle.target[2] + 0.5];
             teleport_entity(gt, None, title_base, rvas, ent, rescue, None, true);
             if let Some(log) = &self.logger {
                 log.info(format!(
@@ -745,6 +734,9 @@ impl SessionDriver {
                     live[2], rescue[2]
                 ));
             }
+            // Only once: a second drop means the target itself is wrong, and bouncing the
+            // player back up would just make them fall again.
+            return;
         }
         self.landing_settle = Some(settle);
     }
@@ -885,6 +877,8 @@ impl SessionDriver {
             return;
         }
 
+        // Watch the landing only when the height came from the waypoint itself: a heightmap
+        // estimate can be high, and a normal drop from it would look like falling through.
         let mut landing = false;
         let (dest, label) = match target {
             TeleportTarget::Player {
@@ -932,7 +926,7 @@ impl SessionDriver {
                     say("That teleport position is not valid.");
                     return;
                 };
-                landing = true;
+                landing = gottwoapples_game::waypoint::has_real_height(spot[2]);
                 (self.landing_spot(gt, title_base, rvas, spot), "the waypoint".to_owned())
             }
             TeleportTarget::Waypoint => {
@@ -947,7 +941,7 @@ impl SessionDriver {
                     say("Your waypoint position is not valid.");
                     return;
                 };
-                landing = true;
+                landing = gottwoapples_game::waypoint::has_real_height(spot[2]);
                 (self.landing_spot(gt, title_base, rvas, spot), "your waypoint".to_owned())
             }
         };

@@ -322,19 +322,28 @@ pub fn world_height_at(_gt: &GameThread, title_base: u64, rvas: &RvaTable, x: f3
     (h.is_finite() && (-30.0..=1500.0).contains(&h)).then_some(h)
 }
 
-/// Picks a safe height to land at for a waypoint at `pos`, given the heightmap answer
-/// (`ground`) and a fallback (e.g. the player's current height). Same rules as Tide's Trainer
-/// `resolve_safe_waypoint_z`: trust a real stored height unless it is under the ground, else
-/// stand a little above the heightmap.
+/// Height above a waypoint's ground height to place the player, so they stand on the ground
+/// instead of dropping onto it (same clearance as Tide's Trainer).
+pub const LANDING_CLEARANCE_M: f32 = 1.2;
+
+/// Whether a stored waypoint height is a real ground height. Pause-map pins with no height store
+/// exactly `0` or a large negative sentinel (e.g. `-200`).
+pub fn has_real_height(z: f32) -> bool {
+    z.is_finite() && (-50.0..=1500.0).contains(&z) && z.abs() > 0.05
+}
+
+/// Picks the height to land at for a waypoint whose stored height is `stored_z`.
+///
+/// A real stored height wins: in game the map marker's height is the actual ground, while the
+/// world heightmap (`ground`) is coarse and can read tens of metres higher (rooftops, terrain
+/// tiles), which dropped players from the sky. The heightmap is only used when the waypoint has
+/// no height, then the player's own height (`fallback_z`).
 pub fn choose_landing_z(stored_z: f32, ground: Option<f32>, fallback_z: f32) -> f32 {
-    if (2.0..=800.0).contains(&stored_z) {
-        return match ground {
-            Some(g) if stored_z < g - 2.0 => g.max(1.5) + 2.2,
-            _ => stored_z + 1.2,
-        };
+    if has_real_height(stored_z) {
+        return stored_z + LANDING_CLEARANCE_M;
     }
     match ground {
-        Some(g) => g.max(1.5) + 2.2,
+        Some(g) => g.max(0.0) + LANDING_CLEARANCE_M,
         None => fallback_z.clamp(15.0, 90.0),
     }
 }
@@ -363,16 +372,17 @@ mod tests {
 
     #[test]
     fn landing_height_uses_ground_for_flat_waypoints_and_trusts_real_heights() {
-        // 2D pause-map waypoint (z = 0): stand above the heightmap.
-        assert_eq!(choose_landing_z(0.0, Some(40.0), 20.0), 42.2);
-        // Ground below sea level is floored at 1.5 m.
-        assert_eq!(choose_landing_z(0.0, Some(-5.0), 20.0), 3.7);
-        // No heightmap: fall back to the player's height, kept in a sane band.
+        // Real stored heights (seen in game: map marker z 4.1 / 3.4 / 2.9) are used as is,
+        // even when the coarse heightmap reads much higher (it read ~30 m for the 3.4 m one).
+        close(choose_landing_z(3.4, Some(30.2), 20.0), 4.6);
+        close(choose_landing_z(4.1, Some(8.1), 20.0), 5.3);
+        close(choose_landing_z(120.0, Some(40.0), 20.0), 121.2);
+        close(choose_landing_z(-3.0, Some(10.0), 20.0), -1.8);
+        // No stored height (z = 0 or a sentinel): heightmap, else the player's height.
+        close(choose_landing_z(0.0, Some(40.0), 20.0), 41.2);
+        close(choose_landing_z(-200.0, Some(-5.0), 20.0), 1.2);
         close(choose_landing_z(0.0, None, 200.0), 90.0);
         close(choose_landing_z(-200.0, None, 30.0), 30.0);
-        // Real stored height (e.g. a rooftop) above the terrain is kept.
-        assert_eq!(choose_landing_z(120.0, Some(40.0), 20.0), 121.2);
-        // Stored height buried under the terrain: use the terrain.
-        assert_eq!(choose_landing_z(10.0, Some(40.0), 20.0), 42.2);
+        assert!(!has_real_height(0.0) && !has_real_height(-200.0) && !has_real_height(f32::NAN));
     }
 }

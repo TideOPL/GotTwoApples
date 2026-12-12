@@ -1,4 +1,4 @@
-# GotTwoApples MP `v1.0.1`
+# GotTwoApples MP `v1.0.2`
 
 An open-source multiplayer mod for the Xbox Series game build `1.0.2.1` running on PC under **LarpCity** or **VODKA**.
 

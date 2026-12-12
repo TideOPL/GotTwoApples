@@ -211,6 +211,8 @@ pub struct MpMenuController {
     last_chat_gen: u64,
     /// Tab completion state for the chat box.
     tab: crate::chat::TabCompleter,
+    /// Sent lines recalled with Up/Down in the chat box.
+    history: crate::chat::ChatHistory,
 }
 
 impl MpMenuController {
@@ -238,12 +240,13 @@ impl MpMenuController {
             browser_error: None,
             last_chat_gen: crate::chat::generation(),
             tab: crate::chat::TabCompleter::default(),
+            history: crate::chat::ChatHistory::default(),
         };
         ctrl.refresh_hud();
         ctrl
     }
 
-    /// Returns the formatted version badge (`"MP 1.0.1"`).
+    /// Returns the formatted version badge (`"MP 1.0.2"`).
     pub fn version_badge() -> String {
         format!("MP {MP_VERSION}")
     }
@@ -420,6 +423,11 @@ impl MpMenuController {
             self.refresh_hud();
             return MenuSideEffects::default();
         }
+        if matches!(event, InputEvent::Up | InputEvent::Down) && self.chat_typing() {
+            self.handle_chat_history(matches!(event, InputEvent::Up));
+            self.refresh_hud();
+            return MenuSideEffects::default();
+        }
         let was_open = self.ui.menu.is_open();
         let was_typing = self.ui.is_typing_text();
         let is_paste = matches!(event, InputEvent::Paste(_));
@@ -544,6 +552,9 @@ impl MpMenuController {
             true
         });
         self.quick_chat = opened;
+        if opened {
+            self.history.reset();
+        }
         self.refresh_hud();
         opened
     }
@@ -567,6 +578,23 @@ impl MpMenuController {
         self.tab.reset();
         self.refresh_hud();
         true
+    }
+
+    /// Whether the chat box is open and being typed in.
+    fn chat_typing(&self) -> bool {
+        self.ui.menu.is_open()
+            && self.ui.menu.current_page_id() == "chat"
+            && self.ui.is_typing_text()
+    }
+
+    /// Up/Down in the chat box: recall older/newer sent lines.
+    fn handle_chat_history(&mut self, up: bool) {
+        let current = self.read_text_field("chat", "chat_input").unwrap_or_default();
+        let recalled = if up { self.history.older(&current) } else { self.history.newer() };
+        if let Some(line) = recalled {
+            self.tab.reset();
+            self.set_text_field("chat", "chat_input", &line);
+        }
     }
 
     /// Tab in the chat box: complete a command, player name or keyword.
@@ -628,7 +656,7 @@ impl MpMenuController {
 
     /// Recomputes corner HUD text:
     /// - While connected: always shows top-left `<rtt> ms · <n>/<max> · Host: <host>` (plus any
-    ///   short presence notice) and bottom-right `MP 1.0.1`.
+    ///   short presence notice) and bottom-right `MP 1.0.2`.
     /// - While disconnected: preserves Gate 1 rules (Preview HUD toggle, bottom-right version
     ///   while menu is open and `show_hud` is on, 0 quads when closed and Preview HUD is off).
     pub fn refresh_hud(&mut self) {
@@ -789,6 +817,7 @@ impl MpMenuController {
                 }
                 "chat_input" => {
                     self.tab.reset();
+                    self.history.record(&value);
                     if self.session.is_connected() {
                         let now = std::time::Instant::now();
                         match crate::chat::parse_command(&value) {
@@ -2147,11 +2176,11 @@ mod tests {
         assert!(!ctrl.ui.is_visible());
         assert!(ctrl.ui.hud.is_empty());
 
-        // Open menu -> bottom-right shows "MP 1.0.1", top-left stays empty.
+        // Open menu -> bottom-right shows "MP 1.0.2", top-left stays empty.
         ctrl.handle_event(InputEvent::ToggleOpen);
         assert!(ctrl.ui.menu.is_open());
         assert_eq!(ctrl.ui.hud.top_left, "");
-        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.2");
 
         // Navigate to Settings -> Preview HUD -> turn On.
         ctrl.handle_event(InputEvent::Down); // Host
@@ -2166,7 +2195,7 @@ mod tests {
         ctrl.handle_event(InputEvent::Select);
         assert!(ctrl.preview_hud);
         assert_eq!(ctrl.ui.hud.top_left, "— ms · 1/8 · Host: Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.2");
 
         // Close menu -> Preview HUD stays visible with both corners.
         let fx = ctrl.handle_event(InputEvent::ToggleOpen);
@@ -2174,7 +2203,7 @@ mod tests {
         assert!(!ctrl.ui.menu.is_open());
         assert!(ctrl.ui.is_visible());
         assert_eq!(ctrl.ui.hud.top_left, "— ms · 1/8 · Host: Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.2");
 
         // Verify layout renders the em-dash and middle dot without falling back to '?' and emits
         // zero background rectangles when menu is closed.
@@ -2233,7 +2262,7 @@ mod tests {
         // Live HUD is always shown while connected, even when menu is closed.
         assert!(ctrl.ui.is_visible());
         assert_eq!(ctrl.ui.hud.top_left, "46 ms · 3/8 · Host: Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "MP 1.0.2");
 
         // With presence notice active.
         ctrl.sync_session(&connected_snap, &host_snap, Some("Alex joined"));
@@ -2414,7 +2443,7 @@ mod tests {
                 .find(|i| i.id == id)
                 .and_then(MenuItem::right_text)
         };
-        assert_eq!(val("about_version").as_deref(), Some("MP 1.0.1"));
+        assert_eq!(val("about_version").as_deref(), Some("MP 1.0.2"));
         assert_eq!(
             val("about_load_path").as_deref(),
             Some(r"C:\LarpCity\mods\GotTwoApplesMP.dll")
@@ -3444,6 +3473,40 @@ mod tests {
         host.sync_session(&command_session(1, vec![], false), &idle, None);
         assert_eq!(submit(&mut host, "/kick Andy").session_action, None);
         assert!(last_line(&host).contains("doesn't support host commands"));
+        crate::chat::clear();
+    }
+
+    #[test]
+    fn up_and_down_recall_sent_lines_in_the_chat_box() {
+        crate::chat::clear();
+        let mut ctrl = test_controller();
+        ctrl.sync_session(&command_session(2, vec![], true), &HostStatusSnapshot::idle(true), None);
+        submit(&mut ctrl, "/tp Lucia");
+        submit(&mut ctrl, "hello all");
+
+        // Opening with "/" and pressing Up shows the newest line; Up again the older one.
+        assert!(ctrl.open_chat_with("/"));
+        let field = |c: &MpMenuController| c.read_text_field("chat", "chat_input").unwrap();
+        assert_eq!(ctrl.handle_event(InputEvent::Up), MenuSideEffects::default());
+        assert_eq!(field(&ctrl), "hello all");
+        ctrl.handle_event(InputEvent::Up);
+        assert_eq!(field(&ctrl), "/tp Lucia");
+        ctrl.handle_event(InputEvent::Up);
+        assert_eq!(field(&ctrl), "/tp Lucia", "stays on the oldest");
+        // Down walks back and finally restores what was typed.
+        ctrl.handle_event(InputEvent::Down);
+        assert_eq!(field(&ctrl), "hello all");
+        ctrl.handle_event(InputEvent::Down);
+        assert_eq!(field(&ctrl), "/");
+
+        // A recalled command can be sent again with Enter.
+        ctrl.handle_event(InputEvent::Up);
+        ctrl.handle_event(InputEvent::Up);
+        let fx = ctrl.handle_event(InputEvent::Select);
+        assert_eq!(
+            fx.session_action,
+            Some(MenuSessionAction::TeleportToPlayer { player_id: 3, player_name: "Lucia".into() })
+        );
         crate::chat::clear();
     }
 

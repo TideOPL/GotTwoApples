@@ -782,7 +782,8 @@ impl InputPoller {
     }
 
     /// Polls full keyboard typing events (`Char`, `Paste`, `Backspace`, `Delete`, `Left`, `Right`,
-    /// `Home`, `End`, `Select` on Enter, `Back` on Esc) while a `TextInputField` is actively editing.
+    /// `Up`, `Down`, `Tab`, `Home`, `End`, `Select` on Enter, `Back` on Esc) while a
+    /// `TextInputField` is actively editing.
     pub fn poll_typing_events(&mut self) -> Vec<InputEvent> {
         if !foreground_is_our_process() {
             return Vec::new();
@@ -865,6 +866,13 @@ impl InputPoller {
         }
         if edge(0x09, &mut self.prev_keys) {
             events.push(InputEvent::Tab);
+        }
+        // Up / Down recall chat history.
+        if edge(0x26, &mut self.prev_keys) {
+            events.push(InputEvent::Up);
+        }
+        if edge(0x28, &mut self.prev_keys) {
+            events.push(InputEvent::Down);
         }
 
         if !ctrl || altgr {

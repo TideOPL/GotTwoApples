@@ -667,6 +667,72 @@ impl TabCompleter {
     }
 }
 
+/// Most sent lines kept for Up/Down recall.
+pub const MAX_HISTORY: usize = 50;
+
+/// Minecraft-style sent-message history for the chat box: Up recalls older lines, Down newer
+/// ones, and Down past the newest gives back what was being typed.
+#[derive(Clone, Debug, Default)]
+pub struct ChatHistory {
+    /// Oldest first.
+    lines: Vec<String>,
+    /// Index into `lines` while browsing; `None` when editing a fresh line.
+    pos: Option<usize>,
+    /// What was typed before browsing started.
+    draft: String,
+}
+
+impl ChatHistory {
+    /// Records a sent line (commands and messages). Blank lines and repeats of the last line are
+    /// skipped.
+    pub fn record(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() || line == "/" {
+            return;
+        }
+        if self.lines.last().map(String::as_str) != Some(line) {
+            self.lines.push(line.to_owned());
+            if self.lines.len() > MAX_HISTORY {
+                self.lines.remove(0);
+            }
+        }
+        self.reset();
+    }
+
+    /// Stops browsing (the chat box was opened, closed or sent).
+    pub fn reset(&mut self) {
+        self.pos = None;
+        self.draft.clear();
+    }
+
+    /// Up: the next older line, or `None` if there is nothing older.
+    pub fn older(&mut self, current: &str) -> Option<String> {
+        let next = match self.pos {
+            None if self.lines.is_empty() => return None,
+            None => {
+                self.draft = current.to_owned();
+                self.lines.len() - 1
+            }
+            Some(0) => return None,
+            Some(i) => i - 1,
+        };
+        self.pos = Some(next);
+        Some(self.lines[next].clone())
+    }
+
+    /// Down: the next newer line, then the draft, or `None` when not browsing.
+    pub fn newer(&mut self) -> Option<String> {
+        let i = self.pos?;
+        if i + 1 < self.lines.len() {
+            self.pos = Some(i + 1);
+            Some(self.lines[i + 1].clone())
+        } else {
+            self.pos = None;
+            Some(std::mem::take(&mut self.draft))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1062,41 @@ mod tests {
         assert_eq!(r.line, "/help");
         assert!(r.options.unwrap().contains("/list"));
         assert_eq!(tc.tab("/help", &player).unwrap().line, "/list");
+    }
+
+    #[test]
+    fn history_walks_older_and_newer_and_restores_the_draft() {
+        let mut h = ChatHistory::default();
+        assert_eq!(h.older(""), None, "nothing sent yet");
+        h.record("/tp Andy");
+        h.record("hello");
+        h.record("hello"); // repeat of the last line is kept once
+        h.record("   ");
+        h.record("/time set night");
+
+        assert_eq!(h.newer(), None, "Down does nothing until Up was pressed");
+        assert_eq!(h.older("/we").as_deref(), Some("/time set night"));
+        assert_eq!(h.older("").as_deref(), Some("hello"));
+        assert_eq!(h.older("").as_deref(), Some("/tp Andy"));
+        assert_eq!(h.older(""), None, "stops at the oldest");
+        assert_eq!(h.newer().as_deref(), Some("hello"));
+        assert_eq!(h.newer().as_deref(), Some("/time set night"));
+        assert_eq!(h.newer().as_deref(), Some("/we"), "back to what was being typed");
+        assert_eq!(h.newer(), None);
+
+        // Sending ends browsing; the next Up starts from the newest line again.
+        h.older("");
+        h.record("/list");
+        assert_eq!(h.older("").as_deref(), Some("/list"));
+
+        let mut big = ChatHistory::default();
+        for i in 0..(MAX_HISTORY + 5) {
+            big.record(&format!("msg {i}"));
+        }
+        let mut oldest = None;
+        while let Some(l) = big.older("") {
+            oldest = Some(l);
+        }
+        assert_eq!(oldest.as_deref(), Some("msg 5"), "only the last {MAX_HISTORY} are kept");
     }
 }
