@@ -20,6 +20,14 @@ pub const DEFAULT_SKELETON_PROBE_KEY_VK: u32 = 0x24;
 pub const DEFAULT_MIRROR_MODEL_KEY_VK: u32 = 0x2E;
 /// Default debug key for dumping the local player's full skeleton JSON (`VK_INSERT`, off LarpCity F5/F7-F10).
 pub const DEFAULT_SKELETON_DUMP_KEY_VK: u32 = 0x2D;
+/// Default debug key for FT1 population-type census within 100 m (`VK_PRIOR` / `PageUp`).
+pub const DEFAULT_CENSUS_KEY_VK: u32 = 0x21;
+/// Default debug key for toggling the Phase R0 store-robbery probe (`VK_NEXT` / `PageDown`).
+pub const DEFAULT_ROBBERY_PROBE_KEY_VK: u32 = 0x22;
+/// Default debug key for appending a store counter marker (`VK_NUMPAD7` / `Num7`).
+pub const DEFAULT_STORE_MARKER_KEY_VK: u32 = 0x67;
+/// Default debug key for live-toggling `suppress_ambient_events` (`VK_NUMPAD9` / `Num9`).
+pub const DEFAULT_MISSION_LOCK_TOGGLE_KEY_VK: u32 = 0x69;
 /// Default player display name.
 pub const DEFAULT_PLAYER_NAME: &str = "Player";
 /// Default public server list (master) base URL.
@@ -202,6 +210,16 @@ pub struct MpConfig {
     pub skeleton_dump_key: u32,
     /// `[debug]` Opt-in to legacy `DirectLocal` cross-model retargeting (default `false` = `RestNormalized`).
     pub pose_direct_local: bool,
+    /// `[debug]` Enable the FT1 population census & Phase R0 store-robbery research probe (default `false`).
+    pub research_probe: bool,
+    /// `[debug]` Virtual-key code for the FT1 population census (default `PageUp` / `0x21`).
+    pub census_key: u32,
+    /// `[debug]` Virtual-key code for toggling the Phase R0 robbery probe (default `PageDown` / `0x22`).
+    pub robbery_probe_key: u32,
+    /// `[debug]` Virtual-key code for appending a store marker to `stores-marked.json` (default `Num7` / `0x67`).
+    pub store_marker_key: u32,
+    /// `[debug]` Virtual-key code for live-toggling `suppress_ambient_events` (default `Num9` / `0x69`).
+    pub mission_lock_toggle_key: u32,
 }
 
 impl Default for MpConfig {
@@ -235,6 +253,11 @@ impl Default for MpConfig {
             mirror_model_key: DEFAULT_MIRROR_MODEL_KEY_VK,
             skeleton_dump_key: DEFAULT_SKELETON_DUMP_KEY_VK,
             pose_direct_local: false,
+            research_probe: false,
+            census_key: DEFAULT_CENSUS_KEY_VK,
+            robbery_probe_key: DEFAULT_ROBBERY_PROBE_KEY_VK,
+            store_marker_key: DEFAULT_STORE_MARKER_KEY_VK,
+            mission_lock_toggle_key: DEFAULT_MISSION_LOCK_TOGGLE_KEY_VK,
         }
     }
 }
@@ -406,6 +429,31 @@ impl MpConfig {
                         cfg.pose_direct_local = b;
                     }
                 }
+                "research_probe" | "debug_research_probe" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.research_probe = b;
+                    }
+                }
+                "census_key" | "research_census_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.census_key = vk;
+                    }
+                }
+                "robbery_probe_key" | "research_robbery_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.robbery_probe_key = vk;
+                    }
+                }
+                "store_marker_key" | "research_store_marker_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.store_marker_key = vk;
+                    }
+                }
+                "mission_lock_toggle_key" | "research_mission_lock_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.mission_lock_toggle_key = vk;
+                    }
+                }
                 _ => {}
             }
         }
@@ -485,6 +533,27 @@ impl MpConfig {
         out.push_str(&format!(
             "pose_direct_local = {}\r\n",
             self.pose_direct_local
+        ));
+        out.push_str(&format!("research_probe = {}\r\n", self.research_probe));
+        out.push_str(&format!(
+            "census_key = 0x{:02X} ; {}\r\n",
+            self.census_key,
+            vk_display_name(self.census_key)
+        ));
+        out.push_str(&format!(
+            "robbery_probe_key = 0x{:02X} ; {}\r\n",
+            self.robbery_probe_key,
+            vk_display_name(self.robbery_probe_key)
+        ));
+        out.push_str(&format!(
+            "store_marker_key = 0x{:02X} ; {}\r\n",
+            self.store_marker_key,
+            vk_display_name(self.store_marker_key)
+        ));
+        out.push_str(&format!(
+            "mission_lock_toggle_key = 0x{:02X} ; {}\r\n",
+            self.mission_lock_toggle_key,
+            vk_display_name(self.mission_lock_toggle_key)
         ));
         out
     }
@@ -672,6 +741,22 @@ pub fn parse_vk(raw: &str) -> Option<u32> {
     {
         return Some(0x70 + (n - 1));
     }
+    if let Some(num) = upper
+        .strip_prefix("NUMPAD")
+        .or_else(|| upper.strip_prefix("NUM"))
+    {
+        if num.len() == 1 && num.as_bytes()[0].is_ascii_digit() {
+            return Some(0x60 + u32::from(num.as_bytes()[0] - b'0'));
+        }
+        match num {
+            "*" | "MUL" | "MULTIPLY" => return Some(0x6A),
+            "+" | "ADD" | "PLUS" => return Some(0x6B),
+            "-" | "SUB" | "SUBTRACT" | "MINUS" => return Some(0x6D),
+            "." | "DEC" | "DECIMAL" => return Some(0x6E),
+            "/" | "DIV" | "DIVIDE" => return Some(0x6F),
+            _ => {}
+        }
+    }
     match upper.as_str() {
         "INSERT" | "INS" => Some(0x2D),
         "DELETE" | "DEL" => Some(0x2E),
@@ -792,6 +877,11 @@ mod tests {
             mirror_model_key: 0x22,   // PageDown
             skeleton_dump_key: 0x23,  // End
             pose_direct_local: true,
+            research_probe: true,
+            census_key: 0x61,              // Num1
+            robbery_probe_key: 0x62,       // Num2
+            store_marker_key: 0x63,        // Num3
+            mission_lock_toggle_key: 0x64, // Num4
         };
         edited.save(&ini_path).expect("save mp.ini");
 
@@ -934,6 +1024,39 @@ mod tests {
         assert_eq!(parsed.mirror_model_key, 0x2E);
         assert_eq!(parsed.skeleton_dump_key, 0x2D);
         assert!(parsed.pose_direct_local);
+
+        let reparsed = MpConfig::parse_ini(&parsed.to_ini_string());
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn debug_research_probe_flags_default_off_and_roundtrip() {
+        let def = MpConfig::default();
+        assert!(!def.research_probe);
+        assert_eq!(def.census_key, DEFAULT_CENSUS_KEY_VK);
+        assert_eq!(def.robbery_probe_key, DEFAULT_ROBBERY_PROBE_KEY_VK);
+        assert_eq!(def.store_marker_key, DEFAULT_STORE_MARKER_KEY_VK);
+        assert_eq!(
+            def.mission_lock_toggle_key,
+            DEFAULT_MISSION_LOCK_TOGGLE_KEY_VK
+        );
+
+        let raw = r#"
+            [debug]
+            research_probe = true
+            census_key = PageUp
+            robbery_probe_key = PageDown
+            store_marker_key = Num7
+            mission_lock_toggle_key = NumPad9
+        "#;
+        let parsed = MpConfig::parse_ini(raw);
+        assert!(parsed.research_probe);
+        assert_eq!(parsed.census_key, 0x21);
+        assert_eq!(parsed.robbery_probe_key, 0x22);
+        assert_eq!(parsed.store_marker_key, 0x67);
+        assert_eq!(parsed.mission_lock_toggle_key, 0x69);
+        assert_eq!(parse_vk("Num+"), Some(0x6B));
+        assert_eq!(parse_vk("Num-"), Some(0x6D));
 
         let reparsed = MpConfig::parse_ini(&parsed.to_ini_string());
         assert_eq!(reparsed, parsed);

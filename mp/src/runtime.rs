@@ -39,6 +39,7 @@ use crate::net::{NetClient, NetConfig, ws_client::copy_to_clipboard};
 use crate::paths::MpPaths;
 use crate::pose::{PoseDebugConfig, PoseDebugRuntime};
 use crate::profiler::MpProfiler;
+use crate::research_probe::{ResearchProbeConfig, ResearchProbeRuntime};
 use crate::session::{JoinTarget, parse_join_target};
 use crate::sync::SyncRegistry;
 
@@ -68,6 +69,7 @@ struct RuntimeHandles {
     tick_token: Option<TickToken>,
     tick_ctx: Option<Box<GameTickContext>>,
     pose_debug: Option<PoseDebugRuntime>,
+    research_probe: Option<ResearchProbeRuntime>,
     present_token: Option<PresentToken>,
     input_token: Option<gottwoapples_hookhub::InputToken>,
     veh_guard: Option<VehGuard>,
@@ -82,6 +84,7 @@ impl RuntimeHandles {
             tick_token: None,
             tick_ctx: None,
             pose_debug: None,
+            research_probe: None,
             present_token: None,
             input_token: None,
             veh_guard: None,
@@ -324,9 +327,20 @@ fn init_main() {
         let rvas_scan = rvas.clone();
         let log_scan = logger.clone();
         let pose_cfg = PoseDebugConfig::from_mp_config(&config);
+        let probe_cfg = ResearchProbeConfig::from_mp_config(&config);
+        let probe_data_dir = paths.data_dir.clone();
         let scan_thread = std::thread::Builder::new()
             .name("mp-base-scan".into())
-            .spawn(move || run_base_scan_and_hook(hub, rvas_scan, pose_cfg, log_scan))
+            .spawn(move || {
+                run_base_scan_and_hook(
+                    hub,
+                    rvas_scan,
+                    pose_cfg,
+                    probe_cfg,
+                    probe_data_dir,
+                    log_scan,
+                )
+            })
             .ok();
         if let Ok(mut g) = handles().lock() {
             g.base_scan_thread = scan_thread;
@@ -357,6 +371,8 @@ fn run_base_scan_and_hook(
     hub: &'static HookHub,
     rvas: RvaTable,
     pose_cfg: PoseDebugConfig,
+    probe_cfg: ResearchProbeConfig,
+    probe_data_dir: std::path::PathBuf,
     logger: LogHandle,
 ) {
     // Poll for `game_scarlett_master.exe` up to 120 s (larp::mods runs before the title maps).
@@ -391,6 +407,21 @@ fn run_base_scan_and_hook(
                 None
             };
 
+            // FT1 / Phase R0 research probe: ONLY registers MainTick callback when
+            // `[debug] research_probe = true` (default OFF -> zero cost).
+            let probe_rt = if probe_cfg.enabled {
+                ResearchProbeRuntime::try_start(
+                    hub,
+                    base,
+                    rvas.clone(),
+                    probe_cfg,
+                    probe_data_dir,
+                    logger.clone(),
+                )
+            } else {
+                None
+            };
+
             let ctx = Box::new(GameTickContext::new(
                 base,
                 rvas,
@@ -405,6 +436,7 @@ fn run_base_scan_and_hook(
                         g.tick_ctx = Some(ctx);
                         g.tick_token = Some(tok);
                         g.pose_debug = pose_rt;
+                        g.research_probe = probe_rt;
                     }
                     session_bridge().set_main_tick_active(true);
                     logger.important("Registered HookHub MainTick callback (PRIORITY_MP = 200)");
@@ -412,6 +444,7 @@ fn run_base_scan_and_hook(
                 Err(e) => {
                     if let Ok(mut g) = handles().lock() {
                         g.pose_debug = pose_rt;
+                        g.research_probe = probe_rt;
                     }
                     logger.error(format!("HookHub::register_callsite(MainTick) failed: {e}"));
                 }
@@ -939,6 +972,7 @@ fn shutdown_inner(join_threads: bool) {
             return;
         };
         // 1. Unregister all HookHub callbacks first (drops wait for in_flight == 0).
+        g.research_probe = None;
         g.pose_debug = None;
         crate::pose::shutdown_shared_pose_hooks();
         g.tick_token = None;
