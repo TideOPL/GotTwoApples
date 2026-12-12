@@ -1273,6 +1273,7 @@ impl MpMenuController {
                 self.session.local_can_admin(),
                 self.session.is_host(local),
             ),
+            C::HelpTopic { topic } => crate::chat::push_command_help(&topic, now),
             C::List => {
                 let names: Vec<(String, bool, bool)> = self
                     .session

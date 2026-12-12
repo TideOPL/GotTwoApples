@@ -51,8 +51,8 @@ pub struct CommandInfo {
 /// `/help` lines, at most [`MAX_VISIBLE_LINES`] for the host so the whole list stays on screen.
 pub const CHAT_COMMANDS: &[CommandInfo] = &[
     CommandInfo {
-        usage: "/help \u{00B7} /list",
-        description: "commands \u{00B7} players (Tab completes)",
+        usage: "/help [command] \u{00B7} /list",
+        description: "help \u{00B7} players (Tab completes)",
         access: CommandAccess::Everyone,
     },
     CommandInfo {
@@ -121,6 +121,8 @@ pub const WEATHER_ID_RANGE: (i32, i32) = (17, 167);
 pub enum ChatCommand {
     /// `/help` — list the commands this player can use.
     Help,
+    /// `/help <command>` — explain one command and the values it takes.
+    HelpTopic { topic: String },
     /// `/list` — list the players in the session.
     List,
     /// `/tp` — teleport to your own map waypoint.
@@ -296,7 +298,12 @@ pub fn parse_command(raw: &str) -> Option<ChatCommand> {
     let args = tokenize(rest_raw);
     let cmd = cmd_raw.to_ascii_lowercase();
     Some(match cmd.as_str() {
-        "help" | "?" => ChatCommand::Help,
+        "help" | "?" => match args.first() {
+            None => ChatCommand::Help,
+            Some(topic) => ChatCommand::HelpTopic {
+                topic: topic.trim_start_matches('/').to_ascii_lowercase(),
+            },
+        },
         "list" | "players" | "who" => ChatCommand::List,
         "tp" | "teleport" => match args.as_slice() {
             [] => ChatCommand::TeleportToWaypoint,
@@ -421,6 +428,117 @@ pub fn push_system_line(text: &str, now: Instant) {
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
+/// Weather keywords grouped for `/help weather` (every keyword in exactly one group).
+const WEATHER_HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Sun & cloud",
+        &[
+            "clear", "clearcool", "sunny", "highpressure", "highpressurecool", "cloudy",
+            "scatteredclouds", "mixedclouds", "heavyclouds",
+        ],
+    ),
+    (
+        "Overcast & fog",
+        &[
+            "overcast", "lightovercast", "brightovercast", "stormclouds", "fog", "thickfog",
+            "seafog", "misty", "patchymist",
+        ],
+    ),
+    (
+        "Haze & rain",
+        &[
+            "haze", "hazecool", "heavyhaze", "drizzle", "showers", "heavyshowers", "heavyshowers2",
+            "rain", "heavyrain",
+        ],
+    ),
+    (
+        "Storm",
+        &["thunder", "lightning", "thunderstorm", "tropicalstorm", "hurricane", "hail", "sandstorm"],
+    ),
+];
+
+/// `/help <command>`: what the command does and the values it takes, or `None` if `topic`
+/// isn't a command. Host/OP-only parts are marked; everyone can read them.
+pub fn command_help(topic: &str) -> Option<Vec<String>> {
+    let t = topic.trim().trim_start_matches('/').to_ascii_lowercase();
+    let lines: Vec<String> = match t.as_str() {
+        "help" | "?" => vec![
+            "/help \u{2014} lists the commands you can use.".into(),
+            "/help <command> \u{2014} explains one, e.g. /help tp. Tab completes command names."
+                .into(),
+        ],
+        "list" | "players" | "who" => vec![
+            "/list \u{2014} shows everyone in the session and the player count, with (host) and (OP) tags."
+                .into(),
+            "Also /players or /who.".into(),
+        ],
+        "tp" | "teleport" => vec![
+            "/tp \u{2014} teleport to your map waypoint (set one on the map first).".into(),
+            "/tp <player> \u{2014} teleport to a player. Part of a name works (/tp luc); use \"quotes\" for names with spaces."
+                .into(),
+            "Host/OP: /tp <player> <player> \u{2014} move the first player to the second.".into(),
+            "Host/OP: /tp all [player] \u{2014} move everyone to that player, or to your waypoint. @a and * work too."
+                .into(),
+        ],
+        "time" => {
+            let presets: Vec<String> = TIME_PRESETS
+                .iter()
+                .map(|(n, (h, m))| format!("{n} ({h:02}:{m:02})"))
+                .collect();
+            vec![
+                "/time \u{2014} shows the game time.".into(),
+                "Host/OP: /time set <value> \u{2014} sets it for everyone.".into(),
+                format!("Values: {}, or a time like 18 or 18:30.", presets.join(", ")),
+            ]
+        }
+        "weather" => {
+            let mut v = vec![
+                "/weather \u{2014} shows the current weather.".into(),
+                format!(
+                    "Host/OP: /weather <name|{}-{}|reset> sets it for all (reset = the game's own).",
+                    WEATHER_ID_RANGE.0, WEATHER_ID_RANGE.1
+                ),
+            ];
+            v.extend(
+                WEATHER_HELP_GROUPS
+                    .iter()
+                    .map(|(group, names)| format!("{group}: {}", names.join(" "))),
+            );
+            v
+        }
+        "kick" => vec![
+            "Host/OP: /kick <player> [reason] \u{2014} removes a player from the session.".into(),
+            "The reason is shown to them. The host and you can't be kicked.".into(),
+        ],
+        "op" | "deop" => vec![
+            "Host only: /op <player> \u{2014} lets a player use host commands (moving players, /time set, /weather, /kick)."
+                .into(),
+            "/deop <player> takes it away. OP ends when they leave, or when the host leaves a dedicated server."
+                .into(),
+        ],
+        _ => return None,
+    };
+    Some(lines)
+}
+
+/// Pushes the `/help <command>` text into the chat window.
+pub fn push_command_help(topic: &str, now: Instant) {
+    match command_help(topic) {
+        Some(lines) => {
+            for line in lines {
+                push_system_line(&line, now);
+            }
+        }
+        None => push_system_line(
+            &format!(
+                "There's no /{} command. Type /help for the list.",
+                topic.trim_start_matches('/')
+            ),
+            now,
+        ),
+    }
+}
+
 /// Pushes the `/help` listing of the commands this player may use into the chat window.
 pub fn push_help_lines(now: Instant, can_admin: bool, is_host: bool) {
     for info in CHAT_COMMANDS {
@@ -529,6 +647,11 @@ pub fn completion_candidates(
         let cmd = typed[0].to_ascii_lowercase();
         let args = &typed[1..];
         match (cmd.as_str(), args.len()) {
+            ("help" | "?", 0) => COMPLETION_NAMES
+                .iter()
+                .filter(|(_, access)| has_access(*access, ctx.can_admin, ctx.is_host))
+                .map(|(name, _)| (*name).to_owned())
+                .collect(),
             ("tp" | "teleport", 0) if admin => {
                 let mut v: Vec<String> =
                     ALL_PLAYERS_SELECTORS.iter().map(|s| (*s).to_owned()).collect();
@@ -782,7 +905,16 @@ mod tests {
         assert_eq!(parse_command("hello everyone"), None);
         assert_eq!(parse_command("ratio 3/8 is fine"), None);
         assert_eq!(parse_command("  /help  "), Some(C::Help));
-        assert_eq!(parse_command("/HELP extra"), Some(C::Help));
+        assert_eq!(
+            parse_command("/HELP Weather"),
+            Some(C::HelpTopic {
+                topic: "weather".into()
+            })
+        );
+        assert_eq!(
+            parse_command("/help /tp"),
+            Some(C::HelpTopic { topic: "tp".into() })
+        );
         assert_eq!(parse_command("/?"), Some(C::Help));
         assert_eq!(parse_command("/list"), Some(C::List));
 
@@ -974,6 +1106,60 @@ mod tests {
     }
 
     #[test]
+    fn help_for_each_command_explains_values_and_fits_the_chat_box() {
+        // Every command name (and alias) has help; anything else doesn't.
+        for (name, _) in COMPLETION_NAMES {
+            assert!(command_help(name).is_some(), "/help {name}");
+        }
+        assert_eq!(command_help("/TP"), command_help("teleport"));
+        assert!(command_help("fly").is_none());
+
+        // Every weather keyword is listed once, so /help weather shows all of them.
+        for (k, _) in gottwoapples_game::weather_names::WEATHER_KEYWORDS {
+            let n = WEATHER_HELP_GROUPS.iter().filter(|(_, g)| g.contains(k)).count();
+            assert_eq!(n, 1, "{k} must be in exactly one /help weather group");
+        }
+        let weather = command_help("weather").unwrap().join("\n");
+        assert!(weather.contains("tropicalstorm") && weather.contains("reset"));
+        let time = command_help("time").unwrap().join("\n");
+        assert!(time.contains("night (19:00)") && time.contains("18:30"));
+
+        // Each line survives the chat length cap, and each topic fits the chat box: at most
+        // MAX_VISIBLE_LINES lines and 12 wrapped rows (layout's cap) at the 1080p 100% width.
+        let atlas = gottwoapples_mp_ui::FontAtlas::default_for_platform();
+        for scale in [1.0f32, 1.25, 1.333, 1.5, 2.0, 2.5] {
+            // Chat box metrics from the UI layout (font 15.5 px, box 440 px, padding 12 px).
+            let font_px = (15.5 * scale).round();
+            let inner_w = (440.0 * scale).round() - (12.0 * scale).round() * 2.0;
+            for (name, _) in COMPLETION_NAMES {
+                let lines = command_help(name).unwrap();
+                assert!(lines.len() <= MAX_VISIBLE_LINES, "/help {name}: {} lines", lines.len());
+                let mut rows = 0;
+                for line in &lines {
+                    assert!(line.len() <= MAX_CHAT_BYTES, "/help {name} line too long: {line}");
+                    assert_eq!(sanitize_message(line).as_deref(), Some(line.as_str()));
+                    rows += atlas
+                        .wrap_text(font_px, &format!("{SYSTEM_PREFIX} {line}"), inner_w)
+                        .len();
+                }
+                assert!(rows <= 12, "/help {name} wraps to {rows} rows at x{scale}");
+            }
+        }
+
+        clear();
+        let now = Instant::now();
+        push_command_help("kick", now);
+        assert!(visible_lines(now, true)[0].contains("/kick <player> [reason]"));
+        clear();
+        push_command_help("/fly", now);
+        assert_eq!(
+            visible_lines(now, true),
+            vec![format!("{SYSTEM_PREFIX} There's no /fly command. Type /help for the list.")]
+        );
+        clear();
+    }
+
+    #[test]
     fn help_lists_only_allowed_commands_and_player_list_marks_host_and_ops() {
         clear();
         let now = Instant::now();
@@ -1075,6 +1261,10 @@ mod tests {
             tc.tab("/weather hurr", &admin).unwrap().line,
             "/weather hurricane "
         );
+        tc.reset();
+        assert_eq!(tc.tab("/help we", &player).unwrap().line, "/help weather ");
+        tc.reset();
+        assert_eq!(tc.tab("/help de", &player), None, "/deop is host only");
         tc.reset();
         let th = tc.tab("/weather thu", &admin).unwrap();
         assert_eq!(th.line, "/weather thunder", "shared start of thunder/thunderstorm");

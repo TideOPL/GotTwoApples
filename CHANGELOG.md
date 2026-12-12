@@ -14,6 +14,7 @@ All notable updates to **GotTwoApples MP** (standalone multiplayer mod `GotTwoAp
 - **Command History:** `Up` / `Down` in the chat box recall your last 50 sent lines (commands and messages). Going past the newest line gives back what you were typing.
 - **Commands for Everyone:**
   - `/help`: lists only the commands you can use.
+  - `/help <command>`: explains one command and the values it takes, e.g. `/help weather` lists every weather name and `/help time` the time presets. Tab completes the command name.
   - `/list`: shows the players, e.g. `Players (3/8): Tide (host), Andy (OP), Lucia`.
   - `/tp`: teleports you to your map waypoint.
   - `/tp <player>`: teleports you to that player.
