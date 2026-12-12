@@ -44,7 +44,7 @@ use gottwoapples_game::ped::{
     JumpEdgeStatus, LocalPlayerReader, MetaPedItemQueue, MissingRvaLogOnce, ModelRequestBook,
     OutfitApplyResult, PedContext, PedOrderBudget, PedOrderTier, RemotePedTarget, SpawnError,
     WalkHold, apply_copy_movement, apply_discrete_state, apply_ped_outfit, check_item_rvas,
-    check_read_rvas, despawn_player_copy, dist_3d, phys_freeze_entity, phys_unfreeze_entity,
+    check_read_rvas, correction_threshold_m, despawn_player_copy, dist_3d, phys_freeze_entity,
     place_ped_kinematic_root, plan_dress, poll_or_request_ped_model, read_ped_looks,
     read_ped_outfit_hash, read_worn_items, reap_model_requests, release_all_model_requests,
     remove_ped_categories, rvas as ped_rvas, set_entity_collision, set_ped_can_ragdoll,
@@ -65,6 +65,7 @@ use crate::config::live_pose_sync;
 use crate::logger::{LogHandle, format_local_hms};
 use crate::net::InboundMsg;
 use crate::pose::hooks::PoseHookEngine;
+use crate::pose::{CopyPhysicsOverride, execute_copy_snap_warp};
 use crate::session::{RosterChange, RosterPlayer};
 use crate::sync::players::looks::{
     LocalLooksTracker, ModelSwapAction, ModelSwapTracker, RemoteLooksAction, RemoteLooksController,
@@ -81,6 +82,7 @@ use crate::sync::players::seat::{
 };
 use crate::sync::players::track::{
     PlayerTrack, PushOutcome, SampledPlayerState, SendCadence, build_outbound_player_state,
+    is_local_teleport_jump,
 };
 use crate::sync::world::{PlayerCopy, RemotePlayerPos, with_world};
 use crate::sync::{SessionStartInfo, SyncModule, TickCtx};
@@ -172,6 +174,15 @@ enum CopySlot {
     Live(CopyHandle),
 }
 
+/// Reason a remote copy triggered a full pose + physics + cloth snap reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapResetTrigger {
+    /// Incoming `PlayerState` jumped past the teleport discontinuity threshold (`PushOutcome::Jumped`).
+    TeleportPacket,
+    /// Copy entity diverged past the speed-scaled snap threshold (`err_m > correction_threshold_m`).
+    DistanceExceeded,
+}
+
 struct RemotePoseState {
     /// Per-remote-player pose ring buffer sampled on the exact same `t_play` clock as `track`.
     track: PoseTrack,
@@ -187,12 +198,10 @@ struct RemotePoseState {
     skel_set: PedSkeletonSet,
     /// Monotonic topology generation incremented whenever `cache` rebuilds.
     topo_gen: u64,
-    /// Tracks whether pose sync disabled local Euphoria ragdoll on this copy.
-    ragdoll_disabled: bool,
-    /// Tracks whether pose sync froze physics integration on this copy.
-    phys_frozen: bool,
-    /// Tracks whether pose sync temporarily disabled entity collision on this copy.
-    collision_disabled: bool,
+    /// Active physics/ragdoll/collision overrides applied while pose-driven.
+    phys: CopyPhysicsOverride,
+    /// Pending snap-reset trigger armed on `PushOutcome::Jumped` and consumed on the next tick.
+    pending_snap_reset: Option<SnapResetTrigger>,
     /// Last logged [`PoseMode`] to keep mode transition logs one-shot and readable.
     last_mode_logged: PoseMode,
 }
@@ -207,9 +216,8 @@ impl RemotePoseState {
             bone_set_id: 0,
             skel_set: PedSkeletonSet::default(),
             topo_gen: 0,
-            ragdoll_disabled: false,
-            phys_frozen: false,
-            collision_disabled: false,
+            phys: CopyPhysicsOverride::default(),
+            pending_snap_reset: None,
             last_mode_logged: PoseMode::TaskOnly,
         }
     }
@@ -229,28 +237,20 @@ impl RemotePoseState {
         gt: &GameThread,
         ped_ctx: &PedContext<'_>,
     ) {
-        if entity == 0 {
-            self.phys_frozen = false;
-            self.ragdoll_disabled = false;
-            self.collision_disabled = false;
-            return;
-        }
-        if self.phys_frozen {
-            if !hidden_for_vehicle {
-                let _ = phys_unfreeze_entity(gt, ped_ctx, entity);
-            }
-            self.phys_frozen = false;
-        }
-        if self.ragdoll_disabled {
-            let _ = set_ped_can_ragdoll(gt, ped_ctx, entity, true);
-            self.ragdoll_disabled = false;
-        }
-        if self.collision_disabled {
-            if !hidden_for_vehicle {
-                let _ = set_entity_collision(gt, ped_ctx, entity, true);
-            }
-            self.collision_disabled = false;
-        }
+        let _ = self.phys.restore(entity, hidden_for_vehicle, gt, ped_ctx);
+    }
+
+    /// Drops immediately to `TaskOnly`, releases any active `PoseHookEngine` slot, clears cached
+    /// skeleton/clothing metadata, and resets `PoseTrack` with an optional post-jump timestamp barrier.
+    fn reset_for_snap(&mut self, engine: Option<&PoseHookEngine>, min_ts_ms: Option<f64>) {
+        self.release_slot_only(engine);
+        self.mode.reset();
+        self.last_mode_logged = PoseMode::TaskOnly;
+        self.track.reset_on_snap_after(min_ts_ms);
+        self.cache = None;
+        self.bone_set_id = 0;
+        self.skel_set = PedSkeletonSet::default();
+        self.topo_gen = self.topo_gen.wrapping_add(1).max(1);
     }
 
     /// Unregisters this copy's slot from [`PoseHookEngine`] (blocking until `in_flight == 0`),
@@ -276,9 +276,7 @@ impl RemotePoseState {
         {
             self.restore_physics(entity, hidden_for_vehicle, gt, ped_ctx);
         } else {
-            self.phys_frozen = false;
-            self.ragdoll_disabled = false;
-            self.collision_disabled = false;
+            self.phys.clear_flags();
         }
     }
 }
@@ -373,6 +371,9 @@ pub struct PlayerSyncModule {
     local_reader: LocalPlayerReader,
     local_model_hash: u64,
     local_pos: [f32; 3],
+    prev_local_pos: Option<[f32; 3]>,
+    prev_local_entity: u64,
+    local_pose_settle_ticks: u8,
     send_cadence: SendCadence,
     last_local_jump_flags: Option<LocalJumpFlagsSnapshot>,
     local_looks: LocalLooksTracker,
@@ -426,6 +427,9 @@ impl PlayerSyncModule {
             local_reader: LocalPlayerReader::new(),
             local_model_hash: 0,
             local_pos: [0.0; 3],
+            prev_local_pos: None,
+            prev_local_entity: 0,
+            local_pose_settle_ticks: 0,
             send_cadence: SendCadence::new(DEFAULT_PLAYER_TICK_HZ),
             last_local_jump_flags: None,
             local_looks: LocalLooksTracker::default(),
@@ -723,9 +727,15 @@ impl SyncModule for PlayerSyncModule {
         self.last_tick_now = Some(now);
         self.frame = 0;
         self.local_reader.invalidate();
+        self.prev_local_pos = None;
+        self.prev_local_entity = 0;
+        self.local_pose_settle_ticks = 0;
         self.send_cadence.reset(info.player_tick_hz);
         self.last_local_jump_flags = None;
         self.local_looks.reset();
+        self.prev_local_pos = None;
+        self.prev_local_entity = 0;
+        self.local_pose_settle_ticks = 0;
         self.local_pose_cache = None;
         self.local_pose_bone_set = None;
         self.pose_sender.reset();
@@ -811,6 +821,9 @@ impl SyncModule for PlayerSyncModule {
         self.pending_poses.clear();
         self.looks_queue.clear();
         self.local_looks.reset();
+        self.prev_local_pos = None;
+        self.prev_local_entity = 0;
+        self.local_pose_settle_ticks = 0;
         self.local_pose_cache = None;
         self.local_pose_bone_set = None;
         self.pose_sender.reset();
@@ -971,7 +984,7 @@ impl SyncModule for PlayerSyncModule {
             .track
             .push(*seq, *timestamp_ms, msg.state, local_now_ms, rx_at)
         {
-            PushOutcome::Added | PushOutcome::Jumped => {
+            PushOutcome::Added => {
                 self.diag.states_in = self.diag.states_in.saturating_add(1);
                 if let Some((pose_ts_ms, pose_msg, pose_rx_at)) = cached_pose {
                     let anchor = remote.track.timestamp_anchor();
@@ -984,6 +997,27 @@ impl SyncModule for PlayerSyncModule {
                         self.diag.poses_in = self.diag.poses_in.saturating_add(1);
                     }
                 }
+                let marker_pos = remote_pos_from_state(&msg.state);
+                with_world(|w| {
+                    if is_new {
+                        w.player_copies
+                            .entry(player_id)
+                            .or_insert(PlayerCopy { entity: 0 });
+                    }
+                    w.player_positions.insert(player_id, marker_pos);
+                });
+            }
+            PushOutcome::Jumped => {
+                self.diag.states_in = self.diag.states_in.saturating_add(1);
+                // Incoming PlayerState jumped past the teleport threshold: immediately drop to
+                // TaskOnly, release the skinning slot, clear cached skeleton/clothing metadata,
+                // and arm a post-jump timestamp + keyframe barrier on PoseTrack so no pre-jump
+                // pose or delta can ever be interpolated across the jump.
+                let jump_ts_ms = remote.track.latest_unwrapped_ts_ms();
+                remote
+                    .pose
+                    .reset_for_snap(self.pose_engine.as_deref(), jump_ts_ms);
+                remote.pose.pending_snap_reset = Some(SnapResetTrigger::TeleportPacket);
                 let marker_pos = remote_pos_from_state(&msg.state);
                 with_world(|w| {
                     if is_new {
@@ -1039,6 +1073,27 @@ impl SyncModule for PlayerSyncModule {
             let veh_slab = self.pools.vehicles.as_ref().map(|v| &v.slab);
             let ped_ctx = PedContext::new(ctx.title_base, ctx.rvas, ped_slab, veh_slab);
             if let Some(local) = self.local_reader.read(gt, &ped_ctx) {
+                let local_jumped = self
+                    .prev_local_pos
+                    .is_some_and(|prev| is_local_teleport_jump(prev, local.pos, local.vel))
+                    || (self.prev_local_entity != 0 && self.prev_local_entity != local.entity);
+                if local_jumped {
+                    let jump_m = self.prev_local_pos.map_or(0.0, |p| dist_3d(p, local.pos));
+                    self.pose_sender.reset_stream_baseline();
+                    self.local_pose_cache = None;
+                    self.local_pose_bone_set = None;
+                    // Skip capturing/sending on the exact teleport tick so RAGE runs a post-warp
+                    // skeleton update before we emit the fresh post-teleport KEYFRAME.
+                    self.local_pose_settle_ticks = 1;
+                    self.log_info(
+                        ctx.logger,
+                        format!(
+                            "[players] local teleport detected (jump={jump_m:.2}m): reset pose_sender baseline for fresh keyframe"
+                        ),
+                    );
+                }
+                self.prev_local_pos = Some(local.pos);
+                self.prev_local_entity = local.entity;
                 self.local_pos = local.pos;
                 if local.model_hash != 0 {
                     if self.local_model_hash != 0 && local.model_hash != self.local_model_hash {
@@ -1137,6 +1192,8 @@ impl SyncModule for PlayerSyncModule {
                         || out_state.state_id == PlayerDiscreteState::Dead;
                     if is_vehicle_pose_blocked(&out_state) || local_dead {
                         self.pose_sender.reset_stream_baseline();
+                    } else if self.local_pose_settle_ticks > 0 {
+                        self.local_pose_settle_ticks -= 1;
                     } else if self.local_model_hash != 0 && self.pose_sender.capture_due(ctx.now) {
                         let t_pose_tx = Instant::now();
                         let chain = resolve_ped_skeleton_chain(
@@ -1312,8 +1369,12 @@ impl SyncModule for PlayerSyncModule {
                 // Headless tick (no game thread): keep `PoseTrack` + `PoseModeController` in sync
                 // on the exact `t_play` clock without installing any `HookHub` stubs.
                 if let Some(remote) = self.remotes.get_mut(&player_id) {
-                    if sampled.snapped {
-                        remote.pose.track.reset_on_snap();
+                    if remote.pose.pending_snap_reset.take().is_some() {
+                        // Drop immediately to TaskOnly on the snap tick itself (no blend through
+                        // the jump); fresh post-jump keyframes re-enter PoseDriven on subsequent ticks.
+                        remote.pose.mode.reset();
+                        remote.pose.last_mode_logged = PoseMode::TaskOnly;
+                        continue;
                     }
                     let pose_sync_enabled =
                         live_pose_sync() && (self.negotiated_caps & caps::PED_POSE) != 0;
@@ -1717,6 +1778,7 @@ impl SyncModule for PlayerSyncModule {
                         let remote = self.remotes.get_mut(&player_id).unwrap();
                         remote.copy = CopySlot::Live(handle);
                         remote.prev_target = None;
+                        remote.pose.pending_snap_reset = None;
                         remote.hidden_for_vehicle = false;
                         remote.last_seat_try = None;
                         remote.last_seat_target = None;
@@ -2145,9 +2207,6 @@ impl SyncModule for PlayerSyncModule {
                 // cross-model (`RestNormalized`) fallback, lazily acquire `PoseHookEngine` on the
                 // first pose-driven copy, and step `TaskOnly <-> PoseDriven <-> BlendingOut`.
                 let t_pose_rx = Instant::now();
-                if sampled.snapped {
-                    remote.pose.track.reset_on_snap();
-                }
                 let pose_sync_enabled =
                     live_pose_sync() && (self.negotiated_caps & caps::PED_POSE) != 0;
                 let looks_busy = self.looks_queue.has_pending_for(copy.entity);
@@ -2157,12 +2216,82 @@ impl SyncModule for PlayerSyncModule {
                     || remote_in_vehicle
                     || is_vehicle_pose_blocked(&sampled.state);
 
+                // Detect any teleport/snap condition BEFORE applying poses or kinematic placement:
+                // 1. Incoming `PlayerState` flagged/detected as a teleport (`PushOutcome::Jumped`).
+                // 2. Live copy drifted past the speed-scaled snap threshold (`err_m > thresh`).
+                let mut skip_pose_this_tick = false;
+                if just_spawned || vehicle_blocked || remote_is_dead {
+                    remote.pose.pending_snap_reset = None;
+                } else {
+                    let here_pos = read_copy_pos(ped_slab, copy.entity, ctx.rvas);
+                    let err_m = here_pos.map_or(0.0, |h| dist_3d(h, target.pos));
+                    let target_speed_3d = (target.vel[0] * target.vel[0]
+                        + target.vel[1] * target.vel[1]
+                        + target.vel[2] * target.vel[2])
+                        .sqrt();
+                    let snap_thresh = correction_threshold_m(target_speed_3d);
+                    let snap_trigger = remote.pose.pending_snap_reset.take().or_else(|| {
+                        (here_pos.is_some() && err_m > snap_thresh)
+                            .then_some(SnapResetTrigger::DistanceExceeded)
+                    });
+                    if let Some(trigger) = snap_trigger {
+                        // Drop immediately to TaskOnly, clear pose track (if not already reset on
+                        // TeleportPacket arrival) and all cached skeleton/clothing state, restore
+                        // physics BEFORE warping, then execute `CPed::TeleportInner` so cloth &
+                        // physics restart cleanly at `target.pos`.
+                        remote.pose.mode.reset();
+                        remote.pose.last_mode_logged = PoseMode::TaskOnly;
+                        if trigger != SnapResetTrigger::TeleportPacket {
+                            remote.pose.track.reset_on_snap_after(None);
+                        }
+                        remote.pose.cache = None;
+                        remote.pose.bone_set_id = 0;
+                        remote.pose.skel_set = PedSkeletonSet::default();
+                        remote.pose.topo_gen = remote.pose.topo_gen.wrapping_add(1).max(1);
+                        self.decoded_local_pose_scratch = LocalPoseFrame::default();
+
+                        let post_vel = if speed_xy(target.vel) >= 0.35 {
+                            [target.vel[0], target.vel[1], 0.0]
+                        } else {
+                            [0.0, 0.0, 0.0]
+                        };
+                        let handle = copy.ensure_script_handle(gt, &ped_ctx);
+                        let warp_report = execute_copy_snap_warp(
+                            gt,
+                            &ped_ctx,
+                            copy.entity,
+                            handle,
+                            target.pos,
+                            target.heading_deg,
+                            post_vel,
+                            remote.hidden_for_vehicle,
+                            self.pose_engine.as_deref(),
+                            &mut remote.pose.slot,
+                            true,
+                            &mut remote.pose.phys,
+                        );
+                        copy.walker.reset_handback();
+                        copy.air.reset();
+                        copy.aim.reset();
+                        target.snapped = false;
+                        skip_pose_this_tick = true;
+                        self.diag.teleports = self.diag.teleports.saturating_add(1);
+                        teleport_log = Some(format!(
+                            "[players] snap reset copy {:#x} for '{}' (#{player_id}) reason={trigger:?} err={err_m:.2}m thresh={snap_thresh:.2}m actions=[mode->TaskOnly,pose_track_reset,cache_cleared,{}]",
+                            copy.entity,
+                            remote.name,
+                            warp_report.format_actions(),
+                        ));
+                    }
+                }
+
                 let mut decoded_exact = false;
                 let mut decoded_canon = None;
                 let mut sampled_pose_ragdoll = false;
                 let mut pose_path_label = "none";
 
-                if pose_sync_enabled
+                if !skip_pose_this_tick
+                    && pose_sync_enabled
                     && !vehicle_blocked
                     && !remote_is_dead
                     && !looks_busy
@@ -2261,9 +2390,9 @@ impl SyncModule for PlayerSyncModule {
                     }
                 }
 
-                let has_valid_pose = decoded_exact || decoded_canon.is_some();
+                let has_valid_pose = !skip_pose_this_tick && (decoded_exact || decoded_canon.is_some());
                 let mut pose_step = remote.pose.mode.step(PoseModeInput {
-                    pose_sync_enabled: pose_sync_enabled && !looks_busy,
+                    pose_sync_enabled: !skip_pose_this_tick && pose_sync_enabled && !looks_busy,
                     vehicle_blocked,
                     remote_is_dead,
                     has_valid_pose,
@@ -2414,25 +2543,25 @@ impl SyncModule for PlayerSyncModule {
                 //   `apply_copy_movement` so the copy walks/runs smoothly as bones blend out.
                 if seat_decision.run_on_foot_movement() && !remote_is_dead {
                     if use_kinematic_root {
-                        if !remote.pose.ragdoll_disabled
+                        if !remote.pose.phys.ragdoll_disabled
                             && set_ped_can_ragdoll(gt, &ped_ctx, copy.entity, false)
                         {
-                            remote.pose.ragdoll_disabled = true;
+                            remote.pose.phys.ragdoll_disabled = true;
                         }
-                        if !remote.pose.phys_frozen
+                        if !remote.pose.phys.phys_frozen
                             && phys_freeze_entity(gt, &ped_ctx, copy.entity)
                         {
-                            remote.pose.phys_frozen = true;
+                            remote.pose.phys.phys_frozen = true;
                         }
                         let want_no_col = dist_3d(local_pos, target.pos) < 1.2
                             || target.discrete_flags.contains(DiscreteFlags::CLIMBING)
                             || target.discrete_flags.contains(DiscreteFlags::VAULTING)
                             || target.discrete_flags.contains(DiscreteFlags::RAGDOLL)
                             || sampled_pose_ragdoll;
-                        if want_no_col != remote.pose.collision_disabled
+                        if want_no_col != remote.pose.phys.collision_disabled
                             && set_entity_collision(gt, &ped_ctx, copy.entity, !want_no_col)
                         {
-                            remote.pose.collision_disabled = want_no_col;
+                            remote.pose.phys.collision_disabled = want_no_col;
                         }
                         let here_pose = read_copy_pose(ped_slab, copy.entity, ctx.rvas);
                         let w = pose_step.blend_weight.clamp(0.0, 1.0);
@@ -2458,10 +2587,7 @@ impl SyncModule for PlayerSyncModule {
                             place_hdg,
                         );
                     } else {
-                        let was_pose_phys = remote.pose.phys_frozen
-                            || remote.pose.ragdoll_disabled
-                            || remote.pose.collision_disabled;
-                        if was_pose_phys {
+                        if remote.pose.phys.any_active() {
                             remote.pose.restore_physics(
                                 copy.entity,
                                 remote.hidden_for_vehicle,
@@ -2479,17 +2605,48 @@ impl SyncModule for PlayerSyncModule {
                             ctx.dt_secs,
                         );
                         if let Some(reason) = mv.snapped {
+                            // Locomotion snapped (e.g. Stuck or Far): also drop pose state cleanly
+                            // and run the game-native warp path so cloth and physics restart cleanly.
+                            remote.pose.mode.reset();
+                            remote.pose.last_mode_logged = PoseMode::TaskOnly;
+                            remote.pose.track.reset_on_snap_after(None);
+                            remote.pose.cache = None;
+                            remote.pose.bone_set_id = 0;
+                            remote.pose.skel_set = PedSkeletonSet::default();
+                            remote.pose.topo_gen = remote.pose.topo_gen.wrapping_add(1).max(1);
+                            self.decoded_local_pose_scratch = LocalPoseFrame::default();
+                            let post_vel = if speed_xy(target.vel) >= 0.35 {
+                                [target.vel[0], target.vel[1], 0.0]
+                            } else {
+                                [0.0, 0.0, 0.0]
+                            };
+                            let handle = copy.ensure_script_handle(gt, &ped_ctx);
+                            let warp_report = execute_copy_snap_warp(
+                                gt,
+                                &ped_ctx,
+                                copy.entity,
+                                handle,
+                                target.pos,
+                                target.heading_deg,
+                                post_vel,
+                                remote.hidden_for_vehicle,
+                                self.pose_engine.as_deref(),
+                                &mut remote.pose.slot,
+                                true,
+                                &mut remote.pose.phys,
+                            );
                             self.diag.teleports = self.diag.teleports.saturating_add(1);
                             teleport_log = Some(format!(
-                                "[players] teleported copy {:#x} for '{}' (#{player_id}) err={:.2}m thresh={:.2}m ({reason:?})",
-                                copy.entity, remote.name, mv.err_m, mv.snap_threshold_m
+                                "[players] snap reset copy {:#x} for '{}' (#{player_id}) reason=Locomotion({reason:?}) err={:.2}m thresh={:.2}m actions=[mode->TaskOnly,pose_track_reset,cache_cleared,{}]",
+                                copy.entity,
+                                remote.name,
+                                mv.err_m,
+                                mv.snap_threshold_m,
+                                warp_report.format_actions(),
                             ));
                         }
                     }
-                } else if remote.pose.phys_frozen
-                    || remote.pose.ragdoll_disabled
-                    || remote.pose.collision_disabled
-                {
+                } else if remote.pose.phys.any_active() {
                     remote.pose.restore_physics(
                         copy.entity,
                         remote.hidden_for_vehicle,
@@ -4975,5 +5132,180 @@ mod tests {
         crate::config::set_live_pose_sync(true);
         module.on_session_end("test done");
         world::clear();
+    }
+
+    #[test]
+    fn player_sync_teleport_drops_to_task_only_and_fades_back_in_after_fresh_keyframe() {
+        use gottwoapples_mp_proto::{BoneRotation, RootPoseData, pose_flag};
+
+        crate::config::set_live_pose_sync(true);
+        let mut module = PlayerSyncModule::new(None);
+        let info = test_start_info(1);
+        module.on_session_start(&info);
+
+        let rvas = RvaTable::default();
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let session = SessionSnapshot {
+            state: SessionState::Connected,
+            local_player_id: 1,
+            local_player_name: "Player1".into(),
+            ..SessionSnapshot::default()
+        };
+
+        let make_pose = |pose_seq: u16, ts_ms: u32, keyframe: bool| PlayerPoseMsg {
+            player_id: 2,
+            pose_seq,
+            sender_timestamp_ms: ts_ms,
+            model_hash: 0x6b13_b6b4_3f95_9856,
+            bone_set_id: 0x1234_5678,
+            flags: if keyframe { pose_flag::KEYFRAME } else { 0 },
+            root: RootPoseData {
+                pelvis_bind_z_mm: 950,
+                pelvis_delta_m: [0.0, 0.0, 0.0],
+                root_quat: [0.0, 0.0, 0.0, 1.0],
+            },
+            bones: vec![
+                BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0]),
+                BoneRotation::new(1, [0.0, 0.0, 0.1, 0.9949874]),
+            ],
+            clothing_parts: Vec::new(),
+        };
+
+        let t0 = Instant::now();
+        // 1. Establish peer #2 on foot and ramp fully into PoseDriven (w = 1.0).
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 1,
+            timestamp_ms: 1000,
+            msg: PlayerStateMsg {
+                player_id: 2,
+                state: make_on_foot_state([10.0, 20.0, 5.0], [0.0; 3], 0.0),
+            },
+        });
+        module.on_message(&InboundMsg::PlayerPose {
+            seq: 1,
+            timestamp_ms: 1000,
+            msg: make_pose(1, 1000, true),
+        });
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t0 + Duration::from_millis(160),
+            dt_secs: 0.160,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::PoseDriven));
+        assert!((module.remote_pose_blend_weight(2).unwrap() - 1.0).abs() < 1e-4);
+
+        // 2. Peer teleports 15 m away (past snap threshold -> PushOutcome::Jumped).
+        //    Mode must drop IMMEDIATELY to TaskOnly (w = 0.0), NOT BlendingOut.
+        module.on_message(&InboundMsg::PlayerState {
+            seq: 2,
+            timestamp_ms: 1100,
+            msg: PlayerStateMsg {
+                player_id: 2,
+                state: make_on_foot_state([25.0, 20.0, 5.0], [0.0; 3], 0.0),
+            },
+        });
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::TaskOnly));
+        assert_eq!(module.remote_pose_blend_weight(2), Some(0.0));
+
+        // 3. Late pre-jump KEYFRAME (1050 < 1100) and post-jump DELTA (1120, non-keyframe)
+        //    must BOTH be rejected, keeping mode in TaskOnly across the snap tick.
+        module.on_message(&InboundMsg::PlayerPose {
+            seq: 2,
+            timestamp_ms: 1050,
+            msg: make_pose(2, 1050, true),
+        });
+        module.on_message(&InboundMsg::PlayerPose {
+            seq: 3,
+            timestamp_ms: 1120,
+            msg: make_pose(3, 1120, false),
+        });
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t0 + Duration::from_millis(200),
+            dt_secs: 0.040,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::TaskOnly));
+        assert_eq!(module.remote_pose_blend_weight(2), Some(0.0));
+
+        // 4. Fresh post-jump KEYFRAME (1150 >= 1100) arrives -> re-enters PoseDriven using the
+        //    normal 150 ms fade-in (75 ms -> ~0.5, +75 ms -> 1.0).
+        module.on_message(&InboundMsg::PlayerPose {
+            seq: 4,
+            timestamp_ms: 1150,
+            msg: make_pose(4, 1150, true),
+        });
+        let t_post = module.last_tick_now.unwrap().max(Instant::now()) + Duration::from_millis(75);
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t_post,
+            dt_secs: 0.075,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::PoseDriven));
+        let w_mid = module.remote_pose_blend_weight(2).unwrap();
+        assert!(
+            (w_mid - 0.5).abs() < 0.03,
+            "expected ~0.5 fade-in after 75 ms post-teleport, got {w_mid}"
+        );
+
+        let mut budget = FrameBudget::start_frame();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &session,
+            logger: None,
+            now: t_post + Duration::from_millis(75),
+            dt_secs: 0.075,
+        };
+        module.on_tick(&mut ctx);
+        assert_eq!(module.remote_pose_mode(2), Some(PoseMode::PoseDriven));
+        assert!((module.remote_pose_blend_weight(2).unwrap() - 1.0).abs() < 1e-4);
+
+        module.on_session_end("test done");
+        world::clear();
+    }
+
+    #[test]
+    fn send_cadence_bypasses_interval_immediately_on_local_teleport_jump() {
+        let mut cadence = SendCadence::new(30);
+        let t0 = Instant::now();
+        let st_a = make_on_foot_state([10.0, 20.0, 5.0], [0.0; 3], 0.0);
+        assert!(cadence.should_send(t0, &st_a));
+        cadence.mark_sent(t0, st_a);
+
+        // 1 ms later, small motion waits for the 30 Hz interval.
+        let st_small = make_on_foot_state([10.1, 20.0, 5.0], [0.0; 3], 0.0);
+        assert!(!cadence.should_send(t0 + Duration::from_millis(1), &st_small));
+
+        // 1 ms later, a 15 m teleport bypasses the 30 Hz wait immediately.
+        let st_tp = make_on_foot_state([25.0, 20.0, 5.0], [0.0; 3], 0.0);
+        assert!(cadence.should_send(t0 + Duration::from_millis(1), &st_tp));
     }
 }

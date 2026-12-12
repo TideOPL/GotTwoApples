@@ -592,6 +592,26 @@ Every phase produces a self-contained, testable milestone without breaking exist
   4. Packet-loss / disconnect stress test: throttle/drop packets and verify smooth 150 ms cross-fade to `TaskOnly` after 250 ms stale timeout and back with zero T-pose/freeze.
   5. Verify Gate 2 performance target (`s5-perf.md`): total MP `MainTick` median **`< 1.0 ms/frame`** with `pose_sync(5s)` logged in `profile.log` and zero hitches `> 50 ms`.
 
+### Phase 3.1: Teleport / Snap Pose Reset & Cloth-Safe Warp (Beta 13 Fix) — **IMPLEMENTED & VERIFIED HEADLESSLY**
+- **Root cause (Beta 13 + `/tp` chat commands & waypoint teleports):**
+  1. `PoseTrack::reset_on_snap()` previously trimmed history to 1 sample instead of clearing it, leaving pre-teleport bone state (`hist`, `assembled_bones`, `last_rx_at`) active and allowing `PoseDriven` (`blend_weight = 1.0`) to interpolate or apply partial deltas across the jump.
+  2. Incoming `PlayerState` teleports (`PushOutcome::Jumped`) did not drop `PoseMode` or block late pre-jump `PlayerPose` packets.
+  3. Teleports `<= 20 m` used `ENTITY::_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET` (`0x01B74350`, `bWarp = 0`), skipping RAGE's cloth/IK/physics teleport reset, while `> 20 m` warps called `CPed::TeleportInner` (`0x01CAAD90`) while the copy was still physics-frozen and actively overwritten by `PoseHookEngine` skinning workers.
+  4. On the sender side, local teleports did not reset `PoseSender`'s delta baseline, so the first post-teleport packet could be a delta against the pre-teleport skeleton or capture a transient warp frame.
+  5. Live-relative clothing reattach (`rel = inv(copy_orig_obj[parent]) * copy_orig_obj[bone]`) preserved any stretched world-space cloth offset (`> 1.5 m`) instead of clamping back to bind pose.
+- **Implemented fix:**
+  - **Receiver snap/teleport reset (`mp/src/sync/players.rs`, `mp/src/sync/players/pose.rs`, `mp/src/pose/{mod.rs,hooks.rs}`):**
+    - On any `PlayerState` teleport (`PushOutcome::Jumped`, with on-foot jump floor aligned to `correction_threshold_m`) OR live copy snap (`err_m > correction_threshold_m` or `Stuck` snap): immediately drop `PoseMode` to `TaskOnly` (`blend_weight = 0.0`, no `BlendingOut`), clear `PoseTrack` (`hist`, `assembled_bones`, `last_rx_at`), arm `awaiting_keyframe` + timestamp `snap_barrier` so pre-jump poses and post-jump non-keyframe deltas are rejected, and clear all cached skeleton/clothing state (`cache`, `skel_set`, `decoded_local_pose_scratch`, triple-buffered `PoseHookEngine` slot frames).
+    - Execute the shared `execute_copy_snap_warp` path in strict order: (1) unregister/release the `PoseHookEngine` slot (`in_flight == 0` + clear all 3 cached frames), (2) unfreeze physics & restore ragdoll/collision (`CopyPhysicsOverride::restore`), (3) warp via `teleport_entity` (`CPed::TeleportInner` `0x01CAAD90`, `bWarp = 1, bFlag6 = 1, bResetCamPortal = 1`) regardless of distance so world-space cloth simulation, IK, and physics restart at the destination, (4) apply post-warp velocity.
+    - Hold `TaskOnly` on the snap tick itself and re-enter `PoseDriven` only once fresh post-jump `KEYFRAME` samples arrive, using the normal 150 ms cross-fade ramp (`POSE_CROSSFADE_MS`).
+    - Emit a structured log line (`[players] snap reset copy ... reason=... err=... thresh=... actions=[...]`) naming every action taken.
+  - **Clothing reattach safety guard (`crates/gottwoapples-game/src/ped/pose.rs`, `mp/src/pose/hooks.rs`):**
+    - Added `live_clothing_rel_or_bind` (`MAX_LIVE_CLOTH_BONE_OFFSET_M = 1.5 m`): preserves normal draped clothing offsets (`<= 1.5 m`) verbatim, but falls back to `(q_bind_local, v_bind_local)` if a clothing bone's live offset is non-finite or stretched past `1.5 m`.
+  - **Sender side (`mp/src/sync/players.rs`, `mp/src/sync/players/track.rs`):**
+    - Detects local teleports (`is_local_teleport_jump` past `correction_threshold_m`), bypasses `SendCadence` immediately so peers receive the teleport `PlayerState` before post-jump poses, calls `pose_sender.reset_stream_baseline()`, clears cached local skeleton state, skips 1 settle tick so RAGE updates the post-warp skeleton, and transmits a fresh full `KEYFRAME` (never a delta against the pre-teleport pose).
+  - **Solo in-game repro (`mp/src/pose/mirror.rs`, `mp/src/config.rs`):**
+    - With `[debug] mirror_ped = true`, pressing **`End`** (`[debug] mirror_teleport_key = 0x23`, configurable; off LarpCity's `F5, F7–F10`) toggles the mirror copy between `1.5 m` right and `15 m` ahead through the exact same `execute_copy_snap_warp` + `TaskOnly` + cache/clothing-map reset + 150 ms fade-in path and logs `[POSE-MIRROR] snap reset copy ... actions=[...]`. Local player teleports while `mirror_ped = true` also route through this path.
+
 ### Phase 4: Vehicles (Enter/Exit + Seated Poses), Fingers & 8-Player Scale Polish (~2 days)
 - **Scope:**
   - Keep Pose Sync active during `EnteringVehicle` / `ExitingVehicle` with temporary copy-vs-vehicle no-collision and immediate exit detach when `ExitingVehicle` fires.
@@ -617,7 +637,8 @@ Every key below **already exists** in `config/rvas.json` (read-only; no schema b
 | **Skin Hook 2 (Base)** | `hooks.skin_mtx_callsite` / `_orig_target` | `0x04E3334B` / `0x04E333F0` | `grmMatrixSet::Update(SkinJob*)` (`skel = *(u64*)job`) |
 | **Skin Hook 3 (LOD)** | `hooks.skin_mtx_lod_callsite_1..2` / `_orig_target` | `0x033819EF`, `0x00446F31` / `0x0534DBA0` | MetaPed remapped LOD matrix upload |
 | **Skin Hook 4 (MP/DQ)** | `hooks.skin_mtx_mp_callsite_1..5` / `_orig_target` | `0x039E31E8`, `0x039E3254`, `0x003B1A18`, `0x003B1D47`, `0x0133A798` / `0x0534D620` | MetaPed drawable upload (`3x4` & Dual-Quaternion+Scale) |
-| **Root Placement** | `functions.set_entity_coords_heading_no_offset_h` | `0x01B74350` | Kinematic root update (`clear_tasks=0, bWarp=0` for `<= 20 m`) |
+| **Root Placement** | `functions.set_entity_coords_heading_no_offset_h` | `0x01B74350` | Kinematic root update (`clear_tasks=0, bWarp=0` for steady-state tracking) |
+| **Snap / Cloth Warp** | `functions.ped_teleport_inner` | `0x01CAAD90` | `CPed::TeleportInner` (`bWarp=1, bFlag6=1, bResetCamPortal=1`) used on copy snap/teleport after unfreezing physics so cloth & IK restart cleanly |
 | **Root / Physics** | `functions.set_entity_velocity_h` | `0x05DAA7E0` | Zero/match linear velocity while pose-driven |
 | **Root / Physics** | `functions.phys_freeze` / `phys_unfreeze` | `0x02FF4790` / `0x02FF4850` | Optional anti-gravity hold during airborne/climb pose frames |
 | **Collision / Ragdoll** | `functions.set_entity_collision` | `0x020833E0` | Temporary collision disable during close overlap / vehicle enter-exit |

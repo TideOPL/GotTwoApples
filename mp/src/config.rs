@@ -18,6 +18,8 @@ pub const DEFAULT_CHAT_KEY_VK: u32 = 0xDD;
 pub const DEFAULT_SKELETON_PROBE_KEY_VK: u32 = 0x24;
 /// Default debug key for cycling the Phase 1 mirror ped model (`VK_DELETE`, off LarpCity F5/F7-F10).
 pub const DEFAULT_MIRROR_MODEL_KEY_VK: u32 = 0x2E;
+/// Default debug key for teleporting the Phase 1 mirror ped 15 m away via the snap path (`VK_END`, off LarpCity F5/F7-F10).
+pub const DEFAULT_MIRROR_TELEPORT_KEY_VK: u32 = 0x23;
 /// Default debug key for dumping the local player's full skeleton JSON (`VK_INSERT`, off LarpCity F5/F7-F10).
 pub const DEFAULT_SKELETON_DUMP_KEY_VK: u32 = 0x2D;
 /// Default player display name.
@@ -198,6 +200,8 @@ pub struct MpConfig {
     pub skeleton_probe_key: u32,
     /// `[debug]` Virtual-key code to cycle the mirror ped's model live (default `Delete` / `0x2E`).
     pub mirror_model_key: u32,
+    /// `[debug]` Virtual-key code to teleport the mirror ped 15 m away via the snap path (default `End` / `0x23`).
+    pub mirror_teleport_key: u32,
     /// `[debug]` Virtual-key code to dump local player's full skeleton JSON (default `Insert` / `0x2D`).
     pub skeleton_dump_key: u32,
     /// `[debug]` Opt-in to legacy `DirectLocal` cross-model retargeting (default `false` = `RestNormalized`).
@@ -233,6 +237,7 @@ impl Default for MpConfig {
             mirror_model: String::new(),
             skeleton_probe_key: DEFAULT_SKELETON_PROBE_KEY_VK,
             mirror_model_key: DEFAULT_MIRROR_MODEL_KEY_VK,
+            mirror_teleport_key: DEFAULT_MIRROR_TELEPORT_KEY_VK,
             skeleton_dump_key: DEFAULT_SKELETON_DUMP_KEY_VK,
             pose_direct_local: false,
         }
@@ -396,6 +401,11 @@ impl MpConfig {
                         cfg.mirror_model_key = vk;
                     }
                 }
+                "mirror_teleport_key" | "mirror_tp_key" => {
+                    if let Some(vk) = parse_vk(val) {
+                        cfg.mirror_teleport_key = vk;
+                    }
+                }
                 "skeleton_dump_key" | "pose_dump_key" => {
                     if let Some(vk) = parse_vk(val) {
                         cfg.skeleton_dump_key = vk;
@@ -476,6 +486,11 @@ impl MpConfig {
             "mirror_model_key = 0x{:02X} ; {}\r\n",
             self.mirror_model_key,
             vk_display_name(self.mirror_model_key)
+        ));
+        out.push_str(&format!(
+            "mirror_teleport_key = 0x{:02X} ; {}\r\n",
+            self.mirror_teleport_key,
+            vk_display_name(self.mirror_teleport_key)
         ));
         out.push_str(&format!(
             "skeleton_dump_key = 0x{:02X} ; {}\r\n",
@@ -790,6 +805,7 @@ mod tests {
             mirror_model: "0x6b13b6b43f959856".into(),
             skeleton_probe_key: 0x21, // PageUp
             mirror_model_key: 0x22,   // PageDown
+            mirror_teleport_key: 0x24, // Home (default is End / 0x23)
             skeleton_dump_key: 0x23,  // End
             pose_direct_local: true,
         };

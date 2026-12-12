@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use gottwoapples_game::ped::{
     INFERRED_JUMP_MIN_VZ_MPS, LocalPedState, PedDiscreteState, RemotePedTarget, TakeoffEvent,
-    TakeoffKind, WirePlayerState, dist_3d, heading_delta_deg, hermite, lerp_heading_deg,
+    TakeoffKind, WirePlayerState, correction_threshold_m, dist_3d, heading_delta_deg, hermite,
+    lerp_heading_deg,
 };
 use gottwoapples_mp_proto::{
     DEFAULT_PLAYER_TICK_HZ, PlayerDiscreteState, PlayerState, pflag, seq_newer,
@@ -221,6 +222,10 @@ impl SendCadence {
         if is_takeoff_rising_edge(last_state, candidate) {
             return true;
         }
+        // Teleport rising edge: send immediately so peers see the jump before the post-jump pose keyframe.
+        if is_local_teleport_jump(last_state.pos, candidate.pos, candidate.vel) {
+            return true;
+        }
         elapsed >= self.active_interval && player_state_changed(last_state, candidate)
     }
 
@@ -392,6 +397,12 @@ impl PlayerTrack {
     #[inline]
     pub fn latest(&self) -> Option<&PlayerState> {
         self.hist.back().map(|(_, s)| s)
+    }
+
+    /// Returns the unwrapped sender timestamp (ms) of the newest accepted [`PlayerState`], if any.
+    #[inline]
+    pub fn latest_unwrapped_ts_ms(&self) -> Option<f64> {
+        self.hist.back().map(|(ts, _)| *ts)
     }
 
     /// Current adaptive playback delay behind estimated sender time (ms), clamped to
@@ -665,18 +676,30 @@ fn is_air_or_parkour(s: &PlayerState) -> bool {
         )
 }
 
+/// Returns `true` when a single-tick local position delta exceeds the on-foot snap threshold
+/// (`max(4.5 m, speed * 0.3 s)`), indicating a teleport (`/tp`, waypoint, or big warp).
+#[inline]
+pub fn is_local_teleport_jump(prev_pos: [f32; 3], next_pos: [f32; 3], vel: [f32; 3]) -> bool {
+    let thresh = correction_threshold_m(vec3_len(vel));
+    dist_3d(prev_pos, next_pos) > thresh
+}
+
 /// Returns `true` if the transition from `a` to `b` over `dt_s` cannot be explained by velocity
 /// (e.g. teleport / respawn / map jump) and should reset interpolation history.
 ///
 /// Jump, climb, vault, and airborne segments receive a wider floor so take-offs, ledge
 /// root motion, and normal air arcs are never misclassified as teleport discontinuities.
-fn is_position_jump(a: &PlayerState, b: &PlayerState, dt_s: f32) -> bool {
+pub fn is_position_jump(a: &PlayerState, b: &PlayerState, dt_s: f32) -> bool {
     let dt = dt_s.max(0.0);
     let avg_speed = ((vec3_len(a.vel) + vec3_len(b.vel)) * 0.5).min(150.0);
     let limit = if is_air_or_parkour(a) || is_air_or_parkour(b) {
         (avg_speed * dt * 2.5 + 8.0).max(20.0)
-    } else {
+    } else if a.in_vehicle() || b.in_vehicle() {
         (avg_speed * dt * 2.0 + 5.0).max(10.0)
+    } else {
+        // On-foot non-air: align teleport detection with the speed-scaled snap threshold
+        // (`max(4.5 m, speed * 0.3 s)`) while tolerating normal packet-loss bursts (`2 * v * dt + 3 m`).
+        (avg_speed * dt * 2.0 + 3.0).max(correction_threshold_m(avg_speed))
     };
     dist_3d(a.pos, b.pos) > limit
 }

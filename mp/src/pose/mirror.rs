@@ -35,20 +35,28 @@ use gottwoapples_game::ped::skeleton::{
 use gottwoapples_game::ped::{
     AiLockOptions, CopyHandle, CopySpawnOptions, EnqueueResult, InvincibilityMode,
     MetaPedItemQueue, MissingRvaLogOnce, OutfitApplyResult, PedContext, PedLooks, PedOrderTier,
-    SpawnError, apply_ped_outfit, check_item_rvas, clear_ped_tasks_pub, despawn_player_copy,
-    phys_freeze_entity, place_ped_kinematic_root, plan_dress, read_ped_looks,
-    read_ped_model_hash64, read_worn_items, release_all_model_requests, remove_ped_categories,
-    set_entity_collision, set_ped_can_ragdoll, spawn_player_copy, step_metaped_item_queue,
+    SpawnError, apply_ped_outfit, check_item_rvas, clear_ped_tasks_pub, correction_threshold_m,
+    despawn_player_copy, dist_3d, phys_freeze_entity, place_ped_kinematic_root, plan_dress,
+    read_ped_looks, read_ped_model_hash64, read_worn_items, release_all_model_requests,
+    remove_ped_categories, set_entity_collision, set_ped_can_ragdoll, spawn_player_copy,
+    step_metaped_item_queue,
 };
 use gottwoapples_game::rva::RvaTable;
 
 use crate::logger::LogHandle;
 use crate::pose::hooks::{PoseHookEngine, SkinMtxHitStats};
 use crate::pose::probe::SkeletonProbe;
+use crate::pose::{CopyPhysicsOverride, execute_copy_snap_warp};
 use crate::profiler::MpProfiler;
+use crate::sync::players::pose::{PoseModeController, PoseModeInput};
+use crate::sync::players::track::is_local_teleport_jump;
 
 /// Horizontal offset to the local player's right in metres.
 pub const MIRROR_RIGHT_OFFSET_M: f32 = 1.5;
+
+/// Distance in metres used by `[debug] mirror_teleport_key` (default `End`) to snap-teleport
+/// the mirror copy through the same snap/warp reset path as networked copies.
+pub const MIRROR_TELEPORT_OFFSET_M: f32 = 15.0;
 
 /// Copy slot index dedicated to the Phase 1 local mirror ped inside [`PoseHookEngine`].
 const MIRROR_COPY_SLOT: usize = 0;
@@ -103,6 +111,18 @@ pub fn compute_mirror_spawn_pos(local_pos: [f32; 3], local_heading_deg: f32) -> 
     [
         local_pos[0] + cs * MIRROR_RIGHT_OFFSET_M,
         local_pos[1] + sn * MIRROR_RIGHT_OFFSET_M,
+        local_pos[2],
+    ]
+}
+
+/// Computes the debug teleport target position `MIRROR_TELEPORT_OFFSET_M` (15 m) ahead of the
+/// local player along their facing direction so the teleported mirror copy stays in view.
+#[inline]
+pub fn compute_mirror_teleport_pos(local_pos: [f32; 3], local_heading_deg: f32) -> [f32; 3] {
+    let (sn, cs) = local_heading_deg.to_radians().sin_cos();
+    [
+        local_pos[0] - sn * MIRROR_TELEPORT_OFFSET_M,
+        local_pos[1] + cs * MIRROR_TELEPORT_OFFSET_M,
         local_pos[2],
     ]
 }
@@ -237,11 +257,19 @@ pub struct MirrorPedController {
     enabled: bool,
     cycle_key_vk: u32,
     cycle_key_was_down: bool,
+    teleport_key_vk: u32,
+    teleport_key_was_down: bool,
+    teleport_offset_active: bool,
     custom_ini_spec: Option<MirrorModelSpec>,
     active_spec: MirrorModelSpec,
     cycle_index: usize,
     cross_model_mode: RetargetMode,
     last_pose_path: ActivePosePath,
+    pose_mode: PoseModeController,
+    phys: CopyPhysicsOverride,
+    prev_local_pos: Option<[f32; 3]>,
+    post_snap_hold_ticks: u8,
+    last_tick_at: Instant,
 
     models: ModelRequestBook,
     copy: Option<CopyHandle>,
@@ -279,6 +307,7 @@ impl MirrorPedController {
         enabled: bool,
         mirror_model_raw: &str,
         cycle_key_vk: u32,
+        teleport_key_vk: u32,
         pose_direct_local: bool,
     ) -> Self {
         let initial_spec = MirrorModelSpec::parse(mirror_model_raw);
@@ -296,11 +325,19 @@ impl MirrorPedController {
             enabled,
             cycle_key_vk,
             cycle_key_was_down: false,
+            teleport_key_vk,
+            teleport_key_was_down: false,
+            teleport_offset_active: false,
             custom_ini_spec,
             active_spec: initial_spec,
             cycle_index: 0,
             cross_model_mode,
             last_pose_path: ActivePosePath::ExactSameModel,
+            pose_mode: PoseModeController::new(),
+            phys: CopyPhysicsOverride::default(),
+            prev_local_pos: None,
+            post_snap_hold_ticks: 0,
+            last_tick_at: now,
             models: ModelRequestBook::default(),
             copy: None,
             local_cache: None,
@@ -349,6 +386,10 @@ impl MirrorPedController {
         reason: &str,
     ) {
         engine.unregister_copy_slot(MIRROR_COPY_SLOT);
+        self.pose_mode.reset();
+        self.phys.clear_flags();
+        self.teleport_offset_active = false;
+        self.post_snap_hold_ticks = 0;
         self.copy_cache = None;
         self.copy_skel_set = PedSkeletonSet::default();
         self.clothing_map = ClothingBoneMap::default();
@@ -390,8 +431,14 @@ impl MirrorPedController {
         let t0 = Instant::now();
         self.tick_count = self.tick_count.wrapping_add(1);
         let now_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
+        let dt_ms = now
+            .saturating_duration_since(self.last_tick_at)
+            .as_secs_f32()
+            * 1000.0;
+        self.last_tick_at = now;
 
-        // 1. Poll live model-cycle debug key (default Delete / 0x2E).
+        // 1. Poll live model-cycle debug key (default Delete / 0x2E) and teleport repro key
+        //    (default End / 0x23).
         if self.cycle_key_vk != 0 {
             let down = crate::input::foreground_is_our_process()
                 && crate::input::key_down(self.cycle_key_vk as i32);
@@ -399,6 +446,26 @@ impl MirrorPedController {
                 self.cycle_mirror_model(ctx, local_ped, logger);
             }
             self.cycle_key_was_down = down;
+        }
+        let mut manual_teleport_requested = false;
+        if self.teleport_key_vk != 0 {
+            let down = crate::input::foreground_is_our_process()
+                && crate::input::key_down(self.teleport_key_vk as i32);
+            if down && !self.teleport_key_was_down {
+                self.teleport_offset_active = !self.teleport_offset_active;
+                manual_teleport_requested = true;
+                logger.important(format!(
+                    "[POSE-MIRROR] Teleport repro key 0x{:02X} ({}) pressed -> target={}",
+                    self.teleport_key_vk,
+                    crate::config::vk_display_name(self.teleport_key_vk),
+                    if self.teleport_offset_active {
+                        "15m_ahead"
+                    } else {
+                        "1.5m_right"
+                    },
+                ));
+            }
+            self.teleport_key_was_down = down;
         }
 
         // 2. Read local player transform, model hash, and crSkeleton*.
@@ -470,13 +537,23 @@ impl MirrorPedController {
             }
         }
 
-        let mirror_pos = compute_mirror_spawn_pos(local_pos, local_heading_deg);
+        let local_teleported = self
+            .prev_local_pos
+            .is_some_and(|prev| is_local_teleport_jump(prev, local_pos, [0.0; 3]));
+        self.prev_local_pos = Some(local_pos);
+
+        let mirror_pos = if self.teleport_offset_active {
+            compute_mirror_teleport_pos(local_pos, local_heading_deg)
+        } else {
+            compute_mirror_spawn_pos(local_pos, local_heading_deg)
+        };
 
         // 3. Ensure mirror copy is live AND has the desired model.
         let need_respawn = match self.copy.as_ref() {
             None => true,
             Some(c) => !c.is_live(ctx.ped_slab) || c.model_hash != desired_model,
         };
+        let mut just_spawned = false;
         if need_respawn {
             if self.copy.is_some() {
                 self.despawn_copy(gt, ctx, engine, logger, "model switch or despawned");
@@ -511,13 +588,15 @@ impl MirrorPedController {
                 now_ms,
             ) {
                 Ok(mut handle) => {
-                    // Lock mirror ped for clean 1:1 kinematic + skin_mtx pose playback.
+                    // Start cleanly in TaskOnly; the pose mode controller ramps into PoseDriven
+                    // over 150 ms and applies physics overrides consistently with networked copies.
                     if let Some(sh) = handle.ensure_script_handle(gt, ctx) {
                         clear_ped_tasks_pub(gt, ctx, sh);
                     }
-                    let _ = set_ped_can_ragdoll(gt, ctx, handle.entity, false);
-                    let _ = set_entity_collision(gt, ctx, handle.entity, false);
-                    let _ = phys_freeze_entity(gt, ctx, handle.entity);
+                    self.pose_mode.reset();
+                    self.phys.clear_flags();
+                    self.post_snap_hold_ticks = 0;
+                    just_spawned = true;
                     logger.important(format!(
                         "[POSE-MIRROR] Spawned mirror ped=0x{:X} ent_id={} model=0x{:016X} (spec='{}', outfit=0x{:X}) at [{:.2},{:.2},{:.2}] hdg={:.1}",
                         handle.entity,
@@ -566,7 +645,8 @@ impl MirrorPedController {
             }
         }
 
-        // 4. Drive mirror ped's root kinematically 1.5 m to the local player's right.
+        // 4. Detect snap / debug teleport (`End` key or > snap threshold) and run the exact same
+        //    snap-reset + `CPed::TeleportInner` warp path as networked copies (`players.rs`).
         let Some(ref mut copy) = self.copy else {
             self.record_timing(t0, profiler);
             return;
@@ -575,15 +655,96 @@ impl MirrorPedController {
         let copy_model = copy.model_hash;
         let copy_sh = copy.ensure_script_handle(gt, ctx);
         let copy_cur_pos = read_matrix_veh(copy_ped as usize, ctx.rvas).map(|t| t.pos);
-        let _ = place_ped_kinematic_root(
-            gt,
-            ctx,
-            copy_ped,
-            copy_sh,
-            copy_cur_pos,
-            mirror_pos,
-            local_heading_deg,
-        );
+        let err_m = copy_cur_pos.map_or(0.0, |c| dist_3d(c, mirror_pos));
+        let snap_thresh = correction_threshold_m(0.0);
+        let snap_reason: Option<&'static str> = if just_spawned {
+            None
+        } else if manual_teleport_requested {
+            Some("mirror_teleport_key")
+        } else if local_teleported {
+            Some("local_teleport")
+        } else if copy_cur_pos.is_some() && err_m > snap_thresh {
+            Some("distance_exceeded")
+        } else {
+            None
+        };
+        if let Some(reason) = snap_reason {
+            self.pose_mode.reset();
+            self.copy_cache = None;
+            self.copy_skel_set = PedSkeletonSet::default();
+            self.clothing_map = ClothingBoneMap::default();
+            self.clothing_map_dirty = true;
+            self.exact_pose_scratch = LocalPoseFrame::default();
+            self.copy_topo_gen = self.copy_topo_gen.wrapping_add(1).max(1);
+            self.post_snap_hold_ticks = 1;
+
+            let mut mirror_slot = Some(MIRROR_COPY_SLOT);
+            let warp_report = execute_copy_snap_warp(
+                gt,
+                ctx,
+                copy_ped,
+                copy_sh,
+                mirror_pos,
+                local_heading_deg,
+                [0.0; 3],
+                false,
+                Some(engine),
+                &mut mirror_slot,
+                false,
+                &mut self.phys,
+            );
+            logger.important(format!(
+                "[POSE-MIRROR] snap reset copy 0x{:X} reason={} err={:.2}m thresh={:.2}m dest=[{:.2},{:.2},{:.2}] actions=[mode->TaskOnly,cache_cleared,clothing_map_cleared,{}]",
+                copy_ped,
+                reason,
+                err_m,
+                snap_thresh,
+                mirror_pos[0],
+                mirror_pos[1],
+                mirror_pos[2],
+                warp_report.format_actions(),
+            ));
+            self.record_timing(t0, profiler);
+            return;
+        }
+
+        // Advance `PoseModeController`: hold `TaskOnly` for one settle tick after a snap warp so
+        // RAGE updates the post-warp skeleton/cloth, then ramp smoothly over the normal 150 ms
+        // fade-in into `PoseDriven`.
+        let has_valid_pose = self.post_snap_hold_ticks == 0;
+        if self.post_snap_hold_ticks > 0 {
+            self.post_snap_hold_ticks -= 1;
+        }
+        let pose_step = self.pose_mode.step(PoseModeInput {
+            pose_sync_enabled: true,
+            vehicle_blocked: false,
+            remote_is_dead: false,
+            has_valid_pose,
+            pose_age_ms: has_valid_pose.then_some(0.0),
+            dt_ms: dt_ms.clamp(0.0, 100.0),
+        });
+        if pose_step.use_kinematic_root() {
+            if !self.phys.ragdoll_disabled && set_ped_can_ragdoll(gt, ctx, copy_ped, false) {
+                self.phys.ragdoll_disabled = true;
+            }
+            if !self.phys.collision_disabled && set_entity_collision(gt, ctx, copy_ped, false) {
+                self.phys.collision_disabled = true;
+            }
+            if !self.phys.phys_frozen && phys_freeze_entity(gt, ctx, copy_ped) {
+                self.phys.phys_frozen = true;
+            }
+            let _ = place_ped_kinematic_root(
+                gt,
+                ctx,
+                copy_ped,
+                copy_sh,
+                copy_cur_pos,
+                mirror_pos,
+                local_heading_deg,
+            );
+        } else {
+            engine.unregister_copy_slot(MIRROR_COPY_SLOT);
+        }
 
         // 4b. Sync player's MetaPed outfit & additive worn items onto the mirror copy.
         self.step_mirror_looks(gt, ctx, copy_ped, copy_model, local_model, engine, logger, now);
@@ -726,72 +887,76 @@ impl MirrorPedController {
                 return;
             }
 
-            // Keep all copy-ped crSkeleton* aliases registered (`anim_skel` + `CPed::GetSkeleton()`
-            // / `fragInst` cloth uploaders) along with `part0` for unmatched diagnostics.
-            engine.set_slot_skels(
-                MIRROR_COPY_SLOT,
-                copy_skel_set.as_slice(),
-                copy_cache.header.part0,
-            );
-
-            let root_tilt = entity_tilt_quat(local_tf.right, local_tf.forward, local_tf.up);
-            let same_model = local_cache.header.part0 == copy_cache.header.part0
-                || part0_skeletons_match(&local_cache.bind, &copy_cache.bind);
-
-            if same_model {
-                self.last_pose_path = ActivePosePath::ExactSameModel;
-                let populated = read_all_object_transforms_fast(
-                    &local_cache.header,
-                    &mut self.local_obj_scratch,
-                    &mut self.local_valid_scratch,
+            if pose_step.is_pose_active() {
+                // Keep all copy-ped crSkeleton* aliases registered (`anim_skel` + `CPed::GetSkeleton()`
+                // / `fragInst` cloth uploaders) along with `part0` for unmatched diagnostics.
+                engine.set_slot_skels(
+                    MIRROR_COPY_SLOT,
+                    copy_skel_set.as_slice(),
+                    copy_cache.header.part0,
                 );
-                if populated >= 12
-                    && capture_exact_local_pose_for_dst_into(
-                        &local_cache.bind,
-                        &copy_cache.bind,
-                        Some(&self.clothing_map),
-                        &self.local_obj_scratch,
-                        &self.local_valid_scratch,
-                        root_tilt,
-                        &mut self.exact_pose_scratch,
-                    )
-                {
-                    engine.publish_exact_local_pose(
-                        MIRROR_COPY_SLOT,
-                        copy_ped,
-                        copy_cache.header.skel,
-                        self.copy_topo_gen,
-                        &copy_cache.bind,
-                        &self.exact_pose_scratch,
-                        1.0,
+
+                let root_tilt = entity_tilt_quat(local_tf.right, local_tf.forward, local_tf.up);
+                let same_model = local_cache.header.part0 == copy_cache.header.part0
+                    || part0_skeletons_match(&local_cache.bind, &copy_cache.bind);
+
+                if same_model {
+                    self.last_pose_path = ActivePosePath::ExactSameModel;
+                    let populated = read_all_object_transforms_fast(
+                        &local_cache.header,
+                        &mut self.local_obj_scratch,
+                        &mut self.local_valid_scratch,
                     );
+                    if populated >= 12
+                        && capture_exact_local_pose_for_dst_into(
+                            &local_cache.bind,
+                            &copy_cache.bind,
+                            Some(&self.clothing_map),
+                            &self.local_obj_scratch,
+                            &self.local_valid_scratch,
+                            root_tilt,
+                            &mut self.exact_pose_scratch,
+                        )
+                    {
+                        engine.publish_exact_local_pose(
+                            MIRROR_COPY_SLOT,
+                            copy_ped,
+                            copy_cache.header.skel,
+                            self.copy_topo_gen,
+                            &copy_cache.bind,
+                            &self.exact_pose_scratch,
+                            pose_step.blend_weight,
+                        );
+                    }
+                } else {
+                    self.last_pose_path = ActivePosePath::CrossModel(self.cross_model_mode);
+                    let populated = read_canonical_object_transforms(
+                        &local_cache.header,
+                        &local_cache.bind,
+                        &mut self.local_obj_scratch,
+                    );
+                    if populated >= 12
+                        && let Some(canonical) = capture_canonical_pose(
+                            &local_cache.bind,
+                            &self.local_obj_scratch,
+                            root_tilt,
+                            self.cross_model_mode,
+                        )
+                    {
+                        let recon = reconstruct_canonical_rotations(&canonical, &copy_cache.bind);
+                        engine.publish_copy_pose(
+                            MIRROR_COPY_SLOT,
+                            copy_ped,
+                            copy_cache.header.skel,
+                            self.copy_topo_gen,
+                            &copy_cache.bind,
+                            recon,
+                            pose_step.blend_weight,
+                        );
+                    }
                 }
             } else {
-                self.last_pose_path = ActivePosePath::CrossModel(self.cross_model_mode);
-                let populated = read_canonical_object_transforms(
-                    &local_cache.header,
-                    &local_cache.bind,
-                    &mut self.local_obj_scratch,
-                );
-                if populated >= 12
-                    && let Some(canonical) = capture_canonical_pose(
-                        &local_cache.bind,
-                        &self.local_obj_scratch,
-                        root_tilt,
-                        self.cross_model_mode,
-                    )
-                {
-                    let recon = reconstruct_canonical_rotations(&canonical, &copy_cache.bind);
-                    engine.publish_copy_pose(
-                        MIRROR_COPY_SLOT,
-                        copy_ped,
-                        copy_cache.header.skel,
-                        self.copy_topo_gen,
-                        &copy_cache.bind,
-                        recon,
-                        1.0,
-                    );
-                }
+                engine.unregister_copy_slot(MIRROR_COPY_SLOT);
             }
             (copy_cache.header, copy_cache.bind.mapped_core_count)
         };
@@ -1157,5 +1322,26 @@ mod tests {
         let m90 = compute_mirror_spawn_pos(pos, 90.0);
         assert!((m90[0] - pos[0]).abs() < 1e-4);
         assert!((m90[1] - (pos[1] + MIRROR_RIGHT_OFFSET_M)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mirror_teleport_pos_is_15m_ahead_and_exceeds_snap_threshold() {
+        let pos = [-2348.95f32, -5535.43, 7.0];
+
+        // Heading 0 deg (facing +Y): 15 m ahead is +Y.
+        let tp0 = compute_mirror_teleport_pos(pos, 0.0);
+        assert!((tp0[0] - pos[0]).abs() < 1e-4);
+        assert!((tp0[1] - (pos[1] + MIRROR_TELEPORT_OFFSET_M)).abs() < 1e-4);
+        assert!((tp0[2] - pos[2]).abs() < 1e-4);
+        assert!((dist_3d(pos, tp0) - MIRROR_TELEPORT_OFFSET_M).abs() < 1e-3);
+
+        // Heading 90 deg (facing -X): 15 m ahead is -X.
+        let tp90 = compute_mirror_teleport_pos(pos, 90.0);
+        assert!((tp90[0] - (pos[0] - MIRROR_TELEPORT_OFFSET_M)).abs() < 1e-4);
+        assert!((tp90[1] - pos[1]).abs() < 1e-4);
+
+        // Toggling between default 1.5 m right and 15 m ahead always crosses the snap threshold.
+        let spawn0 = compute_mirror_spawn_pos(pos, 0.0);
+        assert!(dist_3d(spawn0, tp0) > correction_threshold_m(0.0));
     }
 }

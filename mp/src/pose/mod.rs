@@ -15,9 +15,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use gottwoapples_game::entity::GameThread;
+use gottwoapples_game::entity::{
+    GameThread, ScriptHandle, set_velocity_with_handle, teleport_entity,
+};
 use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
-use gottwoapples_game::ped::PedContext;
+use gottwoapples_game::ped::{
+    PedContext, phys_unfreeze_entity, set_entity_collision, set_ped_can_ragdoll,
+};
 use gottwoapples_game::pools::WorldPools;
 use gottwoapples_game::rva::RvaTable;
 use gottwoapples_hookhub::{
@@ -166,6 +170,186 @@ pub fn shutdown_shared_pose_hooks() {
     }
 }
 
+/// Tracks physics/ragdoll/collision overrides applied while a copy ped is pose-driven,
+/// shared between networked remote copies (`players.rs`) and the local mirror ped (`mirror.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyPhysicsOverride {
+    pub phys_frozen: bool,
+    pub ragdoll_disabled: bool,
+    pub collision_disabled: bool,
+}
+
+impl CopyPhysicsOverride {
+    /// Returns `true` when any pose-driven physics/ragdoll/collision override is active.
+    #[inline]
+    pub const fn any_active(&self) -> bool {
+        self.phys_frozen || self.ragdoll_disabled || self.collision_disabled
+    }
+
+    /// Clears local tracking flags without invoking game natives (used on despawn/headless teardown).
+    #[inline]
+    pub fn clear_flags(&mut self) {
+        self.phys_frozen = false;
+        self.ragdoll_disabled = false;
+        self.collision_disabled = false;
+    }
+
+    /// Restores every active physics/ragdoll/collision override on `entity` on the game thread.
+    /// Returns `(phys_unfrozen, ragdoll_restored, collision_restored)`.
+    pub fn restore(
+        &mut self,
+        entity: u64,
+        hidden_for_vehicle: bool,
+        gt: &GameThread,
+        ped_ctx: &PedContext<'_>,
+    ) -> (bool, bool, bool) {
+        if entity == 0 {
+            self.clear_flags();
+            return (false, false, false);
+        }
+        let mut unfrozen = false;
+        let mut ragdoll_restored = false;
+        let mut collision_restored = false;
+        if self.phys_frozen {
+            if !hidden_for_vehicle {
+                unfrozen = phys_unfreeze_entity(gt, ped_ctx, entity);
+            }
+            self.phys_frozen = false;
+        }
+        if self.ragdoll_disabled {
+            ragdoll_restored = set_ped_can_ragdoll(gt, ped_ctx, entity, true);
+            self.ragdoll_disabled = false;
+        }
+        if self.collision_disabled {
+            if !hidden_for_vehicle {
+                collision_restored = set_entity_collision(gt, ped_ctx, entity, true);
+            }
+            self.collision_disabled = false;
+        }
+        (unfrozen, ragdoll_restored, collision_restored)
+    }
+}
+
+/// Summary of actions executed by [`execute_copy_snap_warp`], formatted into the snap-reset log line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopySnapWarpReport {
+    pub slot_unregistered: bool,
+    pub phys_unfrozen: bool,
+    pub ragdoll_restored: bool,
+    pub collision_restored: bool,
+    pub warped_entity: bool,
+    pub vel_applied: bool,
+}
+
+impl CopySnapWarpReport {
+    /// Formats a concise comma-separated summary of the concrete actions executed.
+    pub fn format_actions(&self) -> String {
+        let mut parts: Vec<&'static str> = Vec::with_capacity(6);
+        if self.slot_unregistered {
+            parts.push("slot_unregistered");
+        }
+        if self.phys_unfrozen {
+            parts.push("phys_unfrozen");
+        }
+        if self.ragdoll_restored {
+            parts.push("ragdoll_restored");
+        }
+        if self.collision_restored {
+            parts.push("collision_restored");
+        }
+        if self.warped_entity {
+            parts.push("warp_teleport_inner");
+        }
+        if self.vel_applied {
+            parts.push("vel_applied");
+        }
+        if parts.is_empty() {
+            "none".into()
+        } else {
+            parts.join(",")
+        }
+    }
+}
+
+/// Shared copy snap-reset + game-native ped warp path used by BOTH networked remote copies
+/// (`players.rs`) and the local debug mirror ped (`mirror.rs`).
+///
+/// Order of operations is strict so world-space cloth simulation, physics capsule, and skeleton
+/// restart cleanly at `target_pos`:
+/// 1. Unregister/release the copy's `PoseHookEngine` slot (drains `in_flight == 0` and clears
+///    triple-buffered cached frames) so no skinning worker touches `obj_base` during the warp.
+/// 2. Restore physics (`phys_unfreeze_entity`, `set_ped_can_ragdoll(true)`,
+///    `set_entity_collision(true)`) BEFORE warping so `CPed::TeleportInner` resets an active,
+///    unfrozen physics and cloth instance.
+/// 3. Warp the copy via `teleport_entity` (`CPed::TeleportInner` `0x01CAAD90` with `bWarp=1,
+///    bFlag6=1, bResetCamPortal=1`) regardless of jump distance, restarting cloth & IK cleanly.
+/// 4. Set post-warp linear velocity (`post_vel`) via `set_velocity_with_handle`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_copy_snap_warp(
+    gt: &GameThread,
+    ped_ctx: &PedContext<'_>,
+    entity: u64,
+    handle: Option<ScriptHandle>,
+    target_pos: [f32; 3],
+    target_heading_deg: f32,
+    post_vel: [f32; 3],
+    hidden_for_vehicle: bool,
+    engine: Option<&PoseHookEngine>,
+    slot: &mut Option<usize>,
+    release_network_slot: bool,
+    phys: &mut CopyPhysicsOverride,
+) -> CopySnapWarpReport {
+    let mut report = CopySnapWarpReport::default();
+
+    // 1. Stop skinning overwrites & clear cached triple-buffered frames BEFORE touching physics/pos.
+    if let Some(slot_idx) = if release_network_slot {
+        slot.take()
+    } else {
+        *slot
+    } && let Some(eng) = engine
+    {
+        if release_network_slot {
+            eng.release_network_slot(slot_idx);
+        } else {
+            eng.unregister_copy_slot(slot_idx);
+        }
+        report.slot_unregistered = true;
+    }
+
+    // 2. Unfreeze physics & restore ragdoll/collision BEFORE `CPed::TeleportInner`.
+    let (unfrozen, ragdoll_restored, collision_restored) =
+        phys.restore(entity, hidden_for_vehicle, gt, ped_ctx);
+    report.phys_unfrozen = unfrozen;
+    report.ragdoll_restored = ragdoll_restored;
+    report.collision_restored = collision_restored;
+
+    // 3. Always use the game's own ped warp path (`CPed::TeleportInner`, `bWarp=1, 1, 1`)
+    //    so cloth vertices, IK anchors, and physics restart at `target_pos`.
+    if (entity as usize) >= USER_MIN_ADDR
+        && target_pos.iter().all(|v| v.is_finite() && v.abs() < 32_768.0)
+        && target_heading_deg.is_finite()
+    {
+        let (sn, cs) = target_heading_deg.to_radians().sin_cos();
+        report.warped_entity = teleport_entity(
+            gt,
+            ped_ctx.ped_slab,
+            ped_ctx.base,
+            ped_ctx.rvas,
+            entity,
+            target_pos,
+            Some(([cs, sn, 0.0], [-sn, cs, 0.0])),
+            false,
+        );
+    }
+
+    // 4. Apply clean post-warp velocity.
+    if let Some(h) = handle.filter(|h| h.is_valid()) {
+        report.vel_applied = set_velocity_with_handle(gt, ped_ctx.base, ped_ctx.rvas, h, post_vel);
+    }
+
+    report
+}
+
 /// Configuration slice extracted from [`MpConfig`] for the Phase 0/1 pose debug runtime.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PoseDebugConfig {
@@ -174,6 +358,7 @@ pub struct PoseDebugConfig {
     pub mirror_model: String,
     pub skeleton_probe_key: u32,
     pub mirror_model_key: u32,
+    pub mirror_teleport_key: u32,
     pub skeleton_dump_key: u32,
     pub pose_direct_local: bool,
 }
@@ -186,6 +371,7 @@ impl PoseDebugConfig {
             mirror_model: cfg.mirror_model.clone(),
             skeleton_probe_key: cfg.skeleton_probe_key,
             mirror_model_key: cfg.mirror_model_key,
+            mirror_teleport_key: cfg.mirror_teleport_key,
             skeleton_dump_key: cfg.skeleton_dump_key,
             pose_direct_local: cfg.pose_direct_local,
         }
@@ -400,6 +586,7 @@ impl PoseDebugRuntime {
                     cfg.mirror_ped,
                     &cfg.mirror_model,
                     cfg.mirror_model_key,
+                    cfg.mirror_teleport_key,
                     cfg.pose_direct_local,
                 ),
                 dumper: SkeletonDumper::new(cfg.skeleton_dump_key, dump_dir),

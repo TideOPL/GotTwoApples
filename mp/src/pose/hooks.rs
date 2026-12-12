@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use gottwoapples_game::mem::{USER_MIN_ADDR, veh_read};
 use gottwoapples_game::ped::pose::{
     BoneTransform, LocalPoseFrame, MAX_SKELETON_BONES, PALETTE_LEN, QUAT_IDENTITY, Quat,
-    ReconstructedCanonical, RetargetMode, SkeletonBindModel, TopoBoneEntry, Vec3, quat_conj,
-    quat_mul, quat_nlerp, quat_normalize, quat_rot, quat_rot_inv, vec3_add, vec3_lerp, vec3_sub,
+    ReconstructedCanonical, RetargetMode, SkeletonBindModel, TopoBoneEntry, Vec3,
+    live_clothing_rel_or_bind, quat_conj, quat_mul, quat_nlerp, quat_normalize, quat_rot,
+    quat_rot_inv, vec3_add, vec3_lerp, vec3_sub,
 };
 use gottwoapples_game::ped::rvas::resolve_rva;
 use gottwoapples_game::ped::skeleton::{
@@ -813,6 +814,22 @@ impl PoseHookEngine {
                 std::thread::yield_now();
             }
         }
+        // Clear all cached triple-buffered pose frames & topology entries so no stale pre-snap
+        // pose or clothing offset can ever survive across a teleport, despawn, or outfit change.
+        slot.acquire_spin();
+        // SAFETY: `slot.active == false`, `in_flight == 0`, and `skel_spin` is held exclusively.
+        unsafe {
+            for f in &slot.frames {
+                let dst = &mut *f.get();
+                dst.topo_gen = 0;
+                dst.expected_part0_bones = 0;
+                dst.blend_weight = 0.0;
+                dst.recon = ReconstructedCanonical::default();
+                dst.exact = LocalPoseFrame::default();
+                dst.entries.clear();
+            }
+        }
+        slot.release_spin();
     }
 
     /// Unregisters all copy slots and disables local capture (used on shutdown).
@@ -1203,12 +1220,25 @@ impl PoseHookEngine {
                         } else if has_parent {
                             let pi = pe as usize;
                             // Unmatched bone (including unmatched MetaPed clothing parts):
-                            // rigid-follow of the parent/attach bone's LIVE pose (not bind).
-                            let copy_lq = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
-                            let copy_lp = quat_rot_inv(
-                                scratch.orig_q[pi],
-                                vec3_sub(op, scratch.orig_pos[pi]),
-                            );
+                            // rigid-follow of the parent/attach bone's LIVE pose, with bind
+                            // fallback if live cloth offset is exploded (> MAX_LIVE_CLOTH_BONE_OFFSET_M).
+                            let (copy_lq, copy_lp) = if entry.is_clothing {
+                                live_clothing_rel_or_bind(
+                                    &entry,
+                                    scratch.orig_q[pi],
+                                    scratch.orig_pos[pi],
+                                    oq,
+                                    op,
+                                )
+                            } else {
+                                (
+                                    quat_mul(quat_conj(scratch.orig_q[pi]), oq),
+                                    quat_rot_inv(
+                                        scratch.orig_q[pi],
+                                        vec3_sub(op, scratch.orig_pos[pi]),
+                                    ),
+                                )
+                            };
                             (
                                 quat_normalize(quat_mul(scratch.new_q[pi], copy_lq)),
                                 vec3_add(
@@ -1255,13 +1285,15 @@ impl PoseHookEngine {
                         let pi = pe as usize;
                         let (q_rel, v_rel) = if entry.is_clothing {
                             // Unmatched clothing sub-skeleton bone: rigid-follow of the attach
-                            // bone's LIVE pose (never freeze cloth at bind pose).
-                            let live_q = quat_mul(quat_conj(scratch.orig_q[pi]), oq);
-                            let live_v = quat_rot_inv(
+                            // bone's LIVE pose (never freeze cloth at bind pose), with bind
+                            // fallback if live cloth offset is exploded across a teleport.
+                            live_clothing_rel_or_bind(
+                                &entry,
                                 scratch.orig_q[pi],
-                                vec3_sub(op, scratch.orig_pos[pi]),
-                            );
-                            (live_q, live_v)
+                                scratch.orig_pos[pi],
+                                oq,
+                                op,
+                            )
                         } else if frame.recon.mode == RetargetMode::RestNormalized
                             && entry.has_valid_bind
                         {
@@ -2422,5 +2454,52 @@ mod tests {
         }
         engine.end_pose_overwrite(tok_c);
         engine.unregister_copy_slot(0);
+    }
+
+    #[test]
+    fn unregister_copy_slot_clears_cached_frames_on_snap() {
+        use gottwoapples_game::ped::pose::{capture_exact_local_pose, fk_from_local_trs};
+
+        let _veh = VehGuard::install().expect("install VEH");
+
+        let part0_bones = 12usize;
+        let parents: Vec<i16> = vec![-1, 0, 1, 2, 3, 2, 5, 2, 7, 1, 9, 1];
+        let rest_lq = vec![QUAT_IDENTITY; part0_bones];
+        let rest_lp: Vec<Vec3> = (0..part0_bones)
+            .map(|i| [0.0, 0.0, i as f32 * 0.1])
+            .collect();
+        let rest_obj = fk_from_local_trs(&parents, &rest_lq, &rest_lp);
+
+        let mut pal = [-1i16; PALETTE_LEN];
+        pal[PALETTE_IDX_ROOT] = 0;
+        pal[PALETTE_IDX_PELVIS] = 1;
+        pal[2] = 2;
+        let bind = SkeletonBindModel::build_with_part0(
+            part0_bones,
+            parents,
+            rest_obj.iter().map(|t| t.quat).collect(),
+            rest_obj.iter().map(|t| t.pos).collect(),
+            pal,
+        );
+        let src_valid = vec![true; part0_bones];
+        let exact = capture_exact_local_pose(&bind, &rest_obj, &src_valid, QUAT_IDENTITY)
+            .expect("exact pose");
+
+        let engine = PoseHookEngine::new();
+        let fake_skel = 0x0000_7FF0_0001_0000u64;
+        engine.publish_exact_local_pose(0, 0x1111_2222, fake_skel, 42, &bind, &exact, 1.0);
+        assert!(engine.slots[0].active.load(Ordering::Acquire));
+
+        engine.unregister_copy_slot(0);
+        assert!(!engine.slots[0].active.load(Ordering::Acquire));
+        assert_eq!(engine.slots[0].skel.load(Ordering::Acquire), 0);
+        for i in 0..3 {
+            // SAFETY: slot 0 is unregistered and no workers are in flight.
+            let frame = unsafe { &*engine.slots[0].frames[i].get() };
+            assert_eq!(frame.topo_gen, 0);
+            assert_eq!(frame.expected_part0_bones, 0);
+            assert_eq!(frame.blend_weight, 0.0);
+            assert!(frame.entries.is_empty());
+        }
     }
 }

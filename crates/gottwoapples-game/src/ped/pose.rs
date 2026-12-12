@@ -2022,6 +2022,36 @@ pub fn capture_exact_local_pose(
         .then_some(frame)
 }
 
+/// Maximum sane parent-to-child live offset (m) for a MetaPed clothing sub-skeleton bone during
+/// LIVE-relative reattach. Real draped clothing bones sit within ~0.01..0.5 m of their parent;
+/// larger offsets indicate un-reset world-space cloth lag (e.g. across a teleport) and fall back
+/// cleanly to the bone's bind-local offset instead of stretching across the ground.
+pub const MAX_LIVE_CLOTH_BONE_OFFSET_M: f32 = 1.5;
+
+/// Computes the parent-relative `(q_rel, v_rel)` transform for a clothing sub-skeleton bone from
+/// its live `orig` pose, falling back to `(entry.q_bind_local, entry.v_bind_local)` (or zero
+/// offset if bind data is unavailable) whenever the live offset is non-finite or exceeds
+/// [`MAX_LIVE_CLOTH_BONE_OFFSET_M`].
+#[inline]
+pub fn live_clothing_rel_or_bind(
+    entry: &TopoBoneEntry,
+    parent_orig_q: Quat,
+    parent_orig_pos: Vec3,
+    bone_orig_q: Quat,
+    bone_orig_pos: Vec3,
+) -> (Quat, Vec3) {
+    let live_v = quat_rot_inv(parent_orig_q, vec3_sub(bone_orig_pos, parent_orig_pos));
+    let v_len = vec3_len(live_v);
+    if !v_len.is_finite() || v_len > MAX_LIVE_CLOTH_BONE_OFFSET_M {
+        if entry.has_valid_bind {
+            return (entry.q_bind_local, entry.v_bind_local);
+        }
+        return (QUAT_IDENTITY, [0.0; 3]);
+    }
+    let live_q = quat_mul(quat_conj(parent_orig_q), bone_orig_q);
+    (live_q, live_v)
+}
+
 /// Applies a [`LocalPoseFrame`] onto a same-model receiver's live object-space bone buffer
 /// (`orig_bones`) using the verified RAGE FK convention:
 /// - Writes source local rotations for every matched `part0` bone.
@@ -2131,9 +2161,16 @@ pub fn apply_exact_local_pose_pure(
             let pi = pe as usize;
             // Unmatched bone (including unmatched MetaPed clothing parts): rigid-follow of the
             // parent/attach bone's LIVE pose (`obj_parent_new * inv(obj_parent_live) * obj_live`),
-            // preserving live cloth drape/offsets instead of freezing at bind pose.
-            let copy_lq = quat_mul(quat_conj(orig_q[pi]), oq);
-            let copy_lp = quat_rot_inv(orig_q[pi], vec3_sub(op, orig_pos[pi]));
+            // preserving live cloth drape/offsets instead of freezing at bind pose, while
+            // guarding against exploded cloth offsets (> MAX_LIVE_CLOTH_BONE_OFFSET_M).
+            let (copy_lq, copy_lp) = if entry.is_clothing {
+                live_clothing_rel_or_bind(entry, orig_q[pi], orig_pos[pi], oq, op)
+            } else {
+                (
+                    quat_mul(quat_conj(orig_q[pi]), oq),
+                    quat_rot_inv(orig_q[pi], vec3_sub(op, orig_pos[pi])),
+                )
+            };
             (
                 quat_normalize(quat_mul(new_q[pi], copy_lq)),
                 vec3_add(new_pos[pi], quat_rot(new_q[pi], copy_lp)),
@@ -2512,11 +2549,9 @@ pub fn apply_reconstructed_pose_pure(
             let pi = pe as usize;
             let (q_rel, v_rel) = if entry.is_clothing {
                 // Unmatched clothing sub-skeleton bone: rigid-follow of the parent/attach bone's
-                // LIVE pose (`obj_parent_new * inv(obj_parent_live) * obj_clothing_live`), never
-                // freezing cloth to bind pose.
-                let live_q = quat_mul(quat_conj(orig_q[pi]), oq);
-                let live_v = quat_rot_inv(orig_q[pi], vec3_sub(op, orig_pos[pi]));
-                (live_q, live_v)
+                // LIVE pose (`obj_parent_new * inv(obj_parent_live) * obj_clothing_live`), with
+                // bind fallback if live cloth offset is exploded across a teleport.
+                live_clothing_rel_or_bind(entry, orig_q[pi], orig_pos[pi], oq, op)
             } else if recon.mode == RetargetMode::RestNormalized && entry.has_valid_bind {
                 // Extra/unmapped intermediate part0 bone: identity delta from bind pose
                 // (`new_q = new_q[p] * q_bind_local`), preserving live scaled bone offset `v_rel`.
@@ -3707,5 +3742,83 @@ mod tests {
         assert_eq!(cmap_bad_chain.copied_clothing_bones, 0);
         assert_eq!(cmap_bad_chain.dst_to_src[16], -1);
         assert_eq!(cmap_bad_chain.dst_to_src[17], -1);
+    }
+
+    #[test]
+    fn live_clothing_rel_falls_back_to_bind_when_exploded_across_teleport() {
+        // Build a simple 12-bone part0 + 1 clothing bone (12, attached to bone 2) skeleton.
+        let part0 = 12usize;
+        let parents = vec![-1i16, 0, 1, 2, 3, 2, 5, 2, 7, 1, 9, 1, 2];
+        let rest_lq = vec![QUAT_IDENTITY; 13];
+        let rest_lp: Vec<Vec3> = (0..13)
+            .map(|i| match i {
+                0 => [0.0, 0.0, 0.0],
+                1 => [0.0, 0.0, 0.96],
+                2 => [0.0, 0.0, 0.14],
+                12 => [0.0, 0.12, -0.05], // bind clothing offset
+                _ => [0.0, 0.0, 0.10],
+            })
+            .collect();
+        let rest_obj = fk_from_local_trs(&parents, &rest_lq, &rest_lp);
+
+        let mut pal = [-1i16; PALETTE_LEN];
+        pal[PALETTE_IDX_ROOT] = 0;
+        pal[PALETTE_IDX_PELVIS] = 1;
+        pal[2] = 2;
+        let bind = SkeletonBindModel::build_with_part0(
+            part0,
+            parents,
+            rest_obj.iter().map(|t| t.quat).collect(),
+            rest_obj.iter().map(|t| t.pos).collect(),
+            pal,
+        );
+        let cloth_entry = bind
+            .full_topo_entries
+            .iter()
+            .find(|e| e.bone_idx == 12)
+            .expect("clothing topo entry");
+        assert!(cloth_entry.is_clothing);
+        assert!(cloth_entry.has_valid_bind);
+
+        // 1. Normal draped offset (~0.25 m <= MAX_LIVE_CLOTH_BONE_OFFSET_M): preserved verbatim.
+        let drape_q = quat_from_axis_angle([1.0, 0.0, 0.0], 0.4);
+        let drape_p = vec3_add(rest_obj[2].pos, [0.05, 0.22, -0.10]);
+        let (got_q, got_v) = live_clothing_rel_or_bind(
+            cloth_entry,
+            rest_obj[2].quat,
+            rest_obj[2].pos,
+            drape_q,
+            drape_p,
+        );
+        assert!(quat_angle_deg(got_q, drape_q) < 0.05);
+        assert!(vec3_dist(got_v, [0.05, 0.22, -0.10]) < 1e-4);
+
+        // 2. Stretched post-teleport offset (15 m away > MAX_LIVE_CLOTH_BONE_OFFSET_M):
+        //    must fall back to bind-local offset so the coat never stretches across the map!
+        let stretched_p = vec3_add(rest_obj[2].pos, [15.0, 0.0, -0.5]);
+        let (fb_q, fb_v) = live_clothing_rel_or_bind(
+            cloth_entry,
+            rest_obj[2].quat,
+            rest_obj[2].pos,
+            drape_q,
+            stretched_p,
+        );
+        assert!(quat_angle_deg(fb_q, cloth_entry.q_bind_local) < 0.05);
+        assert!(vec3_dist(fb_v, cloth_entry.v_bind_local) < 1e-4);
+
+        // 3. End-to-end pure applier (`apply_exact_local_pose_pure`): stretched copy clothing
+        //    snaps back to bind-relative position under overridden parent rather than 15 m away.
+        let mut stretched_live = rest_obj.clone();
+        stretched_live[12].pos = stretched_p;
+        let src_valid = vec![true; part0];
+        let frame = capture_exact_local_pose(&bind, &rest_obj[..part0], &src_valid, QUAT_IDENTITY)
+            .expect("capture exact");
+        let applied = apply_exact_local_pose_pure(&bind, &frame, &stretched_live, 1.0);
+        let dist_from_attach = vec3_dist(applied[12].pos, applied[2].pos);
+        assert!(
+            dist_from_attach < MAX_LIVE_CLOTH_BONE_OFFSET_M,
+            "cloth bone remained stretched at {dist_from_attach:.2}m!"
+        );
+        assert!(vec3_dist(applied[12].pos, rest_obj[12].pos) < 1e-4);
     }
 }

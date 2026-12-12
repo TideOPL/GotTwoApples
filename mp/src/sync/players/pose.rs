@@ -361,6 +361,14 @@ pub struct PoseTrack {
     assembled_bones: Vec<BoneRotation>,
     hist: VecDeque<PoseKeyframe>,
     last_rx_at: Option<Instant>,
+    /// Set by [`Self::reset_on_snap`] / [`Self::reset_on_snap_after`]: requires a full post-jump
+    /// `KEYFRAME` before re-seeding `assembled_bones` so partial deltas never create half-posed
+    /// skeletons across a teleport.
+    awaiting_keyframe: bool,
+    /// Optional unwrapped sender timestamp barrier `(barrier_ts_ms, drop_equal)` armed on snap:
+    /// late-arriving pre-teleport poses (`ts_ms < barrier_ts_ms`, or `<=` when `drop_equal`) are
+    /// dropped so the track never interpolates across a jump.
+    snap_barrier: Option<(f64, bool)>,
 }
 
 impl Default for PoseTrack {
@@ -379,6 +387,8 @@ impl PoseTrack {
             assembled_bones: Vec::with_capacity(MAX_BONES_PER_PACKET),
             hist: VecDeque::with_capacity(POSE_TRACK_HISTORY),
             last_rx_at: None,
+            awaiting_keyframe: false,
+            snap_barrier: None,
         }
     }
 
@@ -409,6 +419,12 @@ impl PoseTrack {
             .map(|rx| now.saturating_duration_since(rx).as_secs_f64() * 1000.0)
     }
 
+    /// Returns `true` while waiting for a fresh post-snap `KEYFRAME` after a teleport reset.
+    #[inline]
+    pub fn is_awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
+    }
+
     /// Clears all buffered poses and sequence history (e.g. on respawn or model swap).
     pub fn clear(&mut self) {
         self.last_pose_seq = None;
@@ -418,13 +434,31 @@ impl PoseTrack {
         self.assembled_bones.clear();
         self.hist.clear();
         self.last_rx_at = None;
+        self.awaiting_keyframe = false;
+        self.snap_barrier = None;
     }
 
-    /// Drops older history after a position teleport snap so we never interpolate across a jump.
+    /// Fully resets buffered pose history and delta baseline after a position teleport snap so
+    /// we never keep a pre-teleport pose, never interpolate across a jump, and only accept fresh
+    /// post-jump keyframes.
     pub fn reset_on_snap(&mut self) {
-        while self.hist.len() > 1 {
-            self.hist.pop_front();
-        }
+        self.reset_on_snap_after(None);
+    }
+
+    /// Like [`Self::reset_on_snap`], with an optional unwrapped sender timestamp `min_ts_ms` of
+    /// the teleporting `PlayerState`. Any late-arriving pose stamped strictly before `min_ts_ms`
+    /// is dropped, and only a full `KEYFRAME` taken at or after the jump can re-seed the track.
+    pub fn reset_on_snap_after(&mut self, min_ts_ms: Option<f64>) {
+        self.hist.clear();
+        self.assembled_bones.clear();
+        self.last_rx_at = None;
+        self.awaiting_keyframe = true;
+        self.snap_barrier = match min_ts_ms {
+            Some(ts) if ts.is_finite() => Some((ts, false)),
+            _ => self
+                .last_pose_seq
+                .map(|_| (self.last_unwrapped_ts_ms, true)),
+        };
     }
 
     /// Pushes one decoded [`PlayerPoseMsg`] with its wire header `raw_ts_ms` (sharing the exact
@@ -461,6 +495,32 @@ impl PoseTrack {
             }
         };
 
+        if let Some((barrier_ts, drop_equal)) = self.snap_barrier {
+            // Note: `unwrap_pose_u32_ms` adds `+0.5` ms on `raw_ts_ms == last_raw_ts_ms` to keep
+            // timestamps strictly increasing; treat that synthetic `+0.5` tie-breaker as equal to
+            // `barrier_ts` when `drop_equal` is set so same-millisecond pre-snap packets are dropped.
+            let pre_jump = if drop_equal {
+                ts_ms <= barrier_ts + 0.5
+            } else {
+                ts_ms < barrier_ts
+            };
+            if pre_jump {
+                self.last_pose_seq = Some(msg.pose_seq);
+                if raw_ts_ms != self.last_raw_ts_ms {
+                    self.last_raw_ts_ms = raw_ts_ms;
+                    self.last_unwrapped_ts_ms = ts_ms;
+                }
+                return PosePushOutcome::DroppedOld;
+            }
+        }
+
+        if self.awaiting_keyframe && !msg.is_keyframe() {
+            self.last_pose_seq = Some(msg.pose_seq);
+            self.last_raw_ts_ms = raw_ts_ms;
+            self.last_unwrapped_ts_ms = ts_ms;
+            return PosePushOutcome::DroppedOld;
+        }
+
         let is_cross = (msg.flags & pose_flag::CROSS_MODEL_PALETTE) != 0
             || msg.bone_set_id == POSE_BONE_SET_PALETTE_V1;
         let stream_key = (msg.model_hash, msg.bone_set_id, is_cross);
@@ -479,6 +539,8 @@ impl PoseTrack {
             return PosePushOutcome::Added;
         }
 
+        self.awaiting_keyframe = false;
+        self.snap_barrier = None;
         self.last_pose_seq = Some(msg.pose_seq);
         self.last_raw_ts_ms = raw_ts_ms;
         self.last_unwrapped_ts_ms = ts_ms;
@@ -1405,5 +1467,182 @@ mod tests {
                 sampled_mid.root.pelvis_delta_m[2]
             );
         }
+    }
+
+    #[test]
+    fn pose_track_never_interpolates_across_snap_and_requires_post_jump_keyframe() {
+        let mut track = PoseTrack::new();
+        let t0 = Instant::now();
+
+        let q_pre_a = quat_from_axis_angle([0.0, 0.0, 1.0], 1.4); // ~80 deg Z
+        let q_pre_b = quat_from_axis_angle([0.0, 0.0, 1.0], 1.5); // ~86 deg Z
+        let q_post = quat_from_axis_angle([1.0, 0.0, 0.0], 0.2); // ~11 deg X
+
+        let make_msg = |seq: u16, ts: u32, keyframe: bool, q1: Quat| PlayerPoseMsg {
+            player_id: 2,
+            pose_seq: seq,
+            sender_timestamp_ms: ts,
+            model_hash: 0x6b13_b6b4_3f95_9856,
+            bone_set_id: 0x1122_3344,
+            flags: if keyframe { pose_flag::KEYFRAME } else { 0 },
+            root: RootPoseData {
+                pelvis_bind_z_mm: 950,
+                pelvis_delta_m: [0.0, 0.0, 0.0],
+                root_quat: QUAT_IDENTITY,
+            },
+            bones: vec![
+                BoneRotation::new(0, QUAT_IDENTITY),
+                BoneRotation::new(1, q1),
+            ],
+            clothing_parts: Vec::new(),
+        };
+
+        assert_eq!(
+            track.push(1000, &make_msg(1, 1000, true, q_pre_a), t0, None),
+            PosePushOutcome::Added
+        );
+        assert_eq!(
+            track.push(
+                1033,
+                &make_msg(2, 1033, false, q_pre_b),
+                t0 + Duration::from_millis(33),
+                None,
+            ),
+            PosePushOutcome::Added
+        );
+        assert!(track.sample(1016.0).is_some());
+
+        // Snap detected at teleport PlayerState timestamp 1050 ms.
+        track.reset_on_snap_after(Some(1050.0));
+        assert!(track.is_empty());
+        assert!(track.is_awaiting_keyframe());
+        assert!(track.last_rx_at().is_none());
+        assert!(track.sample(1016.0).is_none());
+        assert!(track.sample(1050.0).is_none());
+
+        // Late pre-jump keyframe (1040 < 1050 barrier) MUST be rejected.
+        assert_eq!(
+            track.push(
+                1040,
+                &make_msg(3, 1040, true, q_pre_b),
+                t0 + Duration::from_millis(55),
+                None,
+            ),
+            PosePushOutcome::DroppedOld
+        );
+        assert!(track.is_empty());
+        assert!(track.is_awaiting_keyframe());
+
+        // Post-jump non-keyframe DELTA (1066 >= 1050) MUST be rejected until a fresh KEYFRAME arrives.
+        assert_eq!(
+            track.push(
+                1066,
+                &make_msg(4, 1066, false, q_post),
+                t0 + Duration::from_millis(66),
+                None,
+            ),
+            PosePushOutcome::DroppedOld
+        );
+        assert!(track.is_empty());
+        assert!(track.is_awaiting_keyframe());
+
+        // Fresh post-jump KEYFRAME (1080 >= 1050) is accepted and clears the snap barrier.
+        assert_eq!(
+            track.push(
+                1080,
+                &make_msg(5, 1080, true, q_post),
+                t0 + Duration::from_millis(80),
+                None,
+            ),
+            PosePushOutcome::Added
+        );
+        assert!(!track.is_awaiting_keyframe());
+
+        // Sampling before, at, or after the post-jump keyframe NEVER interpolates with pre-jump pose.
+        for t_play in [1055.0, 1080.0, 1095.0] {
+            let s = track.sample(t_play).expect("post-jump sample");
+            let (_, got_q1) = s.bones.iter().copied().find(|(b, _)| *b == 1).unwrap();
+            assert!(
+                quat_angle_deg(got_q1, q_post) < 0.25,
+                "t_play={t_play}: expected pure post-jump rotation, got err={:.3}°",
+                quat_angle_deg(got_q1, q_post)
+            );
+            assert!(
+                quat_angle_deg(got_q1, q_pre_a) > 60.0,
+                "t_play={t_play}: leaked pre-jump rotation across snap!"
+            );
+        }
+
+        // Distance-based reset without a PlayerState timestamp uses last unwrapped ts inclusively.
+        track.reset_on_snap();
+        assert!(track.is_empty());
+        assert!(track.is_awaiting_keyframe());
+        assert_eq!(
+            track.push(
+                1080,
+                &make_msg(6, 1080, true, q_pre_a),
+                t0 + Duration::from_millis(90),
+                None,
+            ),
+            PosePushOutcome::DroppedOld
+        );
+        assert_eq!(
+            track.push(
+                1115,
+                &make_msg(7, 1115, true, q_post),
+                t0 + Duration::from_millis(115),
+                None,
+            ),
+            PosePushOutcome::Added
+        );
+        assert!(!track.is_awaiting_keyframe());
+    }
+
+    #[test]
+    fn pose_sender_reset_stream_baseline_forces_keyframe_after_teleport() {
+        let (model_hash, bind, obj_stand) = load_real_fixture_bind_and_pose("jason_standing.json");
+        let bone_set = Part0BoneSet::from_bind(&bind);
+        let valid = vec![true; obj_stand.len()];
+
+        let mut sender = PoseSender::new();
+        let t0 = Instant::now();
+
+        let kf1 = sender
+            .try_build_from_object_transforms(
+                t0,
+                1000,
+                model_hash,
+                true,
+                false,
+                &bind,
+                &bone_set,
+                &obj_stand,
+                &valid,
+                QUAT_IDENTITY,
+            )
+            .expect("initial keyframe");
+        assert!(kf1.is_keyframe());
+
+        // Simulate local teleport: reset stream baseline -> immediately due & emits a KEYFRAME
+        // with strictly monotonic pose_seq (never a delta against the pre-teleport spot).
+        sender.reset_stream_baseline();
+        assert!(sender.capture_due(t0 + Duration::from_millis(5)));
+        let kf2 = sender
+            .try_build_from_object_transforms(
+                t0 + Duration::from_millis(5),
+                1005,
+                model_hash,
+                false,
+                false,
+                &bind,
+                &bone_set,
+                &obj_stand,
+                &valid,
+                QUAT_IDENTITY,
+            )
+            .expect("post-teleport keyframe");
+        assert!(kf2.is_keyframe());
+        assert!(!kf2.is_delta());
+        assert_eq!(kf2.pose_seq, kf1.pose_seq.wrapping_add(1));
     }
 }
