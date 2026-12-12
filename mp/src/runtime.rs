@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Reso
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-use crate::config::MpConfig;
+use crate::config::{MpConfig, WorldMode};
 use crate::driver::{SessionDriver, SharedSessionBridge};
 use crate::game_bridge::{
     GameTickContext, find_and_publish_title_base, install_veh, interruptible_sleep,
@@ -219,8 +219,9 @@ fn init_main() {
         logger.info(format!("Detected LarpRoot: {}", root.display()));
     }
 
-    // 3. Load or create `mp.ini`.
+    // 3. Load or create `mp.ini`, and queue any reload leftovers from `released.txt`.
     let (config, created_ini) = MpConfig::load_or_create(&paths.ini_path);
+    let _ = crate::sync::leftovers::load_on_startup(&paths.released_path, Some(&logger));
     logger.info(format!(
         "Config {} ({}): player='{}', menu_key=0x{:02X}, pad_combo={}, show_hud={}, profile={}",
         if created_ini { "created" } else { "loaded" },
@@ -329,6 +330,7 @@ fn init_main() {
         let pose_cfg = PoseDebugConfig::from_mp_config(&config);
         let probe_cfg = ResearchProbeConfig::from_mp_config(&config);
         let probe_data_dir = paths.data_dir.clone();
+        let world_mode = config.world_mode;
         let scan_thread = std::thread::Builder::new()
             .name("mp-base-scan".into())
             .spawn(move || {
@@ -338,6 +340,7 @@ fn init_main() {
                     pose_cfg,
                     probe_cfg,
                     probe_data_dir,
+                    world_mode,
                     log_scan,
                 )
             })
@@ -373,6 +376,7 @@ fn run_base_scan_and_hook(
     pose_cfg: PoseDebugConfig,
     probe_cfg: ResearchProbeConfig,
     probe_data_dir: std::path::PathBuf,
+    world_mode: WorldMode,
     logger: LogHandle,
 ) {
     // Poll for `game_scarlett_master.exe` up to 120 s (larp::mods runs before the title maps).
@@ -387,6 +391,15 @@ fn run_base_scan_and_hook(
                 "Resolved title_image_base = 0x{base:X} on attempt {attempt} ({:.1}s)",
                 start.elapsed().as_secs_f32()
             ));
+
+            // Install title crash-site guards ONLY in Shared World mode (default-off for `empty`).
+            if world_mode == WorldMode::Shared {
+                let rep = gottwoapples_game::crash_guards::install_title_crash_guards(base);
+                logger.important(format!(
+                    "Shared-world title crash guards: installed={}, already={}, skipped={}",
+                    rep.installed, rep.already_installed, rep.skipped
+                ));
+            }
 
             // Register deferred HookHub context so `skin_mtx_*` hooks install lazily ONLY when
             // `[debug]` flags are on OR when the first pose-driven remote player copy appears.
@@ -704,12 +717,7 @@ fn run_ui_input_loop(
                             };
                             let display = target.display().to_owned();
                             let net_cfg = NetConfig {
-                                caps: if ctrl.config.pose_sync {
-                                    gottwoapples_mp_proto::caps::ALL_V3
-                                } else {
-                                    gottwoapples_mp_proto::caps::ALL_V3
-                                        & !gottwoapples_mp_proto::caps::PED_POSE
-                                },
+                                caps: ctrl.config.advertised_caps(),
                                 ..NetConfig::default()
                             };
                             match NetClient::connect(
@@ -774,12 +782,7 @@ fn run_ui_input_loop(
 
                             let display = target.display().to_owned();
                             let net_cfg = NetConfig {
-                                caps: if ctrl.config.pose_sync {
-                                    gottwoapples_mp_proto::caps::ALL_V3
-                                } else {
-                                    gottwoapples_mp_proto::caps::ALL_V3
-                                        & !gottwoapples_mp_proto::caps::PED_POSE
-                                },
+                                caps: ctrl.config.advertised_caps(),
                                 ..NetConfig::default()
                             };
                             match NetClient::connect(
@@ -962,6 +965,9 @@ pub fn shutdown() {
 fn shutdown_inner(join_threads: bool) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
     sync_suppression_flags(false, false);
+    if let Some(paths) = MpPaths::resolve_from_hmodule(DLL_HMODULE.load(Ordering::Acquire)) {
+        let _ = crate::sync::leftovers::save_on_unload(&paths.released_path);
+    }
     if let Some(bridge) = SESSION_BRIDGE.get() {
         bridge.set_main_tick_active(false);
         bridge.clear_connection();

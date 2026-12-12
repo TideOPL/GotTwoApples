@@ -8,9 +8,12 @@
 //! profiler section.
 
 pub mod empty_world;
+pub mod entities;
+pub mod leftovers;
 pub mod markers;
 pub mod mission_lock;
 pub mod players;
+pub mod population;
 pub mod presence;
 pub mod protect;
 pub mod vehicles;
@@ -128,6 +131,8 @@ pub fn modules() -> Vec<Box<dyn SyncModule>> {
         Box::new(PresenceModule::new(None)),
         Box::new(vehicles::VehiclesModule::new(None)),
         Box::new(players::PlayerSyncModule::new(None)),
+        Box::new(population::PopulationModule::new(None)),
+        Box::new(entities::EntitiesModule::new(None)),
         Box::new(protect::ProtectCopiesModule::new(None)),
         Box::new(markers::MarkersModule::new(None)),
         Box::new(mission_lock::MissionLockModule::new(None)),
@@ -373,8 +378,15 @@ mod tests {
         let log = events.lock().unwrap().clone();
         assert_eq!(log, vec!["start:7", "join:Lucia", "msg:p8", "tick", "end:Done"]);
 
-        // Default `modules()` contains `presence`.
+        // Default `modules()` contains `presence` and registers `population` & `entities`
+        // after `vehicles`/`players` and before `protect` and `empty_world` (Foundation plan).
         let defaults = modules();
-        assert!(defaults.iter().any(|m| m.name() == "presence"));
+        let names: Vec<&'static str> = defaults.iter().map(|m| m.name()).collect();
+        assert!(names.contains(&"presence"));
+        let idx = |name: &str| names.iter().position(|&n| n == name).expect(name);
+        assert!(idx("population") > idx("vehicles") && idx("population") > idx("players"));
+        assert!(idx("entities") > idx("vehicles") && idx("entities") > idx("players"));
+        assert!(idx("population") < idx("protect") && idx("entities") < idx("protect"));
+        assert!(idx("empty_world") > idx("protect"));
     }
 }

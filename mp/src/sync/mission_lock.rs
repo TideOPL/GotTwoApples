@@ -459,12 +459,7 @@ impl LockEngine for LiveLockEngine {
         };
 
         let autosave_before = lock.0.backend().read_autosave_blocked();
-        let (has_copies, marker_blips) = world::with_world(|w| {
-            (
-                !w.player_copies.is_empty() || !w.vehicle_copies.is_empty(),
-                w.marker_blips.clone(),
-            )
-        });
+        let (has_copies, marker_blips) = world::with_world(|w| (w.has_any_copy(), w.marker_blips.clone()));
         let slab = if has_copies {
             resolver.revalidate_blip_slab()
         } else {
@@ -497,12 +492,7 @@ impl LockEngine for LiveLockEngine {
         else {
             return Vec::new();
         };
-        let (has_copies, marker_blips) = world::with_world(|w| {
-            (
-                !w.player_copies.is_empty() || !w.vehicle_copies.is_empty(),
-                w.marker_blips.clone(),
-            )
-        });
+        let (has_copies, marker_blips) = world::with_world(|w| (w.has_any_copy(), w.marker_blips.clone()));
         let slab = if has_copies {
             resolver.revalidate_blip_slab()
         } else {
@@ -518,12 +508,7 @@ impl LockEngine for LiveLockEngine {
         else {
             return;
         };
-        let (has_copies, marker_blips) = world::with_world(|w| {
-            (
-                !w.player_copies.is_empty() || !w.vehicle_copies.is_empty(),
-                w.marker_blips.clone(),
-            )
-        });
+        let (has_copies, marker_blips) = world::with_world(|w| (w.has_any_copy(), w.marker_blips.clone()));
         let slab = if has_copies {
             resolver.revalidate_blip_slab()
         } else {

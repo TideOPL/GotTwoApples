@@ -24,6 +24,19 @@ Natives catalogue research and filtered native reference lists in `docs/research
 - Full MIT licence notice: [LICENSES/MIT-VISE.txt](LICENSES/MIT-VISE.txt)
 - VISE's native catalogue and ABI metadata build on community research including `ragetools/vi-natives`, `reditec/SparkIV` (MIT), and `reditec/openrage` (MIT).
 
+### sixm
+Shared-world safety guards, task lock ordering, task readiness gating, coverage-gated suppression, double-retire rules, and reload leftover cleanup contain portions ported from **sixm** (`1be8424`), licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).
+- Copyright sixm contributors
+- Upstream project: <https://github.com/traidy2222/sixm>
+- Licence: `GPL-3.0-or-later` (same as GotTwoApples; see [LICENSE](LICENSE))
+- GotTwoApples files containing ported portions:
+  - `crates/gottwoapples-game/src/ped/task_order.rs` (from `mods/sixm/src/native_task_order.rs`)
+  - `crates/gottwoapples-game/src/ped/task_gate.rs` (from `mods/sixm/src/ped_task_gate.rs`)
+  - `crates/gottwoapples-game/src/crash_guards.rs` (from `mods/sixm/src/native_guards.rs`, `mods/sixm/src/crashfix.rs`, `mods/sixm/src/code_patch.rs`)
+  - `crates/gottwoapples-game/src/population.rs` (duplicate matching rule from `mods/sixm/src/npcs.rs`)
+  - `mp/src/sync/population.rs` (coverage gate from `mods/sixm/src/npcs.rs`)
+  - `mp/src/sync/leftovers.rs` (from `mods/sixm/src/leftovers.rs` and `mods/sixm/src/unload_release.rs`)
+
 ### cloudflared (Cloudflare Tunnel client)
 Release packages bundle the unmodified official `cloudflared` executable by **Cloudflare, Inc.** under the Apache License 2.0 so co-op hosts can share a `trycloudflare.com` link without revealing their public IP address.
 - Copyright Cloudflare, Inc.

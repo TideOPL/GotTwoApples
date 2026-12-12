@@ -13,6 +13,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use gottwoapples_mp_proto::EntityKind;
+
+use crate::sync::population::PopulationRole;
+
 /// A remote vehicle's copy in our game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VehicleCopy {
@@ -28,6 +32,34 @@ pub struct VehicleCopy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlayerCopy {
     /// Game entity pointer of the ped copy (`0` while its spawn is still pending).
+    pub entity: u64,
+}
+
+/// A shared ambient entity copy (vehicle or ped) owned by another player in our game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntityCopy {
+    /// Game entity pointer of the copy (`0` while its spawn is still pending).
+    pub entity: u64,
+    /// Vehicle or Ped.
+    pub kind: EntityKind,
+    /// Player id currently simulating this entity.
+    pub owner_id: u16,
+    /// 64-bit model hash of the entity.
+    pub model: u64,
+}
+
+/// Latest position/lane metadata for a shared entity tracked in [`crate::sync::entities`],
+/// consumed by [`crate::sync::population`] (coverage gate) and [`crate::sync::empty_world`]
+/// (follower double sweep).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityWorldHint {
+    pub owner_id: u16,
+    pub kind: EntityKind,
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub parked: bool,
+    pub dead: bool,
+    /// Live bound game entity pointer (`0` when admitted but not yet spawned/bound).
     pub entity: u64,
 }
 
@@ -48,6 +80,12 @@ pub struct SyncWorld {
     pub vehicle_copies: HashMap<u32, VehicleCopy>,
     /// Remote player ped copies by player id. Written by the player module only.
     pub player_copies: HashMap<u16, PlayerCopy>,
+    /// Shared ambient entity copies (traffic cars & peds) by `net_id`. Written by the entities module.
+    pub entity_copies: HashMap<u32, EntityCopy>,
+    /// Latest state/binding hints per tracked shared `net_id` for coverage gating and double sweep.
+    pub entity_hints: HashMap<u32, EntityWorldHint>,
+    /// Current server-assigned population group role (published by `population` module).
+    pub population_role: PopulationRole,
     /// Latest known world position & posture per remote player id. Written by the player module only.
     pub player_positions: HashMap<u16, RemotePlayerPos>,
     /// Live `CBlip` handles owned by the `markers` module (both entity-attached and far-player
@@ -80,12 +118,29 @@ impl SyncWorld {
             .filter(|&e| e != 0)
     }
 
-    /// True when `entity` is any of our remote copies (players or vehicles). Used by the
-    /// mission lock to exempt copy blips, and by readers to skip copies.
+    /// The copy entity for a shared ambient entity id, if spawned.
+    pub fn entity_copy_ptr(&self, net_id: u32) -> Option<u64> {
+        self.entity_copies
+            .get(&net_id)
+            .map(|c| c.entity)
+            .filter(|&e| e != 0)
+    }
+
+    /// True when any remote player, vehicle, or shared ambient entity copy is currently tracked.
+    #[inline]
+    pub fn has_any_copy(&self) -> bool {
+        !self.player_copies.is_empty()
+            || !self.vehicle_copies.is_empty()
+            || !self.entity_copies.is_empty()
+    }
+
+    /// True when `entity` is any of our remote copies (players, vehicles, or shared ambient
+    /// entities). Used by `protect`, `mission_lock`, and `empty_world` to exempt them.
     pub fn is_copy(&self, entity: u64) -> bool {
         entity != 0
             && (self.vehicle_copies.values().any(|c| c.entity == entity)
-                || self.player_copies.values().any(|c| c.entity == entity))
+                || self.player_copies.values().any(|c| c.entity == entity)
+                || self.entity_copies.values().any(|c| c.entity == entity))
     }
 
     /// True when `handle` is one of our MP player marker blips (entity-attached or coords).
@@ -133,6 +188,24 @@ mod tests {
         with_world(|w| {
             w.vehicle_copies.insert(7, VehicleCopy { entity: 0, owner_id: 2, model: 1 });
             w.player_copies.insert(2, PlayerCopy { entity: 0xABC });
+            w.entity_copies.insert(
+                0x8000_0001,
+                EntityCopy {
+                    entity: 0xDEF,
+                    kind: EntityKind::Vehicle,
+                    owner_id: 2,
+                    model: 0x555,
+                },
+            );
+            w.entity_copies.insert(
+                0x8000_0002,
+                EntityCopy {
+                    entity: 0,
+                    kind: EntityKind::Ped,
+                    owner_id: 2,
+                    model: 0x666,
+                },
+            );
             w.player_positions.insert(
                 2,
                 RemotePlayerPos {
@@ -147,7 +220,11 @@ mod tests {
         with_world(|w| {
             assert_eq!(w.vehicle_entity(7), None, "pending spawn is not an entity yet");
             assert_eq!(w.player_entity(2), Some(0xABC));
+            assert_eq!(w.entity_copy_ptr(0x8000_0001), Some(0xDEF));
+            assert_eq!(w.entity_copy_ptr(0x8000_0002), None);
             assert!(w.is_copy(0xABC));
+            assert!(w.is_copy(0xDEF));
+            assert!(w.has_any_copy());
             assert!(!w.is_copy(0));
             assert!(w.is_marker_blip(0x0105));
             assert!(!w.is_marker_blip(0));

@@ -20,6 +20,8 @@ pub struct MpPaths {
     pub log_path: PathBuf,
     /// Profiler log file: `<data_dir>\profile.log`.
     pub profile_path: PathBuf,
+    /// Reload leftover copy ledger: `<data_dir>\released.txt`.
+    pub released_path: PathBuf,
     /// Detected `<LarpRoot>` directory, if running inside a LarpCity layout.
     pub larp_root: Option<PathBuf>,
 }
@@ -46,6 +48,7 @@ impl MpPaths {
         let ini_path = data_dir.join("mp.ini");
         let log_path = data_dir.join("GotTwoApplesMP.log");
         let profile_path = data_dir.join("profile.log");
+        let released_path = data_dir.join("released.txt");
         Self {
             dll_path,
             dll_dir,
@@ -53,6 +56,7 @@ impl MpPaths {
             ini_path,
             log_path,
             profile_path,
+            released_path,
             larp_root,
         }
     }
@@ -154,6 +158,10 @@ mod tests {
         assert_eq!(
             p.profile_path,
             PathBuf::from(r"G:\GTA 6 Xbox\LarpCity\mods\GotTwoApplesMP\profile.log")
+        );
+        assert_eq!(
+            p.released_path,
+            PathBuf::from(r"G:\GTA 6 Xbox\LarpCity\mods\GotTwoApplesMP\released.txt")
         );
         assert_eq!(p.larp_root, Some(root));
     }

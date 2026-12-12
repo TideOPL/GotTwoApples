@@ -1,0 +1,23 @@
+{
+  "schema_note": "Proposed RVAs for Shared-World Foundation (F10-F12), NOT added to config/rvas.json yet. Every address and byte signature below was cross-checked directly against game_scarlett_master.exe 1.0.2.1.",
+  "exe": {
+    "file": "game_scarlett_master.exe",
+    "version": "1.0.2.1"
+  },
+  "functions": {
+    "native_lock_enter": "0x00004B40",
+    "native_lock_leave": "0x04D9DAB0",
+    "ped_is_getting_up": "0x05E53590"
+  },
+  "globals": {
+    "native_lock": "0x0AAD44E0",
+    "task_registry_lock": "0x07612D90"
+  },
+  "verification": {
+    "native_lock_enter": "high — verified 8-byte prologue [41 57 41 56 56 57 55 53] and calls from native handlers 0x044C0675 / 0x03C0A5B9",
+    "native_lock_leave": "high — verified 8-byte prologue [48 8B 01 FF 49 10 75 2A] and tail-calls from native handlers 0x044C06BF / 0x03C0A5E5",
+    "task_registry_lock": "high — verified RIP-relative lea rcx, [rip+0x5695bd0] at 0x01F7D1B9 -> 0x07612D90",
+    "ped_is_getting_up": "high — extracted from TASK::IS_PED_GETTING_UP handler 0x044C0660 -> call 0x05E53590(CPed*) -> u8; null-safe, no scrThread",
+    "title_crash_guards": "high — all 21 patch sites from sixm native_guards.rs / crashfix.rs matched byte-for-byte in game_scarlett_master.exe 1.0.2.1 and are disjoint from HookHub callsites"
+  }
+}

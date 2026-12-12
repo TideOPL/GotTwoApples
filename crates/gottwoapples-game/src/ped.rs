@@ -32,6 +32,8 @@ pub mod pose;
 pub mod rvas;
 pub mod skeleton;
 pub mod state;
+pub mod task_gate;
+pub mod task_order;
 
 use crate::entity::{
     GameThread, ScriptHandle, Vec4A, get_script_handle, read_matrix_in_slab, read_matrix_veh,
@@ -78,6 +80,14 @@ pub use state::{
     RAGDOLL_RETRIGGER_MS, RemotePedTarget, ShotBatch, TakeoffEvent, TakeoffKind, WirePlayerState,
     build_wire_flags, compute_bullet_segment, derive_discrete_state, detect_discrete_transitions,
     is_upward_air_jump, normalize_weapon_hash, ped_flag, plan_peer_shots, should_retrigger_ragdoll,
+};
+pub use task_gate::{
+    PedTaskProbe, TASK_GATE_CHECKS, TaskGateCondition, UNSETTLED_TASK_FAULT_RVA, can_take_task,
+    can_take_task_with_probe, task_gate_ready,
+};
+pub use task_order::{
+    RVA_LOCK_ENTER, RVA_LOCK_LEAVE, RVA_NATIVE_LOCK, RVA_TASK_REGISTRY_GETTER_LEA,
+    RVA_TASK_REGISTRY_LOCK, TaskLockOrder, with_task_lock_order,
 };
 
 // ---------------------------------------------------------------------------
@@ -2711,7 +2721,7 @@ fn set_ped_loco_move_rate(
 }
 
 fn issue_go_straight(
-    _gt: &GameThread,
+    gt: &GameThread,
     ctx: &PedContext<'_>,
     handle: Option<ScriptHandle>,
     target: [f32; 3],
@@ -2745,10 +2755,11 @@ fn issue_go_straight(
         _pad34: [0; 3],
         face_pos: [0.0; 4],
     };
-    // SAFETY: verified `TASK_GO_STRAIGHT_TO_COORD(&ScriptHandle, &GoStraightParams)`.
+    // SAFETY: verified `TASK_GO_STRAIGHT_TO_COORD(&ScriptHandle, &GoStraightParams)` under
+    // native-lock-before-task-registry ordering.
     let go: extern "system" fn(*const ScriptHandle, *const GoStraightParams) =
         unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
-    go(&h, &params);
+    with_task_lock_order(gt, ctx.base, ctx.rvas, || go(&h, &params));
     true
 }
 
@@ -2788,7 +2799,7 @@ fn set_ped_desired_heading_deg(
 }
 
 fn issue_achieve_heading(
-    _gt: &GameThread,
+    gt: &GameThread,
     ctx: &PedContext<'_>,
     handle: Option<ScriptHandle>,
     heading_deg: f32,
@@ -2809,7 +2820,9 @@ fn issue_achieve_heading(
     }
     let f: extern "system" fn(*const ScriptHandle, f32, i32) =
         unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
-    f(&h, heading_deg.to_radians(), TURN_TIMEOUT_MS);
+    with_task_lock_order(gt, ctx.base, ctx.rvas, || {
+        f(&h, heading_deg.to_radians(), TURN_TIMEOUT_MS)
+    });
     true
 }
 
@@ -2901,7 +2914,7 @@ fn get_script_task_status(
     Some(f(&handle, cmd_id))
 }
 
-fn clear_ped_tasks(_gt: &GameThread, ctx: &PedContext<'_>, handle: Option<ScriptHandle>) {
+fn clear_ped_tasks(gt: &GameThread, ctx: &PedContext<'_>, handle: Option<ScriptHandle>) {
     let fn_rva = resolve_rva(ctx.rvas, "clear_ped_tasks", rvas::RVA_CLEAR_PED_TASKS);
     if ctx.base == 0 || fn_rva == 0 {
         return;
@@ -2909,12 +2922,12 @@ fn clear_ped_tasks(_gt: &GameThread, ctx: &PedContext<'_>, handle: Option<Script
     if let Some(h) = handle.filter(|h| h.is_valid()) {
         let f: extern "system" fn(*const ScriptHandle, u8) =
             unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
-        f(&h, 1);
+        with_task_lock_order(gt, ctx.base, ctx.rvas, || f(&h, 1));
     }
 }
 
 fn clear_ped_tasks_advanced(
-    _gt: &GameThread,
+    gt: &GameThread,
     ctx: &PedContext<'_>,
     handle: Option<ScriptHandle>,
     reset_loco: bool,
@@ -2935,17 +2948,19 @@ fn clear_ped_tasks_advanced(
     }
     let f: extern "system" fn(*const ScriptHandle, u8, u8, u8, u8) =
         unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
-    f(
-        &h,
-        u8::from(reset_loco),
-        u8::from(clear_primary),
-        u8::from(clear_secondary),
-        u8::from(reset_motion),
-    );
+    with_task_lock_order(gt, ctx.base, ctx.rvas, || {
+        f(
+            &h,
+            u8::from(reset_loco),
+            u8::from(clear_primary),
+            u8::from(clear_secondary),
+            u8::from(reset_motion),
+        )
+    });
     true
 }
 
-fn clear_ped_secondary_task(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
+fn clear_ped_secondary_task(gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
     let fn_rva = resolve_rva(
         ctx.rvas,
         "clear_ped_secondary_task",
@@ -2954,29 +2969,29 @@ fn clear_ped_secondary_task(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64) {
     if ctx.base != 0 && fn_rva != 0 && (ped as usize) >= USER_MIN_ADDR {
         let f: extern "system" fn(u64) =
             unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
-        f(ped);
+        with_task_lock_order(gt, ctx.base, ctx.rvas, || f(ped));
     }
 }
 
-fn issue_task_jump(_gt: &GameThread, ctx: &PedContext<'_>, handle: ScriptHandle) -> bool {
+fn issue_task_jump(gt: &GameThread, ctx: &PedContext<'_>, handle: ScriptHandle) -> bool {
     let fn_rva = resolve_rva(ctx.rvas, "task_jump_h", rvas::RVA_TASK_JUMP_H);
     if ctx.base == 0 || fn_rva == 0 || !handle.is_valid() {
         return false;
     }
     let f: extern "system" fn(*const ScriptHandle) =
         unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
-    f(&handle);
+    with_task_lock_order(gt, ctx.base, ctx.rvas, || f(&handle));
     true
 }
 
-fn issue_task_climb(_gt: &GameThread, ctx: &PedContext<'_>, handle: ScriptHandle) -> bool {
+fn issue_task_climb(gt: &GameThread, ctx: &PedContext<'_>, handle: ScriptHandle) -> bool {
     let fn_rva = resolve_rva(ctx.rvas, "task_climb_h", rvas::RVA_TASK_CLIMB_H);
     if ctx.base == 0 || fn_rva == 0 || !handle.is_valid() {
         return false;
     }
     let f: extern "system" fn(*const ScriptHandle) =
         unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
-    f(&handle);
+    with_task_lock_order(gt, ctx.base, ctx.rvas, || f(&handle));
     true
 }
 
@@ -3027,7 +3042,7 @@ fn apply_ped_stance(_gt: &GameThread, ctx: &PedContext<'_>, ped: u64, stance: Pe
 }
 
 fn issue_go_while_aiming(
-    _gt: &GameThread,
+    gt: &GameThread,
     ctx: &PedContext<'_>,
     handle: ScriptHandle,
     go_coord: [f32; 3],
@@ -3061,17 +3076,19 @@ fn issue_go_while_aiming(
         u32,
         *const ScriptHandle,
     ) = unsafe { core::mem::transmute((ctx.base + fn_rva) as usize) };
-    f(
-        &handle,
-        &go,
-        &aim,
-        move_blend.clamp(0.0, 3.0),
-        0.5,
-        0,
-        0x10,
-        0,
-        &ZERO_SCRIPT_HANDLE,
-    );
+    with_task_lock_order(gt, ctx.base, ctx.rvas, || {
+        f(
+            &handle,
+            &go,
+            &aim,
+            move_blend.clamp(0.0, 3.0),
+            0.5,
+            0,
+            0x10,
+            0,
+            &ZERO_SCRIPT_HANDLE,
+        )
+    });
     true
 }
 
@@ -3144,7 +3161,7 @@ fn shoot_single_bullet_zero_damage(
 }
 
 fn play_emote_on_ped(
-    _gt: &GameThread,
+    gt: &GameThread,
     ctx: &PedContext<'_>,
     handle: Option<ScriptHandle>,
     emote: EmoteState,
@@ -3190,7 +3207,7 @@ fn play_emote_on_ped(
     );
     let play: extern "system" fn(*const ScriptHandle, *const PlayAnimParams) =
         unsafe { core::mem::transmute((ctx.base + fn_play) as usize) };
-    play(&h, &params);
+    with_task_lock_order(gt, ctx.base, ctx.rvas, || play(&h, &params));
     true
 }
 
