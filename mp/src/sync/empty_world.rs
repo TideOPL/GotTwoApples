@@ -18,7 +18,7 @@
 //!   ambient entities.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -27,12 +27,14 @@ use gottwoapples_game::entity::GameThread;
 use gottwoapples_game::mem::{PoolSlabDiscovery, USER_MIN_ADDR};
 use gottwoapples_game::population::{
     AmbientClearer, ClearConfig, ClearEarlyReturn, ClearStepReport, DEFAULT_CLEAR_RADIUS_M,
-    set_ped_density, set_vehicle_density,
+    ReplicaHint, set_ped_density, set_vehicle_density,
 };
 use gottwoapples_game::rva::RvaTable;
+use gottwoapples_mp_proto::EntityKind;
 
-use crate::config::live_empty_world;
+use crate::config::{WorldMode, live_empty_world, live_world_mode};
 use crate::logger::LogHandle;
+use crate::sync::population::Role;
 use crate::sync::world;
 use crate::sync::{SessionStartInfo, SyncModule, TickCtx};
 
@@ -76,6 +78,23 @@ pub trait PopulationBackend: Send {
         exclude: &[u64],
         budget: &mut FrameBudget,
     ) -> ClearStepReport;
+
+    /// Shared-world Follower double sweep: retires only positively matched local ambient doubles
+    /// (same model within 1.8 m ped / 3.5 m car, no passengers, at most 8 per tick).
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_doubles_step(
+        &mut self,
+        _gt: Option<&GameThread>,
+        _title_base: u64,
+        _rvas: &RvaTable,
+        _radius_m: f32,
+        _exclude: &[u64],
+        _ped_replicas: &[ReplicaHint],
+        _car_replicas: &[ReplicaHint],
+        _budget: &mut FrameBudget,
+    ) -> ClearStepReport {
+        ClearStepReport::default()
+    }
 
     fn reset_clearer(&mut self) {}
 
@@ -147,6 +166,32 @@ impl PopulationBackend for LivePopulationBackend {
             .step(gt, title_base, rvas, radius_m, exclude, budget)
     }
 
+    fn sweep_doubles_step(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        radius_m: f32,
+        exclude: &[u64],
+        ped_replicas: &[ReplicaHint],
+        car_replicas: &[ReplicaHint],
+        budget: &mut FrameBudget,
+    ) -> ClearStepReport {
+        let Some(gt) = gt else {
+            return ClearStepReport::default();
+        };
+        self.clearer.sweep_doubles(
+            gt,
+            title_base,
+            rvas,
+            radius_m,
+            exclude,
+            ped_replicas,
+            car_replicas,
+            budget,
+        )
+    }
+
     fn reset_clearer(&mut self) {
         self.clearer.reset();
     }
@@ -177,10 +222,26 @@ impl EnabledSource {
     }
 }
 
+enum WorldModeSource {
+    LiveConfig,
+    Override(Arc<AtomicU8>),
+}
+
+impl WorldModeSource {
+    #[inline]
+    fn mode(&self) -> WorldMode {
+        match self {
+            Self::LiveConfig => live_world_mode(),
+            Self::Override(v) => WorldMode::from_u8(v.load(Ordering::Acquire)),
+        }
+    }
+}
+
 /// Built-in `empty_world` [`SyncModule`].
 pub struct EmptyWorldModule {
     backend: Box<dyn PopulationBackend>,
     enabled_source: EnabledSource,
+    mode_source: WorldModeSource,
     logger: Option<LogHandle>,
     clear_radius_m: f32,
     session_active: bool,
@@ -190,8 +251,10 @@ pub struct EmptyWorldModule {
     game_thread_id: Option<ThreadId>,
     cached_title_base: u64,
     cached_rvas: Option<RvaTable>,
-    // Reusable scratch buffer for `SyncWorld` copy exclusions (zero per-frame allocs).
+    // Reusable scratch buffers (zero per-frame allocs).
     exclude_scratch: Vec<u64>,
+    ped_replicas_scratch: Vec<ReplicaHint>,
+    car_replicas_scratch: Vec<ReplicaHint>,
     // The local player's most recent vehicles (newest last), kept so a car you just got out of
     // is not cleared as ambient traffic.
     recent_local_vehicles: Vec<u64>,
@@ -213,28 +276,51 @@ impl EmptyWorldModule {
         Self::new_inner(
             Box::new(LivePopulationBackend::new()),
             EnabledSource::LiveConfig,
+            WorldModeSource::LiveConfig,
             logger,
         )
     }
 
     /// Creates an [`EmptyWorldModule`] with a custom [`PopulationBackend`] and an isolated
-    /// `enabled` toggle (used by headless unit tests).
+    /// `enabled` toggle (defaults to `WorldMode::Empty`, used by headless unit tests).
     pub fn with_backend(
         backend: Box<dyn PopulationBackend>,
         enabled: Arc<AtomicBool>,
         logger: Option<LogHandle>,
     ) -> Self {
-        Self::new_inner(backend, EnabledSource::Override(enabled), logger)
+        Self::new_inner(
+            backend,
+            EnabledSource::Override(enabled),
+            WorldModeSource::Override(Arc::new(AtomicU8::new(WorldMode::Empty as u8))),
+            logger,
+        )
+    }
+
+    /// Creates an [`EmptyWorldModule`] with isolated `enabled` and `WorldMode` overrides (tests).
+    pub fn with_backend_and_mode(
+        backend: Box<dyn PopulationBackend>,
+        enabled: Arc<AtomicBool>,
+        mode: Arc<AtomicU8>,
+        logger: Option<LogHandle>,
+    ) -> Self {
+        Self::new_inner(
+            backend,
+            EnabledSource::Override(enabled),
+            WorldModeSource::Override(mode),
+            logger,
+        )
     }
 
     fn new_inner(
         backend: Box<dyn PopulationBackend>,
         enabled_source: EnabledSource,
+        mode_source: WorldModeSource,
         logger: Option<LogHandle>,
     ) -> Self {
         Self {
             backend,
             enabled_source,
+            mode_source,
             logger,
             clear_radius_m: EMPTY_WORLD_CLEAR_RADIUS_M,
             session_active: false,
@@ -244,6 +330,8 @@ impl EmptyWorldModule {
             cached_title_base: 0,
             cached_rvas: None,
             exclude_scratch: Vec::with_capacity(64),
+            ped_replicas_scratch: Vec::with_capacity(64),
+            car_replicas_scratch: Vec::with_capacity(64),
             recent_local_vehicles: Vec::with_capacity(RECENT_LOCAL_VEHICLES),
             summary_window_start: None,
             window_peds_removed: 0,
@@ -364,6 +452,11 @@ impl EmptyWorldModule {
                     self.exclude_scratch.push(pc.entity);
                 }
             }
+            for ec in w.entity_copies.values() {
+                if ec.entity != 0 {
+                    self.exclude_scratch.push(ec.entity);
+                }
+            }
             if w.local_vehicle_entity != 0 {
                 self.exclude_scratch.push(w.local_vehicle_entity);
             }
@@ -375,6 +468,30 @@ impl EmptyWorldModule {
                 self.exclude_scratch.push(v);
             }
         }
+    }
+
+    fn collect_follower_replicas(&mut self) -> Role {
+        self.ped_replicas_scratch.clear();
+        self.car_replicas_scratch.clear();
+        world::with_world(|w| {
+            let role = w.population_role.role;
+            if role == Role::Follower {
+                for (net_id, hint) in &w.entity_hints {
+                    if hint.entity == 0 || hint.dead || !w.entity_copies.contains_key(net_id) {
+                        continue;
+                    }
+                    let spot = ReplicaHint {
+                        model: hint.model,
+                        pos: hint.pos,
+                    };
+                    match hint.kind {
+                        EntityKind::Ped => self.ped_replicas_scratch.push(spot),
+                        EntityKind::Vehicle => self.car_replicas_scratch.push(spot),
+                    }
+                }
+            }
+            role
+        })
     }
 }
 
@@ -508,11 +625,12 @@ impl SyncModule for EmptyWorldModule {
             self.cached_rvas = Some(ctx.rvas.clone());
         }
 
+        let world_mode = self.mode_source.mode();
         let enabled = self.is_enabled();
 
         // Handle a deferred density restore from an earlier off-thread `on_session_end`.
         if self.restore_pending {
-            if !self.session_active || !enabled {
+            if !self.session_active || world_mode != WorldMode::Empty || !enabled {
                 if self.density_suppressed {
                     let (ped_ok, veh_ok) =
                         self.restore_density_once(ctx.game, ctx.title_base, ctx.rvas);
@@ -537,6 +655,57 @@ impl SyncModule for EmptyWorldModule {
 
         if !self.session_active {
             return;
+        }
+
+        match world_mode {
+            WorldMode::Solo => {
+                if self.density_suppressed {
+                    let _ = self.restore_density_once(ctx.game, ctx.title_base, ctx.rvas);
+                }
+                return;
+            }
+            WorldMode::Shared => {
+                // In Shared World mode, `PopulationModule` owns per-lane density suppression.
+                // Restore any legacy Empty World density suppression once, do nothing for
+                // Solo/Owner, and run ONLY the follower double sweep for Followers.
+                if self.density_suppressed {
+                    let _ = self.restore_density_once(ctx.game, ctx.title_base, ctx.rvas);
+                }
+                let role = self.collect_follower_replicas();
+                if role != Role::Follower {
+                    return;
+                }
+                if self.ped_replicas_scratch.is_empty() && self.car_replicas_scratch.is_empty() {
+                    return;
+                }
+                if ctx.budget.overrun() {
+                    self.maybe_log_early_return(ctx.logger, ClearEarlyReturn::BudgetOverrun);
+                } else {
+                    self.collect_world_exclusions();
+                    let report = self.backend.sweep_doubles_step(
+                        ctx.game,
+                        ctx.title_base,
+                        ctx.rvas,
+                        self.clear_radius_m,
+                        &self.exclude_scratch,
+                        &self.ped_replicas_scratch,
+                        &self.car_replicas_scratch,
+                        ctx.budget,
+                    );
+                    self.maybe_log_slab_discoveries(ctx.logger);
+                    if let Some(reason) = report.early_return {
+                        self.maybe_log_early_return(ctx.logger, reason);
+                    }
+                    let p = u64::from(report.peds_removed);
+                    let v = u64::from(report.vehicles_removed);
+                    self.window_peds_removed += p;
+                    self.window_vehs_removed += v;
+                    self.session_peds_removed += p;
+                    self.session_vehs_removed += v;
+                }
+                return;
+            }
+            WorldMode::Empty => {}
         }
 
         if !enabled {
@@ -627,6 +796,7 @@ mod tests {
         ped_densities: Vec<f32>,
         veh_densities: Vec<f32>,
         clear_calls: Vec<(f32, Vec<u64>)>,
+        double_sweep_calls: Vec<(usize, usize)>,
         next_report: ClearStepReport,
         resets: u32,
         veh_slab_diag: Option<PoolSlabDiscovery>,
@@ -692,6 +862,23 @@ mod tests {
             let mut sorted = exclude.to_vec();
             sorted.sort_unstable();
             st.clear_calls.push((radius_m, sorted));
+            st.next_report
+        }
+
+        fn sweep_doubles_step(
+            &mut self,
+            _gt: Option<&GameThread>,
+            _title_base: u64,
+            _rvas: &RvaTable,
+            _radius_m: f32,
+            _exclude: &[u64],
+            ped_replicas: &[ReplicaHint],
+            car_replicas: &[ReplicaHint],
+            _budget: &mut FrameBudget,
+        ) -> ClearStepReport {
+            let mut st = self.state.lock().unwrap();
+            st.double_sweep_calls
+                .push((ped_replicas.len(), car_replicas.len()));
             st.next_report
         }
 
@@ -1039,5 +1226,118 @@ mod tests {
             2,
             "expected once in session 1 + once in session 2:\n{text}"
         );
+    }
+
+    #[test]
+    fn shared_mode_does_nothing_for_solo_or_owner_and_only_double_sweeps_for_follower() {
+        use crate::sync::population::PopulationRole;
+        use crate::sync::world::{EntityCopy, EntityWorldHint};
+
+        world::clear();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let mode = Arc::new(AtomicU8::new(WorldMode::Shared as u8));
+        let (backend, state) = FakePopBackend::new(ClearStepReport {
+            peds_removed: 1,
+            vehicles_removed: 1,
+            slots_scanned: 32,
+            early_return: None,
+        });
+        let mut m = EmptyWorldModule::with_backend_and_mode(
+            Box::new(backend),
+            Arc::clone(&enabled),
+            Arc::clone(&mode),
+            None,
+        );
+        m.on_session_start(&sample_start_info());
+
+        // Populate one bound remote ped and one bound remote car copy.
+        world::with_world(|w| {
+            w.entity_copies.insert(
+                10,
+                EntityCopy {
+                    entity: 0x9000_0001,
+                    kind: EntityKind::Ped,
+                    owner_id: 2,
+                    model: 0xAA,
+                },
+            );
+            w.entity_hints.insert(
+                10,
+                EntityWorldHint {
+                    owner_id: 2,
+                    kind: EntityKind::Ped,
+                    model: 0xAA,
+                    pos: [10.0, 0.0, 0.0],
+                    parked: false,
+                    dead: false,
+                    entity: 0x9000_0001,
+                },
+            );
+            w.entity_copies.insert(
+                11,
+                EntityCopy {
+                    entity: 0x9000_0002,
+                    kind: EntityKind::Vehicle,
+                    owner_id: 2,
+                    model: 0xBB,
+                },
+            );
+            w.entity_hints.insert(
+                11,
+                EntityWorldHint {
+                    owner_id: 2,
+                    kind: EntityKind::Vehicle,
+                    model: 0xBB,
+                    pos: [20.0, 0.0, 0.0],
+                    parked: false,
+                    dead: false,
+                    entity: 0x9000_0002,
+                },
+            );
+        });
+
+        let t0 = Instant::now();
+        // Solo -> no-op
+        world::with_world(|w| w.population_role = PopulationRole::solo());
+        run_tick(&mut m, t0, None);
+        // Owner -> no-op
+        world::with_world(|w| {
+            w.population_role = PopulationRole {
+                group_id: 1,
+                role: Role::Owner,
+                owner_id: 1,
+            };
+        });
+        run_tick(&mut m, t0 + Duration::from_millis(16), None);
+        {
+            let st = state.lock().unwrap();
+            assert!(st.ped_densities.is_empty());
+            assert!(st.veh_densities.is_empty());
+            assert!(st.clear_calls.is_empty());
+            assert!(st.double_sweep_calls.is_empty());
+        }
+
+        // Follower -> ONLY double sweep, zero density writes, zero full clear.
+        world::with_world(|w| {
+            w.population_role = PopulationRole {
+                group_id: 1,
+                role: Role::Follower,
+                owner_id: 2,
+            };
+        });
+        run_tick(&mut m, t0 + Duration::from_millis(32), None);
+        {
+            let st = state.lock().unwrap();
+            assert!(st.ped_densities.is_empty());
+            assert!(st.veh_densities.is_empty());
+            assert!(st.clear_calls.is_empty());
+            assert_eq!(st.double_sweep_calls, vec![(1, 1)]);
+        }
+
+        // Solo world mode -> no-op even if role were Follower.
+        mode.store(WorldMode::Solo as u8, Ordering::Release);
+        run_tick(&mut m, t0 + Duration::from_millis(48), None);
+        assert_eq!(state.lock().unwrap().double_sweep_calls.len(), 1);
+        world::clear();
     }
 }

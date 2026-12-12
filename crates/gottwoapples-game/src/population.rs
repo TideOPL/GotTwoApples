@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Portions ported from sixm (https://github.com/traidy2222/sixm, mods/sixm/src/npcs.rs @ 1be8424), GPL-3.0-or-later, sixm contributors.
 //! Game-thread population density controls and incremental ambient entity clearing
 //! for GotTwoApples MP's built-in Empty World mode.
 //!
@@ -26,12 +27,13 @@
 //! thread.
 
 use crate::budget::FrameBudget;
+use crate::crash_guards::DeleteLedger;
 use crate::entity::{GameThread, read_position_in_slab, read_position_veh, unpack_sector_pos};
 use crate::mem::{PoolSlab, PoolSlabDiscovery, USER_MAX_ADDR, USER_MIN_ADDR, veh_read, veh_write};
 use crate::ped::{is_ped_delete_record_safe, ped_id_names_slot, rvas as ped_rvas};
 use crate::pools::SlotBitset;
 use crate::rva::RvaTable;
-use crate::vehicle::{read_vehicle_seats, veh_id_names_slot};
+use crate::vehicle::{SeatOccupancy, read_vehicle_seats, veh_id_names_slot};
 
 /// Default clear radius around the local player in meters.
 pub const DEFAULT_CLEAR_RADIUS_M: f32 = 150.0;
@@ -42,6 +44,58 @@ pub const DEFAULT_SLOTS_PER_POOL_PER_TICK: usize = 48;
 /// Default maximum ambient entities queued for destruction per frame (stays well
 /// below the engine delete ring capacity and inside the 0.1 ms target).
 pub const DEFAULT_MAX_DESTROYS_PER_TICK: usize = 8;
+
+/// Maximum distance (m) for matching a local ambient ped as a duplicate of a shared copy (sixm rule).
+pub const DOUBLE_MATCH_PED_M: f32 = 1.8;
+
+/// Maximum distance (m) for matching a local ambient vehicle as a duplicate of a shared copy (sixm rule).
+pub const DOUBLE_MATCH_CAR_M: f32 = 3.5;
+
+/// Maximum positively matched local doubles retired per game tick.
+pub const DOUBLE_SWEEP_MAX_PER_TICK: usize = 8;
+
+/// Lightweight descriptor of a live shared copy used to positively identify local duplicates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplicaHint {
+    pub model: u64,
+    pub pos: [f32; 3],
+}
+
+/// Sixm duplicate-retirement rule: suppression is not proof of replacement. Retire a native entity
+/// only when a same-model shared replica is actually present at that spot.
+#[inline]
+pub const fn can_retire_duplicate(following: bool, ours: bool, matched: bool) -> bool {
+    (following || !ours) && matched
+}
+
+/// Returns `true` iff any replica in `replicas` has the exact same `model` and lies within
+/// `max_dist_m` (3D Euclidean distance) of `pos`.
+pub fn matches_replica_double(
+    model: u64,
+    pos: [f32; 3],
+    replicas: &[ReplicaHint],
+    max_dist_m: f32,
+) -> bool {
+    if model == 0 || !max_dist_m.is_finite() || max_dist_m <= 0.0 {
+        return false;
+    }
+    let max_sq = max_dist_m * max_dist_m;
+    replicas.iter().any(|r| {
+        if r.model != model {
+            return false;
+        }
+        let dx = r.pos[0] - pos[0];
+        let dy = r.pos[1] - pos[1];
+        let dz = r.pos[2] - pos[2];
+        dx * dx + dy * dy + dz * dz <= max_sq
+    })
+}
+
+/// Returns `true` if any passenger seat (logical seat `1..16`, i.e. non-driver) is occupied.
+#[inline]
+pub fn car_has_passengers(seats: &SeatOccupancy) -> bool {
+    seats.occupants[1..].iter().any(Option::is_some)
+}
 
 /// `POPTYPE_TOOL` internal population type value (never treated as ambient traffic).
 #[allow(dead_code)]
@@ -146,6 +200,71 @@ pub fn set_vehicle_density(_gt: &GameThread, base: u64, rvas: &RvaTable, mult: f
         ("veh_density_on_roads_frame", rvas.veh_density_on_roads_frame),
         ("veh_density_parked_frame", rvas.veh_density_parked_frame),
         ("veh_density_cap_random", rvas.veh_density_cap_random),
+        ("veh_density_cap_parked", rvas.veh_density_cap_parked),
+    ] {
+        if let Some(rva) = lookup_rva(rvas, key, typed)
+            && let Some(addr) = resolve_addr(base, rva)
+            && veh_write::<f32>(addr, v)
+        {
+            wrote += 1;
+        }
+    }
+    wrote > 0
+}
+
+/// Sets ambient **moving** vehicle population density multipliers (`0.0..=3.0`) on the main
+/// simulation thread (`veh_density_random_frame`, `veh_density_on_roads_frame`,
+/// `veh_density_cap_random`), leaving parked-vehicle density globals untouched.
+pub fn set_moving_vehicle_density(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    mult: f32,
+) -> bool {
+    if base < USER_MIN_ADDR as u64 {
+        return false;
+    }
+    let v = if mult.is_finite() {
+        mult.clamp(0.0, 3.0)
+    } else {
+        1.0
+    };
+    let mut wrote = 0usize;
+    for (key, typed) in [
+        ("veh_density_random_frame", rvas.veh_density_random_frame),
+        ("veh_density_on_roads_frame", rvas.veh_density_on_roads_frame),
+        ("veh_density_cap_random", rvas.veh_density_cap_random),
+    ] {
+        if let Some(rva) = lookup_rva(rvas, key, typed)
+            && let Some(addr) = resolve_addr(base, rva)
+            && veh_write::<f32>(addr, v)
+        {
+            wrote += 1;
+        }
+    }
+    wrote > 0
+}
+
+/// Sets ambient **parked** vehicle population density multipliers (`0.0..=3.0`) on the main
+/// simulation thread (`veh_density_parked_frame`, `veh_density_cap_parked`), leaving
+/// moving-vehicle density globals untouched.
+pub fn set_parked_vehicle_density(
+    _gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    mult: f32,
+) -> bool {
+    if base < USER_MIN_ADDR as u64 {
+        return false;
+    }
+    let v = if mult.is_finite() {
+        mult.clamp(0.0, 3.0)
+    } else {
+        1.0
+    };
+    let mut wrote = 0usize;
+    for (key, typed) in [
+        ("veh_density_parked_frame", rvas.veh_density_parked_frame),
         ("veh_density_cap_parked", rvas.veh_density_cap_parked),
     ] {
         if let Some(rva) = lookup_rva(rvas, key, typed)
@@ -393,6 +512,8 @@ pub struct AmbientClearer {
     cand_scratch: Vec<AmbientCandidate>,
     /// When each candidate `(entity, slot flags)` was first seen; see [`NEW_ENTITY_GRACE`].
     first_seen: AgeTracker,
+    /// Double-delete guard (10 s retry cooldown against `0x024A5EEE`).
+    delete_ledger: DeleteLedger,
 }
 
 /// Entities newer than this are never deleted: a car or ped another menu (or a script) just
@@ -452,6 +573,7 @@ impl AmbientClearer {
             occupant_scratch: Vec::with_capacity(32),
             cand_scratch: Vec::with_capacity(16),
             first_seen: AgeTracker::default(),
+            delete_ledger: DeleteLedger::default(),
         }
     }
 
@@ -462,6 +584,7 @@ impl AmbientClearer {
         self.last_veh_slab_discovery = None;
         self.last_ped_slab_discovery = None;
         self.first_seen.clear();
+        self.delete_ledger.clear();
         self.veh_cursor = 0;
         self.ped_cursor = 0;
     }
@@ -793,15 +916,19 @@ impl AmbientClearer {
                         let occ_slot = self
                             .ped_slab
                             .and_then(|s| s.slot_if_live(occ as usize, None));
-                        if try_destroy_ped_checked(
-                            gt,
-                            base,
-                            rvas,
-                            self.ped_slab.as_ref(),
-                            occ_slot,
-                            occ,
-                            fn_destroy_addr,
-                        ) {
+                        let occ_key = (occ, occ_slot.map_or(0, |(_, fl)| fl));
+                        if self.delete_ledger.can_delete(occ_key, now)
+                            && try_destroy_ped_checked(
+                                gt,
+                                base,
+                                rvas,
+                                self.ped_slab.as_ref(),
+                                occ_slot,
+                                occ,
+                                fn_destroy_addr,
+                            )
+                        {
+                            self.delete_ledger.record_deleted(occ_key, now);
                             destroyed_total += 1;
                             report.peds_removed += 1;
                             if let Some((idx, _)) = occ_slot {
@@ -816,6 +943,9 @@ impl AmbientClearer {
                 if all_occupants_ok
                     && destroyed_total < max_destroys
                     && !budget.overrun()
+                    && self
+                        .delete_ledger
+                        .can_delete((cand.entity, cand.flags), now)
                     && try_destroy_vehicle_checked(
                         gt,
                         base,
@@ -827,6 +957,8 @@ impl AmbientClearer {
                         fn_destroy_addr,
                     )
                 {
+                    self.delete_ledger
+                        .record_deleted((cand.entity, cand.flags), now);
                     destroyed_total += 1;
                     report.vehicles_removed += 1;
                 }
@@ -868,6 +1000,12 @@ impl AmbientClearer {
                 if is_ped_a_player(gt, base, rvas, Some(&ped_slab), cand.entity) {
                     continue;
                 }
+                if !self
+                    .delete_ledger
+                    .can_delete((cand.entity, cand.flags), now)
+                {
+                    continue;
+                }
                 if try_destroy_ped_checked(
                     gt,
                     base,
@@ -877,6 +1015,8 @@ impl AmbientClearer {
                     cand.entity,
                     fn_destroy_addr,
                 ) {
+                    self.delete_ledger
+                        .record_deleted((cand.entity, cand.flags), now);
                     destroyed_total += 1;
                     report.peds_removed += 1;
                 }
@@ -884,6 +1024,467 @@ impl AmbientClearer {
         }
 
         report
+    }
+
+    /// Follower-mode double sweep (Shared World F11): retires **only** positively matched local
+    /// ambient doubles of active shared copies:
+    /// - Same model within [`DOUBLE_MATCH_PED_M`] (1.8 m) for peds or [`DOUBLE_MATCH_CAR_M`]
+    ///   (3.5 m) for cars;
+    /// - Ambient population type (`1..=5`, never mission/permanent/tool);
+    /// - Cars must have readable seats and **no passengers** (empty or ambient driver-only;
+    ///   ambient driver is destroyed before the car);
+    /// - At most [`DOUBLE_SWEEP_MAX_PER_TICK`] (8) deletions per tick;
+    /// - Uses Empty World's checked delete (`veh_delete_record` / `ped_delete_record`) and
+    ///   [`DeleteLedger`] 10 s cooldown.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_doubles(
+        &mut self,
+        gt: &GameThread,
+        base: u64,
+        rvas: &RvaTable,
+        radius_m: f32,
+        exclude: &[u64],
+        ped_replicas: &[ReplicaHint],
+        car_replicas: &[ReplicaHint],
+        budget: &mut FrameBudget,
+    ) -> ClearStepReport {
+        if ped_replicas.is_empty() && car_replicas.is_empty() {
+            return ClearStepReport::default();
+        }
+        if base < USER_MIN_ADDR as u64 {
+            return ClearStepReport::early(ClearEarlyReturn::InvalidBase);
+        }
+        if !radius_m.is_finite() || radius_m <= 0.0 {
+            return ClearStepReport::early(ClearEarlyReturn::InvalidRadius);
+        }
+        if budget.overrun() {
+            return ClearStepReport::early(ClearEarlyReturn::BudgetOverrun);
+        }
+        let Some(fn_destroy_rva) = lookup_rva(rvas, "destroy_entity", rvas.fn_destroy_entity)
+        else {
+            return ClearStepReport::early(ClearEarlyReturn::MissingDestroyEntityRva);
+        };
+        let Some(fn_destroy_addr) = resolve_addr(base, fn_destroy_rva) else {
+            return ClearStepReport::early(ClearEarlyReturn::MissingDestroyEntityRva);
+        };
+
+        if let Some(veh_rva) = lookup_rva(rvas, "vehicle_pool", rvas.vehicle_pool) {
+            Self::refresh_slab(
+                &mut self.veh_slab,
+                &mut self.last_veh_slab_discovery,
+                &mut self.veh_cursor,
+                &mut self.veh_excluded_bits,
+                base,
+                rvas,
+                veh_rva,
+            );
+        } else {
+            self.veh_slab = None;
+            self.veh_cursor = 0;
+            self.last_veh_slab_discovery = Some(PoolSlabDiscovery::MissingRva);
+        }
+        if let Some(ped_rva) = lookup_rva(rvas, "ped_pool", rvas.ped_pool) {
+            Self::refresh_slab(
+                &mut self.ped_slab,
+                &mut self.last_ped_slab_discovery,
+                &mut self.ped_cursor,
+                &mut self.ped_excluded_bits,
+                base,
+                rvas,
+                ped_rva,
+            );
+        } else {
+            self.ped_slab = None;
+            self.ped_cursor = 0;
+            self.last_ped_slab_discovery = Some(PoolSlabDiscovery::MissingRva);
+        }
+
+        if self.veh_slab.is_none() && self.ped_slab.is_none() {
+            return ClearStepReport::early(ClearEarlyReturn::BothPoolSlabsUnavailable);
+        }
+
+        let Some(local_ped_rva) = lookup_rva(rvas, "local_player_ped", rvas.local_player_ped)
+        else {
+            return ClearStepReport::early(ClearEarlyReturn::MissingLocalPedRva);
+        };
+        let Some(local_ped_addr) = resolve_addr(base, local_ped_rva) else {
+            return ClearStepReport::early(ClearEarlyReturn::MissingLocalPedRva);
+        };
+        let Some(local_ped) = veh_read::<u64>(local_ped_addr) else {
+            return ClearStepReport::early(ClearEarlyReturn::LocalPedReadFailed);
+        };
+        if (local_ped as usize) < USER_MIN_ADDR {
+            return ClearStepReport::early(ClearEarlyReturn::LocalPedNullOrLow);
+        }
+        let center = match self.ped_slab {
+            Some(slab) => read_position_in_slab(&slab, local_ped as usize, rvas)
+                .or_else(|| read_position_veh(local_ped as usize, rvas)),
+            None => read_position_veh(local_ped as usize, rvas),
+        };
+        let Some(center) = center else {
+            return ClearStepReport::early(ClearEarlyReturn::LocalPedPosUnreadable);
+        };
+
+        let local_vehicle = lookup_rva(rvas, "current_vehicle", rvas.current_vehicle)
+            .and_then(|rva| resolve_addr(base, rva))
+            .and_then(veh_read::<u64>)
+            .filter(|&v| (v as usize) >= USER_MIN_ADDR)
+            .unwrap_or(0);
+
+        self.exclude_scratch.clear();
+        self.exclude_scratch.push(local_ped);
+        if local_vehicle != 0 {
+            self.exclude_scratch.push(local_vehicle);
+        }
+        for &e in exclude {
+            if (e as usize) >= USER_MIN_ADDR {
+                self.exclude_scratch.push(e);
+            }
+        }
+        self.exclude_scratch.sort_unstable();
+        self.exclude_scratch.dedup();
+
+        let has_seat_mgr =
+            lookup_rva(rvas, "get_veh_seat_mgr", rvas.fn_get_veh_seat_mgr).is_some();
+        if has_seat_mgr {
+            self.occupant_scratch.clear();
+            for &ent in &self.exclude_scratch {
+                let is_tracked_veh = ent == local_vehicle
+                    || self
+                        .veh_slab
+                        .is_some_and(|s| s.slot_if_live(ent as usize, None).is_some());
+                if !is_tracked_veh {
+                    continue;
+                }
+                let seats = read_vehicle_seats(
+                    gt,
+                    base,
+                    rvas,
+                    self.veh_slab.as_ref(),
+                    self.ped_slab.as_ref(),
+                    ent,
+                );
+                for occ in seats.occupants.into_iter().flatten() {
+                    if (occ as usize) >= USER_MIN_ADDR {
+                        self.occupant_scratch.push(occ);
+                    }
+                }
+            }
+            if !self.occupant_scratch.is_empty() {
+                self.exclude_scratch.extend_from_slice(&self.occupant_scratch);
+                self.exclude_scratch.sort_unstable();
+                self.exclude_scratch.dedup();
+            }
+        }
+
+        self.veh_excluded_bits.clear();
+        if let Some(slab) = self.veh_slab {
+            for &e in &self.exclude_scratch {
+                if let Some(idx) = slab.slot_of_ptr(e as usize) {
+                    self.veh_excluded_bits.set(idx);
+                }
+            }
+        }
+        self.ped_excluded_bits.clear();
+        if let Some(slab) = self.ped_slab {
+            for &e in &self.exclude_scratch {
+                if let Some(idx) = slab.slot_of_ptr(e as usize) {
+                    self.ped_excluded_bits.set(idx);
+                }
+            }
+        }
+
+        let mut report = ClearStepReport::default();
+        let max_destroys = self
+            .config
+            .max_destroys_per_tick
+            .min(DOUBLE_SWEEP_MAX_PER_TICK);
+        let slots_budget = self.config.slots_per_pool_per_tick;
+        let mut destroyed_total = 0usize;
+        let now = std::time::Instant::now();
+
+        // 1. Vehicle double sweep: same model within 3.5 m, ambient, no passengers.
+        if !car_replicas.is_empty()
+            && has_seat_mgr
+            && let Some(veh_slab) = self.veh_slab
+            && destroyed_total < max_destroys
+            && !budget.overrun()
+        {
+            let veh_bits = &self.veh_excluded_bits;
+            let scanned = scan_ambient_candidates(
+                &veh_slab,
+                &mut self.veh_cursor,
+                slots_budget,
+                slots_budget,
+                center,
+                radius_m,
+                rvas,
+                |slot, _ent| veh_bits.test(slot),
+                &mut self.cand_scratch,
+            );
+            report.slots_scanned += scanned as u32;
+
+            let cand_len = self.cand_scratch.len();
+            for ci in 0..cand_len {
+                if destroyed_total >= max_destroys || budget.overrun() {
+                    break;
+                }
+                let cand = self.cand_scratch[ci];
+                if !self
+                    .delete_ledger
+                    .can_delete((cand.entity, cand.flags), now)
+                {
+                    continue;
+                }
+                let Some(model) = read_model_hash64_in_slab(&veh_slab, cand.entity, rvas) else {
+                    continue;
+                };
+                let Some(pos) = read_position_in_slab(&veh_slab, cand.entity as usize, rvas) else {
+                    continue;
+                };
+                if !can_retire_duplicate(
+                    true,
+                    false,
+                    matches_replica_double(model, pos, car_replicas, DOUBLE_MATCH_CAR_M),
+                ) {
+                    continue;
+                }
+
+                // Require readable seat list and strictly no passengers (seat 1..16).
+                let seats = read_vehicle_seats(
+                    gt,
+                    base,
+                    rvas,
+                    Some(&veh_slab),
+                    self.ped_slab.as_ref(),
+                    cand.entity,
+                );
+                if seats.max_seats == 0 || car_has_passengers(&seats) {
+                    continue;
+                }
+
+                if let Some(driver) = seats.driver {
+                    if (driver as usize) < USER_MIN_ADDR
+                        || self.is_in_exclude_sorted(driver)
+                        || is_ped_a_player(gt, base, rvas, self.ped_slab.as_ref(), driver)
+                    {
+                        continue;
+                    }
+                    // Need room for both driver + car if driver is present.
+                    if destroyed_total > 0 && destroyed_total + 2 > max_destroys {
+                        continue;
+                    }
+                    let drv_slot = self
+                        .ped_slab
+                        .and_then(|s| s.slot_if_live(driver as usize, None));
+                    let drv_key = (driver, drv_slot.map_or(0, |(_, fl)| fl));
+                    if !self.delete_ledger.can_delete(drv_key, now)
+                        || !try_destroy_ped_checked(
+                            gt,
+                            base,
+                            rvas,
+                            self.ped_slab.as_ref(),
+                            drv_slot,
+                            driver,
+                            fn_destroy_addr,
+                        )
+                    {
+                        continue;
+                    }
+                    self.delete_ledger.record_deleted(drv_key, now);
+                    destroyed_total += 1;
+                    report.peds_removed += 1;
+                    if let Some((idx, _)) = drv_slot {
+                        self.ped_excluded_bits.set(idx as usize);
+                    }
+                }
+
+                if destroyed_total < max_destroys
+                    && !budget.overrun()
+                    && try_destroy_vehicle_checked(
+                        gt,
+                        base,
+                        rvas,
+                        &veh_slab,
+                        cand.slot,
+                        cand.flags,
+                        cand.entity,
+                        fn_destroy_addr,
+                    )
+                {
+                    self.delete_ledger
+                        .record_deleted((cand.entity, cand.flags), now);
+                    destroyed_total += 1;
+                    report.vehicles_removed += 1;
+                }
+            }
+        }
+
+        // 2. Ped double sweep: same model within 1.8 m, ambient, not a player.
+        if !ped_replicas.is_empty()
+            && let Some(ped_slab) = self.ped_slab
+            && destroyed_total < max_destroys
+            && !budget.overrun()
+        {
+            let ped_bits = &self.ped_excluded_bits;
+            let scanned = scan_ambient_candidates(
+                &ped_slab,
+                &mut self.ped_cursor,
+                slots_budget,
+                slots_budget,
+                center,
+                radius_m,
+                rvas,
+                |slot, _ent| ped_bits.test(slot),
+                &mut self.cand_scratch,
+            );
+            report.slots_scanned += scanned as u32;
+
+            let cand_len = self.cand_scratch.len();
+            for ci in 0..cand_len {
+                if destroyed_total >= max_destroys || budget.overrun() {
+                    break;
+                }
+                let cand = self.cand_scratch[ci];
+                if !self
+                    .delete_ledger
+                    .can_delete((cand.entity, cand.flags), now)
+                {
+                    continue;
+                }
+                let Some(model) = read_model_hash64_in_slab(&ped_slab, cand.entity, rvas) else {
+                    continue;
+                };
+                let Some(pos) = read_position_in_slab(&ped_slab, cand.entity as usize, rvas) else {
+                    continue;
+                };
+                if !can_retire_duplicate(
+                    true,
+                    false,
+                    matches_replica_double(model, pos, ped_replicas, DOUBLE_MATCH_PED_M),
+                ) {
+                    continue;
+                }
+                if is_ped_a_player(gt, base, rvas, Some(&ped_slab), cand.entity) {
+                    continue;
+                }
+                if try_destroy_ped_checked(
+                    gt,
+                    base,
+                    rvas,
+                    Some(&ped_slab),
+                    Some((cand.slot as u32, cand.flags)),
+                    cand.entity,
+                    fn_destroy_addr,
+                ) {
+                    self.delete_ledger
+                        .record_deleted((cand.entity, cand.flags), now);
+                    destroyed_total += 1;
+                    report.peds_removed += 1;
+                }
+            }
+        }
+
+        report
+    }
+}
+
+/// Reads an entity's 64-bit model hash via Tier 1 [`PoolSlab`] (`[[ent + 0x20] + 0x60]`).
+pub fn read_model_hash64_in_slab(slab: &PoolSlab, ent: u64, rvas: &RvaTable) -> Option<u64> {
+    let mi = slab.read_field_in_entity::<u64>(ent as usize, rvas.entity_model_info_off as usize)?
+        as usize;
+    if !(USER_MIN_ADDR..USER_MAX_ADDR).contains(&mi) {
+        return None;
+    }
+    let hash_addr = mi.checked_add(rvas.model_info_hash64_off as usize)?;
+    veh_read::<u64>(hash_addr).filter(|&h| h != 0)
+}
+
+/// Public checked entity deletion helper for reload leftover cleanup (validates pool liveness,
+/// model hash, and delete-record safety before calling `destroy_entity`).
+pub fn try_destroy_leftover_checked(
+    gt: &GameThread,
+    base: u64,
+    rvas: &RvaTable,
+    entity: u64,
+    expected_entity_id: u32,
+    expected_model: u64,
+    is_vehicle: bool,
+) -> bool {
+    if base < USER_MIN_ADDR as u64 || (entity as usize) < USER_MIN_ADDR || expected_model == 0 {
+        return false;
+    }
+    let Some(fn_destroy_rva) = lookup_rva(rvas, "destroy_entity", rvas.fn_destroy_entity) else {
+        return false;
+    };
+    let Some(fn_destroy_addr) = resolve_addr(base, fn_destroy_rva) else {
+        return false;
+    };
+
+    let pool_rva = if is_vehicle {
+        lookup_rva(rvas, "vehicle_pool", rvas.vehicle_pool)
+    } else {
+        lookup_rva(rvas, "ped_pool", rvas.ped_pool)
+    };
+    let Some(pool_rva) = pool_rva else {
+        return false;
+    };
+    let Some(pool_addr) = resolve_addr(base, pool_rva) else {
+        return false;
+    };
+    let Some(slab) = PoolSlab::load(
+        pool_addr,
+        rvas.pool_storage as usize,
+        rvas.pool_elem_size as usize,
+        rvas.pool_max_count as usize,
+        rvas.pool_flags as usize,
+    ) else {
+        return false;
+    };
+
+    let Some((slot, slot_flags)) = slab.slot_if_live(entity as usize, None) else {
+        return false;
+    };
+    let observed_id = slab
+        .read_field_in_entity::<u32>(entity as usize, rvas.ped_entity_id as usize)
+        .unwrap_or(0);
+    if expected_entity_id != 0 && observed_id != expected_entity_id {
+        return false;
+    }
+    if read_model_hash64_in_slab(&slab, entity, rvas) != Some(expected_model) {
+        return false;
+    }
+
+    if is_vehicle {
+        if lookup_rva(rvas, "get_veh_seat_mgr", rvas.fn_get_veh_seat_mgr).is_some() {
+            let seats = read_vehicle_seats(gt, base, rvas, Some(&slab), None, entity);
+            if seats.occupants.iter().any(Option::is_some) {
+                return false;
+            }
+        }
+        try_destroy_vehicle_checked(
+            gt,
+            base,
+            rvas,
+            &slab,
+            slot as usize,
+            slot_flags,
+            entity,
+            fn_destroy_addr,
+        )
+    } else {
+        if is_ped_a_player(gt, base, rvas, Some(&slab), entity) {
+            return false;
+        }
+        try_destroy_ped_checked(
+            gt,
+            base,
+            rvas,
+            Some(&slab),
+            Some((slot, slot_flags)),
+            entity,
+            fn_destroy_addr,
+        )
     }
 }
 
@@ -1471,5 +2072,182 @@ mod tests {
                 "expected non-zero RVA for '{key}' in config/rvas.json"
             );
         }
+    }
+
+    #[test]
+    fn moving_and_parked_vehicle_density_setters_are_independent() {
+        let _veh = VehGuard::install().expect("install VEH");
+        let gt = unsafe { GameThread::assert_current_thread() };
+
+        let mut veh_floats = [1.0f32; 5]; // random, on_roads, parked, cap_random, cap_parked
+        let base = USER_MIN_ADDR as u64;
+        let rva = |ptr: *mut f32| (ptr as u64) - base;
+        let rvas = rvas_from_pairs(&[
+            ("veh_density_random_frame", rva(&raw mut veh_floats[0])),
+            ("veh_density_on_roads_frame", rva(&raw mut veh_floats[1])),
+            ("veh_density_parked_frame", rva(&raw mut veh_floats[2])),
+            ("veh_density_cap_random", rva(&raw mut veh_floats[3])),
+            ("veh_density_cap_parked", rva(&raw mut veh_floats[4])),
+        ]);
+
+        assert!(set_moving_vehicle_density(&gt, base, &rvas, 0.0));
+        assert_eq!(veh_floats, [0.0, 0.0, 1.0, 0.0, 1.0]);
+
+        assert!(set_parked_vehicle_density(&gt, base, &rvas, 0.0));
+        assert_eq!(veh_floats, [0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        assert!(set_moving_vehicle_density(&gt, base, &rvas, 1.0));
+        assert_eq!(veh_floats, [1.0, 1.0, 0.0, 1.0, 0.0]);
+
+        assert!(set_parked_vehicle_density(&gt, base, &rvas, 1.0));
+        assert_eq!(veh_floats, [1.0, 1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn duplicate_matching_respects_model_and_distance_thresholds() {
+        assert!(!can_retire_duplicate(true, false, false));
+        assert!(can_retire_duplicate(true, true, true));
+        assert!(can_retire_duplicate(false, false, true));
+        assert!(!can_retire_duplicate(false, true, true));
+
+        let ped_reps = [ReplicaHint {
+            model: 0xAAA,
+            pos: [10.0, 20.0, 5.0],
+        }];
+        assert!(matches_replica_double(0xAAA, [11.5, 20.0, 5.0], &ped_reps, DOUBLE_MATCH_PED_M));
+        assert!(!matches_replica_double(0xAAA, [12.0, 20.0, 5.0], &ped_reps, DOUBLE_MATCH_PED_M));
+        assert!(!matches_replica_double(0xBBB, [10.0, 20.0, 5.0], &ped_reps, DOUBLE_MATCH_PED_M));
+
+        let car_reps = [ReplicaHint {
+            model: 0xCCC,
+            pos: [100.0, 200.0, 5.0],
+        }];
+        assert!(matches_replica_double(0xCCC, [103.4, 200.0, 5.0], &car_reps, DOUBLE_MATCH_CAR_M));
+        assert!(!matches_replica_double(0xCCC, [103.6, 200.0, 5.0], &car_reps, DOUBLE_MATCH_CAR_M));
+    }
+
+    #[test]
+    fn sweep_doubles_retires_only_matching_ambient_doubles_without_passengers_and_caps_at_8() {
+        let _veh = VehGuard::install().expect("install VEH");
+        let gt = unsafe { GameThread::assert_current_thread() };
+        reset_test_stubs();
+
+        let mut ped_pool = FakePool::new(32, 0x100, 0x8000_0000);
+        let mut veh_pool = FakePool::new(32, 0x100, 0x8000_0000);
+
+        // Fake CBaseModelInfo buffers (hash64 at +0x60).
+        let make_mi = |hash: u64| {
+            let mut buf = [0u8; 0x80];
+            buf[0x60..0x68].copy_from_slice(&hash.to_le_bytes());
+            buf
+        };
+        let mi_ped_a = make_mi(0x1111_AAAA);
+        let mi_ped_b = make_mi(0x2222_BBBB);
+        let mi_car_a = make_mi(0x3333_CCCC);
+        let set_mi = |pool: &mut FakePool, slot: usize, mi_ptr: u64| {
+            let off = slot * pool.elem_size + 0x20;
+            pool.storage[off..off + 8].copy_from_slice(&mi_ptr.to_le_bytes());
+        };
+
+        let origin = [0.0, 0.0, 0.0];
+        let local_ped = ped_pool.set_entity(0, 1, origin, ped_entity_id(0, 1), 5);
+
+        // Ped 1: matching model within 1.8 m -> MUST DELETE
+        let ped_match = ped_pool.set_entity(1, 1, [10.0, 0.0, 0.0], ped_entity_id(1, 1), 5);
+        set_mi(&mut ped_pool, 1, mi_ped_a.as_ptr() as u64);
+        // Ped 2: matching model but 2.5 m away -> KEEP
+        let ped_too_far = ped_pool.set_entity(2, 1, [12.5, 0.0, 0.0], ped_entity_id(2, 1), 5);
+        set_mi(&mut ped_pool, 2, mi_ped_a.as_ptr() as u64);
+        // Ped 3: different model at same spot -> KEEP
+        let ped_wrong_model = ped_pool.set_entity(3, 1, [10.0, 0.0, 0.0], ped_entity_id(3, 1), 5);
+        set_mi(&mut ped_pool, 3, mi_ped_b.as_ptr() as u64);
+        // Ped 4: mission entity (pop_type 7) at same spot -> KEEP
+        let ped_mission = ped_pool.set_entity(4, 1, [10.0, 0.0, 0.0], ped_entity_id(4, 1), 7);
+        set_mi(&mut ped_pool, 4, mi_ped_a.as_ptr() as u64);
+        // Ped 5 & 6: driver and passenger for car_with_passenger
+        let _drv_pass_car = ped_pool.set_entity(5, 1, [30.0, 0.0, 0.0], ped_entity_id(5, 1), 5);
+        let _pass_ped = ped_pool.set_entity(6, 1, [30.0, 0.0, 0.0], ped_entity_id(6, 1), 5);
+
+        // Car 0: matching model within 3.5 m, empty (no occupants) -> MUST DELETE
+        let car_match_empty = veh_pool.set_entity(0, 1, [20.0, 0.0, 0.0], 0x40000 | 0, 5);
+        set_mi(&mut veh_pool, 0, mi_car_a.as_ptr() as u64);
+        // Car 1: matching model within 3.5 m, HAS PASSENGER -> MUST KEEP
+        let car_with_passenger = veh_pool.set_entity(1, 1, [30.0, 0.0, 0.0], 0x40000 | 1, 5);
+        set_mi(&mut veh_pool, 1, mi_car_a.as_ptr() as u64);
+
+        let mut sm_empty = vec![0u8; 0x100];
+        sm_empty[0x40] = 0; // driver_seat_raw = 0
+        sm_empty[0x42] = (-1i8) as u8; // last_occupied = -1 (empty)
+        let sm_with_passenger = make_fake_seat_mgr(&[ped_seat_handle(5, 1), ped_seat_handle(6, 1)]);
+        {
+            let mut tbl = FAKE_SEAT_MGRS.lock().unwrap();
+            tbl.push((0x40000 | 0, sm_empty.as_ptr() as u64));
+            tbl.push((0x40000 | 1, sm_with_passenger.as_ptr() as u64));
+        }
+
+        let mut local_ped_global: u64 = local_ped;
+        let mut ped_pool_global: u64 = ped_pool.header_ptr();
+        let mut veh_pool_global: u64 = veh_pool.header_ptr();
+        let base = USER_MIN_ADDR as u64;
+        let rvas = rvas_from_pairs(&[
+            ("local_player_ped", (&raw mut local_ped_global as u64) - base),
+            ("ped_pool", (&raw mut ped_pool_global as u64) - base),
+            ("vehicle_pool", (&raw mut veh_pool_global as u64) - base),
+            ("destroy_entity", (stub_destroy_entity as *const () as usize as u64) - base),
+            ("get_veh_seat_mgr", (stub_get_veh_seat_mgr as *const () as usize as u64) - base),
+        ]);
+
+        let mut clearer = AmbientClearer::new(ClearConfig {
+            slots_per_pool_per_tick: 32,
+            max_destroys_per_tick: 16, // double sweep must still cap at 8
+            new_entity_grace: std::time::Duration::ZERO,
+        });
+        let ped_replicas = [ReplicaHint {
+            model: 0x1111_AAAA,
+            pos: [10.0, 0.0, 0.0],
+        }];
+        let car_replicas = [
+            ReplicaHint {
+                model: 0x3333_CCCC,
+                pos: [21.0, 0.0, 0.0],
+            },
+            ReplicaHint {
+                model: 0x3333_CCCC,
+                pos: [30.5, 0.0, 0.0],
+            },
+        ];
+
+        let mut budget = FrameBudget::start_frame();
+        let rep = clearer.sweep_doubles(
+            &gt,
+            base,
+            &rvas,
+            150.0,
+            &[],
+            &ped_replicas,
+            &car_replicas,
+            &mut budget,
+        );
+        assert_eq!(rep.vehicles_removed, 1);
+        assert_eq!(rep.peds_removed, 1);
+        let destroyed = DESTROYED_LOG.lock().unwrap().clone();
+        assert_eq!(destroyed, vec![car_match_empty, ped_match]);
+        assert!(!destroyed.contains(&ped_too_far));
+        assert!(!destroyed.contains(&ped_wrong_model));
+        assert!(!destroyed.contains(&ped_mission));
+        assert!(!destroyed.contains(&car_with_passenger));
+
+        // Immediate second sweep must NOT double-delete (10 s DeleteLedger cooldown).
+        let rep2 = clearer.sweep_doubles(
+            &gt,
+            base,
+            &rvas,
+            150.0,
+            &[],
+            &ped_replicas,
+            &car_replicas,
+            &mut budget,
+        );
+        assert_eq!(rep2.total_removed(), 0);
     }
 }

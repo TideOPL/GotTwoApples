@@ -92,6 +92,11 @@ impl ProtectCopiesModule {
                     self.scratch.push(pc.entity);
                 }
             }
+            for ec in w.entity_copies.values() {
+                if ec.entity != 0 {
+                    self.scratch.push(ec.entity);
+                }
+            }
         });
         self.scratch.sort_unstable();
         self.scratch.dedup();
@@ -256,6 +261,24 @@ mod tests {
             );
             w.player_copies.insert(2, PlayerCopy { entity: 0x1000_1000 });
             w.player_copies.insert(3, PlayerCopy { entity: 0 });
+            w.entity_copies.insert(
+                0x8000_0001,
+                crate::sync::world::EntityCopy {
+                    entity: 0x1000_4000,
+                    kind: gottwoapples_mp_proto::EntityKind::Ped,
+                    owner_id: 2,
+                    model: 0xCC,
+                },
+            );
+            w.entity_copies.insert(
+                0x8000_0002,
+                crate::sync::world::EntityCopy {
+                    entity: 0,
+                    kind: gottwoapples_mp_proto::EntityKind::Vehicle,
+                    owner_id: 2,
+                    model: 0xDD,
+                },
+            );
         });
 
         tick_module(&mut module);
@@ -263,7 +286,7 @@ mod tests {
         assert_eq!(gen_after_first, gen_after_start + 1);
         assert_eq!(
             reader_hub.protected_entities(),
-            vec![0x1000_1000, 0x1000_2000]
+            vec![0x1000_1000, 0x1000_2000, 0x1000_4000]
         );
 
         // Unchanged world on subsequent ticks must be a no-op (generation unchanged).
@@ -283,7 +306,7 @@ mod tests {
         );
         assert_eq!(
             reader_hub.protected_entities(),
-            vec![0x1000_1000, 0x1000_3000]
+            vec![0x1000_1000, 0x1000_3000, 0x1000_4000]
         );
 
         // Session end clears the shared HookHub table.

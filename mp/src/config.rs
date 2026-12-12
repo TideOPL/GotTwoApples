@@ -2,7 +2,7 @@
 //! Persistent configuration (`mp.ini`) for GotTwoApples MP.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use gottwoapples_mp_proto::MAX_NAME_BYTES;
 use gottwoapples_mp_server::{DEFAULT_MAX_PLAYERS, DEFAULT_PORT, config::MAX_PLAYERS_LIMIT};
@@ -32,6 +32,70 @@ static EMPTY_WORLD_LIVE: AtomicBool = AtomicBool::new(true);
 
 /// Process-wide live `[sync] pose_sync` setting (default `true`, on by default in MP).
 static POSE_SYNC_LIVE: AtomicBool = AtomicBool::new(true);
+
+/// Process-wide live `[world] mode` setting (`empty` = 0, `shared` = 1, `solo` = 2; default `empty`).
+static WORLD_MODE_LIVE: AtomicU8 = AtomicU8::new(WorldMode::Empty as u8);
+
+/// Shared-world capability bit for ambient traffic sync (`1 << 10`; NOT in `ALL_V3`).
+/// Advertised only when `[world] mode = shared`.
+pub const CAP_AMBIENT_TRAFFIC: u32 = 1 << 10;
+/// Shared-world capability bit for ambient pedestrian sync (`1 << 11`; NOT in `ALL_V3`).
+/// Advertised only when `[world] mode = shared`.
+pub const CAP_AMBIENT_PEDS: u32 = 1 << 11;
+/// Shared-world capability bit for store robberies (`1 << 12`; NOT in `ALL_V3`).
+pub const CAP_ROBBERY: u32 = 1 << 12;
+
+/// World population simulation mode (`mp.ini` `[world] mode = empty | shared | solo`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WorldMode {
+    /// Legacy Empty World: forces densities to 0 and clears ambient entities (default).
+    #[default]
+    Empty = 0,
+    /// Shared World: owner-elected population groups, coverage-gated suppression, double sweep.
+    Shared = 1,
+    /// Solo population: keep full vanilla ambient traffic/peds untouched while in MP.
+    Solo = 2,
+}
+
+impl WorldMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "empty" => Some(Self::Empty),
+            "shared" => Some(Self::Shared),
+            "solo" => Some(Self::Solo),
+            _ => None,
+        }
+    }
+
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Shared => "shared",
+            Self::Solo => "solo",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Shared,
+            2 => Self::Solo,
+            _ => Self::Empty,
+        }
+    }
+}
+
+/// Updates the live `[world] mode` read on the game thread.
+#[inline]
+pub fn set_live_world_mode(mode: WorldMode) {
+    WORLD_MODE_LIVE.store(mode as u8, Ordering::Release);
+}
+
+/// Reads the live `[world] mode` (`WorldMode::Empty` by default).
+#[inline]
+pub fn live_world_mode() -> WorldMode {
+    WorldMode::from_u8(WORLD_MODE_LIVE.load(Ordering::Acquire))
+}
 
 /// Updates the live `empty_world` toggle read on the game thread.
 #[inline]
@@ -157,6 +221,8 @@ pub struct MpConfig {
     pub profile: bool,
     /// Force Empty World (no ambient traffic or pedestrians) while in an MP session (default `true`).
     pub empty_world: bool,
+    /// `[world] mode = empty | shared | solo` (default `empty`).
+    pub world_mode: WorldMode,
     /// Key that opens the chat box while in a session (default `]`).
     pub chat_key: u32,
     /// Draw a dark-grey translucent backdrop behind HUD chat messages (default `true`).
@@ -213,6 +279,7 @@ impl Default for MpConfig {
             show_hud: true,
             profile: false,
             empty_world: true,
+            world_mode: WorldMode::Empty,
             chat_key: DEFAULT_CHAT_KEY_VK,
             chat_background: true,
             nameplates: true,
@@ -252,16 +319,34 @@ impl MpConfig {
         MenuPlacement::new(self.ui_anchor, self.ui_offset_x, self.ui_offset_y)
     }
 
+    /// Computes the client capability bitmask advertised in `HELLO`.
+    ///
+    /// `AMBIENT_TRAFFIC` (`1<<10`) and `AMBIENT_PEDS` (`1<<11`) are NOT in `ALL_V3` and are added
+    /// **only** when `[world] mode = shared`.
+    #[inline]
+    pub const fn advertised_caps(&self) -> u32 {
+        let mut c = if self.pose_sync {
+            gottwoapples_mp_proto::caps::ALL_V3
+        } else {
+            gottwoapples_mp_proto::caps::ALL_V3 & !gottwoapples_mp_proto::caps::PED_POSE
+        };
+        if matches!(self.world_mode, WorldMode::Shared) {
+            c |= CAP_AMBIENT_TRAFFIC | CAP_AMBIENT_PEDS;
+        }
+        c
+    }
+
     /// Parses `mp.ini` contents, applying defaults for any missing or malformed keys.
     pub fn parse_ini(text: &str) -> Self {
         let mut cfg = Self::default();
+        let mut section = String::new();
         for raw_line in text.lines() {
             let line = raw_line.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with(';')
-                || (line.starts_with('[') && line.ends_with(']'))
-            {
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
                 continue;
             }
             let Some((raw_k, raw_v)) = line.split_once('=') else {
@@ -269,6 +354,12 @@ impl MpConfig {
             };
             let key = raw_k.trim().to_ascii_lowercase();
             let val = strip_inline_comment(raw_v).trim();
+            if section == "world" && key == "mode" {
+                if let Some(m) = WorldMode::parse(val) {
+                    cfg.world_mode = m;
+                }
+                continue;
+            }
             match key.as_str() {
                 "player_name" | "name" => {
                     cfg.player_name = sanitize_player_name(val);
@@ -296,6 +387,11 @@ impl MpConfig {
                 "empty_world" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.empty_world = b;
+                    }
+                }
+                "world_mode" => {
+                    if let Some(m) = WorldMode::parse(val) {
+                        cfg.world_mode = m;
                     }
                 }
                 "chat_key" => {
@@ -463,6 +559,11 @@ impl MpConfig {
         out.push_str(&format!("max_players = {}\r\n", self.max_players));
         out.push_str("\r\n[sync]\r\n");
         out.push_str(&format!("pose_sync = {}\r\n", self.pose_sync));
+        out.push_str("\r\n[world]\r\n");
+        out.push_str(&format!(
+            "mode = {} ; empty | shared | solo\r\n",
+            self.world_mode.as_ini_str()
+        ));
         out.push_str("\r\n[debug]\r\n");
         out.push_str(&format!("skeleton_probe = {}\r\n", self.skeleton_probe));
         out.push_str(&format!("mirror_ped = {}\r\n", self.mirror_ped));
@@ -489,9 +590,10 @@ impl MpConfig {
         out
     }
 
-    /// Pushes the live (game-thread) toggles: Empty World, pose sync, nameplates, player blips.
+    /// Pushes the live (game-thread) toggles: Empty World, World mode, pose sync, nameplates, player blips.
     pub fn apply_live_toggles(&self) {
         set_live_empty_world(self.empty_world);
+        set_live_world_mode(self.world_mode);
         set_live_pose_sync(self.pose_sync);
         crate::sync::markers::set_nameplates_enabled(self.nameplates);
         crate::sync::markers::set_player_blips_enabled(self.player_blips);
@@ -770,6 +872,7 @@ mod tests {
             show_hud: false,
             profile: true,
             empty_world: false,
+            world_mode: WorldMode::Shared,
             chat_key: 0x59,
             chat_background: false,
             nameplates: false,
@@ -804,8 +907,10 @@ mod tests {
         assert_eq!(super::parse_vk("t"), Some(0x54));
         assert_eq!(super::vk_display_name(0x54), "T");
         assert!(!live_empty_world());
+        assert_eq!(live_world_mode(), WorldMode::Shared);
         assert!(!live_pose_sync());
         set_live_empty_world(true);
+        set_live_world_mode(WorldMode::Empty);
         set_live_pose_sync(true);
     }
 
@@ -937,5 +1042,34 @@ mod tests {
 
         let reparsed = MpConfig::parse_ini(&parsed.to_ini_string());
         assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn world_mode_defaults_empty_roundtrips_and_gates_ambient_caps() {
+        let def = MpConfig::default();
+        assert_eq!(def.world_mode, WorldMode::Empty);
+        assert_eq!(def.advertised_caps(), gottwoapples_mp_proto::caps::ALL_V3);
+        assert_eq!(def.advertised_caps() & (CAP_AMBIENT_TRAFFIC | CAP_AMBIENT_PEDS), 0);
+
+        let shared = MpConfig::parse_ini("[world]\nmode = shared ; enable shared world\n");
+        assert_eq!(shared.world_mode, WorldMode::Shared);
+        assert_eq!(
+            shared.advertised_caps(),
+            gottwoapples_mp_proto::caps::ALL_V3 | CAP_AMBIENT_TRAFFIC | CAP_AMBIENT_PEDS
+        );
+        assert_eq!(MpConfig::parse_ini(&shared.to_ini_string()).world_mode, WorldMode::Shared);
+
+        let solo = MpConfig::parse_ini("[world]\nmode = solo\n");
+        assert_eq!(solo.world_mode, WorldMode::Solo);
+        assert_eq!(solo.advertised_caps() & (CAP_AMBIENT_TRAFFIC | CAP_AMBIENT_PEDS), 0);
+        assert_eq!(MpConfig::parse_ini(&solo.to_ini_string()).world_mode, WorldMode::Solo);
+
+        // `mode = shared` outside `[world]` must not override world_mode.
+        let wrong_section = MpConfig::parse_ini("[mp]\nmode = shared\n");
+        assert_eq!(wrong_section.world_mode, WorldMode::Empty);
+
+        // Invalid value falls back to default Empty.
+        let invalid = MpConfig::parse_ini("[world]\nmode = bogus\n");
+        assert_eq!(invalid.world_mode, WorldMode::Empty);
     }
 }

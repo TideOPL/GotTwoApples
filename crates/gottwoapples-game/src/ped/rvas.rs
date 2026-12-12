@@ -106,6 +106,12 @@ pub const RVA_PED_IS_CLIMBING: u64 = 0x0214_4F70;
 pub const RVA_PED_IS_VAULTING: u64 = 0x00FC_4250;
 /// S4 B.3 (`rvas.json:1079`): `PED::IS_PED_FALLING(CPed*) -> u8`.
 pub const RVA_PED_IS_FALLING: u64 = 0x0214_4E40;
+/// High-confidence 1.0.2.1 RVA (`TASK::IS_PED_GETTING_UP` handler `0x044C0660` -> `call 0x05E53590`):
+/// `(CPed*) -> u8` inner predicate verified directly in `game_scarlett_master.exe` (null-safe,
+/// no `scrThread` dependency).
+pub const RVA_PED_IS_GETTING_UP: u64 = 0x05E5_3590;
+/// Verified 1.0.2.1 RVA (`rvas.json:785`): `is_ped_dead(u32 ent_id) -> u8`.
+pub const RVA_IS_PED_DEAD: u64 = 0x04E3_FA30;
 /// S4 B.3 (`rvas.json:961`): `PED::IS_PED_SHOOTING(CPed*) -> u8`.
 pub const RVA_PED_IS_SHOOTING: u64 = 0x0214_4960;
 /// S4 B.3 (`rvas.json:1025`): `TASK::IS_PED_SPRINTING(CPed*) -> u8`.

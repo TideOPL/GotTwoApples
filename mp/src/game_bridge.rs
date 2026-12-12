@@ -117,6 +117,10 @@ impl GameTickContext {
         // the game's main simulation thread.
         let game = unsafe { GameThread::assert_current_thread() };
 
+        // Retire any cross-reload leftovers from `mods/GotTwoApplesMP/released.txt` (O(1) no-op
+        // when the queue is empty).
+        let _ = crate::sync::leftovers::tick_on_main_thread(&game, self.title_base, &self.rvas, now);
+
         if let Ok(mut driver) = self.driver.try_lock() {
             driver.sync_from_bridge(self.bridge, Some(self.profiler));
             driver.tick(

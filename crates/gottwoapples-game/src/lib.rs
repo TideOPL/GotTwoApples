@@ -22,6 +22,7 @@
 pub mod blips;
 pub mod budget;
 pub mod camera;
+pub mod crash_guards;
 pub mod entity;
 pub mod env;
 pub mod mem;
