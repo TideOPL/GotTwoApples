@@ -27,6 +27,7 @@ pub mod net;
 pub mod paths;
 pub mod pose;
 pub mod profiler;
+pub mod research_probe;
 pub mod runtime;
 pub mod session;
 pub mod sync;

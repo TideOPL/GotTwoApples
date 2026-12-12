@@ -32,7 +32,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -653,6 +653,31 @@ pub fn parse_mission_lock_ini(ini_text: &str) -> MissionLockIni {
     out
 }
 
+/// Live override for `[mission_lock] suppress_ambient_events` flipped by the R0.6 research probe
+/// toggle key (`0` = unset / use `mp.ini`, `1` = force `false`, `2` = force `true`).
+static LIVE_SUPPRESS_AMBIENT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Sets or clears the live `suppress_ambient_events` override used by `live_lock_config()`.
+#[inline]
+pub fn set_live_suppress_ambient_override(val: Option<bool>) {
+    let encoded = match val {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    LIVE_SUPPRESS_AMBIENT_OVERRIDE.store(encoded, Ordering::Release);
+}
+
+/// Reads the live `suppress_ambient_events` override, if set.
+#[inline]
+pub fn live_suppress_ambient_override() -> Option<bool> {
+    match LIVE_SUPPRESS_AMBIENT_OVERRIDE.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
 /// Live [`MissionLockConfig`]: defaults plus `mp.ini` `[mission_lock]` overrides.
 fn live_lock_config() -> MissionLockConfig {
     let hmod = DLL_HMODULE.load(Ordering::Acquire);
@@ -662,7 +687,8 @@ fn live_lock_config() -> MissionLockConfig {
         .unwrap_or_default();
     MissionLockConfig {
         blocked_activity_type_mask: ini.block_activity_types,
-        suppress_ambient_events: ini.suppress_ambient_events,
+        suppress_ambient_events: live_suppress_ambient_override()
+            .unwrap_or(ini.suppress_ambient_events),
         ..MissionLockConfig::default()
     }
 }
