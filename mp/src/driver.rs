@@ -86,11 +86,23 @@ fn push_command(queue: &mut Vec<GameCommand>, cmd: GameCommand) {
     }
 }
 
-/// Height added to a waypoint's stored ground height so players land on, not in, the ground.
-const WAYPOINT_LANDING_HEIGHT_M: f32 = 1.0;
+/// Ticks (~30 Hz) to watch the player after a waypoint teleport while ground collision loads.
+const LANDING_SETTLE_TICKS: u8 = 18;
+/// Falling this far below the landing height during the settle counts as falling through.
+const LANDING_SINK_RESCUE_M: f32 = 3.5;
+
+/// Watches the player briefly after a waypoint teleport (Tide's Trainer `step_waypoint_settle`):
+/// raises the landing height as detailed ground streams in, and puts the player back on top if
+/// they start falling through not-yet-loaded terrain.
+#[derive(Clone, Copy, Debug)]
+struct LandingSettle {
+    target: [f32; 3],
+    ticks_left: u8,
+}
 
 /// Validates a server/waypoint position and spreads players around it (by player id) so several
-/// players teleported to the same spot don't land inside each other.
+/// players teleported to the same spot don't land inside each other. The height is left as
+/// given; the caller picks a safe landing height for the spread spot.
 pub fn compute_position_destination(
     pos: [f32; 3],
     in_driven_vehicle: bool,
@@ -106,7 +118,7 @@ pub fn compute_position_destination(
     Some([
         pos[0] + radius * angle.cos(),
         pos[1] + radius * angle.sin(),
-        pos[2] + WAYPOINT_LANDING_HEIGHT_M,
+        pos[2],
     ])
 }
 
@@ -322,6 +334,7 @@ pub struct SessionDriver {
     last_published: UiSessionSnapshot,
     disconnect_notice: Option<(String, Instant)>,
     pending_commands: Vec<GameCommand>,
+    landing_settle: Option<LandingSettle>,
     logger: Option<LogHandle>,
 }
 
@@ -339,6 +352,7 @@ impl SessionDriver {
             last_published: UiSessionSnapshot::default(),
             disconnect_notice: None,
             pending_commands: Vec::new(),
+            landing_settle: None,
             logger,
         }
     }
@@ -675,14 +689,68 @@ impl SessionDriver {
             for cmd in std::mem::take(&mut self.pending_commands) {
                 self.execute_game_command(cmd, game, title_base, rvas, now);
             }
+            self.step_landing_settle(game, title_base, rvas);
         } else {
             self.state_scratch.clear();
             self.pending_commands.clear();
+            self.landing_settle = None;
         }
     }
 
+    /// The local player's entity to move: the driven vehicle, else the player ped.
+    fn local_mover(title_base: u64, rvas: &RvaTable) -> Option<u64> {
+        let (local_veh, local_veh_ent) =
+            crate::sync::world::with_world(|w| (w.local_vehicle, w.local_vehicle_entity));
+        if matches!(local_veh, Some((_, 0))) && (local_veh_ent as usize) >= USER_MIN_ADDR {
+            return Some(local_veh_ent);
+        }
+        (title_base as usize)
+            .checked_add(rvas.local_player_ped as usize)
+            .and_then(veh_read::<u64>)
+            .filter(|&p| (p as usize) >= USER_MIN_ADDR)
+    }
+
+    fn step_landing_settle(&mut self, game: Option<&GameThread>, title_base: u64, rvas: &RvaTable) {
+        let Some(mut settle) = self.landing_settle.take() else {
+            return;
+        };
+        let Some(gt) = game else { return };
+        if settle.ticks_left == 0 || title_base < USER_MIN_ADDR as u64 {
+            return;
+        }
+        settle.ticks_left -= 1;
+        let Some(ent) = Self::local_mover(title_base, rvas) else {
+            return;
+        };
+        let Some(live) = read_position_veh(ent as usize, rvas) else {
+            return;
+        };
+        // Detailed ground streams in over the first frames: raise the target if it's higher.
+        let refined = gottwoapples_game::waypoint::landing_z(
+            gt,
+            title_base,
+            rvas,
+            [settle.target[0], settle.target[1], 0.0],
+            settle.target[2],
+        );
+        if refined.is_finite() && refined > settle.target[2] + 0.5 && refined < 1200.0 {
+            settle.target[2] = refined;
+        }
+        if live[2] < settle.target[2] - LANDING_SINK_RESCUE_M {
+            let rescue = [settle.target[0], settle.target[1], settle.target[2] + 1.5];
+            teleport_entity(gt, None, title_base, rvas, ent, rescue, None, true);
+            if let Some(log) = &self.logger {
+                log.info(format!(
+                    "Waypoint landing: fell to z={:.1}, put back at z={:.1}",
+                    live[2], rescue[2]
+                ));
+            }
+        }
+        self.landing_settle = Some(settle);
+    }
+
     fn execute_game_command(
-        &self,
+        &mut self,
         cmd: GameCommand,
         game: Option<&GameThread>,
         title_base: u64,
@@ -701,15 +769,12 @@ impl SessionDriver {
                     return;
                 };
                 match gottwoapples_game::waypoint::read_waypoint(gt, title_base, rvas) {
-                    None => say("Set a waypoint on the map first."),
-                    Some(wp) if !wp.has_height() => {
-                        self.log_waypoint(wp.pos);
-                        say(
-                            "Waypoint height unknown \u{2014} teleport everyone to a player instead.",
-                        );
+                    None => {
+                        self.log_no_waypoint();
+                        say("Set a waypoint on the map first.");
                     }
                     Some(wp) => {
-                        self.log_waypoint(wp.pos);
+                        self.log_waypoint(&wp);
                         let sent = self.outbound.as_ref().is_some_and(|o| {
                             o.send_reliable_event(gottwoapples_mp_proto::EventPayload::Admin(
                                 gottwoapples_mp_proto::AdminCommand::TeleportAllToPos {
@@ -772,17 +837,33 @@ impl SessionDriver {
         }
     }
 
-    fn log_waypoint(&self, pos: [f32; 3]) {
+    fn log_waypoint(&self, wp: &gottwoapples_game::waypoint::Waypoint) {
         if let Some(log) = &self.logger {
             log.info(format!(
-                "Waypoint read at ({:.1}, {:.1}, {:.1})",
-                pos[0], pos[1], pos[2]
+                "Waypoint read from {} at ({:.1}, {:.1}, {:.1})",
+                wp.source, wp.pos[0], wp.pos[1], wp.pos[2]
             ));
         }
     }
 
+    fn log_no_waypoint(&self) {
+        if let Some(log) = &self.logger {
+            log.info("/tp: no waypoint found in any known waypoint, pin, marker or GPS slot");
+        }
+    }
+
+    /// `spot` with a safe landing height: the heightmap ground (or a real stored height), falling
+    /// back near the player's current height.
+    fn landing_spot(&self, gt: &GameThread, title_base: u64, rvas: &RvaTable, spot: [f32; 3]) -> [f32; 3] {
+        let fallback = Self::local_mover(title_base, rvas)
+            .and_then(|e| read_position_veh(e as usize, rvas))
+            .map_or(25.0, |p| (p[2] + 2.0).clamp(15.0, 60.0));
+        let z = gottwoapples_game::waypoint::landing_z(gt, title_base, rvas, spot, fallback);
+        [spot[0], spot[1], z]
+    }
+
     fn execute_teleport(
-        &self,
+        &mut self,
         target: TeleportTarget,
         game: Option<&GameThread>,
         title_base: u64,
@@ -804,6 +885,7 @@ impl SessionDriver {
             return;
         }
 
+        let mut landing = false;
         let (dest, label) = match target {
             TeleportTarget::Player {
                 player_id,
@@ -842,7 +924,7 @@ impl SessionDriver {
                 (dest, target_name)
             }
             TeleportTarget::Position { pos } => {
-                let Some(dest) = compute_position_destination(
+                let Some(spot) = compute_position_destination(
                     pos,
                     in_driven_vehicle,
                     self.session.local_player_id,
@@ -850,24 +932,23 @@ impl SessionDriver {
                     say("That teleport position is not valid.");
                     return;
                 };
-                (dest, "the waypoint".to_owned())
+                landing = true;
+                (self.landing_spot(gt, title_base, rvas, spot), "the waypoint".to_owned())
             }
             TeleportTarget::Waypoint => {
                 let Some(wp) = gottwoapples_game::waypoint::read_waypoint(gt, title_base, rvas)
                 else {
+                    self.log_no_waypoint();
                     say("Set a waypoint on the map first.");
                     return;
                 };
-                self.log_waypoint(wp.pos);
-                if !wp.has_height() {
-                    say("Waypoint height unknown \u{2014} cannot teleport there safely yet.");
-                    return;
-                }
-                let Some(dest) = compute_position_destination(wp.pos, in_driven_vehicle, 0) else {
+                self.log_waypoint(&wp);
+                let Some(spot) = compute_position_destination(wp.pos, in_driven_vehicle, 0) else {
                     say("Your waypoint position is not valid.");
                     return;
                 };
-                (dest, "your waypoint".to_owned())
+                landing = true;
+                (self.landing_spot(gt, title_base, rvas, spot), "your waypoint".to_owned())
             }
         };
 
@@ -890,6 +971,10 @@ impl SessionDriver {
             teleport_entity(gt, None, title_base, rvas, local_ped, dest, None, true)
         };
 
+        if ok && landing {
+            self.landing_settle =
+                Some(LandingSettle { target: dest, ticks_left: LANDING_SETTLE_TICKS });
+        }
         if ok {
             say(&format!("Teleported to {label}."));
             if let Some(log) = &self.logger {
